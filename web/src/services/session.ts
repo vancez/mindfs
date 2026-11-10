@@ -361,7 +361,7 @@ class SessionService {
   private wsOutboundSeq = 0;
   private wsReceiveChain: Promise<void> = Promise.resolve();
   private wsSendChain: Promise<unknown> = Promise.resolve();
-  private rootId: string | null = null;
+  private connectionEnabled = false;
   private hasConnected = false;
   private lastReportedFocus: boolean | null = null;
   private focusReportQueue: Promise<void> = Promise.resolve();
@@ -461,18 +461,12 @@ class SessionService {
     return wsURL("/ws", params);
   }
 
-  connect(rootId: string) {
-    const rootChanged = this.rootId !== rootId;
-    this.rootId = rootId;
+  connect() {
+    this.connectionEnabled = true;
     if (this.ws?.readyState === WebSocket.OPEN) {
-      // connect() is also called when the selected root changes. A redundant
-      // call for the same root must not look like a transport reconnect:
-      // every ws.reconnected event triggers a full session/root refresh.
-      if (rootChanged || !this.hasConnected) {
-        this.emit({
-          type: this.hasConnected ? "ws.reconnected" : "ws.connected",
-        });
-      }
+      this.emit({
+        type: this.hasConnected ? "ws.reconnected" : "ws.connected",
+      });
       this.hasConnected = true;
       return;
     }
@@ -539,7 +533,7 @@ class SessionService {
       // was in flight. Do not open a socket outside the backoff schedule.
       return;
     }
-    if (!this.rootId || this.ws) {
+    if (!this.connectionEnabled || this.ws) {
       this.openingSocket = false;
       this.openingStartedAt = 0;
       return;
@@ -656,7 +650,7 @@ class SessionService {
   }
 
   disconnect() {
-    this.rootId = null;
+    this.connectionEnabled = false;
     this.clearReconnectTimer();
     this.clearConnectTimeout();
     this.clearProbe();
@@ -701,7 +695,7 @@ class SessionService {
   }
 
   private scheduleLifecycleCheck() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     this.clearLifecycleCheck();
     this.lifecycleCheckTimer = window.setTimeout(() => {
       this.lifecycleCheckTimer = null;
@@ -734,7 +728,7 @@ class SessionService {
   }
 
   private ensureConnection() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
       if (this.reconnectTimer) {
         return;
@@ -761,7 +755,7 @@ class SessionService {
   }
 
   private ensureReconnectLoop() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
       // This runs every few seconds. Let the scheduled reconnect (with its
       // backoff delay) do the work instead of forcing an immediate retry and
@@ -790,16 +784,15 @@ class SessionService {
   }
 
   private reconnectNow() {
-    if (!this.rootId) return;
-    const rootId = this.rootId;
+    if (!this.connectionEnabled) return;
     this.clearReconnectTimer();
     this.clearProbe();
     this.closeSocket();
-    this.connect(rootId);
+    this.connect();
   }
 
   private probeConnection() {
-    if (!this.rootId || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.connectionEnabled || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       this.reconnectNow();
       return;
     }
@@ -865,7 +858,7 @@ class SessionService {
   }
 
   private scheduleReconnect() {
-    if (!this.rootId) return;
+    if (!this.connectionEnabled) return;
     if (this.reconnectTimer) return;
     const exponent = Math.min(this.reconnectFailures, this.maxReconnectFailures);
     const backoffDelay = Math.min(
@@ -880,8 +873,8 @@ class SessionService {
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.nextReconnectAt = 0;
-      if (this.rootId) {
-        this.connect(this.rootId);
+      if (this.connectionEnabled) {
+        this.connect();
       }
     }, delay);
   }
