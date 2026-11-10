@@ -54,8 +54,10 @@ type SharedFileWatcher struct {
 	sessionStore SessionFileRecorder
 
 	mu                sync.RWMutex
+	watchAddMu        sync.Mutex
 	sessions          map[string]*sessionInfo
 	watchedDirs       map[string]struct{}
+	watchRequests     map[string]struct{}
 	pendingWrites     map[string]string
 	pendingChanges    map[string]FileChangeEvent
 	pendingChangeDirs map[string]struct{}
@@ -66,7 +68,8 @@ type SharedFileWatcher struct {
 	onRelatedFile     func(RelatedFileEvent)
 	worktreeResolver  WorktreeResolver
 
-	done chan struct{}
+	done      chan struct{}
+	watchWake chan struct{}
 }
 
 type SessionFileRecorder interface {
@@ -136,10 +139,12 @@ func NewSharedFileWatcher(root RootInfo, sessions SessionFileRecorder, worktreeR
 		worktreeResolver:  resolver,
 		sessions:          make(map[string]*sessionInfo),
 		watchedDirs:       make(map[string]struct{}),
+		watchRequests:     make(map[string]struct{}),
 		pendingWrites:     make(map[string]string),
 		pendingChanges:    make(map[string]FileChangeEvent),
 		pendingChangeDirs: make(map[string]struct{}),
 		done:              make(chan struct{}),
+		watchWake:         make(chan struct{}, 1),
 	}
 	if err := sw.WatchDir("."); err != nil {
 		if closeErr := w.Close(); closeErr != nil {
@@ -147,6 +152,7 @@ func NewSharedFileWatcher(root RootInfo, sessions SessionFileRecorder, worktreeR
 		return nil, err
 	}
 	go sw.run()
+	go sw.watchWorker()
 	return sw, nil
 }
 
@@ -410,7 +416,9 @@ func (sw *SharedFileWatcher) run() {
 					Op:     event.Op.String(),
 					IsDir:  true,
 				})
-				_ = sw.WatchDir(rel)
+				// Windows Add waits for the backend that sends Events. Keep
+				// draining Events while a separate worker registers the watch.
+				sw.enqueueWatchDir(rel)
 				continue
 			}
 			sw.emitFileChange(FileChangeEvent{
@@ -574,24 +582,87 @@ func (sw *SharedFileWatcher) WatchDir(dirRel string) error {
 		return nil
 	}
 	clean := filepath.Clean(dirAbs)
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
+	// Serialize registrations without holding the event loop's mutex. Holding
+	// sw.mu across Add would stop Events from draining when the backend is busy.
+	sw.watchAddMu.Lock()
+	defer sw.watchAddMu.Unlock()
+	sw.mu.RLock()
 	select {
 	case <-sw.done:
+		sw.mu.RUnlock()
 		return nil
 	default:
 	}
 	if _, ok := sw.watchedDirs[clean]; ok {
+		sw.mu.RUnlock()
 		return nil
 	}
 	if len(sw.watchedDirs) >= maxWatchDirs {
+		sw.mu.RUnlock()
 		return nil
 	}
+	sw.mu.RUnlock()
 	if err := sw.watcher.Add(clean); err != nil {
 		return err
 	}
+	sw.mu.Lock()
+	select {
+	case <-sw.done:
+		sw.mu.Unlock()
+		return nil
+	default:
+	}
 	sw.watchedDirs[clean] = struct{}{}
+	sw.mu.Unlock()
 	return nil
+}
+
+func (sw *SharedFileWatcher) enqueueWatchDir(dirRel string) {
+	sw.mu.Lock()
+	select {
+	case <-sw.done:
+		sw.mu.Unlock()
+		return
+	default:
+	}
+	sw.watchRequests[filepath.Clean(dirRel)] = struct{}{}
+	sw.mu.Unlock()
+	// Only notifications are coalesced; requests stay in the set until the
+	// worker takes them, so a busy worker cannot cause a directory to be lost.
+	select {
+	case sw.watchWake <- struct{}{}:
+	default:
+	}
+}
+
+func (sw *SharedFileWatcher) watchWorker() {
+	for {
+		select {
+		case <-sw.done:
+			return
+		case <-sw.watchWake:
+		}
+		for {
+			sw.mu.Lock()
+			select {
+			case <-sw.done:
+				sw.mu.Unlock()
+				return
+			default:
+			}
+			dirRel := ""
+			for dir := range sw.watchRequests {
+				dirRel = dir
+				delete(sw.watchRequests, dir)
+				break
+			}
+			sw.mu.Unlock()
+			if dirRel == "" {
+				break
+			}
+			sw.watchNearestExistingDir(dirRel)
+		}
+	}
 }
 
 func (sw *SharedFileWatcher) watchNearestExistingDir(dirRel string) {
