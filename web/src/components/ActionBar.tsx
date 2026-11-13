@@ -89,6 +89,7 @@ type ActionBarProps = {
   onCreateTask?: SessionQuickActionsProps["onCreateTask"];
   onOpenScheduledTasks?: SessionQuickActionsProps["onOpenScheduledTasks"];
   taskGroupBadge?: React.ReactNode;
+  sessionStatusBadge?: React.ReactNode;
   status?: WSStatus;
   agentsVersion?: number;
   codexRateLimitsRefreshToken?: number;
@@ -407,6 +408,7 @@ export function ActionBar({
   onSelectProject,
   onSelectSession,
   taskGroupBadge,
+  sessionStatusBadge,
   status = "disconnected",
   agentsVersion = 0,
   codexRateLimitsRefreshToken = 0,
@@ -1362,7 +1364,8 @@ export function ActionBar({
               display: "flex",
               alignItems: "flex-end",
               justifyContent: "space-between",
-              gap: "8px",
+              flexWrap: "wrap",
+              gap: "4px 8px",
               pointerEvents: "none",
             }}
           >
@@ -1393,8 +1396,9 @@ export function ActionBar({
                 </>
               ) : null}
             </div>
-            <div style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "flex-end", gap: "6px" }}>
-              <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} />
+            <div style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "flex-end", flexWrap: "wrap", justifyContent: "flex-end", gap: "6px", minWidth: 0, maxWidth: "100%" }}>
+              {sessionStatusBadge}
+              <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
               <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
             </div>
         </div>

@@ -149,6 +149,7 @@ import {
   applyPinnedSnapshotToSessions,
   mergeSessionItems,
 } from "./services/sessionListMerge";
+import { deriveSessionMetrics } from "./services/sessionMetrics";
 // 直接导入标准组件
 import { AppShell } from "./layout/AppShell";
 import { ModeIcon } from "./components/ModeIcon";
@@ -560,11 +561,13 @@ function toSessionItem(
       typeof session?.closed_at === "string" ? session.closed_at : undefined,
     context_window:
       session?.context_window &&
-      Number(session.context_window.totalTokens) > 0 &&
-      Number(session.context_window.modelContextWindow) > 0
+      Number(session.context_window.totalTokens) > 0
         ? {
             totalTokens: Number(session.context_window.totalTokens),
-            modelContextWindow: Number(session.context_window.modelContextWindow),
+            modelContextWindow: Math.max(
+              0,
+              Number(session.context_window.modelContextWindow) || 0,
+            ),
           }
         : undefined,
     search_seq:
@@ -4714,6 +4717,54 @@ export function App({ onGoHome }: AppProps) {
           ...(hasContextWindow
             ? { context_window: { totalTokens, modelContextWindow } }
             : {}),
+        } as Session);
+      }
+      bumpCacheVersion();
+    },
+    [bumpCacheVersion, rootSessionKey],
+  );
+
+  // Mid-turn context updates refresh the pinned status badge without waiting
+  // for message_done. They only carry session-level telemetry, so the latest
+  // assistant exchange keeps its finalized per-turn values until the turn ends.
+  const applyLiveContextWindow = useCallback(
+    (
+      rootID: string,
+      sessionKey: string,
+      contextWindow?: { totalTokens?: number; modelContextWindow?: number },
+    ) => {
+      const totalTokens = Math.max(0, Number(contextWindow?.totalTokens || 0));
+      const modelContextWindow = Math.max(0, Number(contextWindow?.modelContextWindow || 0));
+      // Before the first turn completes we only know used tokens; keep the
+      // update so the status badge can render a count without a percentage.
+      if (!totalTokens) {
+        return;
+      }
+      const nextContextWindow = { totalTokens, modelContextWindow };
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      if (cached) {
+        sessionCacheRef.current[cacheKey] = {
+          ...(cached as any),
+          context_window: nextContextWindow,
+        } as Session;
+      }
+      setSelectedSession((prev) => {
+        const prevRoot =
+          (prev?.root_id as string | undefined) || currentRootIdRef.current;
+        if (!prev || prevRoot !== rootID || (prev.key || prev.session_key) !== sessionKey) {
+          return prev;
+        }
+        return {
+          ...(prev as any),
+          context_window: nextContextWindow,
+        } as SessionItem;
+      });
+      const drawer = drawerSessionByRootRef.current[rootID];
+      if (drawer && drawer.key === sessionKey) {
+        setDrawerSessionForRoot(rootID, {
+          ...(drawer as any),
+          context_window: nextContextWindow,
         } as Session);
       }
       bumpCacheVersion();
@@ -9529,7 +9580,13 @@ export function App({ onGoHome }: AppProps) {
       const event = payload.event;
       if (!event?.type) return;
       const markStreamPending = () => {
-        if (event.type === "message_done" || event.type === "error") return;
+        if (
+          event.type === "message_done" ||
+          event.type === "error" ||
+          event.type === "context_update"
+        ) {
+          return;
+        }
         markSessionPending(activeRoot, streamKey);
       };
       const updateDrawerIfShowingStream = () => {
@@ -9625,6 +9682,13 @@ export function App({ onGoHome }: AppProps) {
             event.data || {},
           );
           updateDrawerIfShowingStream();
+          break;
+        case "context_update":
+          applyLiveContextWindow(
+            activeRoot,
+            streamKey,
+            event.data?.contextWindow,
+          );
           break;
         case "message_done":
           attachContextWindowToLatestAssistant(
@@ -11148,6 +11212,20 @@ export function App({ onGoHome }: AppProps) {
       ] || []
     );
   }, [actionBarSessionKey, currentRootId, queueVersion, rootSessionKey]);
+  // The selected session item may only carry header fields. Pull the cached
+  // exchange list so the pinned status badge can also surface the latest turn's
+  // token usage and a context window that arrived after the last list refresh.
+  const actionBarSessionMetrics = useMemo(
+    () =>
+      deriveSessionMetrics(
+        (getSessionSnapshot(
+          ((actionBarSession as any)?.root_id as string | undefined) ||
+            currentRootId,
+          actionBarSession as any,
+        ) || actionBarSession) as any,
+      ),
+    [actionBarSession, actionBarSessionKey, cacheVersion, currentRootId],
+  );
 
   const matchedPlugin = useMemo(() => {
     if (!currentRootId || !file) return null;
@@ -14914,6 +14992,14 @@ export function App({ onGoHome }: AppProps) {
               onCreateTask={createTaskFromQuickAction}
               onOpenScheduledTasks={openScheduledTasksFromQuickAction}
               taskGroupBadge={actionBarSessionKey ? <TaskGroupPanel key={`${actionBarSession?.root_id || currentRootId}:${actionBarSessionKey}`} rootId={actionBarSession?.root_id || currentRootId || ""} sessionKey={actionBarSessionKey} renderTask={(detail, close) => renderKanbanTaskCard(detail.task, isTerminalKanbanTask(detail.task) ? t("task.column.done") : t("task.column.running"), detail, true, close)} /> : null}
+              sessionStatusBadge={
+                actionBarSessionMetrics ? (
+                  <SessionStatusBadge
+                    metrics={actionBarSessionMetrics}
+                    compact={isMobile}
+                  />
+                ) : null
+              }
               status={status}
               agentsVersion={agentsVersion}
               codexRateLimitsRefreshToken={codexRateLimitsRefreshToken}
