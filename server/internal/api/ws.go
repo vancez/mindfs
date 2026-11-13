@@ -542,7 +542,11 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		return
 	}
 	if manager, err := h.AppContext.GetSessionManager(rootID); err == nil {
-		if sess, getErr := manager.Get(ctx, key, 0); getErr == nil && sess != nil && strings.TrimSpace(sess.TaskID) != "" {
+		if toolCall, getErr := manager.GetFullToolCall(ctx, key, toolUseID); getErr == nil && toolCall != nil {
+			// Broadcast the answered state immediately so other viewers close
+			// the question card without waiting for the agent's next update.
+			h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{Type: agenttypes.EventTypeToolUpdate, Data: *toolCall})
+		} else if sess, getErr := manager.Get(ctx, key, 0); getErr == nil && sess != nil && strings.TrimSpace(sess.TaskID) != "" {
 			if svc, svcErr := h.AppContext.GetKanbanService(); svcErr == nil {
 				value := false
 				if _, clearErr := svc.UpdateTaskAuxFlags(ctx, rootID, sess.TaskID, kanban.TaskAuxFlagsPatch{AskUserWaiting: &value}, "aux_ask_user_answered"); clearErr != nil {
@@ -552,9 +556,14 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		}
 	}
 	_ = h.writeWSJSON(clientID, conn, WSResponse{
-		ID:      req.ID,
-		Type:    "session.answer_question.accepted",
-		Payload: map[string]any{"root_id": rootID, "session_key": key, "tool_use_id": toolUseID},
+		ID:   req.ID,
+		Type: "session.answer_question.accepted",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": key,
+			"tool_use_id": toolUseID,
+			"request_id":  req.ID,
+		},
 	})
 }
 
@@ -977,7 +986,7 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 				if ok := tracker.WaitIdle(msgCtx, sessionDoneSettleWindow, sessionDoneMaxWait); !ok {
 					log.Printf("[ws] sub-session.done.wait_timeout root=%s session=%s", rootID, sessionKey)
 				}
-				h.AppContext.BroadcastSessionDone(rootID, sessionKey, "")
+				h.AppContext.BroadcastSubSessionDone(rootID, sessionKey)
 				return
 			}
 			tracker.End()
@@ -1255,6 +1264,10 @@ func updateToEvent(update agenttypes.Event) *StreamEvent {
 		if todo, ok := update.Data.(agenttypes.TodoUpdate); ok {
 			return &StreamEvent{Type: "todo_update", Data: todo}
 		}
+	case agenttypes.EventTypeTaskUpdate:
+		if tasks, ok := update.Data.(agenttypes.TaskListUpdate); ok {
+			return &StreamEvent{Type: "task_update", Data: tasks}
+		}
 	case agenttypes.EventTypePlanUpdate:
 		if plan, ok := update.Data.(agenttypes.PlanUpdate); ok {
 			return &StreamEvent{Type: "plan_update", Data: plan}
@@ -1272,6 +1285,11 @@ func updateToEvent(update agenttypes.Event) *StreamEvent {
 			return &StreamEvent{Type: "message_done", Data: done}
 		}
 		return &StreamEvent{Type: "message_done", Data: agenttypes.MessageDone{}}
+	case agenttypes.EventTypeContextUpdate:
+		if contextUpdate, ok := update.Data.(agenttypes.ContextUpdate); ok {
+			return &StreamEvent{Type: "context_update", Data: contextUpdate}
+		}
+		return nil
 	case agenttypes.EventTypeRecovery:
 		if recovery, ok := update.Data.(agenttypes.RecoveryStatus); ok {
 			return &StreamEvent{Type: "recovery", Data: recovery}

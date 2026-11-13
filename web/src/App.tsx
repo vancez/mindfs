@@ -613,6 +613,7 @@ type Exchange = {
   timestamp?: string;
   toolCall?: any;
   todoUpdate?: any;
+  tasksUpdate?: any;
   planUpdate?: any;
   compactNotice?: any;
   pending_ack?: boolean;
@@ -4450,6 +4451,50 @@ export function App({ onGoHome }: AppProps) {
           return list;
         }
         list.push({ role: "todo", content: "", timestamp: now, todoUpdate });
+        return list;
+      };
+      const cached = sessionCacheRef.current[cacheKey];
+      const base =
+        cached ||
+        ({
+          key: sessionKey,
+          type: "chat",
+          agent: "",
+          name: "",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          exchanges: [],
+        } as any);
+      const nextList = updateList(
+        ((base as any).exchanges || []) as Exchange[],
+      );
+      sessionCacheRef.current[cacheKey] = {
+        ...(base as any),
+        exchanges: nextList,
+        updated_at: new Date().toISOString(),
+      } as Session;
+      bumpCacheVersion();
+    },
+    [rootSessionKey, bumpCacheVersion],
+  );
+
+  const appendTaskUpdateForSession = useCallback(
+    (rootID: string, sessionKey: string, tasksUpdate: any) => {
+      if (!tasksUpdate) return;
+      const now = new Date().toISOString();
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const updateList = (prevList: Exchange[]) => {
+        const list = [...(prevList || [])];
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (list[i]?.role !== "tasks") continue;
+          list[i] = {
+            ...list[i],
+            timestamp: now,
+            tasksUpdate,
+          };
+          return list;
+        }
+        list.push({ role: "tasks", content: "", timestamp: now, tasksUpdate });
         return list;
       };
       const cached = sessionCacheRef.current[cacheKey];
@@ -9557,6 +9602,14 @@ export function App({ onGoHome }: AppProps) {
           );
           updateDrawerIfShowingStream();
           break;
+        case "task_update":
+          appendTaskUpdateForSession(
+            activeRoot,
+            streamKey,
+            event.data || {},
+          );
+          updateDrawerIfShowingStream();
+          break;
         case "plan_update":
           appendPlanUpdateForSession(
             activeRoot,
@@ -11454,7 +11507,7 @@ export function App({ onGoHome }: AppProps) {
       toolUseId: string;
       answers: Record<string, string>;
     }) => {
-      await sessionService.answerQuestion(
+      return sessionService.answerQuestion(
         input.rootId,
         input.sessionKey,
         input.agent,

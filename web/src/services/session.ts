@@ -93,6 +93,7 @@ export type ExchangeAux = {
   thought?: string | null;
   thought_id?: string;
   todo?: TodoUpdate | null;
+  tasks?: TaskListUpdate | null;
   plan?: PlanUpdate | null;
   compact?: CompactNotice | null;
 };
@@ -144,6 +145,7 @@ export type Session = {
     timestamp?: string;
     toolCall?: ToolCall;
     todoUpdate?: TodoUpdate;
+    tasksUpdate?: TaskListUpdate;
     planUpdate?: PlanUpdate;
     compactNotice?: CompactNotice;
     pending_ack?: boolean;
@@ -211,6 +213,18 @@ export type TodoUpdate = {
   items: TodoItem[];
 };
 
+export type TaskItem = {
+  id: string;
+  subject: string;
+  description?: string;
+  activeForm?: string;
+  status: string;
+};
+
+export type TaskListUpdate = {
+  items: TaskItem[];
+};
+
 export type PlanUpdate = {
   id?: string;
   content: string;
@@ -229,9 +243,24 @@ export type StreamEvent = { event_cursor?: string } & (
   | { type: "tool_call"; data: ToolCall }
   | { type: "tool_call_update"; data: ToolCall }
   | { type: "todo_update"; data: TodoUpdate }
+  | { type: "task_update"; data: TaskListUpdate }
   | { type: "plan_update"; data: PlanUpdate }
   | { type: "compact_notice"; data: CompactNotice }
   | { type: "recovery"; data: { message: string } }
+  | {
+      type: "context_update";
+      data?: {
+        contextWindow?: {
+          totalTokens: number;
+          modelContextWindow: number;
+        };
+        tokenUsage?: TokenUsage;
+        parentToolUseId?: string;
+        taskId?: string;
+        subagentType?: string;
+        taskDescription?: string;
+      };
+    }
   | {
       type: "message_done";
       data?: {
@@ -299,6 +328,11 @@ type PendingMessage = {
   message: Record<string, unknown>;
 };
 
+type PendingAnswerQuestionRequest = {
+  resolve: (ok: boolean) => void;
+  timer: number;
+};
+
 class SessionService {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<SessionEventHandler>>();
@@ -306,6 +340,7 @@ class SessionService {
   private activeStreams = new Set<string>();
   private eventCursors = new Map<string, string>();
   private pendingMessages = new Map<string, PendingMessage>();
+  private answerQuestionRequests = new Map<string, PendingAnswerQuestionRequest>();
   private listeners = new Set<(event: SessionServiceEvent) => void>();
   private reconnectTimer: number | null = null;
   private connectTimeoutTimer: number | null = null;
@@ -728,6 +763,16 @@ class SessionService {
       return;
     }
     const sessionKey = payload.session_key as string;
+    if (type === "session.answer_question.accepted") {
+      const requestId =
+        typeof payload.request_id === "string"
+          ? payload.request_id
+          : typeof msg.id === "string"
+            ? msg.id
+            : "";
+      this.resolveAnswerQuestionRequest(requestId, true);
+      return;
+    }
     if (type === "session.accepted") {
       const requestId =
         typeof payload.request_id === "string"
@@ -739,6 +784,7 @@ class SessionService {
         this.pendingMessages.delete(requestId);
       }
     } else if (type === "session.error" && typeof msg.id === "string") {
+      this.resolveAnswerQuestionRequest(msg.id, false);
       this.pendingMessages.delete(msg.id);
       payload.request_id = msg.id;
     }
@@ -924,7 +970,7 @@ class SessionService {
       this.activeStreams.delete(sessionKey);
       return;
     }
-    if (event.type !== "message_done") {
+    if (event.type !== "message_done" && event.type !== "context_update") {
       this.activeStreams.add(sessionKey);
     }
   }
@@ -1182,8 +1228,9 @@ class SessionService {
       return false;
     }
 
+    const requestId = this.createRequestId("answer");
     const msg = {
-      id: this.createRequestId("answer"),
+      id: requestId,
       type: "session.answer_question",
       payload: {
         root_id: rootId,
@@ -1193,8 +1240,40 @@ class SessionService {
         answers,
       },
     };
+    // Wait for the server acknowledgement so a rejected answer keeps the
+    // question editable instead of closing it and losing the answer.
+    const acknowledged = new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.answerQuestionRequests.delete(requestId);
+        resolve(false);
+      }, 15000);
+      this.answerQuestionRequests.set(requestId, { resolve, timer });
+    });
+    let sent = false;
+    try {
+      sent = await this.sendWSMessage(msg);
+    } catch (err) {
+      this.resolveAnswerQuestionRequest(requestId, false);
+      throw err;
+    }
+    if (!sent) {
+      this.resolveAnswerQuestionRequest(requestId, false);
+      return false;
+    }
+    return acknowledged;
+  }
 
-    return this.sendWSMessage(msg);
+  private resolveAnswerQuestionRequest(requestId: string, ok: boolean) {
+    if (!requestId) {
+      return;
+    }
+    const pending = this.answerQuestionRequests.get(requestId);
+    if (!pending) {
+      return;
+    }
+    this.answerQuestionRequests.delete(requestId);
+    window.clearTimeout(pending.timer);
+    pending.resolve(ok);
   }
 
   async markSessionReady(rootId: string, sessionKey: string): Promise<boolean> {

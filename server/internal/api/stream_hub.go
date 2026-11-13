@@ -729,6 +729,7 @@ func isAuxiliarySummaryBoundary(eventType string) bool {
 		agenttypes.EventTypeToolCall,
 		agenttypes.EventTypeToolUpdate,
 		agenttypes.EventTypeTodoUpdate,
+		agenttypes.EventTypeTaskUpdate,
 		agenttypes.EventTypePlanUpdate,
 		agenttypes.EventTypeCompact:
 		return true

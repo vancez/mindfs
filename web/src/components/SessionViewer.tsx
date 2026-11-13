@@ -96,7 +96,7 @@ type SessionViewerProps = SessionHeaderActions & {
     agent?: string;
     toolUseId: string;
     answers: Record<string, string>;
-  }) => void | Promise<void>;
+  }) => boolean | void | Promise<boolean | void>;
   onEditUserMessage?: (content: string) => void;
   onForkAgentMessage?: (seq: number, independent: boolean) => void | Promise<void>;
   targetSeqRequestKey?: string | number;
@@ -114,6 +114,11 @@ type AskUserQuestionItem = {
   header?: string;
   options?: AskUserQuestionOption[];
   multiSelect?: boolean;
+};
+
+type AskUserQuestionDraft = {
+  selected: string[];
+  custom: string;
 };
 
 type UploadAttachment = {
@@ -355,18 +360,24 @@ function ContextWindowBadge({
   contextWindow?: { totalTokens: number; modelContextWindow: number };
 }) {
   const metrics = formatContextWindowPercent(contextWindow);
-  if (!metrics) {
+  const usedTokens = Math.max(0, Number(contextWindow?.totalTokens || 0));
+  if (!metrics && !usedTokens) {
     return null;
   }
-  const hue =
-    metrics.percent >= 90
+  const hue = !metrics
+    ? "var(--text-secondary)"
+    : metrics.percent >= 90
       ? "#dc2626"
       : metrics.percent >= 75
         ? "#ea580c"
         : "#0f766e";
   return (
     <span
-      title={`Context Window ${metrics.percent}% used (${metrics.usedTokens}/${contextWindow?.modelContextWindow} used)`}
+      title={
+        metrics
+          ? `Context Window ${metrics.percent}% used (${metrics.usedTokens}/${contextWindow?.modelContextWindow} used)`
+          : `Context used ${formatCompactTokenCount(usedTokens)} (model window not reported yet)`
+      }
       style={{
         display: "inline-flex",
         alignItems: "center",
@@ -382,13 +393,19 @@ function ContextWindowBadge({
         overflowWrap: "anywhere",
       }}
     >
-      <span>{metrics.percent}%</span>
-      <span>&middot;used</span>
-      <span>
-        {`(${formatCompactTokenCount(metrics.usedTokens)}/${formatCompactTokenCount(
-          contextWindow?.modelContextWindow || 0,
-        )})`}
-      </span>
+      {metrics ? (
+        <>
+          <span>{metrics.percent}%</span>
+          <span>&middot;used</span>
+          <span>
+            {`(${formatCompactTokenCount(metrics.usedTokens)}/${formatCompactTokenCount(
+              contextWindow?.modelContextWindow || 0,
+            )})`}
+          </span>
+        </>
+      ) : (
+        <span>{formatCompactTokenCount(usedTokens)}</span>
+      )}
     </span>
   );
 }
@@ -470,6 +487,7 @@ function isAuxiliaryTimelineItem(item: TimelineItem | null): boolean {
     item?.type === "tool" ||
     item?.type === "thought" ||
     item?.type === "todo" ||
+    item?.type === "tasks" ||
     item?.type === "plan" ||
     item?.type === "compact"
   );
@@ -600,6 +618,116 @@ function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
   );
 }
 
+function TaskListCard({ tasksUpdate }: { tasksUpdate: TaskListUpdate }) {
+  const { t } = useI18n();
+  const items = Array.isArray(tasksUpdate?.items) ? tasksUpdate.items : [];
+  if (!items.length) {
+    return null;
+  }
+  return (
+    <div
+      style={{
+        width: "100%",
+        minWidth: 0,
+        borderRadius: "10px",
+        border: "1px solid rgba(14, 165, 233, 0.24)",
+        background:
+          "linear-gradient(180deg, rgba(14, 165, 233, 0.08), rgba(14, 165, 233, 0.03))",
+        overflow: "hidden",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: "6px",
+          padding: "6px 8px",
+          fontSize: "12px",
+          fontWeight: 600,
+          color: "var(--text-primary)",
+          borderBottom: "1px solid var(--border-color)",
+        }}
+      >
+        {renderToolIcon("task")}
+        {t("taskList.title")}
+      </div>
+      <div style={{ padding: "10px" }}>
+        <TaskListRows items={items} />
+      </div>
+    </div>
+  );
+}
+
+function TaskListRows({ items }: { items: TaskItem[] }) {
+  const { t } = useI18n();
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+      {items.map((item, index) => {
+        const status = `${item?.status || ""}`.trim().toLowerCase();
+        const completed = status === "complete" || status === "completed";
+        const running =
+          status === "running" ||
+          status === "in_progress" ||
+          status === "inprogress";
+        const failed =
+          status === "failed" ||
+          status === "cancelled" ||
+          status === "canceled";
+        const subject = `${item?.subject || ""}`.trim();
+        const activeForm = `${item?.activeForm || ""}`.trim();
+        const label =
+          running && activeForm
+            ? activeForm
+            : subject || activeForm || `#${item?.id || index + 1}`;
+        return (
+          <div
+            key={`${item?.id || index}-${label}`}
+            title={item?.description || undefined}
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "6px",
+              fontSize: "13px",
+              lineHeight: 1.55,
+              color: "var(--text-primary)",
+              opacity: completed ? 0.75 : 1,
+              textDecoration: completed ? "line-through" : "none",
+            }}
+          >
+            <span
+              style={{
+                flexShrink: 0,
+                width: "1em",
+                textAlign: "center",
+                color: failed
+                  ? "#b91c1c"
+                  : running
+                    ? "#0369a1"
+                    : completed
+                      ? "#15803d"
+                      : "var(--text-secondary)",
+              }}
+            >
+              {completed ? "☑" : failed ? "✕" : running ? "◐" : "☐"}
+            </span>
+            <span style={{ minWidth: 0 }}>
+              {label}
+              {running ? (
+                <span
+                  style={{ color: "var(--text-secondary)", fontSize: "11px" }}
+                >
+                  {" "}
+                  ({t("taskList.inProgress")})
+                </span>
+              ) : null}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function getAskUserQuestions(toolCall: Partial<ToolCall>): AskUserQuestionItem[] {
   const raw = toolCall.meta?.questions;
   if (Array.isArray(raw)) {
@@ -631,6 +759,63 @@ function getAskUserAnswers(toolCall: Partial<ToolCall>): Record<string, string> 
     }
   }
   return answers;
+}
+
+function askUserQuestionOptionLabels(question?: AskUserQuestionItem): string[] {
+  if (!Array.isArray(question?.options)) {
+    return [];
+  }
+  return question.options
+    .map((option) => `${option.label || ""}`.trim())
+    .filter(Boolean);
+}
+
+// Answers travel as one comma-separated string per question. Entries matching an
+// option label are selections; everything else is the custom answer text.
+function parseAskUserAnswer(
+  value: string,
+  optionLabels: string[],
+  multiSelect: boolean,
+): AskUserQuestionDraft {
+  const parts = `${value || ""}`
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (multiSelect) {
+    return {
+      selected: optionLabels.filter((label) => parts.includes(label)),
+      custom: parts.filter((part) => !optionLabels.includes(part)).join(", "),
+    };
+  }
+  const selected = parts.find((part) => optionLabels.includes(part));
+  return {
+    selected: selected ? [selected] : [],
+    custom: parts.filter((part) => part !== selected).join(", "),
+  };
+}
+
+function askUserAnswerFromDraft(
+  draft: AskUserQuestionDraft,
+  optionLabels: string[],
+): string {
+  const selected = optionLabels.filter((label) => draft.selected.includes(label));
+  const custom = draft.custom.trim();
+  return [...selected, custom].filter(Boolean).join(", ");
+}
+
+function askUserQuestionDrafts(
+  questions: AskUserQuestionItem[],
+  answers: Record<string, string>,
+): Record<string, AskUserQuestionDraft> {
+  const drafts: Record<string, AskUserQuestionDraft> = {};
+  questions.forEach((question, index) => {
+    drafts[`q_${index}`] = parseAskUserAnswer(
+      answers[`q_${index}`] || "",
+      askUserQuestionOptionLabels(question),
+      question.multiSelect === true,
+    );
+  });
+  return drafts;
 }
 
 function askUserQuestionTitle(question?: AskUserQuestionItem): string {
@@ -688,6 +873,29 @@ function ForkIcon() {
   );
 }
 
+// Ask-user cards are virtualized and can unmount while the server is still
+// persisting an accepted answer. Keep submitted answers for the lifetime of
+// the page so a remount does not reopen the form and invite a duplicate answer.
+const submittedAskUserAnswers = new Map<string, Record<string, string>>();
+const submittedAskUserAnswersLimit = 200;
+
+function submittedAskUserAnswersFor(key: string): Record<string, string> | undefined {
+  return key ? submittedAskUserAnswers.get(key) : undefined;
+}
+
+function rememberSubmittedAskUserAnswers(key: string, answers: Record<string, string>) {
+  if (!key) {
+    return;
+  }
+  submittedAskUserAnswers.set(key, { ...answers });
+  if (submittedAskUserAnswers.size > submittedAskUserAnswersLimit) {
+    const oldest = submittedAskUserAnswers.keys().next().value;
+    if (oldest) {
+      submittedAskUserAnswers.delete(oldest);
+    }
+  }
+}
+
 function AskUserQuestionCard({
   toolCall,
   rootId,
@@ -707,6 +915,7 @@ function AskUserQuestionCard({
   const questions = getAskUserQuestions(toolCall);
   const [focusedCustomAnswerKey, setFocusedCustomAnswerKey] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const status = `${toolCall.status || ""}`.toLowerCase();
   const isCurrent =
     status === "running" || status === "pending" || status === "in_progress";
@@ -717,8 +926,27 @@ function AskUserQuestionCard({
   const persistedAnswers = getAskUserAnswers(toolCall);
   const persistedAnswersKey = JSON.stringify(persistedAnswers);
   const hasPersistedAnswers = Object.keys(persistedAnswers).length > 0;
-  const [answers, setAnswers] = useState<Record<string, string>>(persistedAnswers);
-  const [submitted, setSubmitted] = useState(hasPersistedAnswers);
+  const answerStateKey =
+    rootId && sessionKey && toolUseId
+      ? `${rootId}::${sessionKey}::${toolUseId}`
+      : "";
+  const cachedAnswers = submittedAskUserAnswersFor(answerStateKey);
+  const [drafts, setDrafts] = useState<Record<string, AskUserQuestionDraft>>(() =>
+    askUserQuestionDrafts(questions, cachedAnswers || persistedAnswers),
+  );
+  const [submitted, setSubmitted] = useState(hasPersistedAnswers || !!cachedAnswers);
+  const answerStateKeyRef = useRef(answerStateKey);
+  const answers: Record<string, string> = {};
+  questions.forEach((question, index) => {
+    const key = `q_${index}`;
+    const value = askUserAnswerFromDraft(
+      drafts[key] || { selected: [], custom: "" },
+      askUserQuestionOptionLabels(question),
+    ).trim();
+    if (value) {
+      answers[key] = value;
+    }
+  });
   const firstQuestionTitle = askUserQuestionTitle(questions[0]);
   const title =
     firstQuestionTitle ||
@@ -736,15 +964,28 @@ function AskUserQuestionCard({
     !submitted;
 
   useEffect(() => {
+    const keyChanged = answerStateKeyRef.current !== answerStateKey;
+    answerStateKeyRef.current = answerStateKey;
     if (hasPersistedAnswers) {
-      setAnswers(persistedAnswers);
+      rememberSubmittedAskUserAnswers(answerStateKey, persistedAnswers);
+      setDrafts(askUserQuestionDrafts(questions, persistedAnswers));
       setSubmitted(true);
       setExpanded(false);
       return;
     }
-    setAnswers({});
-    setSubmitted(false);
-  }, [toolUseId, persistedAnswersKey, hasPersistedAnswers]);
+    const cached = submittedAskUserAnswersFor(answerStateKey);
+    if (cached) {
+      setDrafts(askUserQuestionDrafts(questions, cached));
+      setSubmitted(true);
+      setExpanded(false);
+      return;
+    }
+    if (keyChanged) {
+      setDrafts({});
+      setSubmitted(false);
+      setSubmitError("");
+    }
+  }, [answerStateKey, persistedAnswersKey, hasPersistedAnswers]);
 
   useEffect(() => {
     if (submitted) {
@@ -754,21 +995,33 @@ function AskUserQuestionCard({
     setExpanded(active && isCurrent);
   }, [active, isCurrent, submitted, toolUseId]);
 
-  const setAnswer = (index: number, value: string) => {
-    setAnswers((prev) => ({ ...prev, [`q_${index}`]: value }));
-  };
-  const toggleMultiAnswer = (index: number, label: string, validLabels: string[]) => {
+  const updateDraft = (
+    index: number,
+    update: (draft: AskUserQuestionDraft) => AskUserQuestionDraft,
+  ) => {
     const key = `q_${index}`;
-    setAnswers((prev) => {
-      const current = (prev[key] || "")
-        .split(",")
-        .map((item) => item.trim())
-        .filter((item) => item && validLabels.includes(item));
-      const next = current.includes(label)
-        ? current.filter((item) => item !== label)
-        : [...current, label];
-      return { ...prev, [key]: next.join(", ") };
+    setDrafts((prev) => ({
+      ...prev,
+      [key]: update(prev[key] || { selected: [], custom: "" }),
+    }));
+  };
+  const toggleAnswer = (
+    index: number,
+    label: string,
+    optionLabels: string[],
+    multiSelect: boolean,
+  ) => {
+    updateDraft(index, (draft) => {
+      const selected = optionLabels.filter((item) => draft.selected.includes(item));
+      if (selected.includes(label)) {
+        return { ...draft, selected: selected.filter((item) => item !== label) };
+      }
+      // Single-select options stay mutually exclusive; the custom text is kept.
+      return { ...draft, selected: multiSelect ? [...selected, label] : [label] };
     });
+  };
+  const setCustomAnswer = (index: number, value: string) => {
+    updateDraft(index, (draft) => ({ ...draft, custom: value }));
   };
 
   return (
@@ -848,20 +1101,10 @@ function AskUserQuestionCard({
           {questions.map((question, index) => {
             const key = `q_${index}`;
             const options = Array.isArray(question.options) ? question.options : [];
-            const selected = answers[key] || "";
-            const optionLabels = options
-              .map((option) => `${option.label || ""}`.trim())
-              .filter(Boolean);
-            const selectedSet = new Set(
-              selected
-                .split(",")
-                .map((item) => item.trim())
-                .filter(Boolean),
-            );
-            const hasOptionSelection = question.multiSelect
-              ? optionLabels.some((label) => selectedSet.has(label))
-              : optionLabels.includes(selected);
-            const customAnswer = hasOptionSelection ? "" : selected;
+            const optionLabels = askUserQuestionOptionLabels(question);
+            const draft = drafts[key] || { selected: [], custom: "" };
+            const selectedSet = new Set(draft.selected);
+            const customAnswer = draft.custom;
             const customAnswerActive =
               customAnswer.trim() !== "" || focusedCustomAnswerKey === key;
             const itemTitle = askUserQuestionTitle(question);
@@ -885,9 +1128,7 @@ function AskUserQuestionCard({
                     {options.map((option) => {
                       const label = `${option.label || ""}`.trim();
                       if (!label) return null;
-                      const checked = question.multiSelect
-                        ? selectedSet.has(label)
-                        : selected === label;
+                      const checked = selectedSet.has(label);
                       return (
                         <label
                           key={label}
@@ -905,14 +1146,17 @@ function AskUserQuestionCard({
                           }}
                         >
                           <input
-                            type={question.multiSelect ? "checkbox" : "radio"}
+                            type="checkbox"
                             name={`${toolUseId}-${key}`}
                             checked={checked}
                             disabled={submitted}
                             onChange={() =>
-                              question.multiSelect
-                                ? toggleMultiAnswer(index, label, optionLabels)
-                                : setAnswer(index, label)
+                              toggleAnswer(
+                                index,
+                                label,
+                                optionLabels,
+                                question.multiSelect === true,
+                              )
                             }
                             style={{ marginTop: "2px" }}
                           />
@@ -932,7 +1176,7 @@ function AskUserQuestionCard({
                       disabled={submitted}
                       onFocus={() => setFocusedCustomAnswerKey(key)}
                       onBlur={() => setFocusedCustomAnswerKey((current) => (current === key ? "" : current))}
-                      onChange={(event) => setAnswer(index, event.target.value)}
+                      onChange={(event) => setCustomAnswer(index, event.target.value)}
                       placeholder={t("session.askCustomAnswer")}
                       rows={2}
                       style={{
@@ -953,9 +1197,9 @@ function AskUserQuestionCard({
                   </div>
                 ) : (
                   <textarea
-                    value={selected}
+                    value={customAnswer}
                     disabled={submitted}
-                    onChange={(event) => setAnswer(index, event.target.value)}
+                    onChange={(event) => setCustomAnswer(index, event.target.value)}
                     placeholder={t("session.askAnswer")}
                     rows={3}
                     style={{
@@ -980,10 +1224,26 @@ function AskUserQuestionCard({
           onClick={async () => {
             if (!canSubmit || !rootId || !sessionKey || !toolUseId || !onAnswer) return;
             setSubmitting(true);
+            setSubmitError("");
             try {
-              await onAnswer({ rootId, sessionKey, agent, toolUseId, answers });
+              const accepted = await onAnswer({
+                rootId,
+                sessionKey,
+                agent,
+                toolUseId,
+                answers,
+              });
+              if (accepted === false) {
+                setSubmitError(t("session.askSubmitFailed"));
+                return;
+              }
+              rememberSubmittedAskUserAnswers(answerStateKey, answers);
               setSubmitted(true);
               setExpanded(false);
+            } catch (err) {
+              setSubmitError(
+                String((err as Error)?.message || "") || t("session.askSubmitFailed"),
+              );
             } finally {
               setSubmitting(false);
             }
@@ -1002,6 +1262,9 @@ function AskUserQuestionCard({
         >
           {submitted ? t("session.askSubmitted") : submitting ? t("session.askSubmitting") : t("session.askSubmit")}
         </button>
+        {submitError ? (
+          <span style={{ fontSize: "12px", color: "#dc2626" }}>{submitError}</span>
+        ) : null}
         </div>
       ) : null}
     </div>
@@ -1133,7 +1396,7 @@ function SessionViewerInner({
   useEffect(() => { setEditingMessage(null); setEditError(""); }, [rootId, sessionKey]);
   const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : [];
   const isAwaiting = !!(session as any)?.pending;
-  const { timeline, isStreaming, streamVersion, streamStatusText } = useSessionStream(
+  const { timeline, isStreaming, streamVersion, streamStatusText, latestTaskList } = useSessionStream(
     sessionKey,
     exchanges,
     session?.exchange_aux || {},
@@ -1891,6 +2154,13 @@ function SessionViewerInner({
       return (
         <div key={timelineItemKey} style={{ marginTop: spacing }}>
           <TodoUpdateCard todoUpdate={item.todoUpdate} />
+        </div>
+      );
+    }
+    if (item.type === "tasks") {
+      return (
+        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+          <TaskListCard tasksUpdate={item.tasksUpdate} />
         </div>
       );
     }
@@ -3121,9 +3391,148 @@ function SessionViewerInner({
                 <span>{t("session.jumpBottom")}</span>
               </button>
             ) : null}
+            {taskItems.length > 0 ? (
+              <div
+                onMouseEnter={() => setTaskPanelHoverOpen(true)}
+                onMouseLeave={() => setTaskPanelHoverOpen(false)}
+                style={{
+                  position: "relative",
+                  display: "inline-flex",
+                }}
+              >
+                {taskPanelOpen ? (
+                  <>
+                    <div
+                      aria-hidden="true"
+                      style={{
+                        position: "absolute",
+                        right: 0,
+                        bottom: "100%",
+                        width: "min(340px, calc(100vw - 72px))",
+                        height: "8px",
+                      }}
+                    />
+                    <div
+                      role="dialog"
+                      aria-label={t("taskList.title")}
+                      style={{
+                        position: "absolute",
+                        right: 0,
+                        bottom: "calc(100% + 8px)",
+                        width: "min(340px, calc(100vw - 72px))",
+                        maxHeight: "280px",
+                        overflowY: "auto",
+                        padding: "8px",
+                        borderRadius: "8px",
+                        border: "1px solid var(--menu-border)",
+                        background: "var(--menu-bg)",
+                        boxShadow: "0 16px 34px rgba(15, 23, 42, 0.18)",
+                        color: "var(--text-primary)",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "8px",
+                          padding: "2px 2px 8px",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "6px",
+                          }}
+                        >
+                          {renderToolIcon("task")}
+                          {t("taskList.title")}
+                        </span>
+                        <span
+                          style={{
+                            color: "var(--text-secondary)",
+                            fontSize: "11px",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {completedTaskCount}/{taskItems.length}
+                        </span>
+                      </div>
+                      <TaskListRows items={taskItems} />
+                    </div>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTaskPanelPinnedOpen((open) => {
+                      const nextOpen = !open;
+                      if (!nextOpen) {
+                        setTaskPanelHoverOpen(false);
+                      }
+                      return nextOpen;
+                    });
+                  }}
+                  aria-label={taskPanelOpen ? t("taskList.hide") : t("taskList.show")}
+                  title={taskPanelOpen ? t("taskList.hide") : t("taskList.show")}
+                  data-mindfs-task-list="1"
+                  style={{
+                    position: "relative",
+                    width: "34px",
+                    height: "34px",
+                    border: "none",
+                    borderRadius: "8px",
+                    background: taskPanelOpen ? "var(--accent-color)" : "var(--menu-bg)",
+                    color: taskPanelOpen ? "#ffffff" : "var(--text-secondary)",
+                    boxShadow: "0 10px 24px rgba(15, 23, 42, 0.16)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "pointer",
+                    fontSize: "16px",
+                  }}
+                >
+                  {renderToolIcon("task")}
+                  <span
+                    aria-hidden="true"
+                    data-mindfs-task-list-count="1"
+                    style={{
+                      position: "absolute",
+                      top: "-7px",
+                      right: "-7px",
+                      minWidth: "18px",
+                      height: "18px",
+                      padding: "0 5px",
+                      borderRadius: "999px",
+                      background:
+                        taskItems.length > 0 && completedTaskCount === taskItems.length
+                          ? "#15803d"
+                          : "#2563eb",
+                      color: "#ffffff",
+                      border: "2px solid var(--menu-bg)",
+                      fontSize: "10px",
+                      fontWeight: 800,
+                      lineHeight: "14px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      boxSizing: "border-box",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {completedTaskCount}/{taskItems.length}
+                  </span>
+                </button>
+              </div>
+            ) : null}
             {userMessageSummaries.length > 0 ? (
               <div
                 ref={userSummaryRootRef}
+                data-mindfs-user-summary="1"
                 onMouseEnter={() => {
                   refreshCurrentUserMessageIndex();
                   setUserSummaryHoverOpen(true);
