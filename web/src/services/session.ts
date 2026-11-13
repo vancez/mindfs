@@ -443,29 +443,64 @@ class SessionService {
         });
       }
       this.resendPendingMessages();
+      this.reportFocusState(this.isDocumentFocused(), true);
     };
 
     ws.onmessage = (event) => {
       if (this.ws !== ws) return;
       this.consecutiveProbeFailures = 0;
       this.clearProbe();
-      void (async () => {
-        try {
-          const msg = await this.parseWSMessage(event.data);
-          if (!msg) {
+      this.wsReceiveChain = this.wsReceiveChain
+        .then(async () => {
+          if (this.ws !== ws) {
             return;
           }
-          this.handleMessage(msg);
-        } catch (err) {
-          console.error("[Session] Failed to parse message:", err);
-        }
-      })();
+          const sequence = this.wsInboundSeq;
+          let msg: any | null = null;
+          try {
+            msg = await this.parseWSMessage(event.data, sequence);
+          } catch (err) {
+            console.error("[Session] Failed to parse message:", err);
+            if (this.ws === ws && e2eeService.isRequired()) {
+              ws.close(4001, "e2ee_frame_invalid");
+            }
+            return;
+          }
+          if (msg) {
+            try {
+              this.handleMessage(msg);
+            } catch (err) {
+              console.error("[Session] Failed to handle message:", err);
+            }
+          }
+        })
+        .catch((err) => {
+          console.error("[Session] Failed to process message:", err);
+        });
     };
 
     ws.onclose = (event) => {
       if (this.ws !== ws) return;
       this.clearConnectTimeout();
+      this.clearProbe();
       this.ws = null;
+      for (const requestId of Array.from(this.answerQuestionRequests.keys())) {
+        this.resolveAnswerQuestionRequest(requestId, false);
+      }
+      const openedAt = this.socketOpenedAt;
+      this.socketOpenedAt = 0;
+      // Only reset the backoff for connections that stayed up long enough to
+      // be considered healthy. A server that accepts and immediately closes
+      // (or a flapping proxy) must still back off instead of retrying at 1s
+      // forever.
+      if (openedAt > 0 && Date.now() - openedAt >= this.stableConnectionMs) {
+        this.reconnectFailures = 0;
+      } else {
+        this.reconnectFailures = Math.min(
+          this.reconnectFailures + 1,
+          this.maxReconnectFailures,
+        );
+      }
       this.emit({
         type: "ws.closed",
         payload: {
@@ -816,7 +851,7 @@ class SessionService {
     }
   }
 
-  private async parseWSMessage(raw: unknown): Promise<any | null> {
+  private async parseWSMessage(raw: unknown, sequence: number): Promise<any | null> {
     if (typeof raw !== "string") {
       return null;
     }
@@ -824,22 +859,39 @@ class SessionService {
     if (!e2eeService.isRequired() || parsed?.type === "e2ee.error") {
       return parsed;
     }
-    return e2eeService.decodeWSMessage<any>(raw);
+    const message = await e2eeService.decodeWSMessage<any>(raw, sequence);
+    this.wsInboundSeq += 1;
+    return message;
   }
 
-  private async sendWSMessage(
+  private sendWSMessage(
     message: Record<string, unknown>,
   ): Promise<boolean> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return false;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve(false);
     }
-    let serialized = JSON.stringify(message);
-    if (e2eeService.isRequired()) {
+    const send = async (): Promise<boolean> => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      if (!e2eeService.isRequired()) {
+        ws.send(JSON.stringify(message));
+        return true;
+      }
       await e2eeService.ensureSession();
-      serialized = await e2eeService.encodeWSMessage(message);
-    }
-    this.ws.send(serialized);
-    return true;
+      const sequence = this.wsOutboundSeq;
+      const serialized = await e2eeService.encodeWSMessage(message, sequence);
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      ws.send(serialized);
+      this.wsOutboundSeq += 1;
+      return true;
+    };
+    const next = this.wsSendChain.then(send, send);
+    this.wsSendChain = next.then(() => undefined, () => undefined);
+    return next;
   }
 
   subscribeEvents(listener: (event: SessionServiceEvent) => void) {

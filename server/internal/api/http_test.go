@@ -237,7 +237,7 @@ func TestRelayStatusSessionAllowsPublicStatusWithoutE2EEHeader(t *testing.T) {
 	}}
 	req := httptest.NewRequest(http.MethodGet, "/api/relay/status", nil)
 
-	sess, err := handler.relayStatusSession(req)
+	sess, _, err := handler.relayStatusSession(req)
 	if err != nil {
 		t.Fatalf("relayStatusSession() error = %v", err)
 	}

@@ -30,6 +30,7 @@ const (
 	wsPongWait              = 2 * time.Minute
 	wsProofQuery            = "e2ee_proof"
 	wsTSQuery               = "e2ee_ts"
+	wsNonceQuery            = "e2ee_nonce"
 	wsCloseClientSuperseded = 4000
 
 	sessionDoneSettleWindow = 50 * time.Millisecond
@@ -239,17 +240,17 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sess, err := e2eeManager.SessionForClient(clientID)
 			if err != nil {
 				h.sendE2EEError(conn, "", err.Error())
-				continue
+				return
 			}
 			var envelope e2ee.CipherEnvelope
 			if err := json.Unmarshal(message, &envelope); err != nil {
 				h.sendE2EEError(conn, "", "e2ee_session_missing")
-				continue
+				return
 			}
-			message, err = e2ee.DecryptBytes(sess.Key, &envelope)
+			message, err = h.AppContext.GetSessionStreamHub().DecryptWSMessage(conn, sess.Key, &envelope)
 			if err != nil {
 				h.sendE2EEError(conn, "", "e2ee_proof_invalid")
-				continue
+				return
 			}
 		}
 		var req WSRequest
@@ -271,8 +272,12 @@ func (h *WSHandler) requireWSProof(r *http.Request, clientID string) error {
 	}
 	ts := strings.TrimSpace(r.URL.Query().Get(wsTSQuery))
 	proof := strings.TrimSpace(r.URL.Query().Get(wsProofQuery))
+	nonce := strings.TrimSpace(r.URL.Query().Get(wsNonceQuery))
 	if clientID == "" || ts == "" || proof == "" {
 		return errInvalidRequest("e2ee_proof_required")
+	}
+	if !e2ee.ValidRequestNonce(nonce) {
+		return errInvalidRequest("e2ee_nonce_required")
 	}
 	sess, err := manager.SessionForClient(clientID)
 	if err != nil {
@@ -286,9 +291,12 @@ func (h *WSHandler) requireWSProof(r *http.Request, clientID string) error {
 	if timestamp.Before(now.Add(-requestProofMaxSkew)) || timestamp.After(now.Add(requestProofMaxSkew)) {
 		return errInvalidRequest("e2ee_proof_expired")
 	}
-	expected := e2ee.BuildRequestProof(sess.Key, r.Method, wsProofPath(r), ts, clientID)
+	expected := e2ee.BuildRequestProof(sess.Key, r.Method, wsProofPath(r), ts, nonce, clientID)
 	if !e2ee.VerifyProof(expected, proof) {
 		return errInvalidRequest("e2ee_proof_invalid")
+	}
+	if !manager.ConsumeRequestNonce(sess.ID, nonce) {
+		return errInvalidRequest("e2ee_proof_replayed")
 	}
 	return nil
 }
@@ -301,6 +309,7 @@ func wsProofPath(r *http.Request) string {
 	query := cloneQuery(next.Query())
 	query.Del(wsTSQuery)
 	query.Del(wsProofQuery)
+	query.Del(wsNonceQuery)
 	next.RawQuery = query.Encode()
 	if next.RawQuery == "" {
 		return next.Path
