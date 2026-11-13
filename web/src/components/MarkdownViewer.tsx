@@ -955,7 +955,7 @@ function MarkdownViewerInner({
   const renderedMarkdown = useMemo(() => (
     <ReactMarkdown
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
-        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath]}
+        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkTrimQuotedAutolinks]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
         rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex]}
         components={markdownComponents}
@@ -973,6 +973,11 @@ function MarkdownViewerInner({
         color: "var(--text-primary)",
         lineHeight: 1.75,
         fontSize: "15px",
+        // Long unbroken tokens (inline code identifiers, URLs, hashes) have no
+        // spaces to wrap at; without a break rule they run past the message
+        // column and get clipped at the phone's right edge.
+        overflowWrap: "anywhere",
+        wordBreak: "break-word",
       }}
     >
       {renderedMarkdown}

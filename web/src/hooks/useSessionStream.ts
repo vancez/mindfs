@@ -99,6 +99,16 @@ function stableTimelineID(
   return `${prefix}:${index}:${timestamp || ""}:${agent || ""}:${hashText(content)}`;
 }
 
+// Server-side ids are not unique across exchanges: when a turn is interrupted
+// while a tool call is still running, its completion is persisted into the next
+// turn, so the same callId shows up twice. Timeline identity has to include the
+// exchange that recorded the item; duplicate keys made React reuse the wrong
+// card state (expanding B showed A's details) and collided in the virtualizer's
+// size cache, which stacked rows on top of each other.
+function exchangeScopedID(prefix: string, index: number, id: string): string {
+  return `${prefix}:${index}:${id}`;
+}
+
 function normalizeRole(role?: string): string {
   return (role || "").toLowerCase();
 }
@@ -231,30 +241,31 @@ function buildAssistantTimeline(
     }
     if (aux.thought) {
       out.push({
-        id:
-          aux.thought_id ||
-          stableTimelineID(
-            "thought",
-            index * 1000 + segmentIndex,
-            aux.thought,
-            ex.timestamp,
-            ex.agent,
-          ),
+        id: aux.thought_id
+          ? exchangeScopedID("thought", index, aux.thought_id)
+          : stableTimelineID(
+              "thought",
+              index * 1000 + segmentIndex,
+              aux.thought,
+              ex.timestamp,
+              ex.agent,
+            ),
         type: "thought",
         content: aux.thought,
+        thoughtId: aux.thought_id || undefined,
       });
       segmentIndex += 1;
     } else if (aux.plan) {
       out.push({
-        id:
-          aux.plan.id ||
-          stableTimelineID(
-            "plan",
-            index * 1000 + segmentIndex,
-            aux.plan.content || "",
-            ex.timestamp,
-            ex.agent,
-          ),
+        id: aux.plan.id
+          ? exchangeScopedID("plan", index, aux.plan.id)
+          : stableTimelineID(
+              "plan",
+              index * 1000 + segmentIndex,
+              aux.plan.content || "",
+              ex.timestamp,
+              ex.agent,
+            ),
         type: "plan",
         planUpdate: aux.plan,
         timestamp: ex.timestamp,
@@ -308,20 +319,22 @@ function buildAssistantTimeline(
       segmentIndex += 1;
     } else if (aux.toolcall) {
       const normalizedTool = normalizeToolCall(aux.toolcall);
-      out.push({
-        id:
-          normalizedTool.callId ||
-          stableTimelineID(
-            "tool",
-            index * 1000 + segmentIndex,
-            JSON.stringify(normalizedTool),
-            ex.timestamp,
-            ex.agent,
-          ),
-        type: "tool",
-        toolCall: normalizedTool,
-      });
-      segmentIndex += 1;
+      if (!isTaskListToolCall(normalizedTool)) {
+        out.push({
+          id: normalizedTool.callId
+            ? exchangeScopedID("tool", index, normalizedTool.callId)
+            : stableTimelineID(
+                "tool",
+                index * 1000 + segmentIndex,
+                JSON.stringify(normalizedTool),
+                ex.timestamp,
+                ex.agent,
+              ),
+          type: "tool",
+          toolCall: normalizedTool,
+        });
+        segmentIndex += 1;
+      }
     }
   }
 
@@ -376,40 +389,46 @@ function buildBaseTimeline(
         agent: ex.agent,
         pendingAck: ex.pending_ack === true,
         seq,
+        persisted,
       });
       continue;
     }
     if (role === "agent" || role === "assistant") {
       inferredSeq += 1;
-      const seq = Number(ex.seq || 0) > 0 ? Number(ex.seq || 0) : inferredSeq;
+      const persisted = Number(ex.seq || 0) > 0;
+      const seq = persisted ? Number(ex.seq || 0) : inferredSeq;
       const auxList = seq ? exchangeAux[String(seq)] || [] : [];
-      out.push(...buildAssistantTimeline({ ...ex, seq }, index, auxList));
+      out.push(
+        ...buildAssistantTimeline({ ...ex, seq, persisted }, index, auxList),
+      );
       continue;
     }
     if (role === "thought") {
       if (!content) continue;
       out.push({
-        id:
-          ex.thought_id ||
-          stableTimelineID("thought", index, content, ex.timestamp, ex.agent),
+        id: ex.thought_id
+          ? exchangeScopedID("thought", index, ex.thought_id)
+          : stableTimelineID("thought", index, content, ex.timestamp, ex.agent),
         type: "thought",
         content,
+        thoughtId: ex.thought_id || undefined,
       });
       continue;
     }
     if (role === "tool") {
       if (!ex.toolCall) continue;
       const normalizedTool = normalizeToolCall(ex.toolCall);
+      if (isTaskListToolCall(normalizedTool)) continue;
       out.push({
-        id:
-          normalizedTool.callId ||
-          stableTimelineID(
-            "tool",
-            index,
-            JSON.stringify(normalizedTool),
-            ex.timestamp,
-            ex.agent,
-          ),
+        id: normalizedTool.callId
+          ? exchangeScopedID("tool", index, normalizedTool.callId)
+          : stableTimelineID(
+              "tool",
+              index,
+              JSON.stringify(normalizedTool),
+              ex.timestamp,
+              ex.agent,
+            ),
         type: "tool",
         toolCall: normalizedTool,
       });
@@ -462,7 +481,9 @@ function buildBaseTimeline(
     if (role === "compact") {
       if (!ex.compactNotice) continue;
       out.push({
-        id: ex.compactNotice.id || stableTimelineID("compact", index, JSON.stringify(ex.compactNotice), ex.timestamp, ex.agent),
+        id: ex.compactNotice.id
+          ? exchangeScopedID("compact", index, ex.compactNotice.id)
+          : stableTimelineID("compact", index, JSON.stringify(ex.compactNotice), ex.timestamp, ex.agent),
         type: "compact",
         compactNotice: ex.compactNotice,
         timestamp: ex.timestamp,
