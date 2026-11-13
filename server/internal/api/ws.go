@@ -386,6 +386,10 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 		h.broadcastWS(WSResponse{Type: "session.meta.updated"})
 		return
 	}
+	pending := false
+	if h.AppContext != nil {
+		pending = h.AppContext.GetSessionStreamHub().SessionPending(sess.Key)
+	}
 	resp := WSResponse{
 		Type: "session.meta.updated",
 		Payload: map[string]any{
@@ -405,6 +409,7 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 				"plan_mode":           sess.PlanMode,
 				"related_worktree":    sess.RelatedWorktree,
 				"pinned_at":           sess.PinnedAt,
+				"pending":             pending,
 				"updated_at":          sess.UpdatedAt,
 			},
 		},
@@ -493,6 +498,8 @@ func (h *WSHandler) handleWSRequest(ctx context.Context, conn *websocket.Conn, c
 	switch req.Type {
 	case "ping":
 		h.handleWSPing(conn, clientID, req)
+	case "client.focus":
+		h.handleClientFocus(clientID, req)
 	case "session.message":
 		go h.handleSessionMessage(ctx, conn, clientID, req)
 	case "session.slash_command.run":
@@ -574,6 +581,13 @@ func (h *WSHandler) handleWSPing(conn *websocket.Conn, clientID string, req WSRe
 		Payload: map[string]any{"ts": time.Now().UTC().Format(time.RFC3339Nano)},
 	}
 	_ = h.writeWSJSON(clientID, conn, resp)
+}
+
+func (h *WSHandler) handleClientFocus(clientID string, req WSRequest) {
+	if h == nil || h.AppContext == nil {
+		return
+	}
+	h.AppContext.GetSessionStreamHub().SetClientFocused(clientID, getBool(req.Payload, "focused"))
 }
 
 func (h *WSHandler) handleSessionMessage(ctx context.Context, conn *websocket.Conn, clientID string, req WSRequest) {
@@ -965,10 +979,10 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 			h.AppContext.BroadcastAgentStatusChanged(agentName)
 		},
 		OnSubSessionCreated: func(created *session.Session) {
-			h.broadcastSessionMetaUpdated(rootID, created)
 			if created != nil {
 				streamHub.SetPendingReply(rootID, created.Key, created.Name)
 			}
+			h.broadcastSessionMetaUpdated(rootID, created)
 		},
 		OnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
 			if !acceptUpdates.Load() {

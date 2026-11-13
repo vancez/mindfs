@@ -963,21 +963,24 @@ type DeleteSessionInput struct {
 	KeepChildren bool
 }
 
-func (s *Service) DeleteSession(ctx context.Context, in DeleteSessionInput) error {
+// DeleteSession removes a session (and, unless KeepChildren is set, its
+// descendant sessions). It returns every deleted session key so callers can
+// notify other connected clients.
+func (s *Service) DeleteSession(ctx context.Context, in DeleteSessionInput) ([]string, error) {
 	if err := s.ensureRegistry(); err != nil {
-		return err
+		return nil, err
 	}
 	root, err := s.Registry.GetRoot(in.RootID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	manager, err := s.Registry.GetSessionManager(in.RootID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	keys, err := deleteSessionCascadeKeys(ctx, manager, in.Key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if in.KeepChildren {
 		keys = []string{strings.TrimSpace(in.Key)}
@@ -990,11 +993,11 @@ func (s *Service) DeleteSession(ctx context.Context, in DeleteSessionInput) erro
 	}); ok {
 		executionKeys, err := cleaner.DeleteSessionTaskGroups(ctx, in.RootID, keys)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		metas, err := manager.ListMetas(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		existing := map[string]bool{}
 		for _, meta := range metas {
@@ -1015,7 +1018,7 @@ func (s *Service) DeleteSession(ctx context.Context, in DeleteSessionInput) erro
 			}
 			children, err := deleteSessionCascadeKeys(ctx, manager, key)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			for _, child := range children {
 				if !seen[child] {
@@ -1027,22 +1030,22 @@ func (s *Service) DeleteSession(ctx context.Context, in DeleteSessionInput) erro
 	}
 	if in.KeepChildren {
 		if err := manager.DetachChildren(ctx, in.Key); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, key := range keys {
 		cancelActiveSessionTurn(in.RootID, key)
 
 		if err := manager.Delete(ctx, key); err != nil {
-			return err
+			return nil, err
 		}
 		if err := root.RemoveSessionFileMeta(key); err != nil {
-			return err
+			return nil, err
 		}
 		commandexec.CloseSession(in.RootID, key)
 		s.Registry.ReleaseFileWatcher(in.RootID, key)
 	}
-	return nil
+	return keys, nil
 }
 
 func deleteSessionCascadeKeys(ctx context.Context, manager *session.Manager, key string) ([]string, error) {

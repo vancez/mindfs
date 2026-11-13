@@ -376,6 +376,39 @@ func (h *StreamHub) getAllClientIDs() []string {
 	return clientIDs
 }
 
+// SetClientFocused records whether a connected client currently has the app in
+// the foreground. Web push is suppressed while any client is focused because
+// the same update is already delivered over the websocket.
+func (h *StreamHub) SetClientFocused(clientID string, focused bool) {
+	if h == nil || blank(clientID) {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if focused {
+		if h.focusedClients == nil {
+			h.focusedClients = make(map[string]bool)
+		}
+		h.focusedClients[clientID] = true
+		return
+	}
+	delete(h.focusedClients, clientID)
+}
+
+func (h *StreamHub) HasFocusedClient() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for clientID := range h.focusedClients {
+		if h.clients[clientID] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *StreamHub) SetPendingUser(rootID, sessionKey, sessionTitle, agent, model, mode, effort, fastService string, planMode bool, content string) *PendingUserMessage {
 	return h.SetPendingUserAt(rootID, sessionKey, sessionTitle, agent, model, mode, effort, fastService, planMode, content, time.Now().UTC())
 }
@@ -681,6 +714,18 @@ func (h *StreamHub) PendingSessionSnapshot(sessionKey string) PendingSessionSnap
 	}
 }
 
+// SessionPending reports whether the session currently has an in-flight reply.
+// Session lists use it as the source of truth for the reply indicator.
+func (h *StreamHub) SessionPending(sessionKey string) bool {
+	if h == nil || blank(sessionKey) {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	state := h.pendingSessions[sessionKey]
+	return state != nil && state.Active
+}
+
 func (h *StreamHub) AppendReplyEvent(sessionKey string, event StreamEvent) StreamEvent {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -950,6 +995,7 @@ func (h *StreamHub) BroadcastSessionUserMessageAt(
 	baseExchangeSeq ...int,
 ) {
 	pendingUser := h.SetPendingUserAt(rootID, sessionKey, sessionName, agentName, model, mode, effort, fastService, planMode, content, timestamp, baseExchangeSeq...)
+	h.BroadcastSessionPending(rootID, sessionKey, true)
 	resp := buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService, planMode, content, pendingUser.Timestamp, queued)
 	for _, clientID := range h.GetSessionClientIDs(sessionKey, false) {
 		if clientID == excludeClientID {
@@ -957,6 +1003,24 @@ func (h *StreamHub) BroadcastSessionUserMessageAt(
 		}
 		h.SendToClient(clientID, resp)
 	}
+}
+
+// BroadcastSessionPending notifies every connected client when a session
+// starts or stops replying. Stream and done events only reach clients bound to
+// the session, but session lists on other browsers still show the reply
+// indicator, so the pending flag has to travel globally.
+func (h *StreamHub) BroadcastSessionPending(rootID, sessionKey string, pending bool) {
+	if h == nil || blank(rootID) || blank(sessionKey) {
+		return
+	}
+	h.BroadcastAll(WSResponse{
+		Type: "session.pending.updated",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": sessionKey,
+			"pending":     pending,
+		},
+	})
 }
 
 func (h *StreamHub) BroadcastSessionQueueUpdated(rootID, sessionKey string, queue []QueuedUserMessage) {

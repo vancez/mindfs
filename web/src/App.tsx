@@ -3405,10 +3405,20 @@ export function App({ onGoHome }: AppProps) {
     (groups: MultiProjectSessionGroup[], pendingByKey: Record<string, boolean>) =>
       groups.map((group) => ({
         ...group,
-        sessions: group.sessions.map((session) => ({
-          ...(session as any),
-          pending: !!pendingByKey[rootSessionKey(group.rootId, session.key || session.session_key)],
-        }) as SessionItem),
+        sessions: group.sessions.map((session) => {
+          const key = rootSessionKey(group.rootId, session.key || session.session_key);
+          const override = pendingByKey[key];
+          return {
+            ...(session as any),
+            // Server-reported pending covers sessions whose stream events only
+            // reach clients bound to them (for example subagent children).
+            // Local state is authoritative once received: an explicit false
+            // must clear a stale pending flag baked into an earlier list
+            // response, otherwise finished replies keep blinking.
+            pending:
+              typeof override === "boolean" ? override : !!(session as any).pending,
+          } as SessionItem;
+        }),
       })),
     [rootSessionKey],
   );
@@ -3421,12 +3431,7 @@ export function App({ onGoHome }: AppProps) {
       }
       const key = rootSessionKey(resolvedRoot, resolvedKey);
       setMultiProjectPendingByKey((prev) => {
-        const next = { ...prev };
-        if (pending) {
-          next[key] = true;
-        } else {
-          delete next[key];
-        }
+        const next = { ...prev, [key]: pending };
         multiProjectPendingRef.current = next;
         setMultiProjectSessionGroups((groups) => applyPendingToMultiProjectGroups(groups, next));
         return next;
@@ -4053,6 +4058,10 @@ export function App({ onGoHome }: AppProps) {
       const selectedKey = selected?.key || selected?.session_key;
       const selectedRoot =
         (selected?.root_id as string | undefined) || currentRootIdRef.current;
+      const selectedPendingInMain =
+        selectedRoot === rootID &&
+        selectedKey === pendingKey &&
+        mainViewPreferenceByRootRef.current[rootID] === "session";
       const pendingName =
         (typeof (pendingCached as any)?.name === "string" &&
         (pendingCached as any).name
@@ -4164,8 +4173,27 @@ export function App({ onGoHome }: AppProps) {
       if (cacheChanged) {
         bumpCacheVersion();
       }
+      if (
+        selectedPendingInMain &&
+        currentRootIdRef.current === rootID &&
+        mainViewPreferenceByRootRef.current[rootID] === "session"
+      ) {
+        replaceURLState({
+          root: rootID,
+          file: "",
+          session: sessionKey,
+          cursor: 0,
+          pluginQuery: {},
+        });
+      }
     },
-    [rootSessionKey, setBoundSessionForRoot, setDrawerSessionForRoot, bumpCacheVersion],
+    [
+      rootSessionKey,
+      setBoundSessionForRoot,
+      setDrawerSessionForRoot,
+      bumpCacheVersion,
+      replaceURLState,
+    ],
   );
 
   const resolveRuntimeMetaForSession = useCallback(
@@ -5496,7 +5524,13 @@ export function App({ onGoHome }: AppProps) {
     try {
       const payload = await apiProtectedJSON<any>(appPath("/api/replying-sessions"));
       const items = Array.isArray(payload?.sessions) ? payload.sessions : [];
+      // The endpoint is a complete snapshot: anything it omits is not
+      // replying, so explicitly clear previously known pending keys. Otherwise
+      // a pending flag baked into an older session list keeps blinking.
       const next: Record<string, boolean> = {};
+      for (const key of Object.keys(multiProjectPendingRef.current)) {
+        next[key] = false;
+      }
       for (const item of items) {
         const rootID = String(item?.rootId || item?.root_id || "");
         const sessionKey = String(item?.sessionKey || item?.session_key || "");
@@ -6157,6 +6191,113 @@ export function App({ onGoHome }: AppProps) {
     if (rootId) setDeleteSessionTarget({ ...session, root_id: rootId });
   }, []);
 
+  // Shared by the browser that issued the delete and by every other connected
+  // client receiving the session.deleted broadcast. Must stay idempotent.
+  const applySessionDeletion = useCallback(
+    (
+      rootID: string,
+      deletedKeyList: string[],
+      keepChildren: boolean,
+      parentKey: string,
+    ) => {
+      const deletedKeys = new Set(deletedKeyList.filter(Boolean));
+      if (!rootID || deletedKeys.size === 0) {
+        return;
+      }
+      const belongsToRoot = (itemRoot: string | undefined) =>
+        !itemRoot || itemRoot === rootID;
+
+      setSessions((prev) =>
+        prev.filter((item) => (item.root_id && item.root_id !== rootID) || !deletedKeys.has(item.key || item.session_key || ""))
+          .map(item => keepChildren && belongsToRoot(item.root_id) && item.parent_session_key === parentKey ? { ...item, parent_session_key: "" } : item),
+      );
+
+      if (keepChildren) {
+        for (const [cacheKey, cached] of Object.entries(sessionCacheRef.current)) {
+          if (cacheKey.startsWith(`${rootID}::`) && cached.parent_session_key === parentKey) {
+            sessionCacheRef.current[cacheKey] = { ...cached, parent_session_key: "", parent_tool_call_id: "" };
+            void deleteCachedSession(rootID, cached.key);
+          }
+        }
+      }
+
+      for (const deletedKey of deletedKeys) {
+        const cacheKey = rootSessionKey(rootID, deletedKey);
+        delete sessionCacheRef.current[cacheKey];
+        delete loadedSessionRef.current[cacheKey];
+        delete loadingSessionRef.current[cacheKey];
+        delete pendingBySessionRef.current[cacheKey];
+        delete cancelRequestedBySessionRef.current[cacheKey];
+        delete queuedMessagesBySessionRef.current[cacheKey];
+        delete queueFrozenBySessionRef.current[cacheKey];
+        delete optimisticDequeuedIdsRef.current[cacheKey];
+        staleSessionKeysRef.current.delete(cacheKey);
+        setSelectedPendingByKey(deletedKey, false);
+        void deleteCachedSession(rootID, deletedKey);
+      }
+      setQueueVersion((value) => value + 1);
+
+      if (deletedKeys.has(boundSessionByRootRef.current[rootID] || "")) {
+        setBoundSessionForRoot(rootID, null);
+      }
+      if (deletedKeys.has(selectedSessionByRootRef.current[rootID] || "")) {
+        selectedSessionByRootRef.current[rootID] = null;
+      }
+      if (deletedKeys.has(drawerSessionByRootRef.current[rootID]?.key || "")) {
+        setDrawerSessionForRoot(rootID, null);
+        setDrawerOpenForRoot(rootID, false);
+      }
+      setMultiProjectSessionGroups((prev) =>
+        prev.map((group) => {
+          if (group.rootId !== rootID) {
+            return group;
+          }
+          const sessions = group.sessions.filter(
+            (item) => !deletedKeys.has(item.key || item.session_key || ""),
+          ).map(item => keepChildren && item.parent_session_key === parentKey ? { ...item, parent_session_key: "" } : item);
+          return {
+            ...group,
+            sessions,
+            totalCount: Math.max(0, group.totalCount - (group.sessions.length - sessions.length)),
+          };
+        }).filter((group) => group.totalCount > 0 || group.sessions.length > 0),
+      );
+      for (const deletedKey of deletedKeys) {
+        setMultiProjectSessionPending(rootID, deletedKey, false);
+      }
+
+      const selectedKey =
+        selectedSessionRef.current?.key ||
+        selectedSessionRef.current?.session_key;
+      const selectedRoot =
+        (selectedSessionRef.current?.root_id as string | undefined) ||
+        currentRootIdRef.current;
+      if (deletedKeys.has(selectedKey || "") && selectedRoot === rootID) {
+        setSelectedSession(null);
+        setSelectedSessionLoading(false);
+        replaceURLState({
+          root: rootID,
+          file: fileRef.current?.root === rootID ? fileRef.current.path : "",
+          session: "",
+          cursor: fileCursorRef.current || 0,
+          pluginQuery: fileRef.current?.root === rootID ? pluginQueryRef.current : {},
+        });
+      }
+
+      bumpCacheVersion();
+    },
+    [
+      bumpCacheVersion,
+      replaceURLState,
+      rootSessionKey,
+      setBoundSessionForRoot,
+      setDrawerOpenForRoot,
+      setDrawerSessionForRoot,
+      setMultiProjectSessionPending,
+      setSelectedPendingByKey,
+    ],
+  );
+
   const performDeleteSession = useCallback(
     async (session: SessionItem, keepChildren = false): Promise<boolean> => {
       const sessionKey = session?.key || session?.session_key;
@@ -6183,92 +6324,15 @@ export function App({ onGoHome }: AppProps) {
       };
       collectDeletedKeys(sessionKey);
 
-      setSessions((prev) =>
-        prev.filter((item) => (item.root_id && item.root_id !== rootID) || !deletedKeys.has(item.key || item.session_key || ""))
-          .map(item => keepChildren && (!item.root_id || item.root_id === rootID) && item.parent_session_key === sessionKey ? { ...item, parent_session_key: "" } : item),
-      );
-
-      if (keepChildren) {
-        for (const [cacheKey, cached] of Object.entries(sessionCacheRef.current)) {
-          if (cacheKey.startsWith(`${rootID}::`) && cached.parent_session_key === sessionKey) {
-            sessionCacheRef.current[cacheKey] = { ...cached, parent_session_key: "", parent_tool_call_id: "" };
-            void deleteCachedSession(rootID, cached.key);
-          }
-        }
-      }
-
-      for (const deletedKey of deletedKeys) {
-        const cacheKey = rootSessionKey(rootID, deletedKey);
-        delete sessionCacheRef.current[cacheKey];
-        delete loadedSessionRef.current[cacheKey];
-        delete loadingSessionRef.current[cacheKey];
-        delete pendingBySessionRef.current[cacheKey];
-        delete cancelRequestedBySessionRef.current[cacheKey];
-        staleSessionKeysRef.current.delete(cacheKey);
-        void deleteCachedSession(rootID, deletedKey);
-      }
-
-      if (deletedKeys.has(boundSessionByRootRef.current[rootID] || "")) {
-        setBoundSessionForRoot(rootID, null);
-      }
-      if (deletedKeys.has(selectedSessionByRootRef.current[rootID] || "")) {
-        selectedSessionByRootRef.current[rootID] = null;
-      }
-      if (deletedKeys.has(drawerSessionByRootRef.current[rootID]?.key || "")) {
-        setDrawerSessionForRoot(rootID, null);
-        setDrawerOpenForRoot(rootID, false);
-      }
-      setMultiProjectSessionGroups((prev) =>
-        prev.map((group) => {
-          if (group.rootId !== rootID) {
-            return group;
-          }
-          const sessions = group.sessions.filter(
-            (item) => !deletedKeys.has(item.key || item.session_key || ""),
-          ).map(item => keepChildren && item.parent_session_key === sessionKey ? { ...item, parent_session_key: "" } : item);
-          return {
-            ...group,
-            sessions,
-            totalCount: Math.max(0, group.totalCount - (group.sessions.length - sessions.length)),
-          };
-        }).filter((group) => group.totalCount > 0 || group.sessions.length > 0),
-      );
-      for (const deletedKey of deletedKeys) {
-        setMultiProjectSessionPending(rootID, deletedKey, false);
-      }
-
-      const selectedKey =
-        selectedSessionRef.current?.key ||
-        selectedSessionRef.current?.session_key;
-      const selectedRoot =
-        (selectedSessionRef.current?.root_id as string | undefined) ||
-        currentRootIdRef.current;
-      if (deletedKeys.has(selectedKey || "") && selectedRoot === rootID) {
-        setSelectedSession(null);
-        setSelectedSessionLoading(false);
-        replaceURLState({
-          root: rootID,
-          file: fileRef.current?.root === rootID ? fileRef.current.path : "",
-          session: "",
-          cursor: fileCursorRef.current || 0,
-          pluginQuery: fileRef.current?.root === rootID ? pluginQuery : {},
-        });
-      }
-
-      bumpCacheVersion();
+      applySessionDeletion(rootID, Array.from(deletedKeys), keepChildren, sessionKey);
       void loadSessionsForRoot(rootID, { replace: true, force: true });
       return true;
     },
     [
-      bumpCacheVersion,
-      pluginQuery,
-      replaceURLState,
-      rootSessionKey,
-      setBoundSessionForRoot,
-      setDrawerOpenForRoot,
-      setDrawerSessionForRoot,
-      setMultiProjectSessionPending,
+      applySessionDeletion,
       loadSessionsForRoot,
+      reportError,
+      t,
     ],
   );
 
@@ -7087,6 +7151,7 @@ export function App({ onGoHome }: AppProps) {
       const now = new Date().toISOString();
       const requestId = sessionService.createRequestId("msg");
       const tempKey = sendSessionKey ? "" : session?.key || "";
+      const isNewDraft = !sendSessionKey && !!tempKey;
       const userEx: Exchange = {
         role: "user",
         agent: effectiveAgent,
@@ -7199,7 +7264,9 @@ export function App({ onGoHome }: AppProps) {
         !!selectedSessionRef.current &&
         selectedSessionRef.current.key === sendSessionKey &&
         interactionModeRef.current !== "drawer";
-      if (!isBoundInMain) {
+      // A brand-new draft is promoted into the main workspace as soon as the
+      // server accepts it; don't flash the bottom sheet over the task board.
+      if (!isBoundInMain && !isNewDraft) {
         setInteractionMode("drawer");
         setDrawerOpenForRoot(activeRoot, true);
       }
@@ -7245,6 +7312,14 @@ export function App({ onGoHome }: AppProps) {
       if (applyPendingPlanPrefix) {
         outgoingMessage = `/plan ${outgoingMessage}`;
       }
+      const navigationAtSend = {
+        fileRequest: fileOpenRequestRef.current,
+        selectedKey:
+          selectedSessionRef.current?.key ||
+          selectedSessionRef.current?.session_key ||
+          "",
+        mainView: mainViewPreferenceByRootRef.current[activeRoot] || "",
+      };
       const sent = await sessionService.sendMessage(
         activeRoot,
         sendSessionKey || undefined,
@@ -7262,6 +7337,51 @@ export function App({ onGoHome }: AppProps) {
       );
       if (sent && applyPendingPlanPrefix) {
         setPendingPlanMode(false);
+      }
+      const navigatedDuringSend =
+        currentRootIdRef.current !== activeRoot ||
+        fileOpenRequestRef.current !== navigationAtSend.fileRequest ||
+        (selectedSessionRef.current?.key ||
+          selectedSessionRef.current?.session_key ||
+          "") !== navigationAtSend.selectedKey ||
+        (mainViewPreferenceByRootRef.current[activeRoot] || "") !==
+          navigationAtSend.mainView;
+      if (sent && isNewDraft && session && !navigatedDuringSend) {
+        fileOpenRequestRef.current += 1;
+        const draftItem = toSessionItem(activeRoot, {
+          ...(session as any),
+          key: tempKey,
+          session_key: tempKey,
+          root_id: activeRoot,
+          created_at: (session as any).created_at || now,
+          updated_at: now,
+          pending: true,
+        });
+        if (draftItem) {
+          selectedSessionRef.current = draftItem;
+          selectedSessionByRootRef.current[activeRoot] = tempKey;
+          setSelectedSession(draftItem);
+          setSelectedSessionLoading(false);
+          setMainViewPreferenceForRoot(activeRoot, "session");
+          setFile(null);
+          setGitDiff(null);
+          setRelatedSelectedFileKey("");
+          setSelectedDir(activeRoot);
+          setSelectedDirKey(
+            buildDirectorySelectionKey(activeRoot, activeRoot, true),
+          );
+          interactionModeRef.current = "main";
+          setInteractionMode("main");
+          setDrawerOpenForRoot(activeRoot, false);
+          replaceURLState({
+            root: activeRoot,
+            file: "",
+            session: "",
+            cursor: 0,
+            pluginQuery: {},
+          });
+          if (isMobile) setIsRightOpen(false);
+        }
       }
       console.info("[session/send] dispatched", { requestId, rootId: activeRoot, sessionKey: sendSessionKey || null, tempKey: tempKey || null, sent });
       if (!sent) {
@@ -7316,8 +7436,10 @@ export function App({ onGoHome }: AppProps) {
     [
       attachedFileContext,
       getInputSession,
+      isMobile,
       rootSessionKey,
       mergeSessionItems,
+      replaceURLState,
       setSelectedPendingByKey,
       bumpCacheVersion,
       clearSlashCommandResultForSession,
@@ -7325,6 +7447,7 @@ export function App({ onGoHome }: AppProps) {
       setBoundSessionForRoot,
       setDrawerOpenForRoot,
       setDrawerSessionForRoot,
+      setMainViewPreferenceForRoot,
       setMultiProjectSessionPending,
       updateSessionAgentForKey,
       pendingPlanMode,
@@ -10662,6 +10785,41 @@ export function App({ onGoHome }: AppProps) {
           if (failedKey) {
             setMultiProjectSessionPending(rootID, failedKey, false);
           }
+          if (targetKey) {
+            // A brand-new draft failed to create. The optimistic auto-open
+            // may already have selected it, so clear every trace of the
+            // pending key; otherwise the composer stays blocked on a
+            // "pending-" session and the stale draft can be attached to a
+            // later unrelated stream.
+            const pendingCacheKey = rootSessionKey(rootID, targetKey);
+            delete pendingBySessionRef.current[pendingCacheKey];
+            delete sessionCacheRef.current[pendingCacheKey];
+            if (pendingDraftRef.current?.requestId === requestId) {
+              pendingDraftRef.current = null;
+            }
+            if (selectedSessionByRootRef.current[rootID] === targetKey) {
+              selectedSessionByRootRef.current[rootID] = "";
+            }
+            const selectedKey =
+              selectedSessionRef.current?.key ||
+              selectedSessionRef.current?.session_key ||
+              "";
+            if (selectedKey === targetKey) {
+              selectedSessionRef.current = null;
+              setSelectedSession(null);
+              setSelectedSessionLoading(false);
+            }
+            if (boundSessionByRootRef.current[rootID] === targetKey) {
+              setBoundSessionForRoot(rootID, null);
+            }
+            setSelectedPendingByKey(targetKey, false);
+            setSessions((prev) =>
+              prev.filter(
+                (item) => (item.key || item.session_key) !== targetKey,
+              ),
+            );
+            bumpCacheVersion();
+          }
           const latestDrawer = drawerSessionByRootRef.current[rootID];
           if (targetKey && latestDrawer?.key === targetKey) {
             const exchanges = Array.isArray((latestDrawer as any).exchanges)
@@ -10691,21 +10849,60 @@ export function App({ onGoHome }: AppProps) {
               : resolveRootForSessionKey(sessionKey) ||
                 currentRootIdRef.current ||
                 "";
+          // A replayed done is the server's answer to session.ready. Syncing
+          // here sends another session.ready, which makes the server replay
+          // done again and creates an endless getSession + session-list loop.
+          const replayedDone = payload?.replay === true;
           if (rootID && sessionKey) {
-            if (payload?.replay !== true) {
+            if (!replayedDone) {
               playCompletionSound();
             }
             setMultiProjectSessionPending(rootID, sessionKey, false);
             handleSessionStreamDone(rootID, sessionKey);
-            const newest = sessionsRef.current[0]?.updated_at || "";
-            void loadSessionsForRoot(
-              rootID,
-              newest ? { afterTime: newest } : { replace: true },
-            );
-            if (multiProjectSessionsEnabled) {
-              void loadMultiProjectSessionGroups();
+            if (!replayedDone) {
+              // The turn is persisted by now. Re-sync the visible session so
+              // streamed (seq-less) messages get their server seqs; otherwise
+              // "fork from message" keeps an inferred seq and the server rejects
+              // it with "message not found".
+              const doneCacheKey = rootSessionKey(rootID, sessionKey);
+              const queued = queuedMessagesBySessionRef.current[doneCacheKey] || [];
+              const queueFrozen = !!queueFrozenBySessionRef.current[doneCacheKey];
+              const hiddenQueued = optimisticDequeuedIdsRef.current[doneCacheKey];
+              const hasQueuedContinuation =
+                (queued.length > 0 && !queueFrozen) ||
+                !!(hiddenQueued && hiddenQueued.size > 0);
+              const selectedKey =
+                selectedSessionRef.current?.key ||
+                selectedSessionRef.current?.session_key ||
+                "";
+              const drawerKey = drawerSessionByRootRef.current[rootID]?.key || "";
+              const isVisible =
+                selectedKey === sessionKey || drawerKey === sessionKey;
+              if (!hasQueuedContinuation && isVisible) {
+                void restoreActiveSession(rootID, sessionKey).catch((err) => {
+                  console.error("[session.done.sync] failed", {
+                    rootID,
+                    sessionKey,
+                    err,
+                  });
+                });
+              } else if (!isVisible) {
+                // Background sessions are not restored here to avoid extra
+                // traffic, but their cached exchanges still have inferred
+                // seqs. Mark them stale so opening the session syncs real
+                // seqs before the fork button is evaluated.
+                markSessionStale(rootID, sessionKey);
+              }
+              const newest = sessionsRef.current[0]?.updated_at || "";
+              void loadSessionsForRoot(
+                rootID,
+                newest ? { afterTime: newest } : { replace: true },
+              );
+              if (multiProjectSessionsEnabled) {
+                void loadMultiProjectSessionGroups();
+              }
             }
-          } else if (currentRootIdRef.current) {
+          } else if (!replayedDone && currentRootIdRef.current) {
             const newest = sessionsRef.current[0]?.updated_at || "";
             void loadSessionsForRoot(
               currentRootIdRef.current,
@@ -10715,6 +10912,54 @@ export function App({ onGoHome }: AppProps) {
               void refreshMultiProjectReplyingSessions();
               void loadMultiProjectSessionGroups();
             }
+          }
+          break;
+        }
+        case "session.pending.updated": {
+          // Stream and done events only reach clients bound to a session. Every
+          // client still renders session lists, so the server broadcasts the
+          // pending flag globally to keep reply indicators in sync.
+          const rootID =
+            typeof payload?.root_id === "string" ? payload.root_id : "";
+          const sessionKey =
+            typeof payload?.session_key === "string" ? payload.session_key : "";
+          if (!rootID || !sessionKey) {
+            break;
+          }
+          if (payload?.pending === true) {
+            markSessionPending(rootID, sessionKey);
+          } else {
+            handleSessionStreamDone(rootID, sessionKey);
+          }
+          break;
+        }
+        case "session.deleted": {
+          const rootID =
+            typeof payload?.root_id === "string" ? payload.root_id : "";
+          const requestedKey =
+            typeof payload?.session_key === "string" ? payload.session_key : "";
+          const keys = Array.isArray(payload?.keys)
+            ? (payload.keys.filter(
+                (item: any) => typeof item === "string" && item,
+              ) as string[])
+            : [];
+          if (rootID && requestedKey && !keys.includes(requestedKey)) {
+            keys.push(requestedKey);
+          }
+          if (!rootID || keys.length === 0) {
+            break;
+          }
+          applySessionDeletion(
+            rootID,
+            keys,
+            payload?.keep_children === true,
+            requestedKey || keys[0],
+          );
+          if (currentRootIdRef.current === rootID) {
+            void loadSessionsForRoot(rootID, { replace: true, force: true });
+          }
+          if (multiProjectSessionsEnabled) {
+            void loadMultiProjectSessionGroups();
           }
           break;
         }
@@ -10923,6 +11168,16 @@ export function App({ onGoHome }: AppProps) {
           ) {
             const rootID = payload.root_id;
             const sessionKey = payload.session.key;
+            // Subagent children update their reply state without the parent
+            // client receiving their stream: sync the indicator from the
+            // authoritative server value carried by the metadata event.
+            if (typeof payload.session.pending === "boolean") {
+              if (payload.session.pending) {
+                markSessionPending(rootID, sessionKey);
+              } else {
+                handleSessionStreamDone(rootID, sessionKey);
+              }
+            }
             const cacheKey = rootSessionKey(rootID, sessionKey);
             const cached =
               sessionCacheRef.current[cacheKey] ||
@@ -10991,6 +11246,10 @@ export function App({ onGoHome }: AppProps) {
                   payload.session.pinned_at !== undefined
                     ? payload.session.pinned_at || undefined
                     : (cached as any).pinned_at,
+                pending:
+                  typeof payload.session.pending === "boolean"
+                    ? payload.session.pending
+                    : (cached as any).pending,
                 updated_at: payload.session.updated_at || cached.updated_at,
               } as Session;
             bumpCacheVersion();
@@ -11166,6 +11425,7 @@ export function App({ onGoHome }: AppProps) {
       unsubscribeEvents();
     };
   }, [
+    applySessionDeletion,
     currentRootId,
     loadExternalSessions,
     loadMultiProjectSessionGroups,
@@ -11174,13 +11434,16 @@ export function App({ onGoHome }: AppProps) {
     refreshMultiProjectReplyingSessions,
     rootSessionKey,
     resolveRootForSessionKey,
+    restoreActiveSession,
     promotePendingSessionForRoot,
     appendAgentChunkForSession,
     appendThoughtChunkForSession,
     appendToolCallForSession,
     appendTodoUpdateForSession,
+    appendTaskUpdateForSession,
     appendPlanUpdateForSession,
     appendCompactNoticeForSession,
+    applyLiveContextWindow,
     clearSessionStale,
     markSessionPending,
     markSessionStale,
@@ -11553,6 +11816,20 @@ export function App({ onGoHome }: AppProps) {
     (actionBarSession as any)?.key ||
     (actionBarSession as any)?.session_key ||
     "";
+  const lastActionBarSessionKeyRef = useRef("");
+  useEffect(() => {
+    const key = actionBarSessionKey || "";
+    const previous = lastActionBarSessionKeyRef.current;
+    lastActionBarSessionKeyRef.current = key;
+    if (!key || key === previous) return;
+    // Opening a diff/file clears the selected session, so returning to that
+    // same session arrives here as "" -> key. Drop the file context chip in
+    // both that case and regular session-to-session switches. Draft promotion
+    // (pending -> real key) keeps the context that was just sent.
+    if (key.startsWith("pending-") || previous.startsWith("pending-")) return;
+    handleClearFileContext();
+  }, [actionBarSessionKey, handleClearFileContext]);
+
   const actionBarInputHistory = sessionInputHistory(
     getSessionSnapshot(
       ((actionBarSession as any)?.root_id as string | undefined) || currentRootId,

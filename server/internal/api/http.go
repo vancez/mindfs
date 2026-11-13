@@ -1105,9 +1105,17 @@ func (h *HTTPHandler) handleSessionFork(w http.ResponseWriter, r *http.Request) 
 			},
 		})
 	}
+	// The fork response is cached by the client as the session's initial state,
+	// so it must carry the copied exchange aux (thoughts and tool calls) or the
+	// transcript renders only user/agent text until the next server sync.
+	exchangeAux, _ := h.service().GetSessionExchangeAux(r.Context(), usecase.GetSessionExchangeAuxInput{
+		RootID: req.RootID,
+		Key:    out.Session.Key,
+		Seq:    0,
+	})
 	respondJSON(w, http.StatusOK, map[string]any{
 		"session_key": out.Session.Key,
-		"session":     h.sessionResponse(out.Session, nil, agenttypes.ContextWindow{}, nil),
+		"session":     h.sessionResponse(out.Session, nil, agenttypes.ContextWindow{}, exchangeAux),
 	})
 }
 
@@ -1221,13 +1229,29 @@ func (h *HTTPHandler) handleSessionDelete(w http.ResponseWriter, r *http.Request
 		return
 	}
 	uc := h.service()
-	if err := uc.DeleteSession(r.Context(), usecase.DeleteSessionInput{
+	keepChildren := r.URL.Query().Get("keep_children") == "1"
+	keys, err := uc.DeleteSession(r.Context(), usecase.DeleteSessionInput{
 		RootID:       rootID,
 		Key:          key,
-		KeepChildren: r.URL.Query().Get("keep_children") == "1",
-	}); err != nil {
+		KeepChildren: keepChildren,
+	})
+	if err != nil {
 		respondError(w, http.StatusNotFound, err)
 		return
+	}
+	if h.AppContext != nil {
+		// Other browsers cannot see an HTTP response from this client. Broadcast
+		// the authoritative list of removed keys so their session lists, open
+		// views and reply indicators drop the deleted sessions.
+		h.AppContext.GetSessionStreamHub().BroadcastAll(WSResponse{
+			Type: "session.deleted",
+			Payload: map[string]any{
+				"root_id":       rootID,
+				"session_key":   key,
+				"keys":          keys,
+				"keep_children": keepChildren,
+			},
+		})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1288,6 +1312,7 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 	return map[string]any{
 		"key":                 s.Key,
 		"type":                s.Type,
+		"pending":             h.sessionPending(s),
 		"parent_session_key":  s.ParentSessionKey,
 		"parent_tool_call_id": s.ParentToolCallID,
 		"source":              s.Source,
@@ -1306,6 +1331,13 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"updated_at":          s.UpdatedAt,
 		"closed_at":           s.ClosedAt,
 	}
+}
+
+func (h *HTTPHandler) sessionPending(s *session.Session) bool {
+	if h == nil || h.AppContext == nil || s == nil {
+		return false
+	}
+	return h.AppContext.GetSessionStreamHub().SessionPending(s.Key)
 }
 
 func (h *HTTPHandler) configuredShells() []commandexec.ShellSpec {

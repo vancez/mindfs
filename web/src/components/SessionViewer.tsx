@@ -2202,7 +2202,14 @@ function SessionViewerInner({
     const assistantDurationLabel = !isUser
       ? formatSessionDuration(timelineNavigation.rows[idx].previousUserTime, item.timestamp)
       : "";
-    const canForkAgentMessage = !isUser && Number(item.seq || 0) > 0 && !!onForkAgentMessage;
+    // Forking needs a server-assigned seq. Streaming replies only exist in the
+    // client cache until the turn is persisted, so their inferred seq would be
+    // rejected by the fork endpoint with "message not found".
+    const canForkAgentMessage =
+      !isUser &&
+      item.persisted === true &&
+      Number(item.seq || 0) > 0 &&
+      !!onForkAgentMessage;
     const canEditInPlace = isUser && idx === latestUserIndex && !item.pendingAck && !!item.timestamp && session?.type === "chat" && !(session as any)?.closed_at;
     const isEditing = isUser && editingMessage?.timestamp === item.timestamp && editingMessage?.original === item.content;
     return (

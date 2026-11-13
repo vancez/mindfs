@@ -191,6 +191,7 @@ function assistantSegmentItem(
     effort: ex.effort,
     fastService: ex.fast_service,
     seq: ex.seq,
+    persisted: ex.persisted,
     contextWindow: includeContextWindow ? ex.context_window : undefined,
     tokenUsage: includeContextWindow ? ex.token_usage : undefined,
   };
@@ -379,7 +380,8 @@ function buildBaseTimeline(
     const content = ex.content || "";
     if (role === "user") {
       inferredSeq += 1;
-      const seq = Number(ex.seq || 0) > 0 ? Number(ex.seq || 0) : inferredSeq;
+      const persisted = Number(ex.seq || 0) > 0;
+      const seq = persisted ? Number(ex.seq || 0) : inferredSeq;
       if (!content) continue;
       out.push({
         id: stableTimelineID("user", index, content, ex.timestamp, ex.agent),
@@ -558,10 +560,6 @@ export function useSessionStream(
       setIsStreaming(false);
       return;
     }
-    setIsStreaming(
-      sessionPending && sessionService.isSessionStreaming(sessionKey),
-    );
-
     const unsubscribe = sessionService.subscribe(sessionKey, {
       onStream: (event) => {
         setStreamVersion((value) => value + 1);
@@ -592,6 +590,16 @@ export function useSessionStream(
         setIsStreaming(false);
       },
     });
+
+    // subscribe() replays events queued while this viewer was unmounted. If
+    // the turn finished during that time, those stale events would re-enter
+    // the generating state forever: recompute from the authoritative live
+    // stream flag, which session.done/session.error already cleared.
+    const streaming = sessionPending && sessionService.isSessionStreaming(sessionKey);
+    setIsStreaming(streaming);
+    if (!streaming) {
+      setStreamStatusText("");
+    }
 
     return () => {
       unsubscribe();
