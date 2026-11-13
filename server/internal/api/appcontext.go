@@ -27,6 +27,7 @@ import (
 	"mindfs/server/internal/relay"
 	"mindfs/server/internal/scheduled"
 	"mindfs/server/internal/session"
+	"mindfs/server/internal/svnview"
 	"mindfs/server/internal/update"
 	"mindfs/server/internal/webpush"
 )
@@ -418,36 +419,44 @@ func resolveRelatedWorktree(ctx context.Context, root fs.RootInfo, filePath stri
 		cleanPath = filepath.Join(root.RootPath, cleanPath)
 	}
 	cleanPath = filepath.Clean(cleanPath)
-	worktrees, err := gitview.ListWorktrees(ctx, root.RootPath)
-	if err != nil {
-		return fs.RelatedWorktreeMatch{}, false
-	}
-	var best fs.RelatedWorktreeMatch
-	bestPathLen := -1
-	for _, item := range worktrees.Items {
-		if !pathInsideDir(cleanPath, item.Path) {
-			continue
+	if hasGitMetadataAncestor(cleanPath) {
+		if worktrees, err := gitview.ListWorktrees(ctx, root.RootPath); err == nil {
+			var best fs.RelatedWorktreeMatch
+			bestPathLen := -1
+			for _, item := range worktrees.Items {
+				if !pathInsideDir(cleanPath, item.Path) {
+					continue
+				}
+				candidate := fs.RelatedWorktreeMatch{
+					Path:    item.Path,
+					Branch:  item.Branch,
+					Head:    item.Head,
+					Current: item.Current,
+				}
+				pathLen := len(filepath.Clean(item.Path))
+				if pathLen > bestPathLen {
+					best = candidate
+					bestPathLen = pathLen
+				}
+			}
+			if bestPathLen >= 0 {
+				return best, true
+			}
 		}
-		candidate := fs.RelatedWorktreeMatch{
-			Path:    item.Path,
-			Branch:  item.Branch,
-			Head:    item.Head,
-			Current: item.Current,
-		}
-		pathLen := len(filepath.Clean(item.Path))
-		if pathLen > bestPathLen {
-			best = candidate
-			bestPathLen = pathLen
+		if repo, err := gitview.ResolveRepositoryForPath(ctx, cleanPath); err == nil && strings.TrimSpace(repo.Path) != "" {
+			return fs.RelatedWorktreeMatch{
+				Path:    filepath.Clean(repo.Path),
+				Head:    strings.TrimSpace(repo.Head),
+				Current: pathInsideDir(cleanPath, root.RootPath),
+			}, true
 		}
 	}
-	if bestPathLen >= 0 {
-		return best, true
-	}
-	if repo, err := gitview.ResolveRepositoryForPath(ctx, cleanPath); err == nil && strings.TrimSpace(repo.Path) != "" {
+	if revision, ok := svnview.FileRevision(ctx, root.RootPath, cleanPath); ok {
 		return fs.RelatedWorktreeMatch{
-			Path:    filepath.Clean(repo.Path),
-			Head:    strings.TrimSpace(repo.Head),
-			Current: pathInsideDir(cleanPath, root.RootPath),
+			Path:     filepath.Clean(root.RootPath),
+			Head:     strings.TrimSpace(revision),
+			Current:  true,
+			RepoKind: "svn",
 		}, true
 	}
 	return fs.RelatedWorktreeMatch{}, false
@@ -459,6 +468,27 @@ func cleanToolFilePath(path string) string {
 		return ""
 	}
 	return filepath.Clean(path)
+}
+
+func hasGitMetadataAncestor(path string) bool {
+	path = filepath.Clean(strings.TrimSpace(path))
+	if path == "" {
+		return false
+	}
+	start := path
+	if stat, err := os.Stat(path); err != nil || !stat.IsDir() {
+		start = filepath.Dir(path)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(start, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(start)
+		if parent == start {
+			return false
+		}
+		start = parent
+	}
 }
 
 func pathInsideDir(path, dir string) bool {

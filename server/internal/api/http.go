@@ -36,6 +36,7 @@ import (
 	"mindfs/server/internal/preferences"
 	"mindfs/server/internal/relay"
 	"mindfs/server/internal/session"
+	"mindfs/server/internal/svnview"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -356,6 +357,13 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/git/discard", h.protectedEndpoint(h.handleGitDiscard))
 	r.Post("/api/git/worktrees", h.protectedEndpoint(h.handleGitWorktreeCreate))
 	r.Delete("/api/git/worktrees", h.protectedEndpoint(h.handleGitWorktreeRemove))
+	r.Get("/api/svn/status", h.protectedEndpoint(h.handleSvnStatus))
+	r.Get("/api/svn/diff", h.protectedEndpoint(h.handleSvnDiff))
+	r.Get("/api/svn/related-file/diff", h.protectedEndpoint(h.handleSvnRelatedFileDiff))
+	r.Post("/api/svn/update", h.protectedEndpoint(h.handleSvnUpdate))
+	r.Post("/api/svn/commit", h.protectedEndpoint(h.handleSvnCommit))
+	r.Post("/api/svn/revert", h.protectedEndpoint(h.handleSvnRevert))
+	r.Post("/api/svn/resolve", h.protectedEndpoint(h.handleSvnResolve))
 	r.Post("/api/upload", h.handleUpload)
 	r.Get("/api/candidates", h.protectedEndpoint(h.handleCandidates))
 	r.Post("/api/prompts", h.protectedEndpoint(h.handlePromptSave))
@@ -2875,12 +2883,26 @@ func managedDirResponse(dir fs.RootInfo) map[string]any {
 		resp["size"] = info.Size()
 		resp["mtime"] = info.ModTime().UTC().Format(time.RFC3339Nano)
 	}
-	if ok, err := gitview.HasRepo(context.Background(), dir.RootPath); err == nil {
-		resp["is_git_repo"] = ok
+	isGitRepo := false
+	if hasGitMetadataAncestor(dir.RootPath) {
+		if ok, err := gitview.HasRepo(context.Background(), dir.RootPath); err == nil {
+			isGitRepo = ok
+			resp["is_git_repo"] = ok
+		}
+		if ok, err := gitview.IsWorktree(dir.RootPath); err == nil {
+			resp["is_git_worktree"] = ok
+		}
+	} else {
+		resp["is_git_repo"] = false
+		resp["is_git_worktree"] = false
 	}
-	if ok, err := gitview.IsWorktree(dir.RootPath); err == nil {
-		resp["is_git_worktree"] = ok
+	isSvnRepo := false
+	if !isGitRepo {
+		if _, ok := svnview.DetectWorkingCopy(context.Background(), dir.RootPath); ok {
+			isSvnRepo = true
+		}
 	}
+	resp["is_svn_repo"] = isSvnRepo
 	return resp
 }
 

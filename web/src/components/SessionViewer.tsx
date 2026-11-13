@@ -19,10 +19,6 @@ import { DEFAULT_REPLY_INFO_PREFERENCES, useReplyInfoPreferences } from "../serv
 import { ReplyInfoMenu } from "./ReplyInfoMenu";
 import { ForkSessionButton } from "./ForkSessionButton";
 import { SessionHeader, type SessionHeaderActions } from "./SessionHeader";
-import {
-  relatedFileStatKey,
-  useRelatedFileStats,
-} from "../hooks/useRelatedFileStats";
 
 type SessionItem = {
   key?: string;
@@ -83,10 +79,6 @@ type SessionViewerProps = SessionHeaderActions & {
   rootPath?: string | null;
   interactionMode?: "main" | "drawer";
   targetSeq?: number;
-  gitFileStatsByPath?: Record<
-    string,
-    { status: string; additions: number; deletions: number }
-  >;
   onFileClick?: (file: RelatedFile & { name?: string }) => void;
   onRootClick?: (rootId: string) => void;
   onRemoveRelatedFile?: (path: string, head?: string, repoPath?: string, repoKind?: string) => void;
@@ -1326,7 +1318,6 @@ function SessionViewerInner({
   interactionMode = "main",
   targetSeq = 0,
   targetSeqRequestKey = "",
-  gitFileStatsByPath = {},
   onFileClick,
   onRootClick,
   onRemoveRelatedFile,
@@ -1925,15 +1916,6 @@ function SessionViewerInner({
       return { path, name, head, repo_path: repoPath, repo_name: repoName, repo_kind: repoKind, root_id: rootID };
     })
     .filter((f) => f.path);
-  const gitStatsRefreshKey = Object.entries(gitFileStatsByPath)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([path, stats]) => `${path}:${stats.status}:${stats.additions}:${stats.deletions}`)
-    .join("|");
-  const relatedFileStatsByKey = useRelatedFileStats(
-    rootId,
-    relatedFiles,
-    gitStatsRefreshKey,
-  );
   const activeAskUserCallId = (() => {
     if (!isAwaiting) {
       return "";
@@ -2014,7 +1996,9 @@ function SessionViewerInner({
       (!!currentRootPath && normalizedRepoPath === currentRootPath);
     const repoPath = isCurrentRepoRecord ? "" : rawRepoPath;
     const rawRepoKind = file.repo_kind || "";
-    const repoKind = isCurrentRepoRecord && rawRepoKind !== "plain" ? "" : rawRepoKind;
+    const repoKind = isCurrentRepoRecord && rawRepoKind !== "plain" && rawRepoKind !== "svn"
+      ? ""
+      : rawRepoKind;
     const repoKey = `${repoKind}\0${repoPath}`;
     let repoGroup = groups.find((group) => group.key === repoKey);
     if (!repoGroup) {
@@ -3202,17 +3186,20 @@ function SessionViewerInner({
                             >
                               {group.repoKind === "plain"
                                 ? `${group.repoName || t("session.currentProject")} · ${t("session.nonGit")}`
-                                : group.head
-                                  ? isCurrentRepo
-                                    ? `HEAD ${group.head.slice(0, 8)}`
-                                    : `${group.repoName || t("session.currentProject")} · HEAD ${group.head.slice(0, 8)}`
-                                  : group.repoName || t("session.currentProject")}
+                                : group.repoKind === "svn"
+                                  ? group.head && group.head !== "0"
+                                    ? isCurrentRepo
+                                      ? t("session.svnRevision", { revision: group.head })
+                                      : `${group.repoName || t("session.currentProject")} · ${t("session.svnRevision", { revision: group.head })}`
+                                    : group.repoName || t("session.currentProject")
+                                  : group.head
+                                    ? isCurrentRepo
+                                      ? `HEAD ${group.head.slice(0, 8)}`
+                                      : `${group.repoName || t("session.currentProject")} · HEAD ${group.head.slice(0, 8)}`
+                                    : group.repoName || t("session.currentProject")}
                             </div>
                           ) : null}
                           {group.files.map((file) => {
-                            const stats =
-                              relatedFileStatsByKey[relatedFileStatKey(file)] ||
-                              gitFileStatsByPath[file.path];
                             return (
                           <div
                             key={`${file.head || "legacy"}:${file.path}`}
@@ -3276,35 +3263,6 @@ function SessionViewerInner({
                               >
                                 {file.name}
                               </div>
-                              {stats ? (
-                                <div
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                    fontSize: "11px",
-                                    color: "var(--text-secondary)",
-                                    flexShrink: 0,
-                                  }}
-                                >
-                                  <span
-                                    style={{
-                                      color: "#15803d",
-                                      fontVariantNumeric: "tabular-nums",
-                                    }}
-                                  >
-                                    +{stats.additions}
-                                  </span>
-                                  <span
-                                    style={{
-                                      color: "#b91c1c",
-                                      fontVariantNumeric: "tabular-nums",
-                                    }}
-                                  >
-                                    -{stats.deletions}
-                                  </span>
-                                </div>
-                              ) : null}
                             </div>
                             <button
                               type="button"
@@ -3721,7 +3679,6 @@ export const SessionViewer = memo(
     prev.targetSeq === next.targetSeq &&
     prev.targetSeqRequestKey === next.targetSeqRequestKey &&
     prev.composerOverlayInset === next.composerOverlayInset &&
-    prev.gitFileStatsByPath === next.gitFileStatsByPath &&
     prev.onRootClick === next.onRootClick &&
     prev.onRenameSession === next.onRenameSession &&
     prev.onDeleteSession === next.onDeleteSession &&

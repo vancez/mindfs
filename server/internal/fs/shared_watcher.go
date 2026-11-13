@@ -22,6 +22,7 @@ var ignoredWatchNames = map[string]struct{}{
 	".cache":        {},
 	".git":          {},
 	".gradle":       {},
+	".svn":          {},
 	".mindfs":       {},
 	".mypy_cache":   {},
 	".next":         {},
@@ -101,10 +102,11 @@ type RelatedFileEvent struct {
 }
 
 type RelatedWorktreeMatch struct {
-	Path    string
-	Branch  string
-	Head    string
-	Current bool
+	Path     string
+	Branch   string
+	Head     string
+	Current  bool
+	RepoKind string `json:"repo_kind,omitempty"`
 }
 
 type relatedFileRecord struct {
@@ -187,8 +189,10 @@ func (sw *SharedFileWatcher) RecordSessionFile(sessionKey, filePath string) {
 	if sw.sessionStore == nil || sessionKey == "" || filePath == "" {
 		return
 	}
-	sw.recordSessionWorktree(context.Background(), sessionKey, filePath)
-	record, ok := sw.resolveRelatedFileRecord(context.Background(), filePath)
+	ctx := context.Background()
+	match, matched := sw.resolveRelatedRepoMatch(ctx, filePath)
+	sw.recordSessionWorktreeMatch(ctx, sessionKey, match, matched)
+	record, ok := sw.relatedFileRecordFromMatch(filePath, match, matched)
 	if !ok {
 		return
 	}
@@ -214,22 +218,36 @@ func (sw *SharedFileWatcher) RecordSessionFile(sessionKey, filePath string) {
 	})
 }
 
+func (sw *SharedFileWatcher) resolveRelatedRepoMatch(ctx context.Context, filePath string) (RelatedWorktreeMatch, bool) {
+	if sw.worktreeResolver == nil || filePath == "" {
+		return RelatedWorktreeMatch{}, false
+	}
+	return sw.worktreeResolver(ctx, sw.root, filePath)
+}
+
 func (sw *SharedFileWatcher) resolveRelatedFileRecord(ctx context.Context, filePath string) (relatedFileRecord, bool) {
+	match, matched := sw.resolveRelatedRepoMatch(ctx, filePath)
+	return sw.relatedFileRecordFromMatch(filePath, match, matched)
+}
+
+func (sw *SharedFileWatcher) relatedFileRecordFromMatch(filePath string, match RelatedWorktreeMatch, matched bool) (relatedFileRecord, bool) {
 	absFilePath := absoluteRelatedFilePath(sw.root.RootPath, filePath)
-	if sw.worktreeResolver != nil && filePath != "" {
-		if match, ok := sw.worktreeResolver(ctx, sw.root, filePath); ok {
-			relPath, ok := relativePathInside(match.Path, absFilePath)
-			if ok && validRelatedPath(relPath) {
-				repoPath := filepath.Clean(match.Path)
-				return relatedFileRecord{
-					rootID:   sw.root.ID,
-					repoKind: "git",
-					repoPath: repoPath,
-					repoName: filepath.Base(repoPath),
-					path:     relPath,
-					head:     strings.TrimSpace(match.Head),
-				}, true
+	if matched {
+		relPath, ok := relativePathInside(match.Path, absFilePath)
+		if ok && validRelatedPath(relPath) {
+			repoPath := filepath.Clean(match.Path)
+			repoKind := strings.TrimSpace(match.RepoKind)
+			if repoKind == "" {
+				repoKind = "git"
 			}
+			return relatedFileRecord{
+				rootID:   sw.root.ID,
+				repoKind: repoKind,
+				repoPath: repoPath,
+				repoName: filepath.Base(repoPath),
+				path:     relPath,
+				head:     strings.TrimSpace(match.Head),
+			}, true
 		}
 	}
 
@@ -294,12 +312,11 @@ func sameCleanPath(a, b string) bool {
 	return filepath.Clean(strings.TrimSpace(a)) == filepath.Clean(strings.TrimSpace(b))
 }
 
-func (sw *SharedFileWatcher) recordSessionWorktree(ctx context.Context, sessionKey, filePath string) {
-	if sw.sessionStore == nil || sw.worktreeResolver == nil || sessionKey == "" || filePath == "" {
+func (sw *SharedFileWatcher) recordSessionWorktreeMatch(ctx context.Context, sessionKey string, match RelatedWorktreeMatch, matched bool) {
+	if sw.sessionStore == nil || sessionKey == "" || !matched {
 		return
 	}
-	match, ok := sw.worktreeResolver(ctx, sw.root, filePath)
-	if !ok {
+	if kind := strings.TrimSpace(match.RepoKind); kind != "" && kind != "git" {
 		return
 	}
 	if added, err := sw.sessionStore.RecordRelatedWorktree(ctx, sessionKey, sw.root.ID, match.Path, match.Branch, match.Head); err == nil && added {
