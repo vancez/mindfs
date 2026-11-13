@@ -8,6 +8,7 @@ import {
   getInlineDiffSegments,
   type DiffLine,
 } from "./gitDiffModel";
+import { languageForPath, renderHighlightedCode } from "./codeHighlight";
 
 type GitDiffViewerProps = {
   diff: GitDiffPayload;
@@ -148,10 +149,20 @@ function inlineSegmentBackground(kind: DiffLine["kind"], segmentKind: "ctx" | "a
   return "transparent";
 }
 
-function renderDiffLineContent(line: DiffLine, counterpart?: DiffLine, includePrefix = true): React.ReactNode {
+function renderDiffLineContent(
+  line: DiffLine,
+  counterpart?: DiffLine,
+  includePrefix = true,
+  language?: string,
+): React.ReactNode {
   const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
   if (!counterpart || line.kind === "ctx" || counterpart.kind === "ctx") {
-    return `${includePrefix ? prefix : ""}${line.text || " "}`;
+    return (
+      <>
+        {includePrefix ? <span>{prefix}</span> : null}
+        {renderHighlightedCode(line.text || " ", language)}
+      </>
+    );
   }
 
   const oldText = line.kind === "del" ? line.text : counterpart.text;
@@ -171,10 +182,10 @@ function renderDiffLineContent(line: DiffLine, counterpart?: DiffLine, includePr
               borderRadius: segment.kind === "ctx" ? 0 : "3px",
             }}
           >
-            {segment.text}
+            {renderHighlightedCode(segment.text || " ", language)}
           </span>
         ))
-        : <span>{line.text || " "}</span>}
+        : renderHighlightedCode(line.text || " ", language)}
     </>
   );
 }
@@ -446,7 +457,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
                             borderRight: "1px solid var(--border-color)",
                           }}
                         >
-                          {row.left ? renderDiffLineContent(row.left, row.right) : " "}
+                          {row.left ? renderDiffLineContent(row.left, row.right, true, diffLanguage) : " "}
                         </div>
                         <div
                           style={{
@@ -470,7 +481,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
                             color: row.right ? lineColor(rightKind) : "var(--text-secondary)",
                           }}
                         >
-                          {row.right ? renderDiffLineContent(row.right, row.left) : " "}
+                          {row.right ? renderDiffLineContent(row.right, row.left, true, diffLanguage) : " "}
                         </div>
                       </div>
                     );
@@ -523,7 +534,7 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
                           {line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "ctx" ? " " : ""}
                         </div>
                         <div style={{ padding: "0 12px 0 4px", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                          {renderDiffLineContent(line, row.counterpart, false)}
+                          {renderDiffLineContent(line, row.counterpart, false, diffLanguage)}
                         </div>
                       </div>
                     );
@@ -536,4 +547,4 @@ export function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onS
       </div>
     </div>
   );
-}
+});
