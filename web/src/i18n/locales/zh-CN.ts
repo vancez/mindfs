@@ -421,7 +421,7 @@ export const zhCN = {
   "git.expandChanges": "展开 Git 变更",
   "git.collapse": "收起",
   "git.expand": "展开",
-  "git.commitMessagePlaceholder": "输入提交消息",
+  "git.commitMessagePlaceholder": "输入提交信息（支持多行，Ctrl+Enter 提交）",
   "git.commit": "提交",
   "git.committing": "提交中",
   "git.pulling": "pull 中",

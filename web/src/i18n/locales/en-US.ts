@@ -423,7 +423,7 @@ export const enUS = {
   "git.expandChanges": "Expand Git changes",
   "git.collapse": "Collapse",
   "git.expand": "Expand",
-  "git.commitMessagePlaceholder": "Enter commit message",
+  "git.commitMessagePlaceholder": "Enter commit message (multiline; Ctrl+Enter to commit)",
   "git.commit": "Commit",
   "git.committing": "Committing",
   "git.pulling": "Pulling",
