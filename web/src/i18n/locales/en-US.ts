@@ -170,6 +170,7 @@ export const enUS = {
   "sidebar.openSession": "Open session sidebar",
   "sidebar.expand": "Expand {label}",
   "sidebar.collapse": "Collapse {label}",
+  "sidebar.resizeHint": "Drag to resize, double-click to reset",
 
   "fileTree.menu.open": "Open file tree menu",
   "fileTree.addProject": "Add project",

@@ -168,6 +168,7 @@ export const zhCN = {
   "sidebar.openSession": "打开会话侧栏",
   "sidebar.expand": "展开{label}",
   "sidebar.collapse": "收起{label}",
+  "sidebar.resizeHint": "拖动调整宽度，双击恢复默认",
 
   "fileTree.menu.open": "打开文件树菜单",
   "fileTree.addProject": "添加项目",
