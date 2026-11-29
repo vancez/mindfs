@@ -473,10 +473,6 @@ export const ToolCallCard = memo(function ToolCallCard({
     viewCache?.expanded.set(expansionKey, value);
     setExpandedState(value);
   };
-  const result = useMemo(
-    () => expanded ? (getFallbackResult?.({ kind, meta }) ?? suppliedResult) : undefined,
-    [expanded, getFallbackResult, kind, meta, suppliedResult],
-  );
   const [loadedToolCall, setLoadedToolCall] = useState<ToolCall | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
@@ -502,10 +498,21 @@ export const ToolCallCard = memo(function ToolCallCard({
     : loadedToolCall?.status || status;
   const effectiveContent = loadedToolCall?.content || content;
   const effectiveLocations = loadedToolCall?.locations || locations;
-  const effectiveMeta =
-    loadedToolCall?.meta || meta
-      ? { ...(loadedToolCall?.meta || {}), ...(meta || {}) }
-      : undefined;
+  const effectiveMeta = useMemo(
+    () =>
+      loadedToolCall?.meta || meta
+        ? { ...(loadedToolCall?.meta || {}), ...(meta || {}) }
+        : undefined,
+    [loadedToolCall?.meta, meta],
+  );
+  const sourceFallbackResult = useMemo(
+    () => (expanded ? (getFallbackResult?.({ kind, meta }) ?? suppliedResult) : undefined),
+    [expanded, getFallbackResult, kind, meta, suppliedResult],
+  );
+  const result = useMemo(
+    () => (expanded ? (getFallbackResult?.({ kind: effectiveKind, meta: effectiveMeta }) ?? suppliedResult) : undefined),
+    [expanded, getFallbackResult, effectiveKind, effectiveMeta, suppliedResult],
+  );
   const labelKind = (effectiveKind || "").trim();
   const labelTitle = (effectiveTitle || "").trim();
   const normalizedKind = labelKind.toLowerCase();
@@ -532,7 +539,11 @@ export const ToolCallCard = memo(function ToolCallCard({
   );
   const hasContent = !!(effectiveContent && effectiveContent.length > 0);
   const hasLocations = !!(effectiveLocations && effectiveLocations.length > 0);
-  const hasResult = !!suppliedResult || (!!getFallbackResult && Boolean(meta?.input || meta?.output));
+  const hasResultText = Boolean((result || "").trim());
+  const hasResult =
+    !!suppliedResult ||
+    hasResultText ||
+    (!!getFallbackResult && Boolean(effectiveMeta?.input || effectiveMeta?.output));
   const hasExecuteCommand = executeCommand.length > 0;
   const hasExecuteOutput = executeOutputText.trim().length > 0;
   const hasUserShellOutput = userShellText.trim().length > 0;
@@ -546,9 +557,9 @@ export const ToolCallCard = memo(function ToolCallCard({
     () => (content || []).map((item) => ("text" in item ? item.text || "" : "")).join(""),
     [content],
   );
-  // `result` is the fallback text the card can render on its own and is only
-  // computed while expanded, which is when remote details matter.
-  const sourceFallback = result || "";
+  // `sourceFallbackResult` is the fallback text the card can render on its own
+  // and is only computed while expanded, which is when remote details matter.
+  const sourceFallback = sourceFallbackResult || "";
   const sourceHasDetails = isUserShell
     ? sourceText.trim().length > 0 || sourceFallback.trim().length > 0
     : isExecute
@@ -905,8 +916,14 @@ export const ToolCallCard = memo(function ToolCallCard({
               ))}
               {effectiveLocations!.length > 3 && <div>{t("common.moreLocations", { count: effectiveLocations!.length - 3 })}</div>}
             </div>
+          ) : !hasResultText ? (
+            <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.noOutput")}</div>
           ) : null}
-          {!hasStructuredDetails && hasResult && <MarkdownViewer content={result || ""} root={rootId || undefined} />}
+          {!isUserShell && !isExecute && !loadingDetails && !isCollabTool && !hasStructuredDetails && hasResultText && (
+            <div style={{ marginTop: "10px" }}>
+              <MarkdownViewer content={result || ""} root={rootId || undefined} />
+            </div>
+          )}
         </div>
       )}
 

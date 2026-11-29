@@ -590,18 +590,29 @@ function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
               ? activeForm
               : content || activeForm;
           const checked = status === "completed";
+          const skipped = status === "skipped";
+          const failed = status === "failed";
+          const marker = checked ? "☑" : failed ? "✕" : "☐";
+          const suffix =
+            status === "in_progress"
+              ? " (in progress)"
+              : skipped
+                ? " (skipped)"
+                : failed
+                  ? " (failed)"
+                  : "";
           return (
             <div
               key={`${index}-${label}`}
               style={{
                 fontSize: "13px",
-                color: "var(--text-primary)",
-                opacity: checked ? 0.78 : 1,
-                textDecoration: checked ? "line-through" : "none",
+                color: failed ? "#ef4444" : "var(--text-primary)",
+                opacity: checked ? 0.78 : skipped ? 0.65 : 1,
+                textDecoration: checked || skipped ? "line-through" : "none",
               }}
             >
-              {checked ? "☑" : "☐"} {label}
-              {status === "in_progress" ? " (in progress)" : ""}
+              {marker} {label}
+              {suffix}
             </div>
           );
         })}

@@ -142,6 +142,7 @@ export const zhCN = {
   "common.refresh": "刷新",
   "common.loading": "加载中...",
   "common.loadingFailed": "加载失败",
+  "common.noOutput": "无输出",
   "common.characterCount": "{count} 字符",
   "common.moreLocations": "... +{count} 处",
   "common.unknownError": "发生了未知错误",

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -439,5 +440,206 @@ func TestConvertEventSuppressesACPTodoWriteToolCards(t *testing.T) {
 				t.Fatalf("event = %#v, want suppressed empty event", event)
 			}
 		})
+	}
+}
+
+func TestConvertEventMapsACPUpdateStepsToTodoUpdate(t *testing.T) {
+	event := convertEvent(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-steps-1",
+				Title:      "Run update_steps",
+				Kind:       acpsdk.ToolKindOther,
+				Status:     acpsdk.ToolCallStatusCompleted,
+				RawInput: map[string]any{
+					"steps": []any{
+						map[string]any{"title": "Implement diff builder", "status": "done"},
+						map[string]any{"title": "Add unit tests", "status": "in_progress"},
+						map[string]any{"title": "Verify output", "status": "pending"},
+						map[string]any{"title": "Optional check", "status": "skipped"},
+						map[string]any{"title": "Broken step", "status": "failed"},
+					},
+				},
+			},
+		},
+	})
+	if event.Type != types.EventTypeTodoUpdate {
+		t.Fatalf("event.Type = %q, want %q", event.Type, types.EventTypeTodoUpdate)
+	}
+	todo, ok := event.Data.(types.TodoUpdate)
+	if !ok {
+		t.Fatalf("event.Data = %T, want TodoUpdate", event.Data)
+	}
+	want := []types.TodoItem{
+		{Content: "Implement diff builder", Status: "completed"},
+		{Content: "Add unit tests", Status: "in_progress"},
+		{Content: "Verify output", Status: "pending"},
+		{Content: "Optional check", Status: "skipped"},
+		{Content: "Broken step", Status: "failed"},
+	}
+	if len(todo.Items) != len(want) {
+		t.Fatalf("len(todo.Items) = %d, want %d (%#v)", len(todo.Items), len(want), todo.Items)
+	}
+	for i := range want {
+		if todo.Items[i] != want[i] {
+			t.Fatalf("todo.Items[%d] = %#v, want %#v", i, todo.Items[i], want[i])
+		}
+	}
+}
+
+func TestACPEventConverterSuppressesTrailingUpdateStepsAndTodoUpdates(t *testing.T) {
+	var conv acpEventConverter
+
+	// 1) update_steps sends steps on tool_call, then a bare completion tool_call_update without title/rawInput.
+	first := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-1",
+				Title:      "Run update_steps",
+				Kind:       acpsdk.ToolKindOther,
+				Status:     acpsdk.ToolCallStatusInProgress,
+				RawInput: map[string]any{
+					"steps": `[{"title":"Inspect code","status":"in_progress"}]`,
+				},
+			},
+		},
+	})
+	if first.Type != types.EventTypeTodoUpdate {
+		t.Fatalf("first.Type = %q, want %q", first.Type, types.EventTypeTodoUpdate)
+	}
+	bareComplete := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-1",
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+				RawOutput:  "OK",
+			},
+		},
+	})
+	if bareComplete.Type != "" {
+		t.Fatalf("bareComplete = %#v, want suppressed empty event", bareComplete)
+	}
+
+	// 2) update_steps starts with empty rawInput, then delivers steps on tool_call_update.
+	pending := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-2",
+				Title:      "Run update_steps",
+				Kind:       acpsdk.ToolKindOther,
+				Status:     acpsdk.ToolCallStatusPending,
+			},
+		},
+	})
+	if pending.Type != "" {
+		t.Fatalf("pending = %#v, want suppressed empty event", pending)
+	}
+	delivered := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-2",
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+				RawInput: map[string]any{
+					"steps": []any{map[string]any{"title": "Finish task", "status": "done"}},
+				},
+			},
+		},
+	})
+	if delivered.Type != types.EventTypeTodoUpdate {
+		t.Fatalf("delivered.Type = %q, want %q", delivered.Type, types.EventTypeTodoUpdate)
+	}
+	todo, ok := delivered.Data.(types.TodoUpdate)
+	if !ok || len(todo.Items) != 1 || todo.Items[0].Content != "Finish task" || todo.Items[0].Status != "completed" {
+		t.Fatalf("delivered todo = %#v", delivered.Data)
+	}
+}
+
+func TestACPEventConverterFallbacksForRawOutputAndRawInput(t *testing.T) {
+	var conv acpEventConverter
+
+	// Search tool without content preserves rawInput in meta["input"].
+	searchEv := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-search",
+				Title:      `"acp" on Web`,
+				Kind:       acpsdk.ToolKindSearch,
+				Status:     acpsdk.ToolCallStatusCompleted,
+				RawInput:   map[string]any{"query": "acp"},
+			},
+		},
+	})
+	searchCall, ok := searchEv.Data.(types.ToolCall)
+	if !ok {
+		t.Fatalf("searchEv.Data = %T, want ToolCall", searchEv.Data)
+	}
+	if input, _ := searchCall.Meta["input"].(string); !strings.Contains(input, `"query": "acp"`) {
+		t.Fatalf("searchCall.Meta = %#v, want formatted query input", searchCall.Meta)
+	}
+
+	// Tool with rawOutput and no content surfaces rawOutput as text content.
+	otherEv := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-other",
+				Title:      acpsdk.Ptr("Run custom_tool"),
+				Kind:       acpsdk.Ptr(acpsdk.ToolKindOther),
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+				RawOutput:  map[string]any{"ok": true, "count": 2},
+			},
+		},
+	})
+	otherCall, ok := otherEv.Data.(types.ToolCall)
+	if !ok || len(otherCall.Content) != 1 || !strings.Contains(otherCall.Content[0].Text, `"count": 2`) {
+		t.Fatalf("otherCall = %#v, want fenced JSON content from rawOutput", otherCall)
+	}
+
+	// Edit tool that already emitted diff content must not have content overwritten by rawOutput on update.
+	editStart := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-edit",
+				Title:      "Edit app.go",
+				Kind:       acpsdk.ToolKindEdit,
+				Status:     acpsdk.ToolCallStatusInProgress,
+				RawInput:   map[string]any{"Path": "app.go", "Replacement": "huge"},
+				Content:    []acpsdk.ToolCallContent{acpsdk.ToolDiffContent("app.go", "a\nb\n", "a\nc\n")},
+			},
+		},
+	})
+	editStartCall := editStart.Data.(types.ToolCall)
+	if len(editStartCall.Meta) != 0 {
+		t.Fatalf("editStartCall.Meta = %#v, want nil for edit tool", editStartCall.Meta)
+	}
+	editDone := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-edit",
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+				RawOutput:  "OK",
+			},
+		},
+	})
+	editDoneCall := editDone.Data.(types.ToolCall)
+	if len(editDoneCall.Content) != 0 {
+		t.Fatalf("editDoneCall.Content = %#v, want empty so prior diff content is preserved", editDoneCall.Content)
 	}
 }

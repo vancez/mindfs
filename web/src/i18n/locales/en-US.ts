@@ -144,6 +144,7 @@ export const enUS = {
   "common.refresh": "Refresh",
   "common.loading": "Loading...",
   "common.loadingFailed": "Load failed",
+  "common.noOutput": "No output",
   "common.characterCount": "{count} characters",
   "common.moreLocations": "... +{count} locations",
   "common.unknownError": "An unknown error occurred",
