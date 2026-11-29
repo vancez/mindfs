@@ -1013,6 +1013,8 @@ export const enUS = {
   "task.hasTask": "Contains Task",
   "taskList.title": "Tasks",
   "taskList.inProgress": "in progress",
+  "taskList.skipped": "skipped",
+  "taskList.failed": "failed",
   "taskList.show": "Show task list",
   "taskList.hide": "Hide task list",
   "task.replying": "Task session is replying",

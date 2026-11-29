@@ -4,6 +4,7 @@ import {
   type CompactNotice,
   type ExchangeAux,
   type PlanUpdate,
+  type TaskItem,
   type TaskListUpdate,
   type TodoUpdate,
   type ToolCall,
@@ -533,6 +534,60 @@ function applySessionContextWindow(
   return items;
 }
 
+function todoUpdateToTaskList(todo?: TodoUpdate | null): TaskListUpdate | null {
+  if (!todo || !Array.isArray(todo.items)) {
+    return null;
+  }
+  const items: TaskItem[] = [];
+  for (let i = 0; i < todo.items.length; i += 1) {
+    const item = todo.items[i];
+    const content = `${item?.content || ""}`.trim();
+    const activeForm = `${item?.activeForm || ""}`.trim();
+    if (!content && !activeForm) continue;
+    items.push({
+      id: String(i + 1),
+      subject: content || activeForm,
+      ...(activeForm ? { activeForm } : {}),
+      status: `${item?.status || "pending"}`.trim() || "pending",
+    });
+  }
+  return { items };
+}
+
+export function resolveLatestTaskList(
+  exchanges: ExchangeLike[] = [],
+  exchangeAux: ExchangeAuxMapLike = {},
+): TaskListUpdate | null {
+  let latest: TaskListUpdate | null = null;
+  for (const ex of exchanges) {
+    const role = normalizeRole(ex.role);
+    if (role === "tasks") {
+      if (ex.tasksUpdate) latest = ex.tasksUpdate;
+      continue;
+    }
+    if (role === "todo") {
+      const converted = todoUpdateToTaskList(ex.todoUpdate);
+      if (converted) latest = converted;
+      continue;
+    }
+    if (role !== "agent" && role !== "assistant") continue;
+    const seq = Number(ex.seq || 0);
+    if (!seq) continue;
+    const auxList = exchangeAux[String(seq)] || [];
+    let latestLine = -1;
+    for (const aux of auxList) {
+      const candidate = aux.tasks || todoUpdateToTaskList(aux.todo);
+      if (!candidate) continue;
+      const line = Math.max(0, Number(aux.line || 0));
+      if (line >= latestLine) {
+        latest = candidate;
+        latestLine = line;
+      }
+    }
+  }
+  return latest;
+}
+
 export function useSessionStream(
   sessionKey: string | null,
   exchanges: ExchangeLike[] = [],
@@ -610,30 +665,10 @@ export function useSessionStream(
   // viewer's tail-following effect.
   const timeline = useMemo(() => settleRunningTools(baseTimeline), [baseTimeline]);
 
-  const latestTaskList = useMemo(() => {
-    let latest: TaskListUpdate | null = null;
-    for (const ex of exchanges) {
-      const role = normalizeRole(ex.role);
-      if (role === "tasks") {
-        if (ex.tasksUpdate) latest = ex.tasksUpdate;
-        continue;
-      }
-      if (role !== "agent" && role !== "assistant") continue;
-      const seq = Number(ex.seq || 0);
-      if (!seq) continue;
-      const auxList = exchangeAux[String(seq)] || [];
-      let latestLine = -1;
-      for (const aux of auxList) {
-        if (!aux.tasks) continue;
-        const line = Math.max(0, Number(aux.line || 0));
-        if (line >= latestLine) {
-          latest = aux.tasks;
-          latestLine = line;
-        }
-      }
-    }
-    return latest;
-  }, [exchanges, exchangeAux]);
+  const latestTaskList = useMemo(
+    () => resolveLatestTaskList(exchanges, exchangeAux),
+    [exchanges, exchangeAux],
+  );
 
   return {
     timeline,

@@ -1011,6 +1011,8 @@ export const zhCN = {
   "task.hasTask": "包含 Task",
   "taskList.title": "任务列表",
   "taskList.inProgress": "进行中",
+  "taskList.skipped": "已跳过",
+  "taskList.failed": "失败",
   "taskList.show": "显示任务列表",
   "taskList.hide": "隐藏任务列表",
   "task.replying": "任务会话正在回复",
