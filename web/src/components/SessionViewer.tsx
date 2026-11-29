@@ -590,18 +590,29 @@ function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
               ? activeForm
               : content || activeForm;
           const checked = status === "completed";
+          const skipped = status === "skipped";
+          const failed = status === "failed";
+          const marker = checked ? "☑" : failed ? "✕" : "☐";
+          const suffix =
+            status === "in_progress"
+              ? " (in progress)"
+              : skipped
+                ? " (skipped)"
+                : failed
+                  ? " (failed)"
+                  : "";
           return (
             <div
               key={`${index}-${label}`}
               style={{
                 fontSize: "13px",
-                color: "var(--text-primary)",
-                opacity: checked ? 0.78 : 1,
-                textDecoration: checked ? "line-through" : "none",
+                color: failed ? "#ef4444" : "var(--text-primary)",
+                opacity: checked ? 0.78 : skipped ? 0.65 : 1,
+                textDecoration: checked || skipped ? "line-through" : "none",
               }}
             >
-              {checked ? "☑" : "☐"} {label}
-              {status === "in_progress" ? " (in progress)" : ""}
+              {marker} {label}
+              {suffix}
             </div>
           );
         })}
@@ -656,11 +667,12 @@ function TaskListRows({ items }: { items: TaskItem[] }) {
     <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
       {items.map((item, index) => {
         const status = `${item?.status || ""}`.trim().toLowerCase();
-        const completed = status === "complete" || status === "completed";
+        const completed = status === "complete" || status === "completed" || status === "done";
         const running =
           status === "running" ||
           status === "in_progress" ||
           status === "inprogress";
+        const skipped = status === "skipped";
         const failed =
           status === "failed" ||
           status === "cancelled" ||
@@ -671,6 +683,13 @@ function TaskListRows({ items }: { items: TaskItem[] }) {
           running && activeForm
             ? activeForm
             : subject || activeForm || `#${item?.id || index + 1}`;
+        const statusSuffix = running
+          ? t("taskList.inProgress")
+          : skipped
+            ? t("taskList.skipped")
+            : failed
+              ? t("taskList.failed")
+              : "";
         return (
           <div
             key={`${item?.id || index}-${label}`}
@@ -681,9 +700,9 @@ function TaskListRows({ items }: { items: TaskItem[] }) {
               gap: "6px",
               fontSize: "13px",
               lineHeight: 1.55,
-              color: "var(--text-primary)",
-              opacity: completed ? 0.75 : 1,
-              textDecoration: completed ? "line-through" : "none",
+              color: failed ? "#ef4444" : "var(--text-primary)",
+              opacity: completed ? 0.75 : skipped ? 0.65 : 1,
+              textDecoration: completed || skipped ? "line-through" : "none",
             }}
           >
             <span
@@ -700,16 +719,16 @@ function TaskListRows({ items }: { items: TaskItem[] }) {
                       : "var(--text-secondary)",
               }}
             >
-              {completed ? "☑" : failed ? "✕" : running ? "◐" : "☐"}
+              {completed ? "☑" : failed ? "✕" : skipped ? "–" : running ? "◐" : "☐"}
             </span>
             <span style={{ minWidth: 0 }}>
               {label}
-              {running ? (
+              {statusSuffix ? (
                 <span
-                  style={{ color: "var(--text-secondary)", fontSize: "11px" }}
+                  style={{ color: failed ? "#ef4444" : "var(--text-secondary)", fontSize: "11px" }}
                 >
                   {" "}
-                  ({t("taskList.inProgress")})
+                  ({statusSuffix})
                 </span>
               ) : null}
             </span>
@@ -1410,6 +1429,14 @@ function SessionViewerInner({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [userSummaryHoverOpen, setUserSummaryHoverOpen] = useState(false);
   const [userSummaryPinnedOpen, setUserSummaryPinnedOpen] = useState(false);
+  const [taskPanelHoverOpen, setTaskPanelHoverOpen] = useState(false);
+  const [taskPanelPinnedOpen, setTaskPanelPinnedOpen] = useState(false);
+  const taskPanelOpen = taskPanelHoverOpen || taskPanelPinnedOpen;
+  const taskItems = latestTaskList?.items || [];
+  const completedTaskCount = taskItems.filter((item) => {
+    const status = `${item?.status || ""}`.trim().toLowerCase();
+    return status === "complete" || status === "completed" || status === "done";
+  }).length;
   const [currentUserMessageIndex, setCurrentUserMessageIndex] = useState(0);
   const viewportStickFrameRef = useRef<number | null>(null);
   const toolViewCache = useMemo<ToolCallViewCache>(

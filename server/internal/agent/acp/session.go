@@ -307,6 +307,7 @@ type session struct {
 	proc          *Process
 	sessionKey    string
 	agentDebugLog *logs.AgentLogger
+	converter     acpEventConverter
 }
 
 func (s *session) SendMessage(ctx context.Context, content string) error {
@@ -391,6 +392,7 @@ func (s *session) OnUpdate(onUpdate func(types.Event)) {
 		}
 		if onUpdate != nil {
 			if update.Type == UpdateTypeMessageDone {
+				s.converter.ResetTurn()
 				contextWindow, _ := s.ContextWindow(context.Background())
 				onUpdate(types.Event{
 					Type:      types.EventTypeMessageDone,
@@ -408,7 +410,7 @@ func (s *session) OnUpdate(onUpdate func(types.Event)) {
 				})
 				return
 			}
-			ev := convertEvent(update)
+			ev := s.converter.Convert(update)
 			if ev.Type == "" {
 				return
 			}
@@ -463,7 +465,93 @@ func (s *session) logRawToolUpdate(update SessionUpdate) {
 	s.agentDebugLog.AppendRaw(raw)
 }
 
+type acpEventConverter struct {
+	mu             sync.Mutex
+	todoCallIDs    map[string]struct{}
+	contentCallIDs map[string]struct{}
+	callKinds      map[string]types.ToolKind
+}
+
+func (c *acpEventConverter) ResetTurn() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.todoCallIDs = nil
+	c.contentCallIDs = nil
+	c.callKinds = nil
+	c.mu.Unlock()
+}
+
+func (c *acpEventConverter) markTodoCall(callID string) {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.todoCallIDs == nil {
+		c.todoCallIDs = make(map[string]struct{})
+	}
+	c.todoCallIDs[callID] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *acpEventConverter) isTodoCall(callID string) bool {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.todoCallIDs[callID]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *acpEventConverter) markCallContent(callID string) {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.contentCallIDs == nil {
+		c.contentCallIDs = make(map[string]struct{})
+	}
+	c.contentCallIDs[callID] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *acpEventConverter) hasCallContent(callID string) bool {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.contentCallIDs[callID]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *acpEventConverter) recordCallKind(callID string, kind types.ToolKind) types.ToolKind {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return kind
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if kind != "" {
+		if c.callKinds == nil {
+			c.callKinds = make(map[string]types.ToolKind)
+		}
+		c.callKinds[callID] = kind
+		return kind
+	}
+	if prev, ok := c.callKinds[callID]; ok {
+		return prev
+	}
+	return ""
+}
+
 func convertEvent(update SessionUpdate) types.Event {
+	var stateless acpEventConverter
+	return stateless.Convert(update)
+}
+
+func (c *acpEventConverter) Convert(update SessionUpdate) types.Event {
 	ev := types.Event{
 		Type:      types.EventType(update.Type),
 		SessionID: update.SessionID,
@@ -484,7 +572,20 @@ func convertEvent(update SessionUpdate) types.Event {
 		}
 	case UpdateTypeToolCall:
 		if raw.ToolCall != nil {
+			callID := string(raw.ToolCall.ToolCallId)
+			if isACPStepsTool(raw.ToolCall.Title, string(raw.ToolCall.Kind)) {
+				c.markTodoCall(callID)
+				if items := extractACPStepsTodos(raw.ToolCall.RawInput, raw.ToolCall.RawOutput); len(items) > 0 {
+					return types.Event{
+						Type:      types.EventTypeTodoUpdate,
+						SessionID: update.SessionID,
+						Data:      types.TodoUpdate{Items: items},
+					}
+				}
+				return types.Event{}
+			}
 			if isACPTodoTool(raw.ToolCall.Title, string(raw.ToolCall.Kind), raw.ToolCall.RawInput, raw.ToolCall.RawOutput) {
+				c.markTodoCall(callID)
 				return types.Event{}
 			}
 			locations := make([]types.ToolCallLocation, 0, len(raw.ToolCall.Locations))
@@ -496,19 +597,30 @@ func convertEvent(update SessionUpdate) types.Event {
 				status = string(raw.ToolCall.Status)
 			}
 			kind := types.ToolKind(raw.ToolCall.Kind)
+			effectiveKind := c.recordCallKind(callID, kind)
+			content := convertToolCallContent(raw.ToolCall.Content)
+			if len(content) > 0 {
+				c.markCallContent(callID)
+			} else if !c.hasCallContent(callID) && shouldFallbackACPRawOutput(effectiveKind) {
+				if output := formatACPToolPayload(raw.ToolCall.RawOutput); output != "" {
+					content = []types.ToolCallContentItem{{Type: "text", Text: output}}
+				}
+			}
 			ev.Data = types.ToolCall{
-				CallID:    string(raw.ToolCall.ToolCallId),
+				CallID:    callID,
 				Title:     raw.ToolCall.Title,
 				Status:    status,
 				Kind:      kind,
-				Content:   convertToolCallContent(raw.ToolCall.Content),
+				Content:   content,
 				Locations: locations,
+				Meta:      buildACPToolCallMeta(effectiveKind, raw.ToolCall.RawInput),
 			}
 		} else {
 			logUnhandledConvertEvent(update, "tool_call")
 		}
 	case UpdateTypeToolUpdate:
 		if raw.ToolCallUpdate != nil {
+			callID := string(raw.ToolCallUpdate.ToolCallId)
 			name := ""
 			if raw.ToolCallUpdate.Title != nil {
 				name = *raw.ToolCallUpdate.Title
@@ -517,7 +629,20 @@ func convertEvent(update SessionUpdate) types.Event {
 			if raw.ToolCallUpdate.Kind != nil {
 				rawKind = string(*raw.ToolCallUpdate.Kind)
 			}
+			trackedTodo := c.isTodoCall(callID)
+			if isACPStepsTool(name, rawKind) || trackedTodo {
+				c.markTodoCall(callID)
+				if items := extractACPStepsTodos(raw.ToolCallUpdate.RawInput, raw.ToolCallUpdate.RawOutput); len(items) > 0 {
+					return types.Event{
+						Type:      types.EventTypeTodoUpdate,
+						SessionID: update.SessionID,
+						Data:      types.TodoUpdate{Items: items},
+					}
+				}
+				return types.Event{}
+			}
 			if isACPTodoTool(name, rawKind, raw.ToolCallUpdate.RawInput, raw.ToolCallUpdate.RawOutput) {
+				c.markTodoCall(callID)
 				return types.Event{}
 			}
 			status := "complete"
@@ -528,17 +653,27 @@ func convertEvent(update SessionUpdate) types.Event {
 			if raw.ToolCallUpdate.Kind != nil {
 				kind = types.ToolKind(*raw.ToolCallUpdate.Kind)
 			}
+			effectiveKind := c.recordCallKind(callID, kind)
 			locations := make([]types.ToolCallLocation, 0, len(raw.ToolCallUpdate.Locations))
 			for _, loc := range raw.ToolCallUpdate.Locations {
 				locations = append(locations, types.ToolCallLocation{Path: loc.Path, Line: loc.Line})
 			}
+			content := convertToolCallContent(raw.ToolCallUpdate.Content)
+			if len(content) > 0 {
+				c.markCallContent(callID)
+			} else if !c.hasCallContent(callID) && shouldFallbackACPRawOutput(effectiveKind) {
+				if output := formatACPToolPayload(raw.ToolCallUpdate.RawOutput); output != "" {
+					content = []types.ToolCallContentItem{{Type: "text", Text: output}}
+				}
+			}
 			ev.Data = types.ToolCall{
-				CallID:    string(raw.ToolCallUpdate.ToolCallId),
+				CallID:    callID,
 				Title:     name,
 				Status:    status,
 				Kind:      kind,
-				Content:   convertToolCallContent(raw.ToolCallUpdate.Content),
+				Content:   content,
 				Locations: locations,
+				Meta:      buildACPToolCallMeta(effectiveKind, raw.ToolCallUpdate.RawInput),
 			}
 		} else {
 			logUnhandledConvertEvent(update, "tool_call_update")
@@ -556,6 +691,176 @@ func convertEvent(update SessionUpdate) types.Event {
 		logUnhandledConvertEvent(update, "update_type")
 	}
 	return ev
+}
+
+func isACPStepsTool(title, kind string) bool {
+	normalizedKind := strings.ToLower(strings.TrimSpace(kind))
+	if normalizedKind != "" && normalizedKind != "other" && normalizedKind != "todo" {
+		return false
+	}
+	normalizedTitle := strings.ToLower(strings.TrimSpace(title))
+	return normalizedTitle == "update_steps" || normalizedTitle == "run update_steps"
+}
+
+func extractACPStepsTodos(rawInput, rawOutput any) []types.TodoItem {
+	for _, source := range []any{rawInput, rawOutput} {
+		items := extractACPStepsFromValue(source)
+		if len(items) > 0 {
+			return items
+		}
+	}
+	return nil
+}
+
+func extractACPStepsFromValue(value any) []types.TodoItem {
+	normalized := normalizeACPValue(value)
+	data, ok := normalized.(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawSteps, ok := data["steps"]
+	if !ok {
+		if metadata, ok := data["metadata"].(map[string]any); ok {
+			rawSteps, ok = metadata["steps"]
+		}
+	}
+	if !ok {
+		return nil
+	}
+	list, ok := normalizeACPValue(rawSteps).([]any)
+	if !ok || len(list) == 0 {
+		return nil
+	}
+	items := make([]types.TodoItem, 0, len(list))
+	for _, entry := range list {
+		itemMap, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		content := firstNonEmpty(
+			acpStringField(itemMap, "title"),
+			acpStringField(itemMap, "content"),
+			acpStringField(itemMap, "text"),
+		)
+		if content == "" {
+			continue
+		}
+		items = append(items, types.TodoItem{
+			Content: content,
+			Status:  normalizeACPStepStatus(acpStringField(itemMap, "status")),
+		})
+	}
+	return items
+}
+
+func acpStringField(data map[string]any, key string) string {
+	raw, ok := data[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(text)
+}
+
+func normalizeACPStepStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed":
+		return "completed"
+	case "in_progress", "running":
+		return "in_progress"
+	case "skipped":
+		return "skipped"
+	case "failed", "error":
+		return "failed"
+	default:
+		return "pending"
+	}
+}
+
+func shouldFallbackACPRawOutput(kind types.ToolKind) bool {
+	switch kind {
+	case types.ToolKindEdit, types.ToolKindDelete, types.ToolKindMove:
+		return false
+	default:
+		return true
+	}
+}
+
+func buildACPToolCallMeta(kind types.ToolKind, rawInput any) map[string]any {
+	switch kind {
+	case "", types.ToolKindRead, types.ToolKindExecute, types.ToolKindEdit, types.ToolKindDelete, types.ToolKindMove:
+		return nil
+	}
+	inputText := formatACPToolPayload(rawInput)
+	if inputText == "" {
+		return nil
+	}
+	return map[string]any{
+		"input": inputText,
+	}
+}
+
+func formatACPToolPayload(value any) string {
+	if value == nil {
+		return ""
+	}
+	switch v := value.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if isEmptyACPJSONLiteral(trimmed) {
+			return ""
+		}
+		return v
+	case []byte:
+		return formatACPRawJSONBytes(v)
+	case json.RawMessage:
+		return formatACPRawJSONBytes(v)
+	}
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(string(encoded))
+	if isEmptyACPJSONLiteral(trimmed) {
+		return ""
+	}
+	return formatFencedJSON(trimmed)
+}
+
+func formatACPRawJSONBytes(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if isEmptyACPJSONLiteral(trimmed) {
+		return ""
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return string(raw)
+	}
+	return formatACPToolPayload(decoded)
+}
+
+func isEmptyACPJSONLiteral(trimmed string) bool {
+	return trimmed == "" || trimmed == "{}" || trimmed == "[]" || trimmed == "null"
+}
+
+func formatFencedJSON(text string) string {
+	fenceLen := 3
+	run := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] == '~' {
+			run++
+			if run >= fenceLen {
+				fenceLen = run + 1
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("~", fenceLen)
+	return fence + "json\n" + text + "\n" + fence
 }
 
 func isACPTodoTool(title, kind string, rawInput, rawOutput any) bool {
