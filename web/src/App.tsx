@@ -1580,7 +1580,6 @@ export function App({ onGoHome }: AppProps) {
   const sessionSearchTargetCounterRef = useRef(0);
   const currentSessionRef = useRef<SessionItem | null>(null);
   const interactionModeRef = useRef<"main" | "drawer">("main");
-  const pendingDraftRef = useRef<PendingSend | null>(null);
   const pendingBySessionRef = useRef<Record<string, PendingSend>>({});
   const pendingRequestRef = useRef<Record<string, PendingSend>>({});
   const queuedMessagesBySessionRef = useRef<Record<string, SessionQueueItem[]>>({});
@@ -7242,20 +7241,6 @@ export function App({ onGoHome }: AppProps) {
         bumpCacheVersion();
       } else if (!sendSessionKey) {
         const tempSessionKey = session?.key || "";
-        pendingDraftRef.current = {
-          rootId: activeRoot,
-          mode: effectiveMode,
-          agent: effectiveAgent,
-          model: effectiveModel,
-          agentMode: effectiveAgentMode,
-          effort: effectiveEffort,
-          fastService: effectiveFastService,
-          shell: effectiveShell,
-          message,
-          timestamp: now,
-          requestId,
-          tempKey,
-        };
         const draftSession = {
           ...(session as any),
           exchanges: [userEx],
@@ -9957,29 +9942,17 @@ export function App({ onGoHome }: AppProps) {
           : resolveRootForSessionKey(streamKey) || currentRootIdRef.current;
       if (!streamKey || !activeRoot) return;
       const ck = rootSessionKey(activeRoot, streamKey);
-      let pending = pendingBySessionRef.current[ck];
-      if (!pending) {
-        const draft = pendingDraftRef.current;
-        if (
-          draft &&
-          draft.rootId === activeRoot &&
-          streamKey !==
-            (suppressedAutoBindSessionByRootRef.current[activeRoot] || "")
-        ) {
-          pending = draft;
-          pendingBySessionRef.current[ck] = draft;
-          pendingDraftRef.current = null;
-          console.info("[session/stream] attach_pending_draft", { rootId: activeRoot, streamKey, requestId: draft.requestId, tempKey: draft.tempKey || null });
-        }
-      }
+      // A brand-new draft is bound to its real key by `session.accepted`,
+      // which the server always sends before that session's first stream
+      // event. A stream for any other session while a draft is in flight
+      // (typically another running session finishing) must not adopt the
+      // draft: doing so switches the main view to that older session and
+      // leaves the new session without the optimistic user exchange.
+      const pending = pendingBySessionRef.current[ck];
       const boundKey = boundSessionByRootRef.current[activeRoot] || "";
       const suppressedAutoBindKey =
         suppressedAutoBindSessionByRootRef.current[activeRoot] || "";
-      if (
-        streamKey !== suppressedAutoBindKey &&
-        (!boundKey ||
-          (typeof boundKey === "string" && boundKey.startsWith("pending-")))
-      ) {
+      if (streamKey !== suppressedAutoBindKey && !boundKey) {
         if (suppressedAutoBindKey && streamKey !== suppressedAutoBindKey) {
           suppressedAutoBindSessionByRootRef.current[activeRoot] = null;
         }
@@ -10731,9 +10704,6 @@ export function App({ onGoHome }: AppProps) {
             };
             setMultiProjectSessionPending(pending.rootId, pending.tempKey, false);
             setMultiProjectSessionPending(pending.rootId, acceptedSessionKey, true);
-            if (pendingDraftRef.current?.requestId === pending.requestId) {
-              pendingDraftRef.current = null;
-            }
             promotePendingSessionForRoot(
               pending.rootId,
               pending.tempKey,
@@ -10815,9 +10785,6 @@ export function App({ onGoHome }: AppProps) {
             const pendingCacheKey = rootSessionKey(rootID, targetKey);
             delete pendingBySessionRef.current[pendingCacheKey];
             delete sessionCacheRef.current[pendingCacheKey];
-            if (pendingDraftRef.current?.requestId === requestId) {
-              pendingDraftRef.current = null;
-            }
             if (selectedSessionByRootRef.current[rootID] === targetKey) {
               selectedSessionByRootRef.current[rootID] = "";
             }
