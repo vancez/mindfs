@@ -160,10 +160,25 @@ func requestProofPath(r *http.Request) string {
 		return ""
 	}
 	path := r.URL.EscapedPath()
-	if r.URL.RawQuery == "" {
+	queryParts := strings.Split(r.URL.RawQuery, "&")
+	proofQueryParts := make([]string, 0, len(queryParts))
+	for _, part := range queryParts {
+		key := part
+		if before, _, found := strings.Cut(part, "="); found {
+			key = before
+		}
+		if key == "e2ee_client_id" || key == "e2ee_ts" || key == "e2ee_proof" {
+			continue
+		}
+		if part != "" {
+			proofQueryParts = append(proofQueryParts, part)
+		}
+	}
+	proofQuery := strings.Join(proofQueryParts, "&")
+	if proofQuery == "" {
 		return path
 	}
-	return path + "?" + r.URL.RawQuery
+	return path + "?" + proofQuery
 }
 
 func writeProtectedJSON(w http.ResponseWriter, status int, key, aad []byte, value any) error {
@@ -1991,13 +2006,12 @@ func (h *HTTPHandler) handleFile(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		w.Header().Set("Content-Length", strconv.FormatInt(rawOut.Info.Size(), 10))
+		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Content-Type", mimeType)
 		if r.URL.Query().Get("download") == "1" {
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(rawOut.RelPath)))
 		}
-		w.WriteHeader(http.StatusOK)
-		io.Copy(w, rawOut.File)
+		http.ServeContent(w, r, filepath.Base(rawOut.RelPath), rawOut.Info.ModTime(), rawOut.File)
 		return
 	}
 	if !cachedMTime.IsZero() {

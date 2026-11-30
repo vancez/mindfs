@@ -731,6 +731,15 @@ export async function fetchProofProtectedBlob(params: {
   }
 }
 
+export async function getStreamingFileURL(params: { rootId: string; path: string }): Promise<string> {
+  if (e2eeService.isRequired()) {
+    const blob = await fetchProofProtectedBlob(params);
+    return URL.createObjectURL(blob);
+  }
+  const url = new URL(withRawFlag(buildFileURL(params.rootId, params.path, "full", 0)), window.location.origin);
+  return url.origin === window.location.origin ? `${url.pathname}${url.search}` : url.toString();
+}
+
 async function unwrapFileResponse(payload: FileResponse): Promise<FilePayload | null> {
   if (payload?.file) {
     return payload.file;
