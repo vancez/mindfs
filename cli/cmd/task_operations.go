@@ -30,7 +30,7 @@ func registerTaskOperationFlags(fs *flag.FlagSet, status, update *bool) map[stri
 		{"pause", "pause a task group"},
 		{"resume", "resume a task group"},
 		{"cancel", "cancel a task or task group"},
-		{"delete", "delete an unexecuted task"},
+		{"delete", "delete a draft or finished task"},
 		{"next", "advance a task to the next stage"},
 		{"prev", "move a task to the previous stage"},
 	} {

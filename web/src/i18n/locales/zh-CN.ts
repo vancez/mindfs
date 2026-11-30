@@ -1032,6 +1032,8 @@ export const zhCN = {
   "task.completeShort": "完成",
   "task.edit": "编辑任务",
   "task.delete": "删除任务",
+  "task.deleteConfirm": "确定删除任务 {name}？任务记录和执行历史将一并删除，此操作无法撤销。",
+  "task.deleteFailed": "删除任务失败",
   "task.editPlaceholder": "编辑任务输入，可输入 @ 文件或 / 命令",
 
   "onboarding.menu": "使用引导",

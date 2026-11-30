@@ -367,6 +367,12 @@ export async function moveTask(rootId: string, taskId: string, action: "next" | 
   });
 }
 
+export async function deleteTask(root: string, id: string): Promise<void> {
+  await protectedJSON<void>(appURL(`/api/tasks/${encodeURIComponent(id)}`, new URLSearchParams({ root })), {
+    method: "DELETE",
+  });
+}
+
 export async function patchTask(root: string, id: string, patch: Record<string,unknown>): Promise<TaskDetail> {
  return protectedJSON<TaskDetail>(appURL(`/api/tasks/${encodeURIComponent(id)}`), {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({root_id:root,...patch})});
 }

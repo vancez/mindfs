@@ -202,6 +202,7 @@ import { fetchAgents, restartAgent, type AgentStatus } from "./services/agents";
 import { fetchCandidates, type CandidateItem } from "./services/candidates";
 import {
   createTask,
+  deleteTask,
   deleteTaskTemplate,
   fetchTaskDetails,
   fetchTaskTemplates,
@@ -2080,6 +2081,26 @@ export function App({ onGoHome }: AppProps) {
       reportError("file.write_failed", String((err as Error)?.message || t("task.actionFailed")));
     }
   }, [applyTaskDetails, t]);
+
+	  const handleDeleteKanbanTask = useCallback(async (task: KanbanTask) => {
+	    const rootId = task.root_id || currentRootIdRef.current;
+	    if (!rootId) return;
+	    const label = task.task_number ? `#${task.task_number}` : (task.task_template_name || task.id);
+	    if (!window.confirm(t("task.deleteConfirm", { name: label }))) return;
+	    try {
+	      await deleteTask(rootId, task.id);
+	      // The server also broadcasts task.deleted; clean up right away so the
+	      // card disappears even when the websocket is disconnected.
+	      const next = { ...taskDetailsByIdRef.current };
+	      delete next[task.id];
+	      taskDetailsByIdRef.current = next;
+	      setTaskDetailsById(next);
+	      setKanbanTaskCountItems((prev) => prev.filter((item) => item.id !== task.id));
+	      void deleteCachedTask(rootId, task.id).catch(console.error);
+	    } catch (err) {
+	      reportError("file.write_failed", String((err as Error)?.message || t("task.deleteFailed")));
+	    }
+	  }, [t]);
 
   const openTaskEditDialog = useCallback(async (task: KanbanTask, openAttachmentPicker = false) => {
     const rootId = task.root_id || currentRootIdRef.current;
@@ -13827,7 +13848,16 @@ export function App({ onGoHome }: AppProps) {
                               </button>
                             ) : null}
                           </div>
-                          {!taskTerminal ? (
+                          {taskTerminal ? (
+                            <div style={{ display: "flex", justifyContent: "flex-end", gap: 0 }}>
+	                              <button type="button" title={t("task.delete")} aria-label={t("task.delete")} onClick={(event) => {
+	                                event.stopPropagation();
+	                                void handleDeleteKanbanTask(task);
+	                              }} style={taskCardIconButtonStyle("danger")}>
+                                <DeleteIcon />
+                              </button>
+                            </div>
+                          ) : (
                             <div style={{ display: "flex", justifyContent: "flex-end", gap: 0 }}>
                               {showTaskAdvanceButton ? (
                                 <button
@@ -13856,7 +13886,7 @@ export function App({ onGoHome }: AppProps) {
                                 <DeleteIcon />
                               </button>
                             </div>
-                          ) : null}
+                          )}
                         </div>
 	                      </article>
 	                    );
