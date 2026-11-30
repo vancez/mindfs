@@ -1,4 +1,5 @@
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { bootstrapService } from "../../services/bootstrap";
 import { sessionService, type ToolCall, type ToolCallContentItem, type ToolCallLocation } from "../../services/session";
 import { MarkdownViewer } from "../MarkdownViewer";
 import { languageForPath } from "../codeHighlight";
@@ -13,6 +14,7 @@ type ToolCallCardProps = {
   result?: string;
   locations?: ToolCallLocation[];
   meta?: Record<string, unknown>;
+  updateSeq?: number;
   rootPath?: string;
   rootId?: string | null;
   sessionKey?: string | null;
@@ -25,7 +27,14 @@ type ToolCallCardProps = {
 
 export type ToolCallViewCache = {
   expanded: Map<string, boolean>;
-  details: Map<string, { source: unknown; content: unknown; status: string; tool: ToolCall }>;
+  details: Map<string, { source: unknown; content: unknown; status: string; updateSeq?: number; tool: ToolCall }>;
+};
+
+type ToolDetailSourceSignature = {
+  meta?: Record<string, unknown>;
+  content?: ToolCallContentItem[];
+  status: string;
+  updateSeq?: number;
 };
 
 type DetailSection =
@@ -57,6 +66,14 @@ function shouldPreserveDisplayStatus(current?: string, incoming?: string): boole
 function isRunningStatus(status?: string): boolean {
   const normalized = (status || "").toLowerCase();
   return normalized === "running" || normalized === "pending" || normalized === "in_progress";
+}
+
+function hasRemoteToolDetails(toolCall: ToolCall | null | undefined): boolean {
+  if (!toolCall || isRunningStatus(toolCall.status)) return false;
+  if ((toolCall.content || []).some((item) => item.type === "diff" || Boolean(item.text?.trim()))) {
+    return true;
+  }
+  return typeof toolCall.meta?.output === "string" && toolCall.meta.output.trim().length > 0;
 }
 
 function stringMeta(meta: Record<string, unknown> | undefined, key: string): string {
@@ -457,6 +474,7 @@ export const ToolCallCard = memo(function ToolCallCard({
   result: suppliedResult,
   locations,
   meta,
+  updateSeq,
   rootPath,
   rootId,
   sessionKey,
@@ -473,6 +491,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     viewCache?.expanded.set(expansionKey, value);
     setExpandedState(value);
   };
+  const [apiReady, setApiReady] = useState(() => bootstrapService.canUseProtectedAPI());
   const [loadedToolCall, setLoadedToolCall] = useState<ToolCall | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
@@ -482,11 +501,10 @@ export const ToolCallCard = memo(function ToolCallCard({
   // Props signature the loaded payload was fetched for. Streaming updates
   // replace meta/content objects without changing the call they describe, so
   // the payload stays valid for the same call until its source changes.
-  const loadedSourceRef = useRef<{
-    meta?: Record<string, unknown>;
-    content?: ToolCallContentItem[];
-    status: string;
-  } | null>(null);
+  const loadedSourceRef = useRef<ToolDetailSourceSignature | null>(null);
+  const inFlightSourceRef = useRef<ToolDetailSourceSignature | null>(null);
+  const hasLoadedPayloadRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const detailGenerationRef = useRef(0);
   const shouldStickDetailsToBottomRef = useRef(true);
   const effectiveKind = loadedToolCall?.kind || kind;
@@ -531,6 +549,8 @@ export const ToolCallCard = memo(function ToolCallCard({
       if (!expanded) return "";
       const contentText = (effectiveContent || []).map((item) => ("text" in item ? item.text || "" : "")).join("");
       if (contentText) return contentText;
+      const metaOutput = typeof effectiveMeta?.output === "string" ? effectiveMeta.output : "";
+      if (metaOutput.trim()) return metaOutput;
       if (!result) return "";
       const rawInput = stringMeta(effectiveMeta, "input");
       return result === rawInput || result === executeCommand ? "" : result;
@@ -560,10 +580,12 @@ export const ToolCallCard = memo(function ToolCallCard({
   // `sourceFallbackResult` is the fallback text the card can render on its own
   // and is only computed while expanded, which is when remote details matter.
   const sourceFallback = sourceFallbackResult || "";
+  const sourceMetaOutput = typeof meta?.output === "string" ? meta.output : "";
   const sourceHasDetails = isUserShell
-    ? sourceText.trim().length > 0 || sourceFallback.trim().length > 0
+    ? sourceText.trim().length > 0 || sourceMetaOutput.trim().length > 0 || sourceFallback.trim().length > 0
     : isExecute
     ? sourceText.trim().length > 0 ||
+      sourceMetaOutput.trim().length > 0 ||
       (sourceFallback.trim().length > 0 &&
         sourceFallback !== stringMeta(meta, "input") &&
         sourceFallback !== extractExecuteCommand(meta, labelTitle))
@@ -634,6 +656,12 @@ export const ToolCallCard = memo(function ToolCallCard({
     }
   }, [defaultExpanded, hasDetails]);
 
+  useEffect(() => {
+    return bootstrapService.subscribe(() => {
+      setApiReady(bootstrapService.canUseProtectedAPI());
+    });
+  }, []);
+
   // Details belong to a tool call, not to one snapshot of its props. Only a
   // different call (or session) invalidates the loaded payload; an update to
   // the same call keeps it on screen while the refresh below replaces it.
@@ -642,75 +670,140 @@ export const ToolCallCard = memo(function ToolCallCard({
   useEffect(() => {
     const detailKey = `${rootId || ""}::${sessionKey || ""}::${_callId}`;
     const cached = viewCache?.details.get(_callId);
-    const valid = cached?.source === meta && cached?.content === content && cached?.status === status;
+    const valid =
+      !!cached &&
+      !isRunningStatus(status) &&
+      hasRemoteToolDetails(cached.tool) &&
+      cached.source === meta &&
+      cached.content === content &&
+      cached.status === status &&
+      (cached.updateSeq === updateSeq || updateSeq === undefined);
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     detailGenerationRef.current += 1;
-    setLoadedToolCall(valid && cached ? cached.tool : null);
+    setLoadedToolCall(valid ? cached.tool : null);
+    hasLoadedPayloadRef.current = valid;
     setDetailLoadFailed(false);
     setLoadingDetails(false);
     loadingDetailKeyRef.current = "";
+    inFlightSourceRef.current = null;
     loadedDetailKeyRef.current = valid ? detailKey : "";
-    loadedSourceRef.current = valid ? { meta, content, status } : null;
-    return () => { detailGenerationRef.current += 1; };
+    loadedSourceRef.current = valid ? { meta, content, status, updateSeq } : null;
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      detailGenerationRef.current += 1;
+    };
     // Keyed by the call identity on purpose: streaming replaces meta/content
     // objects without changing which call the loaded details describe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [_callId, rootId, sessionKey, viewCache]);
 
   useEffect(() => {
-    if (!expanded || !needsRemoteDetails) return;
+    if (!expanded || !needsRemoteDetails) {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      if (loadingDetailKeyRef.current) {
+        detailGenerationRef.current += 1;
+        loadingDetailKeyRef.current = "";
+        inFlightSourceRef.current = null;
+        setLoadingDetails(false);
+      }
+      return;
+    }
     const detailKey = `${rootId || ""}::${sessionKey || ""}::${_callId}`;
-    if (loadingDetailKeyRef.current === detailKey) return;
+    const sameSource = (source: ToolDetailSourceSignature | null) =>
+      !!source &&
+      source.meta === meta &&
+      source.content === content &&
+      source.status === status &&
+      source.updateSeq === updateSeq;
+
+    if (loadingDetailKeyRef.current === detailKey) {
+      if (sameSource(inFlightSourceRef.current)) return;
+      // A newer tool update arrived while an older fetch is still in flight
+      // (for example, running -> complete while an earlier fetch is slow or
+      // timing out with 504). Supersede the stale request immediately.
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      detailGenerationRef.current += 1;
+      loadingDetailKeyRef.current = "";
+      inFlightSourceRef.current = null;
+    }
+
     const loaded = loadedDetailKeyRef.current === detailKey;
-    const source = loadedSourceRef.current;
-    const stale =
-      !loaded ||
-      !source ||
-      source.meta !== meta ||
-      source.content !== content ||
-      source.status !== status;
+    const stale = !loaded || !sameSource(loadedSourceRef.current);
     if (!stale) return;
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    abortControllerRef.current = controller;
     loadingDetailKeyRef.current = detailKey;
+    const requestSource: ToolDetailSourceSignature = { meta, content, status, updateSeq };
+    inFlightSourceRef.current = requestSource;
     const generation = detailGenerationRef.current;
     // Only surface the loading row when there is nothing to show yet. A
     // refresh of already-visible details must not shrink the card.
-    if (!loaded) {
+    if (!loaded || !hasLoadedPayloadRef.current) {
       setLoadingDetails(true);
     }
     setDetailLoadFailed(false);
-    const requestSource = { meta, content, status };
     sessionService
-      .getToolCall(String(rootId || ""), String(sessionKey || ""), _callId)
+      .getToolCall(
+        String(rootId || ""),
+        String(sessionKey || ""),
+        _callId,
+        controller ? { signal: controller.signal } : undefined,
+      )
       .then((toolCall) => {
         if (generation !== detailGenerationRef.current || loadingDetailKeyRef.current !== detailKey) return;
         if (toolCall) {
-          if (viewCache && !isRunningStatus(status)) {
+          const payloadReady = hasRemoteToolDetails(toolCall);
+          if (viewCache && !isRunningStatus(status) && payloadReady) {
             viewCache.details.delete(_callId);
             // Bound retained detail payloads; oversized results stay local to the mounted card.
             if (JSON.stringify(toolCall).length < 128 * 1024) {
-              viewCache.details.set(_callId, { source: meta, content, status, tool: toolCall });
+              viewCache.details.set(_callId, { source: meta, content, status, updateSeq, tool: toolCall });
               while (viewCache.details.size > 32) {
                 viewCache.details.delete(viewCache.details.keys().next().value!);
               }
             }
           }
           setLoadedToolCall(toolCall);
-          loadedDetailKeyRef.current = detailKey;
-          loadedSourceRef.current = requestSource;
-        } else if (!loaded) {
+          hasLoadedPayloadRef.current = payloadReady;
+          if (!isRunningStatus(status) && isRunningStatus(toolCall.status)) {
+            // The server snapshot was still running while the card is already
+            // terminal; keep it displayable without locking out a retry.
+            loadedDetailKeyRef.current = "";
+            loadedSourceRef.current = null;
+          } else {
+            loadedDetailKeyRef.current = detailKey;
+            loadedSourceRef.current = requestSource;
+          }
+        } else if (!loaded || !hasLoadedPayloadRef.current) {
           setDetailLoadFailed(true);
         }
       })
       .catch(() => {
-        if (generation === detailGenerationRef.current && loadingDetailKeyRef.current === detailKey && !loaded) {
+        if (
+          generation === detailGenerationRef.current &&
+          loadingDetailKeyRef.current === detailKey &&
+          (!loaded || !hasLoadedPayloadRef.current)
+        ) {
           setDetailLoadFailed(true);
         }
       })
       .finally(() => {
         if (generation !== detailGenerationRef.current || loadingDetailKeyRef.current !== detailKey) return;
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         loadingDetailKeyRef.current = "";
+        inFlightSourceRef.current = null;
         setLoadingDetails(false);
       });
-  }, [_callId, expanded, needsRemoteDetails, rootId, sessionKey, meta, content, status, viewCache]);
+  }, [_callId, expanded, needsRemoteDetails, rootId, sessionKey, meta, content, status, updateSeq, viewCache, apiReady]);
 
   useEffect(() => {
     const container = detailScrollRef.current;
@@ -753,6 +846,11 @@ export const ToolCallCard = memo(function ToolCallCard({
           hasDetails
             ? () => {
                 const next = !expanded;
+                if (next && (detailLoadFailed || !hasRemoteToolDetails(loadedToolCall))) {
+                  loadedDetailKeyRef.current = "";
+                  loadedSourceRef.current = null;
+                  setDetailLoadFailed(false);
+                }
                 setExpanded(next);
                 if (next) onExpand?.();
               }
@@ -858,10 +956,17 @@ export const ToolCallCard = memo(function ToolCallCard({
           {isUserShell ? (
             <AnsiOutput text={userShellText} onRendered={scrollUserShellDetailsToBottom} />
           ) : isExecute ? (
-            <ExecuteToolDetails
-              command={executeCommand}
-              output={executeOutputText}
-            />
+            <>
+              <ExecuteToolDetails
+                command={executeCommand}
+                output={executeOutputText}
+              />
+              {!hasExecuteOutput && loadingDetails ? (
+                <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
+              ) : !hasExecuteOutput && detailLoadFailed ? (
+                <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
+              ) : null}
+            </>
           ) : loadingDetails ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
           ) : detailLoadFailed && !hasContent && !hasLocations && !hasResult && !hasCollabDetails ? (

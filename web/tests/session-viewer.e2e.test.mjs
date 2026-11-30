@@ -282,6 +282,17 @@ registerSessionViewerChecks([
       assert.ok(result.completedHeight > 150, `completed card collapsed to ${result.completedHeight}px`);
     },
   },
+  // Expanding a running execute tool call must refresh when the command
+  // finishes instead of caching an empty running snapshot or staying stuck
+  // behind an earlier slow/504 fetch.
+  {
+    run: "runRunningExecuteCompletionChecks",
+    label: "an expanded running execute card shows output on completion and recovers from 504",
+    verify: (result) => {
+      assert.ok(result.firstAborted, "stale in-flight running fetch should be aborted on completion");
+      assert.equal(result.callCount2, 3, "re-expanding after 504 should retry fetching details");
+    },
+  },
   // A call interrupted while running and completed in the next turn is
   // recorded twice with the same server callId. Both occurrences need their
   // own timeline identity or React keys and the virtualizer cache collide.

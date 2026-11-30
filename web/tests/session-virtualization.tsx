@@ -921,6 +921,174 @@ Object.assign(window, { runCompletionExpansionChecks: async () => {
   return { passed: true, expandedHeight, completedHeight };
 }});
 
+// Expanding a running execute tool call must refresh when the command finishes
+// instead of locking an empty running snapshot into viewCache or dropping the
+// completion update while an earlier slow/504 fetch is still in flight.
+Object.assign(window, { runRunningExecuteCompletionChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const originalGetToolCall = sessionService.getToolCall;
+  const api = (window as any).check;
+  const buttonByText = (text: string) =>
+    [...document.querySelectorAll<HTMLButtonElement>('button')]
+      .find((node) => (node.textContent || '').includes(text));
+  try {
+    // 1. Running execute call (undefined meta, matching ACP) expanded before
+    // completion: initial empty running fetch must not poison viewCache, and
+    // completion must immediately fetch and display the final output.
+    let phase1: 'running' | 'complete' = 'running';
+    let phase1Calls = 0;
+    sessionService.getToolCall = async (_root, _session, callId) => {
+      phase1Calls += 1;
+      if (phase1 === 'running') {
+        return { callId, kind: 'execute', title: 'Run echo test', status: 'running', content: [] };
+      }
+      return {
+        callId,
+        kind: 'execute',
+        title: 'Run echo test',
+        status: 'complete',
+        content: [{ type: 'text', text: 'FINAL CMD OUTPUT 1' }],
+      };
+    };
+    const stamp = '2026-11-30T00:00:00Z';
+    api.replaceSession({
+      key: 'exec-live-complete',
+      pending: true,
+      exchanges: [
+        { seq: 1, role: 'user', content: 'Run command', timestamp: stamp },
+        {
+          role: 'tool',
+          content: '',
+          timestamp: stamp,
+          toolCall: { callId: 'exec-1', kind: 'execute', status: 'running', title: 'Run echo test' },
+        },
+      ],
+      exchange_aux: {},
+    });
+    await settle(300);
+    const btn1 = buttonByText('Run echo test');
+    assert(!!btn1, 'missing running execute card');
+    btn1!.click();
+    await settle(300);
+    assert(phase1Calls === 1, `expected initial fetch while running, got ${phase1Calls}`);
+
+    phase1 = 'complete';
+    api.replaceSession({
+      key: 'exec-live-complete',
+      pending: true,
+      exchanges: [
+        { seq: 1, role: 'user', content: 'Run command', timestamp: stamp },
+        {
+          role: 'tool',
+          content: '',
+          timestamp: stamp,
+          toolCall: { callId: 'exec-1', kind: 'execute', status: 'complete', title: 'Run echo test', updateSeq: 1 },
+        },
+      ],
+      exchange_aux: {},
+    });
+    await settle(300);
+    const card1 = buttonByText('Run echo test')?.parentElement as HTMLElement;
+    assert(card1?.innerText.includes('FINAL CMD OUTPUT 1'), `completed execute card missed output: ${card1?.innerText}`);
+
+    // Turn completion re-sync moves the tool call into persisted exchange_aux.
+    api.replaceSession({
+      key: 'exec-live-complete',
+      pending: false,
+      exchanges: [
+        { seq: 1, role: 'user', content: 'Run command', timestamp: stamp },
+        { seq: 2, role: 'agent', content: 'Done.', timestamp: stamp },
+      ],
+      exchange_aux: {
+        2: [{ seq: 2, line: 0, toolcall: { callId: 'exec-1', kind: 'execute', status: 'complete', title: 'Run echo test' } }],
+      },
+    });
+    await settle(300);
+    const persistedCard1 = buttonByText('Run echo test')?.parentElement as HTMLElement;
+    assert(persistedCard1?.innerText.includes('FINAL CMD OUTPUT 1'), 'persisted execute card lost output after turn sync');
+
+    // 2. Slow/hanging request (e.g. heading toward 504) while running must be
+    // aborted and superseded immediately when completion arrives; and a 504 on
+    // completion must recover when the user collapses and re-expands.
+    let firstAborted = false;
+    let callCount2 = 0;
+    sessionService.getToolCall = async (_root, _session, callId, options) => {
+      callCount2 += 1;
+      if (callCount2 === 1) {
+        return await new Promise((resolve) => {
+          options?.signal?.addEventListener('abort', () => {
+            firstAborted = true;
+            resolve(null);
+          });
+        });
+      }
+      if (callCount2 === 2) {
+        // Simulate 504 failure on the first completion attempt.
+        return null;
+      }
+      return {
+        callId,
+        kind: 'execute',
+        title: 'Run slow build',
+        status: 'complete',
+        content: [{ type: 'text', text: 'RECOVERED AFTER 504' }],
+      };
+    };
+    api.replaceSession({
+      key: 'exec-live-504',
+      pending: true,
+      exchanges: [
+        { seq: 1, role: 'user', content: 'Run slow build', timestamp: stamp },
+        {
+          role: 'tool',
+          content: '',
+          timestamp: stamp,
+          toolCall: { callId: 'exec-2', kind: 'execute', status: 'running', title: 'Run slow build', meta: { command: 'npm run build' } },
+        },
+      ],
+      exchange_aux: {},
+    });
+    await settle(250);
+    const btn2 = buttonByText('Run slow build');
+    assert(!!btn2, 'missing slow execute card');
+    btn2!.click();
+    await settle(150);
+    assert(callCount2 === 1, `expected slow initial request to start, got ${callCount2}`);
+
+    api.replaceSession({
+      key: 'exec-live-504',
+      pending: true,
+      exchanges: [
+        { seq: 1, role: 'user', content: 'Run slow build', timestamp: stamp },
+        {
+          role: 'tool',
+          content: '',
+          timestamp: stamp,
+          toolCall: { callId: 'exec-2', kind: 'execute', status: 'complete', title: 'Run slow build', meta: { command: 'npm run build' }, updateSeq: 1 },
+        },
+      ],
+      exchange_aux: {},
+    });
+    await settle(300);
+    assert(firstAborted, 'completion update should abort stale in-flight running fetch');
+    assert(callCount2 === 2, `expected completion retry after abort, got ${callCount2}`);
+
+    // Collapse and re-expand after the simulated 504 failure: must retry and show output.
+    buttonByText('Run slow build')!.click();
+    await settle(150);
+    buttonByText('Run slow build')!.click();
+    await settle(300);
+    const card2 = buttonByText('Run slow build')?.parentElement as HTMLElement;
+    assert(callCount2 === 3, `expected re-expand retry after 504, got ${callCount2}`);
+    assert(card2?.innerText.includes('RECOVERED AFTER 504'), `re-expand did not recover output: ${card2?.innerText}`);
+
+    return { passed: true, phase1Calls, firstAborted, callCount2 };
+  } finally {
+    sessionService.getToolCall = originalGetToolCall;
+  }
+}});
+
 // A paused reader who expands a thought block while the reply streams must
 // still be looking at it when the turn completes. The completion re-sync
 // re-keys transient thought rows and drops the optimistic user copy, so the

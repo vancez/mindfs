@@ -3667,6 +3667,7 @@ function SessionViewerInner({
               }
               locations={tc.locations}
               meta={tc.meta}
+              updateSeq={tc.updateSeq}
               rootPath={rootPath || undefined}
               rootId={rootId}
               sessionKey={sessionKey}

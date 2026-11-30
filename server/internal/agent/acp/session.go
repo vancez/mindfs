@@ -646,8 +646,17 @@ func (c *acpEventConverter) Convert(update SessionUpdate) types.Event {
 				return types.Event{}
 			}
 			status := "complete"
-			if raw.ToolCallUpdate.Status != nil && *raw.ToolCallUpdate.Status == acpsdk.ToolCallStatusFailed {
-				status = "failed"
+			if raw.ToolCallUpdate.Status != nil {
+				switch *raw.ToolCallUpdate.Status {
+				case acpsdk.ToolCallStatusFailed:
+					status = "failed"
+				case acpsdk.ToolCallStatusPending:
+					status = "pending"
+				case acpsdk.ToolCallStatusInProgress:
+					status = "in_progress"
+				case acpsdk.ToolCallStatusCompleted:
+					status = "complete"
+				}
 			}
 			kind := types.ToolKind("")
 			if raw.ToolCallUpdate.Kind != nil {

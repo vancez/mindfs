@@ -643,3 +643,40 @@ func TestACPEventConverterFallbacksForRawOutputAndRawInput(t *testing.T) {
 		t.Fatalf("editDoneCall.Content = %#v, want empty so prior diff content is preserved", editDoneCall.Content)
 	}
 }
+
+func TestConvertEventPreservesToolCallUpdateStatuses(t *testing.T) {
+	var conv acpEventConverter
+	cases := []struct {
+		name   string
+		status *acpsdk.ToolCallStatus
+		want   string
+	}{
+		{name: "pending", status: acpsdk.Ptr(acpsdk.ToolCallStatusPending), want: "pending"},
+		{name: "in_progress", status: acpsdk.Ptr(acpsdk.ToolCallStatusInProgress), want: "in_progress"},
+		{name: "completed", status: acpsdk.Ptr(acpsdk.ToolCallStatusCompleted), want: "complete"},
+		{name: "failed", status: acpsdk.Ptr(acpsdk.ToolCallStatusFailed), want: "failed"},
+		{name: "nil defaults to complete", status: nil, want: "complete"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := conv.Convert(SessionUpdate{
+				Type:      UpdateTypeToolUpdate,
+				SessionID: "session-1",
+				Raw: acpsdk.SessionUpdate{
+					ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+						ToolCallId: "call-exec",
+						Kind:       acpsdk.Ptr(acpsdk.ToolKindExecute),
+						Status:     tc.status,
+					},
+				},
+			})
+			got, ok := ev.Data.(types.ToolCall)
+			if !ok {
+				t.Fatalf("ev.Data = %T, want ToolCall", ev.Data)
+			}
+			if got.Status != tc.want {
+				t.Fatalf("status = %q, want %q", got.Status, tc.want)
+			}
+		})
+	}
+}

@@ -1,5 +1,6 @@
 import { appURL, wsURL } from "./base";
-import { protectedFetch, protectedJSON } from "./api";
+import { protectedAPIReady, protectedFetch, protectedJSON } from "./api";
+import { bootstrapService } from "./bootstrap";
 import { e2eeService } from "./e2ee";
 
 // Session service for managing agent sessions
@@ -201,6 +202,7 @@ export type ToolCall = {
   locations?: ToolCallLocation[];
   meta?: Record<string, unknown>;
   rawType?: string;
+  updateSeq?: number;
 };
 
 export type TodoItem = {
@@ -1618,15 +1620,21 @@ class SessionService {
     rootId: string,
     sessionKey: string,
     callId: string,
+    options?: { signal?: AbortSignal },
   ): Promise<ToolCall | null> {
     try {
       if (!rootId || !sessionKey || !callId) return null;
+      if (!protectedAPIReady() && bootstrapService.snapshot().phase === "pending") {
+        await bootstrapService.start();
+      }
+      if (options?.signal?.aborted) return null;
       const params = new URLSearchParams({ root: rootId });
       const data = await protectedJSON<{ toolcall?: ToolCall; toolCall?: ToolCall } | ToolCall>(
         appURL(
           `/api/sessions/${encodeURIComponent(sessionKey)}/toolcalls/${encodeURIComponent(callId)}`,
           params,
         ),
+        options?.signal ? { signal: options.signal } : undefined,
       );
       const wrapped = data as { toolcall?: ToolCall; toolCall?: ToolCall };
       if (wrapped?.toolcall) return wrapped.toolcall;
@@ -1634,6 +1642,9 @@ class SessionService {
       const direct = data as ToolCall;
       return direct?.callId ? direct : null;
     } catch (err) {
+      if (err instanceof Error && (err.name === "AbortError" || err.message === "api_not_ready")) {
+        return null;
+      }
       console.error("[Session] Failed to get toolcall:", err);
       return null;
     }
