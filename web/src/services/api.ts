@@ -29,6 +29,11 @@ export async function protectedJSON<T>(input: RequestInfo | URL, init: RequestIn
     throw new Error("api_not_ready");
   }
   const response = await e2eeService.protectedFetch(input, init);
+  // DELETE endpoints answer with an empty 204; parsing the missing body as
+  // JSON would turn a successful request into a client-side error.
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
+  }
   let payload: any;
   try {
     payload = await e2eeService.parseProtectedJSONResponse<any>(response);

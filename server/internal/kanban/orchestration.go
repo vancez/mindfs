@@ -254,6 +254,8 @@ func (s *Service) changed(ctx context.Context, store *TaskStore, id string) (Tas
 	return d, e
 }
 
+// DeleteTask removes a draft (never executed) or finished task record. Worktree
+// directories, branches, and agent sessions are retained.
 func (s *Service) DeleteTask(ctx context.Context, root, id string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -265,22 +267,38 @@ func (s *Service) DeleteTask(ctx context.Context, root, id string) error {
 	if e != nil {
 		return e
 	}
-	if t.Published || t.MainSessionKey != "" || t.SchedulerAdmitted || t.WorktreePath != "" {
-		return errors.New("only unexecuted unpublished tasks without a worktree can be deleted")
+	if isTerminalStatus(t.Status) {
+		// A cancelled task is terminal while its worker may still be exiting.
+		// Deleting now would let the worker write events for a missing task;
+		// report and let the user retry once execution has stopped.
+		s.mu.Lock()
+		running := s.running[t.RootID+"/"+id]
+		s.mu.Unlock()
+		if running {
+			return errors.New("task is still running; wait for the execution to stop before deleting")
+		}
+	} else if t.Published || t.MainSessionKey != "" || t.SchedulerAdmitted || t.WorktreePath != "" {
+		return errors.New("only unexecuted unpublished tasks without a worktree, or finished tasks, can be deleted")
 	}
 	var n int
 	if e = store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_dependencies WHERE depends_on=?`, id).Scan(&n); e != nil {
 		return e
 	}
 	if n > 0 {
-		return errors.New("task is referenced by other tasks")
+		return errors.New("task is referenced by other tasks; delete those tasks first")
 	}
 	tx, e := store.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM task_dependencies WHERE task_id=?`, `DELETE FROM task_events WHERE task_id=?`, `DELETE FROM stage_runs WHERE task_id=?`, `DELETE FROM tasks WHERE id=?`} {
+	if _, e = tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id=?`, id); e != nil {
+		return e
+	}
+	if _, e = tx.ExecContext(ctx, `DELETE FROM task_events WHERE task_id=? OR receiver_task_id=?`, id, id); e != nil {
+		return e
+	}
+	for _, q := range []string{`DELETE FROM stage_runs WHERE task_id=?`, `DELETE FROM tasks WHERE id=?`} {
 		if _, e = tx.ExecContext(ctx, q, id); e != nil {
 			return e
 		}

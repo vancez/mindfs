@@ -1034,6 +1034,8 @@ export const enUS = {
   "task.completeShort": "Complete",
   "task.edit": "Edit task",
   "task.delete": "Delete task",
+  "task.deleteConfirm": "Delete task {name}? Its task records and execution history will be removed. This cannot be undone.",
+  "task.deleteFailed": "Failed to delete task",
   "task.editPlaceholder": "Edit task input. Use @ for files or / for commands",
 
   "onboarding.menu": "Guided tour",
