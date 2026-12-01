@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1323,6 +1324,24 @@ type AnswerQuestionInput struct {
 	Agent      string
 	ToolUseID  string
 	Answers    map[string]string
+}
+
+// AnswerQuestionOutput reports follow-up work the transport must perform after
+// an answer. Runtimes that cannot resolve the ask tool call in place (ACP)
+// return a prepared user turn that has to go through the normal message
+// pipeline so every client sees it stream.
+type AnswerQuestionOutput struct {
+	FollowUp *AskUserFollowUp
+}
+
+// AskUserFollowUp carries ask-user answers as the next user turn.
+type AskUserFollowUp struct {
+	Agent       string
+	Model       string
+	Mode        string
+	Effort      string
+	FastService string
+	Content     string
 }
 
 type CancelSessionTurnInput struct {
@@ -3813,36 +3832,36 @@ func waitForRecoveryDelay(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) error {
+func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (AnswerQuestionOutput, error) {
 	if err := s.ensureRegistry(); err != nil {
-		return err
+		return AnswerQuestionOutput{}, err
 	}
 	sessionKey := strings.TrimSpace(in.SessionKey)
 	if sessionKey == "" {
-		return errors.New("session key required")
+		return AnswerQuestionOutput{}, errors.New("session key required")
 	}
 	manager, err := s.Registry.GetSessionManager(in.RootID)
 	if err != nil {
-		return err
+		return AnswerQuestionOutput{}, err
 	}
 	agentName := strings.TrimSpace(in.Agent)
 	if agentName == "" {
 		current, err := manager.Get(ctx, sessionKey, 0)
 		if err != nil {
-			return err
+			return AnswerQuestionOutput{}, err
 		}
 		agentName = strings.TrimSpace(session.InferAgentFromSession(current))
 	}
 	if agentName == "" {
-		return errors.New("agent required")
+		return AnswerQuestionOutput{}, errors.New("agent required")
 	}
 	pool := s.Registry.GetAgentPool()
 	if pool == nil {
-		return errors.New("agent pool unavailable")
+		return AnswerQuestionOutput{}, errors.New("agent pool unavailable")
 	}
 	sess, err := resolveAnswerRuntimeSession(ctx, manager, sessionKey, agentName, pool)
 	if err != nil {
-		return err
+		return AnswerQuestionOutput{}, err
 	}
 	answer := agenttypes.AskUserAnswer{
 		ToolUseID: strings.TrimSpace(in.ToolUseID),
@@ -3851,12 +3870,144 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) er
 	// Deliver first: a failed delivery must not leave the pending tool call
 	// marked as answered, otherwise the question can never be retried.
 	if err := sess.AnswerQuestion(ctx, answer); err != nil {
-		return err
+		if !errors.Is(err, agenttypes.ErrAskUserUnsupported) {
+			return AnswerQuestionOutput{}, err
+		}
+		followUp, err := s.prepareAskUserFollowUp(ctx, sess, manager, in.RootID, sessionKey, agentName, answer)
+		if err != nil {
+			return AnswerQuestionOutput{}, err
+		}
+		return AnswerQuestionOutput{FollowUp: followUp}, nil
 	}
 	if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answer.Answers, time.Now()); err != nil {
 		log.Printf("[session.answer_question] mark.error root=%s session=%s tool=%s err=%v", strings.TrimSpace(in.RootID), sessionKey, answer.ToolUseID, err)
 	}
-	return nil
+	return AnswerQuestionOutput{}, nil
+}
+
+// prepareAskUserFollowUp handles runtimes (currently ACP) that cannot resolve
+// a pending ask-user tool call in place: the answer goes out as the next user
+// turn, the only client-to-agent channel those protocols expose. The transport
+// delivers the returned message through its normal pipeline so it streams,
+// queues behind a running turn and broadcasts done like any other send.
+func (s *Service) prepareAskUserFollowUp(ctx context.Context, runtime agenttypes.Session, manager *session.Manager, rootID, sessionKey, agentName string, answer agenttypes.AskUserAnswer) (*AskUserFollowUp, error) {
+	answers := cleanAskUserAnswers(answer.Answers)
+	if len(answers) == 0 {
+		return nil, errors.New("answers required")
+	}
+	answeredAt := time.Now().UTC()
+	content := buildAskUserAnswerMessage(askUserQuestionsForCall(ctx, manager, sessionKey, answer.ToolUseID), answers)
+	if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answers, answeredAt); err != nil {
+		// The pending exchange is cleared when the turn ends; the aux rewrite
+		// below is the durable record in that case.
+		log.Printf("[session.answer_question] pending.mark.skipped root=%s session=%s tool=%s err=%v", strings.TrimSpace(rootID), sessionKey, answer.ToolUseID, err)
+	}
+	if err := manager.UpdateExchangeAuxToolCall(ctx, sessionKey, answer.ToolUseID, func(call *agenttypes.ToolCall) {
+		call.Kind = agenttypes.ToolKindAskUser
+		call.Status = "complete"
+		if call.Meta == nil {
+			call.Meta = make(map[string]any)
+		}
+		call.Meta["answers"] = answers
+		call.Meta["answeredAt"] = answeredAt.Format(time.RFC3339Nano)
+	}); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[session.answer_question] persist.error root=%s session=%s tool=%s err=%v", strings.TrimSpace(rootID), sessionKey, answer.ToolUseID, err)
+	}
+	followUp := &AskUserFollowUp{
+		Agent:   agentName,
+		Content: content,
+	}
+	// Keep the current runtime settings: leaving Model empty would let the
+	// agent's default model replace the one the conversation was using.
+	if runtime != nil {
+		followUp.Model = strings.TrimSpace(runtime.CurrentModel())
+		if modes, err := runtime.ListModes(ctx); err == nil {
+			followUp.Mode = strings.TrimSpace(modes.CurrentModeID)
+		}
+	}
+	if current, err := manager.Get(ctx, sessionKey, 0); err == nil && current != nil {
+		if followUp.Model == "" {
+			followUp.Model = resolveSessionExchangeModel(current)
+			if followUp.Model == "" {
+				followUp.Model = strings.TrimSpace(current.Model)
+			}
+		}
+		if followUp.Mode == "" {
+			followUp.Mode = resolveSessionExchangeMode(current)
+		}
+		followUp.Effort = session.InferEffortFromSession(current)
+		followUp.FastService = inferFastServiceFromSession(current)
+	}
+	return followUp, nil
+}
+
+func askUserQuestionsForCall(ctx context.Context, manager *session.Manager, sessionKey, toolUseID string) []agenttypes.AskUserQuestionItem {
+	if manager == nil {
+		return nil
+	}
+	toolCall, err := manager.GetFullToolCall(ctx, sessionKey, toolUseID)
+	if err != nil || toolCall == nil {
+		return nil
+	}
+	return agenttypes.AskUserQuestionsFromMeta(toolCall.Meta)
+}
+
+// buildAskUserAnswerMessage renders recorded answers as a user message. Keys
+// follow the q_<index> convention used by the question card; question text is
+// accepted as a fallback key.
+func buildAskUserAnswerMessage(questions []agenttypes.AskUserQuestionItem, answers map[string]string) string {
+	lines := []string{"回答你刚才的提问："}
+	used := make(map[string]struct{}, len(answers))
+	for index, question := range questions {
+		key := fmt.Sprintf("q_%d", index)
+		value, ok := answers[key]
+		if !ok || strings.TrimSpace(value) == "" {
+			questionText := strings.TrimSpace(question.Question)
+			if questionText != "" {
+				value, ok = answers[questionText]
+			}
+		}
+		if !ok || strings.TrimSpace(value) == "" {
+			continue
+		}
+		used[key] = struct{}{}
+		used[strings.TrimSpace(question.Question)] = struct{}{}
+		title := strings.TrimSpace(question.Question)
+		if title == "" {
+			title = strings.TrimSpace(question.Header)
+		}
+		if title == "" {
+			title = key
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s", index+1, title), "答："+value)
+	}
+	extraKeys := make([]string, 0, len(answers))
+	for key, value := range answers {
+		if _, ok := used[key]; ok {
+			continue
+		}
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		extraKeys = append(extraKeys, key)
+	}
+	sort.Strings(extraKeys)
+	for _, key := range extraKeys {
+		lines = append(lines, key+"："+answers[key])
+	}
+	return strings.Join(lines, "\n")
+}
+
+func cleanAskUserAnswers(answers map[string]string) map[string]string {
+	out := make(map[string]string, len(answers))
+	for key, value := range answers {
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key != "" && value != "" {
+			out[key] = value
+		}
+	}
+	return out
 }
 
 // resolveAnswerRuntimeSession returns the live agent runtime that owns a

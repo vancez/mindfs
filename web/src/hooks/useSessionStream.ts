@@ -146,26 +146,32 @@ function normalizeToolCall(input: ToolCall): ToolCall {
   };
 }
 
+function settleToolCall(toolCall: ToolCall): ToolCall {
+  const kind = (toolCall.kind || "").toLowerCase();
+  if (kind === "ask_user" || kind === "task") return toolCall;
+  const status = (toolCall.status || "").toLowerCase();
+  if (
+    status === "running" ||
+    status === "in_progress" ||
+    status === "pending"
+  ) {
+    return {
+      ...toolCall,
+      status: "complete",
+    };
+  }
+  return toolCall;
+}
+
 function settleRunningTools(items: TimelineItem[]): TimelineItem[] {
   return items.map((item) => {
     if (item.type !== "tool") return item;
-    const kind = (item.toolCall.kind || "").toLowerCase();
-    if (kind === "ask_user" || kind === "task") return item;
-    const status = (item.toolCall.status || "").toLowerCase();
-    if (
-      status === "running" ||
-      status === "in_progress" ||
-      status === "pending"
-    ) {
-      return {
-        ...item,
-        toolCall: {
-          ...item.toolCall,
-          status: "complete",
-        },
-      };
-    }
-    return item;
+    const settled = settleToolCall(item.toolCall);
+    if (settled === item.toolCall) return item;
+    return {
+      ...item,
+      toolCall: settled,
+    };
   });
 }
 
@@ -320,7 +326,7 @@ function buildAssistantTimeline(
       });
       segmentIndex += 1;
     } else if (aux.toolcall) {
-      const normalizedTool = normalizeToolCall(aux.toolcall);
+      const normalizedTool = settleToolCall(normalizeToolCall(aux.toolcall));
       if (!isTaskListToolCall(normalizedTool)) {
         out.push({
           id: normalizedTool.callId
@@ -661,9 +667,15 @@ export function useSessionStream(
     };
   }, [sessionKey, sessionPending]);
 
-  // Viewport-only rerenders must not look like new session content to the
-  // viewer's tail-following effect.
-  const timeline = useMemo(() => settleRunningTools(baseTimeline), [baseTimeline]);
+  // Keep live running tool statuses intact while a turn is active so expanded
+  // cards know not to cache incomplete output as final; settle any straggler
+  // once the turn completes. Viewport-only rerenders must not look like new
+  // session content to the viewer's tail-following effect.
+  const isTurnActive = sessionPending || isStreaming;
+  const timeline = useMemo(
+    () => (isTurnActive ? baseTimeline : settleRunningTools(baseTimeline)),
+    [baseTimeline, isTurnActive],
+  );
 
   const latestTaskList = useMemo(
     () => resolveLatestTaskList(exchanges, exchangeAux),

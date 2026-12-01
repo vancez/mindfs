@@ -4436,7 +4436,11 @@ export function App({ onGoHome }: AppProps) {
       const now = new Date().toISOString();
       const cacheKey = rootSessionKey(rootID, sessionKey);
       const mergeToolCall = (existing: any, incoming: any) => {
-        const merged = { ...(existing || {}), ...incoming };
+        const merged = {
+          ...(existing || {}),
+          ...incoming,
+          updateSeq: Number(existing?.updateSeq || 0) + 1,
+        };
         const incomingMeta = (incoming?.meta || {}) as Record<string, unknown>;
         if (existing?.meta || incoming?.meta) {
           merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
