@@ -568,6 +568,85 @@ func (m *Manager) AddExchangeAux(_ context.Context, sessionKey string, aux Excha
 	return m.appendExchangeAux(sessionKey, aux)
 }
 
+// UpdateExchangeAuxToolCall rewrites every persisted aux entry for callID
+// through mutate and mirrors the change into the pending aux map. Aux files
+// are append-only during a turn; resolving a question after the turn ended is
+// rare enough to justify a full rewrite under the manager lock, which also
+// serializes it against concurrent appends.
+func (m *Manager) UpdateExchangeAuxToolCall(_ context.Context, sessionKey, callID string, mutate func(*agenttypes.ToolCall)) error {
+	if m == nil {
+		return errors.New("session manager unavailable")
+	}
+	sessionKey = strings.TrimSpace(sessionKey)
+	callID = strings.TrimSpace(callID)
+	if sessionKey == "" {
+		return errors.New("session key required")
+	}
+	if callID == "" {
+		return errors.New("tool call id required")
+	}
+	if mutate == nil {
+		return errors.New("mutate func required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pendingUpdated := false
+	if byCallID := m.pendingToolCalls[sessionKey]; byCallID != nil {
+		if existing, ok := byCallID[callID]; ok {
+			call := existing
+			mutate(&call)
+			byCallID[callID] = call
+			pendingUpdated = true
+		}
+	}
+	path, err := m.auxPath(sessionKey)
+	if err != nil {
+		return err
+	}
+	payload, err := m.root.ReadMetaFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if pendingUpdated {
+				return nil
+			}
+			return os.ErrNotExist
+		}
+		return err
+	}
+	lines := strings.Split(string(payload), "\n")
+	updated := false
+	for index, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var entry ExchangeAux
+		if err := json.Unmarshal([]byte(trimmed), &entry); err != nil {
+			continue
+		}
+		if entry.ToolCall == nil || strings.TrimSpace(entry.ToolCall.CallID) != callID {
+			continue
+		}
+		call := *entry.ToolCall
+		mutate(&call)
+		entry.ToolCall = &call
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			continue
+		}
+		lines[index] = string(encoded)
+		updated = true
+	}
+	if !updated {
+		if pendingUpdated {
+			return nil
+		}
+		return os.ErrNotExist
+	}
+	return m.root.WriteMetaFile(path, []byte(strings.Join(lines, "\n")))
+}
+
 func (m *Manager) AddRelatedFile(_ context.Context, key string, file RelatedFile) error {
 	if strings.TrimSpace(file.Path) == "" {
 		return errors.New("file path required")

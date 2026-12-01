@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -678,5 +679,119 @@ func TestConvertEventPreservesToolCallUpdateStatuses(t *testing.T) {
 				t.Fatalf("status = %q, want %q", got.Status, tc.want)
 			}
 		})
+	}
+}
+
+func TestConvertEventMapsACPAskQuestionToolCall(t *testing.T) {
+	var conv acpEventConverter
+	rawInput := map[string]any{
+		"questions": []any{
+			map[string]any{
+				"question":        "Pick a rule set",
+				"is_multi_select": false,
+				"options":         []any{"(Recommended) Three cards", "Four players"},
+			},
+			map[string]any{
+				"question": "Pick an agent",
+				"options":  []any{"Antigravity", "Claude"},
+			},
+		},
+	}
+	ev := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-ask",
+				Title:      "Run ask_question",
+				Kind:       acpsdk.ToolKindOther,
+				Status:     acpsdk.ToolCallStatusPending,
+				RawInput:   rawInput,
+			},
+		},
+	})
+	if ev.Type != types.EventTypeToolCall {
+		t.Fatalf("ev.Type = %q, want %q", ev.Type, types.EventTypeToolCall)
+	}
+	call, ok := ev.Data.(types.ToolCall)
+	if !ok {
+		t.Fatalf("ev.Data = %T, want ToolCall", ev.Data)
+	}
+	if call.Kind != types.ToolKindAskUser || call.Status != "pending" {
+		t.Fatalf("call = %#v, want pending ask_user", call)
+	}
+	questions, _ := call.Meta["questions"].([]types.AskUserQuestionItem)
+	if len(questions) != 2 || questions[0].Question != "Pick a rule set" {
+		t.Fatalf("questions = %#v", call.Meta["questions"])
+	}
+	if len(questions[0].Options) != 2 || questions[0].Options[0].Label != "(Recommended) Three cards" {
+		t.Fatalf("options = %#v, want string options normalized", questions[0].Options)
+	}
+
+	// The agent completes its internal tool right away; the update must still
+	// keep the card pending and carry the questions it learned earlier.
+	upd := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-ask",
+				Title:      acpsdk.Ptr("Run ask_question"),
+				Kind:       acpsdk.Ptr(acpsdk.ToolKindOther),
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+			},
+		},
+	})
+	if upd.Type != types.EventTypeToolUpdate {
+		t.Fatalf("upd.Type = %q, want %q", upd.Type, types.EventTypeToolUpdate)
+	}
+	updated, ok := upd.Data.(types.ToolCall)
+	if !ok || updated.Kind != types.ToolKindAskUser || updated.Status != "pending" {
+		t.Fatalf("updated = %#v, want pending ask_user", upd.Data)
+	}
+	updatedQuestions, _ := updated.Meta["questions"].([]types.AskUserQuestionItem)
+	if len(updatedQuestions) != 2 {
+		t.Fatalf("updated questions = %#v, want tracked questions", updated.Meta["questions"])
+	}
+}
+
+func TestConvertEventKeepsStructuredToolsWithQuestions(t *testing.T) {
+	var conv acpEventConverter
+	ev := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-read",
+				Title:      "Read file",
+				Kind:       acpsdk.ToolKindRead,
+				Status:     acpsdk.ToolCallStatusPending,
+				RawInput:   map[string]any{"questions": []any{map[string]any{"question": "Not a prompt"}}},
+			},
+		},
+	})
+	call, ok := ev.Data.(types.ToolCall)
+	if !ok {
+		t.Fatalf("ev.Data = %T, want ToolCall", ev.Data)
+	}
+	if call.Kind != types.ToolKindRead {
+		t.Fatalf("call.Kind = %q, want read tool untouched", call.Kind)
+	}
+}
+
+func TestSessionAnswerQuestionMarksAnsweredAsk(t *testing.T) {
+	var sess session
+	err := sess.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "call-ask",
+		Answers:   map[string]string{"q_0": "A"},
+	})
+	if !errors.Is(err, types.ErrAskUserUnsupported) {
+		t.Fatalf("AnswerQuestion err = %v, want ErrAskUserUnsupported", err)
+	}
+	if !sess.isAskAnswered("call-ask") {
+		t.Fatal("answered ask not tracked; re-emission would resurrect the question")
+	}
+	if sess.isAskAnswered("call-other") {
+		t.Fatal("unrelated call tracked as answered")
 	}
 }

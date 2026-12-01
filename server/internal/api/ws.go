@@ -538,13 +538,14 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		return
 	}
 	uc := &usecase.Service{Registry: h.AppContext}
-	if err := uc.AnswerQuestion(ctx, usecase.AnswerQuestionInput{
+	result, err := uc.AnswerQuestion(ctx, usecase.AnswerQuestionInput{
 		RootID:     rootID,
 		SessionKey: key,
 		Agent:      agentName,
 		ToolUseID:  toolUseID,
 		Answers:    answers,
-	}); err != nil {
+	})
+	if err != nil {
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
 	}
@@ -562,6 +563,11 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 			}
 		}
 	}
+	// Runtimes without an in-place answer channel (ACP) get the answers as the
+	// next user turn through the normal message pipeline.
+	if result.FollowUp != nil {
+		h.submitAskUserFollowUp(rootID, key, *result.FollowUp)
+	}
 	_ = h.writeWSJSON(clientID, conn, WSResponse{
 		ID:   req.ID,
 		Type: "session.answer_question.accepted",
@@ -571,6 +577,49 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 			"tool_use_id": toolUseID,
 			"request_id":  req.ID,
 		},
+	})
+}
+
+// submitAskUserFollowUp delivers ask-user answers as a regular user turn for
+// runtimes that cannot resolve the ask tool call in place. Routing through
+// submitSessionMessage gives the turn the same streaming, queueing and done
+// lifecycle as a message typed in the composer.
+func (h *WSHandler) submitAskUserFollowUp(rootID, key string, followUp usecase.AskUserFollowUp) {
+	if h == nil || h.AppContext == nil || rootID == "" || key == "" {
+		return
+	}
+	if strings.TrimSpace(followUp.Content) == "" {
+		return
+	}
+	uc := &usecase.Service{Registry: h.AppContext}
+	sessionType := session.TypeChat
+	sessionName := ""
+	runtimeRootPath := ""
+	planMode := false
+	if current, err := uc.GetSession(context.Background(), usecase.GetSessionInput{RootID: rootID, Key: key}); err == nil && current != nil {
+		sessionType = current.Type
+		sessionName = current.Name
+		runtimeRootPath = sessionRuntimeRootPath(current)
+		planMode = current.PlanMode
+	}
+	h.submitSessionMessage(sessionMessageJob{
+		RootID:          rootID,
+		RuntimeRootPath: runtimeRootPath,
+		Key:             key,
+		RequestID:       "answer-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+		SessionType:     sessionType,
+		SessionName:     sessionName,
+		User: PendingUserMessage{
+			Agent:       followUp.Agent,
+			Model:       followUp.Model,
+			Mode:        followUp.Mode,
+			Effort:      followUp.Effort,
+			FastService: followUp.FastService,
+			PlanMode:    planMode,
+			Content:     followUp.Content,
+			Timestamp:   time.Now().UTC(),
+		},
+		ClientCtx: usecase.ClientContext{},
 	})
 }
 

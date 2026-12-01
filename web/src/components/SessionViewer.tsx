@@ -739,21 +739,195 @@ function TaskListRows({ items }: { items: TaskItem[] }) {
   );
 }
 
-function getAskUserQuestions(toolCall: Partial<ToolCall>): AskUserQuestionItem[] {
-  const raw = toolCall.meta?.questions;
-  if (Array.isArray(raw)) {
-    return raw as AskUserQuestionItem[];
+function parseAskUserInput(raw: unknown): unknown {
+  if (typeof raw !== "string") {
+    return raw;
   }
-  const input = toolCall.meta?.input;
-  if (typeof input !== "string" || input.trim() === "") {
-    return [];
+  let text = raw.trim();
+  if (!text) {
+    return null;
+  }
+  // ACP raw inputs are persisted as fenced JSON blocks.
+  const fenced = text.match(/^(?:```|~~~)[^\n]*\n([\s\S]*?)\n(?:```|~~~)\s*$/);
+  if (fenced) {
+    text = fenced[1].trim();
   }
   try {
-    const parsed = JSON.parse(input) as { questions?: AskUserQuestionItem[] };
-    return Array.isArray(parsed.questions) ? parsed.questions : [];
+    return JSON.parse(text);
   } catch {
+    return null;
+  }
+}
+
+function normalizeAskUserOptions(raw: unknown): AskUserQuestionOption[] {
+  if (!Array.isArray(raw)) {
     return [];
   }
+  const options: AskUserQuestionOption[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string") {
+      const label = entry.trim();
+      if (label) options.push({ label });
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const label = String(record.label ?? record.value ?? record.name ?? "").trim();
+    if (!label) continue;
+    const description = String(record.description ?? "").trim();
+    options.push({ label, ...(description ? { description } : {}) });
+  }
+  return options;
+}
+
+// Agents shape ask payloads differently: options may be plain strings, the
+// multi-select flag may be snake_case. Normalize before rendering the card.
+function normalizeAskUserQuestions(raw: unknown): AskUserQuestionItem[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const questions: AskUserQuestionItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const question = String(record.question ?? "").trim();
+    const header = String(record.header ?? record.title ?? "").trim();
+    if (!question && !header) continue;
+    questions.push({
+      ...(question ? { question } : {}),
+      ...(header ? { header } : {}),
+      options: normalizeAskUserOptions(record.options),
+      multiSelect:
+        record.multiSelect === true ||
+        record.multi_select === true ||
+        record.is_multi_select === true,
+    });
+  }
+  return questions;
+}
+
+function getAskUserQuestions(toolCall: Partial<ToolCall>): AskUserQuestionItem[] {
+  const direct = normalizeAskUserQuestions(toolCall.meta?.questions);
+  if (direct.length > 0) {
+    return direct;
+  }
+  const parsed = parseAskUserInput(toolCall.meta?.input);
+  if (parsed && typeof parsed === "object") {
+    const record = parsed as Record<string, unknown>;
+    if (Array.isArray(record.questions)) {
+      return normalizeAskUserQuestions(record.questions);
+    }
+  }
+  return [];
+}
+
+function isAskUserToolCall(toolCall: Partial<ToolCall>): boolean {
+  if (`${toolCall.kind || ""}`.toLowerCase() === "ask_user") {
+    return getAskUserQuestions(toolCall).length > 0;
+  }
+  // Older ACP sessions recorded these calls as kind "other"; recover them by
+  // their title so replayed transcripts still get the interactive card. The
+  // title check runs first because parsing meta.input JSON for every tool
+  // card on each render would be expensive.
+  const title = `${toolCall.title || String(toolCall.meta?.title ?? "")}`.toLowerCase();
+  if (!/(^|\b|_)(ask[_\s-]?(user|question)|request[_\s-]?user[_\s-]?input)(\b|_|$)/.test(title)) {
+    return false;
+  }
+  return getAskUserQuestions(toolCall).length > 0;
+}
+
+function askQuestionEchoes(text: string, questions: AskUserQuestionItem[]): boolean {
+  if (!text || questions.length === 0) {
+    return false;
+  }
+  let rest = text;
+  for (const question of questions) {
+    const prompt = `${question.question || question.header || ""}`.trim();
+    if (!prompt || !rest.includes(prompt)) {
+      return false;
+    }
+    rest = rest.split(prompt).join(" ");
+    for (const option of question.options || []) {
+      const label = `${option.label || ""}`.trim();
+      if (label) {
+        rest = rest.split(label).join(" ");
+      }
+    }
+  }
+  // Only list markers, numbering and punctuation may remain.
+  return rest.replace(/[\s\-–—•*#>()[\]{}:：，,。.；;！!？?、…"“”'‘’`~|\\/_+=\d]+/g, "") === "";
+}
+
+// ACP agents repeat the ask card content as plain assistant text, and they
+// re-emit the same ask tool call on later turns. Collapse duplicate cards by
+// call id (preferring a recorded answer) and drop text that only echoes a
+// neighbouring card's questions.
+function sanitizeAskUserTimeline(items: TimelineItem[]): TimelineItem[] {
+  if (items.length === 0) {
+    return items;
+  }
+  const kept = new Map<string, number>();
+  items.forEach((item, index) => {
+    if (item.type !== "tool" || !isAskUserToolCall(item.toolCall)) return;
+    const callId = item.toolCall.callId || "";
+    if (!callId) return;
+    const answered = Object.keys(getAskUserAnswers(item.toolCall)).length > 0;
+    const existing = kept.get(callId);
+    if (existing === undefined) {
+      kept.set(callId, index);
+      return;
+    }
+    const existingItem = items[existing];
+    const existingAnswered =
+      existingItem.type === "tool" &&
+      Object.keys(getAskUserAnswers(existingItem.toolCall)).length > 0;
+    if (answered || !existingAnswered) {
+      kept.set(callId, index);
+    }
+  });
+  const removed = new Set<number>();
+  items.forEach((item, index) => {
+    if (item.type !== "tool" || !isAskUserToolCall(item.toolCall)) return;
+    const callId = item.toolCall.callId || "";
+    if (callId && kept.get(callId) !== index) {
+      removed.add(index);
+    }
+  });
+  const askQuestionsAt = (index: number): AskUserQuestionItem[] | null => {
+    const item = items[index];
+    // Duplicate cards are removed below, but their questions still identify
+    // the assistant text that repeats them.
+    if (!item || item.type !== "tool") return null;
+    if (!isAskUserToolCall(item.toolCall)) return null;
+    return getAskUserQuestions(item.toolCall);
+  };
+  items.forEach((item, index) => {
+    if (removed.has(index) || item.type !== "assistant_text" || !item.content) return;
+    for (let step = 1; step <= 3; step += 1) {
+      const before = index - step;
+      if (before < 0) break;
+      if (items[before].type === "user_text") break;
+      const questions = askQuestionsAt(before);
+      if (questions && askQuestionEchoes(item.content, questions)) {
+        removed.add(index);
+        return;
+      }
+    }
+    for (let step = 1; step <= 3; step += 1) {
+      const after = index + step;
+      if (after >= items.length) break;
+      if (items[after].type === "user_text") break;
+      const questions = askQuestionsAt(after);
+      if (questions && askQuestionEchoes(item.content, questions)) {
+        removed.add(index);
+        return;
+      }
+    }
+  });
+  if (removed.size === 0) {
+    return items;
+  }
+  return items.filter((_, index) => !removed.has(index));
 }
 
 function getAskUserAnswers(toolCall: Partial<ToolCall>): Record<string, string> {
@@ -928,9 +1102,14 @@ function AskUserQuestionCard({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const status = `${toolCall.status || ""}`.toLowerCase();
+  // ACP agents close their ask tool as soon as it is reported, so an
+  // unanswered question stays actionable regardless of the reported status.
   const isCurrent =
-    status === "running" || status === "pending" || status === "in_progress";
-  const [expanded, setExpanded] = useState(isCurrent);
+    status === "running" ||
+    status === "pending" ||
+    status === "in_progress" ||
+    questions.length > 0;
+  const [expanded, setExpanded] = useState(active && isCurrent);
   const toolUseId =
     toolCall.callId ||
     (typeof toolCall.meta?.toolUseId === "string" ? toolCall.meta.toolUseId : "");
@@ -1747,13 +1926,14 @@ function SessionViewerInner({
   useEffect(() => { setEditingMessage(null); setEditError(""); }, [rootId, sessionKey]);
   const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : [];
   const isAwaiting = !!(session as any)?.pending;
-  const { timeline, isStreaming, streamVersion, streamStatusText, latestTaskList } = useSessionStream(
+  const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } = useSessionStream(
     sessionKey,
     exchanges,
     session?.exchange_aux || {},
     session?.context_window,
     isAwaiting,
   );
+  const timeline = useMemo(() => sanitizeAskUserTimeline(rawTimeline), [rawTimeline]);
   const shouldStickToBottomRef = useRef(true);
   // Set when the reader explicitly pauses tail-following (wheel up, upward
   // touch drag, expanded card, summary/search jump). While set, the tail-slop
@@ -1892,8 +2072,8 @@ function SessionViewerInner({
       }
       if ("seq" in item && item.seq && !seqIndices.has(item.seq)) seqIndices.set(item.seq, index);
       // Keep unanswered forms mounted so scrolling cannot discard a user's draft.
-      if (item.type === "tool" && item.toolCall.kind === "ask_user" &&
-          ["running", "pending", "in_progress"].includes(item.toolCall.status || "")) {
+      if (item.type === "tool" && isAskUserToolCall(item.toolCall) &&
+          Object.keys(getAskUserAnswers(item.toolCall)).length === 0) {
         pendingQuestionIndices.push(index);
       }
       return { userIndex, previousUserTime };
@@ -3447,28 +3627,21 @@ function SessionViewerInner({
       return { path, name, head, repo_path: repoPath, repo_name: repoName, repo_kind: repoKind, root_id: rootID };
     })
     .filter((f) => f.path);
+  // The most recent question still awaits an answer even after the agent
+  // finishes its turn (ACP agents complete the ask tool immediately). Only a
+  // later user message — typing an answer manually — dismisses it.
   const activeAskUserCallId = (() => {
-    if (!isAwaiting) {
-      return "";
-    }
     for (let i = timeline.length - 1; i >= 0; i -= 1) {
       const item = timeline[i];
-      if (item.type === "user_text" || item.type === "assistant_text") {
+      if (item.type === "user_text") {
         return "";
       }
       if (item.type !== "tool") continue;
       const toolCall = item.toolCall || {};
-      const kind = `${toolCall.kind || ""}`.toLowerCase();
-      const status = `${toolCall.status || ""}`.toLowerCase();
-      if (kind !== "ask_user") continue;
-      if (
-        status !== "running" &&
-        status !== "pending" &&
-        status !== "in_progress"
-      ) {
-        continue;
+      if (!isAskUserToolCall(toolCall)) continue;
+      if (Object.keys(getAskUserAnswers(toolCall)).length > 0) {
+        return "";
       }
-      if (getAskUserQuestions(toolCall).length === 0) continue;
       return (
         toolCall.callId ||
         (typeof toolCall.meta?.toolUseId === "string"
@@ -3626,9 +3799,7 @@ function SessionViewerInner({
     }
     if (item.type === "tool") {
       const tc = item.toolCall || {};
-      const isAskUser =
-        `${tc.kind || ""}`.toLowerCase() === "ask_user" &&
-        getAskUserQuestions(tc).length > 0;
+      const isAskUser = isAskUserToolCall(tc);
       const isUserShell =
         `${tc.kind || ""}`.toLowerCase() === "execute" &&
         tc.meta?.source === "userShell";

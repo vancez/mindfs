@@ -308,14 +308,46 @@ type session struct {
 	sessionKey    string
 	agentDebugLog *logs.AgentLogger
 	converter     acpEventConverter
+
+	answeredAsksMu sync.Mutex
+	answeredAsks   map[string]struct{}
 }
 
 func (s *session) SendMessage(ctx context.Context, content string) error {
 	return s.proc.SendMessage(ctx, s.sessionKey, content)
 }
 
-func (s *session) AnswerQuestion(context.Context, types.AskUserAnswer) error {
-	return errors.New("ask user question is not supported by acp sessions")
+func (s *session) AnswerQuestion(_ context.Context, answer types.AskUserAnswer) error {
+	// ACP agents execute their own tools, so the client cannot resolve an
+	// ask-question tool call in place. The caller falls back to delivering the
+	// answers as a follow-up user message.
+	s.markAskAnswered(answer.ToolUseID)
+	return types.ErrAskUserUnsupported
+}
+
+// Agents that never receive a tool result re-emit their ask call on later
+// turns. Remember answered calls so the converter cannot resurrect a question
+// the user already resolved.
+func (s *session) markAskAnswered(callID string) {
+	if s == nil || strings.TrimSpace(callID) == "" {
+		return
+	}
+	s.answeredAsksMu.Lock()
+	if s.answeredAsks == nil {
+		s.answeredAsks = make(map[string]struct{})
+	}
+	s.answeredAsks[callID] = struct{}{}
+	s.answeredAsksMu.Unlock()
+}
+
+func (s *session) isAskAnswered(callID string) bool {
+	if s == nil || strings.TrimSpace(callID) == "" {
+		return false
+	}
+	s.answeredAsksMu.Lock()
+	_, ok := s.answeredAsks[callID]
+	s.answeredAsksMu.Unlock()
+	return ok
 }
 
 func (s *session) CurrentModel() string {
@@ -414,6 +446,9 @@ func (s *session) OnUpdate(onUpdate func(types.Event)) {
 			if ev.Type == "" {
 				return
 			}
+			if toolCall, ok := ev.Data.(types.ToolCall); ok && toolCall.Kind == types.ToolKindAskUser && s.isAskAnswered(toolCall.CallID) {
+				return
+			}
 			onUpdate(ev)
 		}
 	})
@@ -470,6 +505,7 @@ type acpEventConverter struct {
 	todoCallIDs    map[string]struct{}
 	contentCallIDs map[string]struct{}
 	callKinds      map[string]types.ToolKind
+	askCalls       map[string][]types.AskUserQuestionItem
 }
 
 func (c *acpEventConverter) ResetTurn() {
@@ -480,7 +516,70 @@ func (c *acpEventConverter) ResetTurn() {
 	c.todoCallIDs = nil
 	c.contentCallIDs = nil
 	c.callKinds = nil
+	c.askCalls = nil
 	c.mu.Unlock()
+}
+
+func (c *acpEventConverter) markAskCall(callID string, questions []types.AskUserQuestionItem) {
+	if c == nil || strings.TrimSpace(callID) == "" || len(questions) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.askCalls == nil {
+		c.askCalls = make(map[string][]types.AskUserQuestionItem)
+	}
+	c.askCalls[callID] = append([]types.AskUserQuestionItem(nil), questions...)
+	c.mu.Unlock()
+}
+
+func (c *acpEventConverter) trackedAskCall(callID string) ([]types.AskUserQuestionItem, bool) {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	questions, ok := c.askCalls[callID]
+	c.mu.Unlock()
+	if !ok || len(questions) == 0 {
+		return nil, false
+	}
+	return questions, true
+}
+
+// askQuestions reports whether a tool call asks the user a question. The
+// payload decides, not the title: agents name these tools differently
+// ("Run ask_question", "ask user", ...), but they all serialize a questions
+// array. The ACP kind must stay empty or "other" so file, execute and other
+// structured tools never get remapped.
+func (c *acpEventConverter) askQuestions(callID, kind string, rawInput, rawOutput any) ([]types.AskUserQuestionItem, bool) {
+	if questions, ok := c.trackedAskCall(callID); ok {
+		return questions, true
+	}
+	normalizedKind := strings.ToLower(strings.TrimSpace(kind))
+	if normalizedKind != "" && normalizedKind != "other" {
+		return nil, false
+	}
+	questions := types.NormalizeAskUserQuestions(rawInput)
+	if len(questions) == 0 {
+		questions = types.NormalizeAskUserQuestions(rawOutput)
+	}
+	if len(questions) == 0 {
+		return nil, false
+	}
+	c.markAskCall(callID, questions)
+	return questions, true
+}
+
+// The ACP agent completes its internal ask tool right after reporting it, so
+// the card is kept pending until the answer is recorded; otherwise the
+// question collapses before the user can act on it.
+func acpAskUserToolCall(callID, title string, questions []types.AskUserQuestionItem) types.ToolCall {
+	return types.ToolCall{
+		CallID: callID,
+		Title:  title,
+		Status: "pending",
+		Kind:   types.ToolKindAskUser,
+		Meta:   map[string]any{"questions": questions},
+	}
 }
 
 func (c *acpEventConverter) markTodoCall(callID string) {
@@ -588,6 +687,13 @@ func (c *acpEventConverter) Convert(update SessionUpdate) types.Event {
 				c.markTodoCall(callID)
 				return types.Event{}
 			}
+			if questions, ok := c.askQuestions(callID, string(raw.ToolCall.Kind), raw.ToolCall.RawInput, raw.ToolCall.RawOutput); ok {
+				return types.Event{
+					Type:      types.EventTypeToolCall,
+					SessionID: update.SessionID,
+					Data:      acpAskUserToolCall(callID, raw.ToolCall.Title, questions),
+				}
+			}
 			locations := make([]types.ToolCallLocation, 0, len(raw.ToolCall.Locations))
 			for _, loc := range raw.ToolCall.Locations {
 				locations = append(locations, types.ToolCallLocation{Path: loc.Path, Line: loc.Line})
@@ -644,6 +750,13 @@ func (c *acpEventConverter) Convert(update SessionUpdate) types.Event {
 			if isACPTodoTool(name, rawKind, raw.ToolCallUpdate.RawInput, raw.ToolCallUpdate.RawOutput) {
 				c.markTodoCall(callID)
 				return types.Event{}
+			}
+			if questions, ok := c.askQuestions(callID, rawKind, raw.ToolCallUpdate.RawInput, raw.ToolCallUpdate.RawOutput); ok {
+				return types.Event{
+					Type:      types.EventType(update.Type),
+					SessionID: update.SessionID,
+					Data:      acpAskUserToolCall(callID, name, questions),
+				}
 			}
 			status := "complete"
 			if raw.ToolCallUpdate.Status != nil {
