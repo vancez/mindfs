@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { sessionService } from "../services/session";
 import { fetchTaskGroups, fetchGroupGraph, groupOperation, updateGroupContext, type TaskGroup, type GroupGraph, type TaskDetail } from "../services/tasks";
+import { selectSessionTaskGroups } from "../services/taskGroupOrder";
 
 const button: React.CSSProperties = {
   border: "1px solid var(--border-color)", borderRadius: 6,
@@ -33,7 +34,7 @@ export function TaskGroupPanel({ rootId, sessionKey, renderTask }: {
       if (includeGroups) {
         const items = await fetchTaskGroups(rootId);
         if (ticket !== request.current) return;
-        const ownGroups = items.filter(item => item.session_key === sessionKey);
+        const ownGroups = selectSessionTaskGroups(items, sessionKey);
         setGroups(ownGroups);
         if (selected && !ownGroups.some(item => item.id === selected)) {
           setSelected("");

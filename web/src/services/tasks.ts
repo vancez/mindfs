@@ -388,7 +388,8 @@ export async function deleteCachedTask(root:string,id:string):Promise<void> {
 export type TaskGroup = {
   id: string; root_id: string; session_key: string; title: string;
   project_context: string; published: boolean;
-  plan_version: number; status: string; block_reason: string; updated_at: string;
+  plan_version: number; status: string; block_reason: string;
+  created_at?: string; updated_at: string;
 };
 export type GroupMessage = { from: string; to: string; message: string; timestamp: string };
 export type GroupGraph = { group: TaskGroup; tasks: TaskDetail[]; edges: Record<string,string[]>; messages: TaskEvent[]; message_history?: GroupMessage[] };
