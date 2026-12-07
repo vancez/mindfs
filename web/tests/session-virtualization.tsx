@@ -12,6 +12,14 @@ sessionService.getToolCall = async (_root, _session, callId) => {
 };
 // Inline message editing regenerates through this endpoint; no backend here.
 sessionService.editMessage = async () => {};
+// Streamed content updates bump SessionViewer's stream version; a bare
+// replaceSession represents a re-sync / rebuild instead. Checks that grow the
+// reply while following should dispatch the real event too.
+const dispatchStreamChunk = (key: string, content = "") =>
+  (sessionService as any).dispatchDecrypted("session.stream", key, {
+    root_id: "test",
+    event: { type: "message_chunk", data: { content } },
+  }, {});
 const exchanges = Array.from({length: 30}, (_, i) => [
   {seq:i*2+1,role:'user',content:'User question '+i,timestamp:'2026-09-28T00:00:00Z'},
   {seq:i*2+2,role:'agent',content:'Agent answer '+i,timestamp:'2026-09-28T00:00:01Z'},
@@ -1593,6 +1601,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
   const appendChunk = async () => {
     content += '\n\n' + line.repeat(2);
     render();
+    dispatchStreamChunk('tail-return');
     await settle(250);
   };
   await settleAtBottom();
@@ -1755,6 +1764,7 @@ Object.assign(window, { runMomentumTailChecks: async () => {
   // The next streamed chunk follows without another gesture.
   content += '\n\n' + line.repeat(4);
   render();
+  dispatchStreamChunk('momentum-tail');
   await settle(300);
   assert(gap() < 2, `streamed output was not followed after the fling (${gap()}px)`);
   return { passed: true, restingGap, finalGap: gap() };
@@ -1823,9 +1833,130 @@ Object.assign(window, { runTailArmSilentChecks: async () => {
   // The next chunk still follows.
   content += '\n\n' + line.repeat(4);
   render();
+  dispatchStreamChunk('tail-arm-silent');
   await settle(300);
   assert(gap() < 2, `streamed output was not followed after the return (${gap()}px)`);
   return { passed: true, returnedGap, finalGap: gap() };
+}});
+
+// After a turn finishes, the App re-syncs the persisted exchanges. On iOS
+// that re-sync can land well after the stream flag flips. A reader who slowly
+// dragged back down to the visible tail (following re-armed inside the
+// reserved padding, still above the hard bottom) must keep the position they
+// stopped at: the re-sync rebuilds rows but is not new content, and pinning
+// the tail dragged them past the reply they were reading.
+Object.assign(window, { runLateSyncReaderChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-07T00:00:00Z';
+  const line = '这是一段用于复现完成回复后慢慢下滑又被拉回底部的内容。';
+  const build = () => {
+    const exchanges: any[] = [];
+    const exchange_aux: Record<string, any[]> = {};
+    for (let i = 0; i < 45; i += 1) {
+      exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+      exchanges.push({
+        seq: i * 2 + 2,
+        role: 'agent',
+        content: `回答 ${i}\n\n${line.repeat(4)}`,
+        timestamp: stamp,
+        token_usage: { input_tokens: 100 + i, output_tokens: 50 + i },
+      });
+      exchange_aux[String(i * 2 + 2)] = [{
+        seq: i * 2 + 2,
+        line: 0,
+        toolcall: {
+          callId: `late-sync-tool-${i}`,
+          kind: 'read',
+          status: 'complete',
+          title: `Tool ${i}`,
+          meta: {},
+          content: [{ type: 'text', text: `result ${i}\n${line.repeat(2)}` }],
+        },
+      }];
+    }
+    return { key: 'late-sync-reader', pending: false, exchanges, exchange_aux };
+  };
+  (window as any).check.replaceSession(build());
+  await settle(800);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  el.style.overflowAnchor = 'none';
+  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+  const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
+  const endBelow = () =>
+    Math.round(endMarker().getBoundingClientRect().top - el.getBoundingClientRect().bottom);
+  const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]');
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+  const scrollToTail = async () => {
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+  };
+  await scrollToTail();
+  assert(gap() < 2, 'fixture should start at the tail');
+
+  // Read older messages.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
+  el.scrollTop = Math.max(0, el.scrollTop - 700);
+  await settle(350);
+  assert(!!jumpButton(), 'jump button should appear after scrolling up');
+
+  // Slowly drag back down, stopping with the finger still on the glass once
+  // the content end is visible but the hard bottom is not.
+  fireTouch('touchstart', 500);
+  let steps = 0;
+  while (endBelow() > -8 && steps < 120) {
+    fireTouch('touchmove', 500 - (steps + 1) * 8);
+    el.scrollTop = Math.min(maxTop(), el.scrollTop + 24);
+    await settle(60);
+    steps += 1;
+  }
+  await settle(200);
+  assert(!jumpButton(), 'a downward return must re-arm following');
+  const stoppedTop = el.scrollTop;
+  const stoppedGap = gap();
+  assert(
+    stoppedGap > 40,
+    `the return should stop inside the reserved tail area (${stoppedGap}px below)`,
+  );
+
+  // The completion re-sync rebuilds the same rows with new identities. It is
+  // not new content; the reader's position must survive it, both while the
+  // finger is down and after the release.
+  (window as any).check.replaceSession(build());
+  await settle(600);
+  assert(
+    Math.abs(el.scrollTop - stoppedTop) < 8,
+    `a late completion re-sync moved the reader (${stoppedTop} -> ${el.scrollTop})`,
+  );
+  assert(gap() > 40, `a late completion re-sync pinned the tail (${gap()}px below)`);
+  fireTouch('touchend', 500 - steps * 8);
+  await settle(400);
+  assert(
+    Math.abs(el.scrollTop - stoppedTop) < 8,
+    `the re-sync snapped the reader after the release (${stoppedTop} -> ${el.scrollTop})`,
+  );
+
+  // Actual streamed content still follows.
+  const next = build();
+  next.exchanges.push({
+    seq: 999,
+    role: 'agent',
+    content: '追加内容\n\n' + line.repeat(4),
+    timestamp: stamp,
+  });
+  (window as any).check.replaceSession(next);
+  dispatchStreamChunk('late-sync-reader');
+  await settle(400);
+  assert(gap() < 2, `streamed content was not followed after the return (${gap()}px below)`);
+  return { passed: true, stoppedGap, finalGap: gap() };
 }});
 
 // Editing a user message restarts the conversation from that point and

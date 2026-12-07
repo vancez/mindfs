@@ -51,6 +51,21 @@ registerSessionViewerChecks([
     run: "runTailArmSilentChecks",
     label: "a downward return to the tail re-arms without jumping",
   },
+  // The completion re-sync can land after the reply finished. A reader who
+  // slowly dragged back to the visible tail, stopping inside the reserved
+  // padding, must keep the position they stopped at through that rebuild; a
+  // rebuild is not new content. The next real streamed chunk still follows.
+  {
+    run: "runLateSyncReaderChecks",
+    label: "a late completion re-sync keeps a reader who returned to the tail",
+    verify: (result) => {
+      assert.ok(
+        result.stoppedGap > 40,
+        `the return should have stopped above the hard bottom (${result.stoppedGap}px)`,
+      );
+      assert.ok(result.finalGap < 2, `streamed content was not followed (${result.finalGap}px)`);
+    },
+  },
   // Editing a message regenerates the conversation from that point. There is
   // no optimistic pending_ack row to re-arm following, so submitting the
   // inline editor must return the viewport to the tail itself.

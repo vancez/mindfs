@@ -623,17 +623,23 @@ export function useSessionStream(
     }
     const unsubscribe = sessionService.subscribe(sessionKey, {
       onStream: (event) => {
-        setStreamVersion((value) => value + 1);
         if (event.type === "recovery") {
           setStreamStatusText(event.data?.message || translateNow("session.recovering"));
           setIsStreaming(true);
           return;
         }
-        if (event.type === "message_chunk") {
-          setStreamStatusText("");
-        }
         if (event.type === "message_done" || event.type === "context_update") {
           return;
+        }
+        // Only events that carry timeline content bump the version. The
+        // viewer uses it to tell a streamed update apart from a completion
+        // re-sync: a re-sync must not drag a reader who returned to the
+        // visible tail but is still above the hard bottom.
+        if (event.type !== "error") {
+          setStreamVersion((value) => value + 1);
+        }
+        if (event.type === "message_chunk") {
+          setStreamStatusText("");
         }
         if (event.type === "error") {
           setStreamStatusText("");

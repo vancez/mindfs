@@ -1879,6 +1879,19 @@ function SessionViewerInner({
   // touch/momentum, scrollbar, keyboard) rather than from a tail pin, a
   // virtualizer measurement or a reading-anchor correction.
   const lastUserViewportMovementAtRef = useRef(0);
+  // True while a finger is on the transcript, including the stationary pauses
+  // of a slow drag. Scroll events are sparse during those pauses, so the
+  // timestamp window alone expired and a late measurement could pin the tail
+  // out from under the gesture.
+  const touchActiveRef = useRef(false);
+  // Following was re-armed by a return gesture while the viewport still sits
+  // above the hard bottom (inside the reserved tail padding). The reader owns
+  // that position until they reach the bottom or new content streams in: a
+  // completion re-sync or a late layout change must not pin the tail.
+  const followArmedAboveBottomRef = useRef(false);
+  // Last stream version seen by the tail-following effect. A timeline change
+  // with an unchanged version is a re-sync / row rebuild, not new content.
+  const followStreamVersionRef = useRef(0);
   const sessionStickSettleTimersRef = useRef<number[]>([]);
   const previousLoadingRef = useRef(loading);
   const sessionKey = session?.key || session?.session_key || null;
@@ -2087,8 +2100,29 @@ function SessionViewerInner({
   // layout/measurement updates must not pin the tail. Content that actually
   // arrives still pins through the timeline effect below.
   const isViewportHeldByUser = () =>
+    touchActiveRef.current ||
     performance.now() - lastUserViewportMovementAtRef.current <
-    SESSION_USER_SCROLL_SETTLE_MS;
+      SESSION_USER_SCROLL_SETTLE_MS;
+  // A return gesture that stopped inside the reserved tail padding re-arms
+  // following without moving the reader to the hard bottom. Until real
+  // streamed content arrives (the timeline effect pins that) or the reader
+  // reaches the bottom, layout/measurement corrections must keep the position
+  // they stopped at; otherwise every late rebuild snaps them past the newest
+  // message.
+  const shouldHoldTailPin = () => {
+    if (!followArmedAboveBottomRef.current) {
+      return isViewportHeldByUser();
+    }
+    const container = scrollRef.current;
+    if (
+      container &&
+      container.scrollHeight - container.clientHeight - container.scrollTop <= 8
+    ) {
+      followArmedAboveBottomRef.current = false;
+      return isViewportHeldByUser();
+    }
+    return true;
+  };
   const virtualizer = useVirtualizer({
     count: timeline.length,
     getScrollElement: () => scrollRef.current,
@@ -2158,11 +2192,11 @@ function SessionViewerInner({
       // The range change may be the reader's own scroll (rows mounting as the
       // tail approaches). Resuming following arms the next content update; it
       // must not pin here and turn the gesture into a jump.
-      if (isViewportHeldByUser()) return;
+      if (shouldHoldTailPin()) return;
       if (viewportStickFrameRef.current !== null) cancelAnimationFrame(viewportStickFrameRef.current);
       viewportStickFrameRef.current = requestAnimationFrame(() => {
         viewportStickFrameRef.current = null;
-        if (!shouldStickToBottomRef.current || isViewportHeldByUser()) return;
+        if (!shouldStickToBottomRef.current || shouldHoldTailPin()) return;
         stickSessionToBottom();
       });
     },
@@ -2474,6 +2508,9 @@ function SessionViewerInner({
     }
     const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
     lastKnownScrollTopRef.current = maxTop;
+    // An explicit tail pin ends the return-gesture hold: the reader is at the
+    // bottom again (or new content asked for it), so layout may follow.
+    followArmedAboveBottomRef.current = false;
     sessionStickWriteRef.current = { at: performance.now(), offset: maxTop };
     container.scrollTo({ top: maxTop, behavior });
   };
@@ -2537,6 +2574,14 @@ function SessionViewerInner({
     touchPauseRef.current = false;
     userPausedFollowingRef.current = false;
     shouldStickToBottomRef.current = true;
+    // Resuming from inside the reserved tail padding arms following without
+    // moving the viewport. Remember that the reader is not at the hard bottom
+    // yet, so a re-sync or a late measurement cannot yank them the rest of
+    // the way down.
+    const container = scrollRef.current;
+    followArmedAboveBottomRef.current =
+      !!container &&
+      container.scrollHeight - container.clientHeight - container.scrollTop > 8;
     // Drop the live capture too. It only describes a paused reader; keeping
     // it meant the next pause (for example expanding a thought block) could
     // apply a completion anchor from a position the reader had already left,
@@ -2559,6 +2604,7 @@ function SessionViewerInner({
     touchPauseRef.current = false;
     shouldStickToBottomRef.current = false;
     userPausedFollowingRef.current = true;
+    followArmedAboveBottomRef.current = false;
     releaseReadingAnchor();
     if (targetSeqFrameRef.current !== null) {
       window.cancelAnimationFrame(targetSeqFrameRef.current);
@@ -2858,6 +2904,11 @@ function SessionViewerInner({
   }, [releaseReadingAnchor]);
 
   useEffect(() => {
+    // A timeline change with an unchanged stream version comes from a
+    // completion re-sync or another row rebuild, not from streamed content.
+    const streamedContent =
+      followStreamVersionRef.current !== streamVersion;
+    followStreamVersionRef.current = streamVersion;
     const container = scrollRef.current;
     if (!container) {
       return;
@@ -2877,6 +2928,13 @@ function SessionViewerInner({
       scheduleSessionStickSettle();
     }
     if (shouldStickToBottomRef.current) {
+      // Following is armed, but the reader returned to the visible tail
+      // without reaching the hard bottom. A rebuild landing now (typically
+      // the completion re-sync after the reply finished) must keep the
+      // position they stopped at; only actual streamed content follows.
+      if (followArmedAboveBottomRef.current && !streamedContent) {
+        return;
+      }
       stickSessionToBottom("auto");
     }
   }, [
@@ -2993,7 +3051,7 @@ function SessionViewerInner({
       }
       viewportStickFrameRef.current = window.requestAnimationFrame(() => {
         viewportStickFrameRef.current = null;
-        if (!shouldStickToBottomRef.current) {
+        if (!shouldStickToBottomRef.current || shouldHoldTailPin()) {
           return;
         }
         stickSessionToBottom("auto");
@@ -3015,6 +3073,9 @@ function SessionViewerInner({
 
   useEffect(() => {
     const el = scrollRef.current;
+    // The listener set is rebuilt on session switches; never carry a stale
+    // in-flight touch into the new transcript.
+    touchActiveRef.current = false;
     if (!el) {
       resumeFollowing();
       return;
@@ -3190,6 +3251,7 @@ function SessionViewerInner({
     };
     const onTouchStart = (event: TouchEvent) => {
       releaseReadingAnchor();
+      touchActiveRef.current = true;
       touchStartedInNestedScroller =
         event.touches.length === 1 &&
         hasNestedVerticalScroller(event.target);
@@ -3210,7 +3272,10 @@ function SessionViewerInner({
       }
       touchY = nextY;
     };
-    const onTouchEnd = () => {
+    const onTouchEnd = (event: TouchEvent) => {
+      // A multi-touch gesture keeps the viewport held until the last finger
+      // leaves; a single lift ends it.
+      touchActiveRef.current = event.touches.length > 0;
       touchY = null;
       touchStartTop = null;
       touchStartedInNestedScroller = false;
@@ -3338,6 +3403,7 @@ function SessionViewerInner({
         if (!measurementAdjusted) {
           pendingScrollRestoreRef.current = null;
           shouldStickToBottomRef.current = false;
+          followArmedAboveBottomRef.current = false;
         }
       } else if (
         movedDown &&
@@ -3397,6 +3463,7 @@ function SessionViewerInner({
       el.removeEventListener("touchend", onTouchEnd, true);
       el.removeEventListener("touchcancel", onTouchEnd, true);
       window.removeEventListener("keydown", onKeyDown, true);
+      touchActiveRef.current = false;
       releaseReadingAnchor();
     };
   }, [
@@ -3439,10 +3506,11 @@ function SessionViewerInner({
         container.scrollHeight - container.clientHeight - container.scrollTop;
       if (shouldStickToBottomRef.current) {
         setShowJumpToLatest((prev) => (prev ? false : prev));
-        // A gesture/momentum still owns the viewport. The growth is not
-        // stranded: following is already armed, so the next chunk or size
-        // change after the reader stops pins the tail.
-        if (isViewportHeldByUser()) {
+        // A gesture/momentum still owns the viewport, or the reader returned
+        // to the visible tail but has not reached the hard bottom. The growth
+        // is not stranded: following is already armed, so real streamed
+        // content or the next change after the reader settles pins the tail.
+        if (shouldHoldTailPin()) {
           return;
         }
         stickSessionToBottom("auto");
@@ -3507,7 +3575,7 @@ function SessionViewerInner({
         frame = null;
         if (
           shouldStickToBottomRef.current &&
-          !isViewportHeldByUser()
+          !shouldHoldTailPin()
         ) {
           stickSessionToBottom("auto");
         }
