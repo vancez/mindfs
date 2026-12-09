@@ -537,6 +537,19 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "answers required")
 		return
 	}
+	manager, err := h.AppContext.GetSessionManager(rootID)
+	if err != nil {
+		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
+		return
+	}
+	current, err := manager.Get(ctx, key, 0)
+	if err != nil {
+		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
+		return
+	}
+	if agentName == "" {
+		agentName = strings.TrimSpace(session.InferAgentFromSession(current))
+	}
 	uc := &usecase.Service{Registry: h.AppContext}
 	result, err := uc.AnswerQuestion(ctx, usecase.AnswerQuestionInput{
 		RootID:     rootID,
@@ -549,17 +562,15 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
 	}
-	if manager, err := h.AppContext.GetSessionManager(rootID); err == nil {
-		if toolCall, getErr := manager.GetFullToolCall(ctx, key, toolUseID); getErr == nil && toolCall != nil {
-			// Broadcast the answered state immediately so other viewers close
-			// the question card without waiting for the agent's next update.
-			h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{Type: agenttypes.EventTypeToolUpdate, Data: *toolCall})
-		} else if sess, getErr := manager.Get(ctx, key, 0); getErr == nil && sess != nil && strings.TrimSpace(sess.TaskID) != "" {
-			if svc, svcErr := h.AppContext.GetKanbanService(); svcErr == nil {
-				value := false
-				if _, clearErr := svc.UpdateTaskAuxFlags(ctx, rootID, sess.TaskID, kanban.TaskAuxFlagsPatch{AskUserWaiting: &value}, "aux_ask_user_answered"); clearErr != nil {
-					log.Printf("[kanban] ask_user.answered.flag_clear.error root=%s task=%s session=%s err=%v", rootID, sess.TaskID, key, clearErr)
-				}
+	if toolCall, getErr := manager.GetFullToolCall(ctx, key, toolUseID); getErr == nil && toolCall != nil {
+		// Broadcast the answered state immediately so other viewers close
+		// the question card without waiting for the agent's next update.
+		h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{Type: agenttypes.EventTypeToolUpdate, Data: *toolCall})
+	} else if current != nil && strings.TrimSpace(current.TaskID) != "" {
+		if svc, svcErr := h.AppContext.GetKanbanService(); svcErr == nil {
+			value := false
+			if _, clearErr := svc.UpdateTaskAuxFlags(ctx, rootID, current.TaskID, kanban.TaskAuxFlagsPatch{AskUserWaiting: &value}, "aux_ask_user_answered"); clearErr != nil {
+				log.Printf("[kanban] ask_user.answered.flag_clear.error root=%s task=%s session=%s err=%v", rootID, current.TaskID, key, clearErr)
 			}
 		}
 	}

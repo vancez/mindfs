@@ -1324,6 +1324,8 @@ type AnswerQuestionInput struct {
 	Agent      string
 	ToolUseID  string
 	Answers    map[string]string
+	OnStart    func(content string, start MessageStart)
+	OnUpdate   func(agenttypes.Event)
 }
 
 // AnswerQuestionOutput reports follow-up work the transport must perform after
@@ -1366,10 +1368,12 @@ type SuggestSessionNameInput struct {
 }
 
 var (
-	sessionSendLocksMu sync.Mutex
-	sessionSendLocks   = make(map[string]*sync.Mutex)
-	activeTurnsMu      sync.Mutex
-	activeTurns        = make(map[string]*activeTurnState)
+	sessionSendLocksMu    sync.Mutex
+	sessionSendLocks      = make(map[string]*sync.Mutex)
+	questionAnswerLocksMu sync.Mutex
+	questionAnswerLocks   = make(map[string]*sync.Mutex)
+	activeTurnsMu         sync.Mutex
+	activeTurns           = make(map[string]*activeTurnState)
 )
 
 type activeTurnState struct {
@@ -1384,6 +1388,17 @@ func getSessionSendLock(sessionKey string) *sync.Mutex {
 	if lock == nil {
 		lock = &sync.Mutex{}
 		sessionSendLocks[sessionKey] = lock
+	}
+	return lock
+}
+
+func getQuestionAnswerLock(sessionKey string) *sync.Mutex {
+	questionAnswerLocksMu.Lock()
+	defer questionAnswerLocksMu.Unlock()
+	lock := questionAnswerLocks[sessionKey]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		questionAnswerLocks[sessionKey] = lock
 	}
 	return lock
 }
@@ -3853,6 +3868,9 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 	if sessionKey == "" {
 		return AnswerQuestionOutput{}, errors.New("session key required")
 	}
+	answerLock := getQuestionAnswerLock(activeTurnKey(in.RootID, sessionKey))
+	answerLock.Lock()
+	defer answerLock.Unlock()
 	manager, err := s.Registry.GetSessionManager(in.RootID)
 	if err != nil {
 		return AnswerQuestionOutput{}, err
@@ -3863,10 +3881,68 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 		if err != nil {
 			return AnswerQuestionOutput{}, err
 		}
+		if current == nil {
+			return AnswerQuestionOutput{}, errors.New("session not found")
+		}
 		agentName = strings.TrimSpace(session.InferAgentFromSession(current))
 	}
 	if agentName == "" {
 		return AnswerQuestionOutput{}, errors.New("agent required")
+	}
+	answer := agenttypes.AskUserAnswer{
+		ToolUseID: strings.TrimSpace(in.ToolUseID),
+		Answers:   in.Answers,
+	}
+	toolCall, toolErr := manager.GetFullToolCall(ctx, sessionKey, answer.ToolUseID)
+	if toolErr == nil && toolCall != nil {
+		if strings.EqualFold(strings.TrimSpace(toolCall.Status), "complete") {
+			return AnswerQuestionOutput{}, errors.New("question has already been answered")
+		}
+		if isAsyncAskUserToolCall(*toolCall) {
+			content, err := asyncAskUserAnswerMessage(*toolCall, answer.Answers)
+			if err != nil {
+				return AnswerQuestionOutput{}, err
+			}
+			if in.OnStart != nil || in.OnUpdate != nil {
+				current, err := manager.Get(ctx, sessionKey, 0)
+				if err != nil {
+					return AnswerQuestionOutput{}, err
+				}
+				if current == nil {
+					return AnswerQuestionOutput{}, errors.New("session not found")
+				}
+				mode, effort, fastService := lastSessionRuntimeSettings(current)
+				planMode := current.PlanMode
+				if err := s.SendMessage(ctx, SendMessageInput{
+					RootID:      in.RootID,
+					Key:         sessionKey,
+					Agent:       agentName,
+					Model:       current.Model,
+					Mode:        mode,
+					Effort:      effort,
+					FastService: fastService,
+					PlanMode:    &planMode,
+					Content:     content,
+					OnStart: func(start MessageStart) {
+						if in.OnStart != nil {
+							in.OnStart(content, start)
+						}
+					},
+					OnUpdate: in.OnUpdate,
+				}); err != nil {
+					return AnswerQuestionOutput{}, err
+				}
+				if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answer.Answers, time.Now()); err != nil {
+					return AnswerQuestionOutput{}, err
+				}
+				return AnswerQuestionOutput{}, nil
+			}
+			followUp, err := s.prepareAsyncAskUserFollowUp(ctx, manager, in.RootID, sessionKey, agentName, answer, content)
+			if err != nil {
+				return AnswerQuestionOutput{}, err
+			}
+			return AnswerQuestionOutput{FollowUp: followUp}, nil
+		}
 	}
 	pool := s.Registry.GetAgentPool()
 	if pool == nil {
@@ -3875,10 +3951,6 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 	sess, err := resolveAnswerRuntimeSession(ctx, manager, sessionKey, agentName, pool)
 	if err != nil {
 		return AnswerQuestionOutput{}, err
-	}
-	answer := agenttypes.AskUserAnswer{
-		ToolUseID: strings.TrimSpace(in.ToolUseID),
-		Answers:   in.Answers,
 	}
 	// Deliver first: a failed delivery must not leave the pending tool call
 	// marked as answered, otherwise the question can never be retried.
@@ -3896,6 +3968,45 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 		log.Printf("[session.answer_question] mark.error root=%s session=%s tool=%s err=%v", strings.TrimSpace(in.RootID), sessionKey, answer.ToolUseID, err)
 	}
 	return AnswerQuestionOutput{}, nil
+}
+
+func (s *Service) prepareAsyncAskUserFollowUp(ctx context.Context, manager *session.Manager, rootID, sessionKey, agentName string, answer agenttypes.AskUserAnswer, content string) (*AskUserFollowUp, error) {
+	answers := cleanAskUserAnswers(answer.Answers)
+	answeredAt := time.Now().UTC()
+	if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answers, answeredAt); err != nil {
+		log.Printf("[session.answer_question] pending.mark.skipped root=%s session=%s tool=%s err=%v", strings.TrimSpace(rootID), sessionKey, answer.ToolUseID, err)
+	}
+	if err := manager.UpdateExchangeAuxToolCall(ctx, sessionKey, answer.ToolUseID, func(call *agenttypes.ToolCall) {
+		call.Kind = agenttypes.ToolKindAskUser
+		call.Status = "complete"
+		if call.Meta == nil {
+			call.Meta = make(map[string]any)
+		}
+		call.Meta["answers"] = answers
+		call.Meta["answeredAt"] = answeredAt.Format(time.RFC3339Nano)
+	}); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[session.answer_question] persist.error root=%s session=%s tool=%s err=%v", strings.TrimSpace(rootID), sessionKey, answer.ToolUseID, err)
+	}
+	current, err := manager.Get(ctx, sessionKey, 0)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, errors.New("session not found")
+	}
+	mode, effort, fastService := lastSessionRuntimeSettings(current)
+	model := resolveSessionExchangeModel(current)
+	if model == "" {
+		model = strings.TrimSpace(current.Model)
+	}
+	return &AskUserFollowUp{
+		Agent:       agentName,
+		Model:       model,
+		Mode:        mode,
+		Effort:      effort,
+		FastService: fastService,
+		Content:     content,
+	}, nil
 }
 
 // prepareAskUserFollowUp handles runtimes (currently ACP) that cannot resolve
@@ -3963,6 +4074,70 @@ func askUserQuestionsForCall(ctx context.Context, manager *session.Manager, sess
 		return nil
 	}
 	return agenttypes.AskUserQuestionsFromMeta(toolCall.Meta)
+}
+
+func isAsyncAskUserToolCall(toolCall agenttypes.ToolCall) bool {
+	if strings.EqualFold(strings.TrimSpace(toolCall.RawType), "request_user_input_async") {
+		return true
+	}
+	async, _ := toolCall.Meta["async"].(bool)
+	return async
+}
+
+func asyncAskUserAnswerMessage(toolCall agenttypes.ToolCall, answers map[string]string) (string, error) {
+	rawQuestions, ok := toolCall.Meta["questions"]
+	if !ok {
+		return "", errors.New("async ask user question metadata missing")
+	}
+	encoded, err := json.Marshal(rawQuestions)
+	if err != nil {
+		return "", fmt.Errorf("encode async ask user questions: %w", err)
+	}
+	var questions []agenttypes.AskUserQuestionItem
+	if err := json.Unmarshal(encoded, &questions); err != nil {
+		return "", fmt.Errorf("decode async ask user questions: %w", err)
+	}
+	if len(questions) == 0 {
+		return "", errors.New("async ask user questions are empty")
+	}
+	lines := make([]string, 0, len(questions))
+	for index, question := range questions {
+		answer := strings.TrimSpace(answers[fmt.Sprintf("q_%d", index)])
+		if answer == "" {
+			return "", fmt.Errorf("answer required for question %d", index+1)
+		}
+		title := strings.TrimSpace(question.Question)
+		if title == "" {
+			title = strings.TrimSpace(question.Header)
+		}
+		if title == "" {
+			title = fmt.Sprintf("Question %d", index+1)
+		}
+		lines = append(lines, fmt.Sprintf("- %s: %s", title, answer))
+	}
+	return "Answers to your questions:\n" + strings.Join(lines, "\n"), nil
+}
+
+func lastSessionRuntimeSettings(current *session.Session) (mode, effort, fastService string) {
+	if current == nil {
+		return "", "", ""
+	}
+	for index := len(current.Exchanges) - 1; index >= 0; index-- {
+		exchange := current.Exchanges[index]
+		if mode == "" {
+			mode = strings.TrimSpace(exchange.Mode)
+		}
+		if effort == "" {
+			effort = strings.TrimSpace(exchange.Effort)
+		}
+		if fastService == "" {
+			fastService = strings.TrimSpace(exchange.FastService)
+		}
+		if mode != "" && effort != "" && fastService != "" {
+			break
+		}
+	}
+	return mode, effort, fastService
 }
 
 // buildAskUserAnswerMessage renders recorded answers as a user message. Keys
