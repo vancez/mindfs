@@ -753,6 +753,13 @@ func (s *session) consumeMessages() {
 // session, keeps the session shown as replying, and lets the follow-up reply
 // persist with this turn instead of being dropped as an out-of-turn update.
 func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
+	s.logRawMessage(raw)
+	// On resume, Claude can finish processing an older task notification while
+	// a user prompt is already queued. The notification has its own result.
+	if m.Origin != nil && m.Origin.Kind == claudeagent.MessageOriginKindTaskNotification {
+		return
+	}
+
 	// Claude may place the final text here when no incremental tokens were
 	// streamed, so emit it as a last fallback.
 	s.flushAllDeltas()
@@ -765,7 +772,6 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 		}
 		s.updateContextWindow(m)
 		s.recordDeferredResultUsage(m)
-		s.logRawMessage(raw)
 		s.sawDelta = false
 		s.sawSubagentText = nil
 		s.sawMessageText = false
@@ -776,7 +782,6 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 		s.emitMessageChunk(m.Result)
 	}
 	s.updateContextWindow(m)
-	s.logRawMessage(raw)
 	contextWindow, _ := s.ContextWindow(context.Background())
 	tokenUsage := claudeTokenUsage(m)
 	if deferred := s.takeDeferredResultUsage(); deferred != nil {
