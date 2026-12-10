@@ -1172,11 +1172,13 @@ function buildDetailSections(
     if (item.type === "text" && item.text?.trim()) {
       const fallbackPath = normalizeDisplayPath(locations?.[locationIndex]?.path || "(unknown)", rootPath);
       const path = normalizeDisplayPath(item.path || fallbackPath, rootPath);
-      if (kind === "read") {
-        // Read returns raw file text. Rendering it as Markdown turns tabs into
-        // indented code blocks and mangles source code, so show it verbatim in
-        // a fenced code block (highlighted by file extension).
-        const sourcePath = item.path || locations?.[locationIndex]?.path;
+      if (kind === "read" || kind === "search") {
+        // Read returns raw file text and search returns raw grep/glob output.
+        // Rendering either as Markdown mangles it: tabs become indented code
+        // blocks, and grep's "--" chunk separators parse as setext heading
+        // underlines. Show it verbatim in a fenced code block (highlighted by
+        // file extension for read).
+        const sourcePath = kind === "read" ? item.path || locations?.[locationIndex]?.path : undefined;
         sections.push({ type: "text", markdown: renderVerbatimCode(item.text, sourcePath) });
         locationIndex += 1;
         continue;
