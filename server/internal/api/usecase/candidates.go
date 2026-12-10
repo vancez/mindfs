@@ -549,6 +549,7 @@ func skillScanDirs(root rootfs.RootInfo, agent string) []string {
 			filepath.Join(homeDir, ".claude", "skills"),
 			filepath.Join(homeDir, ".agents", "skills"),
 			filepath.Join(rootDir, ".claude", "skills"),
+			filepath.Join(rootDir, ".agents", "skills"),
 		}
 		marketplacesRoot := filepath.Join(homeDir, ".claude", "plugins", "marketplaces")
 		entries, err := os.ReadDir(marketplacesRoot)

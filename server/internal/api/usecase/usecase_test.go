@@ -2021,6 +2021,38 @@ func TestSkillCandidateProviderSearch(t *testing.T) {
 	}
 }
 
+func TestSkillCandidateProviderSearchClaudeIncludesProjectAgentsSkills(t *testing.T) {
+	homeDir := t.TempDir()
+	testutil.IsolateUserDirs(t, homeDir)
+	rootDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(homeDir, ".claude", "skills", "home-skill", "SKILL.md"), "---\nname: home-skill\ndescription: Home skill\n---\n")
+	mustWriteFile(t, filepath.Join(rootDir, ".claude", "skills", "project-skill", "SKILL.md"), "---\nname: project-skill\ndescription: Project skill\n---\n")
+	mustWriteFile(t, filepath.Join(homeDir, ".agents", "skills", "agents-home", "SKILL.md"), "---\nname: agents-home\ndescription: Shared home skill\n---\n")
+	mustWriteFile(t, filepath.Join(rootDir, ".agents", "skills", "agents-project", "SKILL.md"), "---\nname: agents-project\ndescription: Shared project skill\n---\n")
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+
+	provider := NewSkillCandidateProvider()
+	items, err := provider.Search(context.Background(), root, "claude", "")
+	if err != nil {
+		t.Fatalf("Search returned error: %v", err)
+	}
+	descriptionByName := make(map[string]string, len(items))
+	for _, item := range items {
+		descriptionByName[item.Name] = item.Description
+	}
+	want := map[string]string{
+		"home-skill":     "Home skill",
+		"project-skill":  "Project skill",
+		"agents-home":    "Shared home skill",
+		"agents-project": "Shared project skill",
+	}
+	for name, description := range want {
+		if got := descriptionByName[name]; got != description {
+			t.Fatalf("skill %q description = %q, want %q; items=%#v", name, got, description, items)
+		}
+	}
+}
+
 func TestSkillCandidateProviderSearchIncludesCodexPluginCacheSkills(t *testing.T) {
 	homeDir := t.TempDir()
 	testutil.IsolateUserDirs(t, homeDir)
