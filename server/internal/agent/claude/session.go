@@ -251,8 +251,38 @@ type session struct {
 	// subagentTranscripts caches resolved transcript paths per task id. Only
 	// the stream consumer goroutine touches it.
 	subagentTranscripts map[string]string
-	pendingText         strings.Builder
-	pendingThinking     strings.Builder
+	// runningAgentTasks tracks agent (Agent/Task tool) tasks that started but
+	// have not reported a terminal state yet. Claude runs these agents in the
+	// background by default, so the first ResultMessage of a turn is only a
+	// pause: the CLI waits for the agents, then auto-continues the same
+	// conversation and emits the real turn result afterwards. Agent tasks are
+	// also started/stopped by turn cancellation, hence the mutex.
+	agentTaskMu       sync.Mutex
+	runningAgentTasks map[string]struct{}
+	// backgroundedAgentTasks holds the agent tasks launched with an async
+	// acknowledgement in the current turn. Each such task produces one
+	// follow-up result when it reports.
+	backgroundedAgentTasks map[string]struct{}
+	// pendingAgentFollowups counts backgrounded agent tasks that have
+	// reported but whose follow-up result has not been consumed yet. The CLI
+	// queues one continuation query per such report, even when it reports
+	// while another query is still generating.
+	pendingAgentFollowups int
+	// turnResultCount counts ResultMessages seen for the current turn; the
+	// first one closes the initial query, later ones close follow-ups caused
+	// by backgrounded agents.
+	turnResultCount int
+	// deferredResultUsage accumulates token usage from the held-back results.
+	// Guarded by agentTaskMu, although only the stream consumer normally
+	// touches it.
+	deferredResultUsage *types.TokenUsage
+	// pendingTextSeparator inserts a paragraph break before the next top-level
+	// text emitted after a deferred result, so the initial reply and the
+	// agents' follow-up do not read as one run-on paragraph in the merged
+	// exchange. Only the stream consumer touches it.
+	pendingTextSeparator bool
+	pendingText          strings.Builder
+	pendingThinking      strings.Builder
 
 	pendingToolMu    sync.Mutex
 	pendingToolCalls map[string]types.ToolCall
@@ -291,6 +321,10 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
 	s.sawMessageText = false
+	s.pendingTextSeparator = false
+	// Background agents from a canceled or failed turn are no longer part of
+	// this turn; never let a stale task hold a new result open.
+	s.clearRunningAgentTasks()
 	log.Printf("[agent/claude] input session=%s content=%q", s.sessionKey, preview(content))
 
 	waiter := make(chan error, 1)
@@ -303,12 +337,17 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 
 	select {
 	case err := <-waiter:
-		if err != nil && !isTurnCanceledError(err) {
-			log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, err)
+		if err != nil {
+			s.clearRunningAgentTasks()
+			if !isTurnCanceledError(err) {
+				log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, err)
+			}
 		}
 		return err
 	case <-turnCtx.Done():
 		s.dequeueTurn(waiter)
+		s.settleAbandonedToolCalls(abandonedToolCallCanceledReason)
+		s.clearRunningAgentTasks()
 		log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, turnCtx.Err())
 		return turnCtx.Err()
 	}
@@ -696,31 +735,85 @@ func (s *session) consumeMessages() {
 			// telemetry for clients that render token counters, but MindFS does
 			// not currently expose it in the session timeline.
 		case claudeagent.ResultMessage:
-			// End-of-turn boundary. Claude may place the final text here when no
-			// incremental tokens were streamed, so emit it as a last fallback.
-			s.flushAllDeltas()
-			if !s.sawMessageText && strings.TrimSpace(m.Result) != "" {
-				s.emitMessageChunk(m.Result)
-			}
-			s.updateContextWindow(m)
-			s.logRawMessage(raw)
-			contextWindow, _ := s.ContextWindow(context.Background())
-			tokenUsage := claudeTokenUsage(m)
-			s.emit(types.Event{
-				Type:      types.EventTypeMessageDone,
-				SessionID: s.SessionID(),
-				Data:      types.MessageDone{ContextWindow: contextWindow, TokenUsage: tokenUsage},
-			})
-			s.completeTurn(resultErr(m))
-			s.sawDelta = false
-			s.sawSubagentText = nil
-			s.sawMessageText = false
+			s.handleResultMessage(m, raw)
 		default:
 			s.logRawMessage(raw)
 		}
 	}
 
 	s.failPendingTurns(errors.New("response stream ended unexpectedly"))
+}
+
+// handleResultMessage processes a per-query result boundary. A successful
+// result does not always end the logical turn: Claude runs Agent/Task
+// subagents in the background by default, so the CLI can finish the initial
+// query while an agent is still running or has already queued a follow-up.
+// It then auto-continues the same conversation and emits another result.
+// Holding the turn open keeps the subagent event stream routed to its child
+// session, keeps the session shown as replying, and lets the follow-up reply
+// persist with this turn instead of being dropped as an out-of-turn update.
+func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
+	// Claude may place the final text here when no incremental tokens were
+	// streamed, so emit it as a last fallback.
+	s.flushAllDeltas()
+	if s.deferResultForAgentTasks(m) {
+		if !s.sawMessageText && strings.TrimSpace(m.Result) != "" {
+			s.emitMessageChunk(m.Result)
+		}
+		if s.sawMessageText {
+			s.pendingTextSeparator = true
+		}
+		s.updateContextWindow(m)
+		s.recordDeferredResultUsage(m)
+		s.logRawMessage(raw)
+		s.sawDelta = false
+		s.sawSubagentText = nil
+		s.sawMessageText = false
+		log.Printf("[agent/claude] turn.deferred session=%s reason=background_agent_tasks", s.sessionKey)
+		return
+	}
+	if !s.sawMessageText && strings.TrimSpace(m.Result) != "" {
+		s.emitMessageChunk(m.Result)
+	}
+	s.updateContextWindow(m)
+	s.logRawMessage(raw)
+	contextWindow, _ := s.ContextWindow(context.Background())
+	tokenUsage := claudeTokenUsage(m)
+	if deferred := s.takeDeferredResultUsage(); deferred != nil {
+		tokenUsage = mergeTokenUsage(deferred, tokenUsage)
+	}
+	s.emit(types.Event{
+		Type:      types.EventTypeMessageDone,
+		SessionID: s.SessionID(),
+		Data:      types.MessageDone{ContextWindow: contextWindow, TokenUsage: tokenUsage},
+	})
+	s.settleAbandonedToolCalls(abandonedToolCallTurnEndedReason)
+	s.completeTurn(resultErr(m))
+	s.sawDelta = false
+	s.sawSubagentText = nil
+	s.sawMessageText = false
+	s.pendingTextSeparator = false
+	s.clearRunningAgentTasks()
+}
+
+// deferResultForAgentTasks reports whether a successful result is only a
+// checkpoint of the logical turn. Backgrounded agents each contribute one
+// follow-up query: when one reports while the initial query is still
+// generating, the CLI queues the continuation behind it, so the next result
+// is not the end either. The first result closes the initial query; every
+// later result consumes one pending follow-up.
+func (s *session) deferResultForAgentTasks(m claudeagent.ResultMessage) bool {
+	if resultErr(m) != nil {
+		return false
+	}
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	firstResult := s.turnResultCount == 0
+	s.turnResultCount++
+	if !firstResult && s.pendingAgentFollowups > 0 {
+		s.pendingAgentFollowups--
+	}
+	return len(s.runningAgentTasks) > 0 || s.pendingAgentFollowups > 0
 }
 
 func (s *session) handlePartialAssistantMessage(rawEvent json.RawMessage, meta subagentMeta) {
@@ -1286,6 +1379,9 @@ func (s *session) handleTaskStartedMessage(msg claudeagent.TaskStartedMessage) {
 		SubagentType:    msg.SubagentType,
 		TaskDescription: msg.Description,
 	})
+	if isClaudeAgentTaskType(msg.TaskType) {
+		s.markRunningAgentTask(msg.TaskID)
+	}
 	if isIgnoredClaudeTaskType(msg.TaskType) {
 		return
 	}
@@ -1355,6 +1451,13 @@ func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 	if isIgnoredClaudeTaskType(info.TaskType) {
 		return
 	}
+	if isClaudeTerminalTaskStatus(msg.Patch.Status) {
+		// task_updated reaches a terminal state alongside task_notification;
+		// settling here as well keeps a lost notification from holding the
+		// turn open forever.
+		s.markAgentTaskSettled(msg.TaskID)
+		s.forgetPendingToolCall(info.ToolUseID)
+	}
 	description := firstNonEmpty(msg.Patch.Description, info.TaskDescription, info.Description)
 	toolCall := claudeTaskToolCall(
 		firstNonEmpty(info.ToolUseID, msg.TaskID),
@@ -1377,10 +1480,17 @@ func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 }
 
 func (s *session) handleTaskNotificationMessage(msg claudeagent.TaskNotificationMessage) {
+	s.markAgentTaskSettled(msg.TaskID)
 	info := s.taskInfo(msg.TaskID)
 	if isIgnoredClaudeTaskType(info.TaskType) {
 		return
 	}
+	if s.isBackgroundedAgentTask(msg.TaskID) {
+		// A backgrounded agent's report queues one continuation query; its
+		// result has to be folded into the turn that launched the agent.
+		s.noteAgentFollowup()
+	}
+	s.forgetPendingToolCall(firstNonEmpty(msg.ToolUseID, info.ToolUseID))
 	status := "complete"
 	switch msg.Status {
 	case claudeagent.TaskNotificationStatusFailed:
@@ -2194,6 +2304,144 @@ func isIgnoredClaudeTaskType(taskType string) bool {
 	}
 }
 
+// isClaudeAgentTaskType reports whether a task is an agent (Agent/Task tool
+// subagent) task. Only these hold the parent turn open: bash, monitor and
+// workflow tasks are independent background work that may legitimately
+// outlive the turn.
+func isClaudeAgentTaskType(taskType string) bool {
+	return strings.EqualFold(strings.TrimSpace(taskType), "local_agent")
+}
+
+func isClaudeTerminalTaskStatus(status claudeagent.TaskRunStatus) bool {
+	switch status {
+	case claudeagent.TaskRunStatusCompleted, claudeagent.TaskRunStatusFailed, claudeagent.TaskRunStatusKilled:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) markRunningAgentTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	if s.runningAgentTasks == nil {
+		s.runningAgentTasks = make(map[string]struct{})
+	}
+	s.runningAgentTasks[taskID] = struct{}{}
+}
+
+func (s *session) markAgentTaskSettled(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	delete(s.runningAgentTasks, taskID)
+}
+
+func (s *session) hasRunningAgentTasks() bool {
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	return len(s.runningAgentTasks) > 0
+}
+
+// clearRunningAgentTasks drops background-agent bookkeeping from a turn that
+// was canceled or failed. The agents may still be running, but they no longer
+// belong to the active request and must not hold a later turn open.
+func (s *session) clearRunningAgentTasks() {
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	s.runningAgentTasks = nil
+	s.backgroundedAgentTasks = nil
+	s.pendingAgentFollowups = 0
+	s.turnResultCount = 0
+	s.deferredResultUsage = nil
+}
+
+func (s *session) markBackgroundedAgentTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	if s.backgroundedAgentTasks == nil {
+		s.backgroundedAgentTasks = make(map[string]struct{})
+	}
+	s.backgroundedAgentTasks[taskID] = struct{}{}
+}
+
+func (s *session) isBackgroundedAgentTask(taskID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false
+	}
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	_, ok := s.backgroundedAgentTasks[taskID]
+	return ok
+}
+
+// noteAgentFollowup records that a backgrounded agent reported and therefore
+// queued one more query whose result must be folded into this turn.
+func (s *session) noteAgentFollowup() {
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	s.pendingAgentFollowups++
+}
+
+func (s *session) recordDeferredResultUsage(m claudeagent.ResultMessage) {
+	usage := claudeTokenUsage(m)
+	if usage == nil {
+		return
+	}
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	s.deferredResultUsage = mergeTokenUsage(s.deferredResultUsage, usage)
+}
+
+func (s *session) takeDeferredResultUsage() *types.TokenUsage {
+	s.agentTaskMu.Lock()
+	defer s.agentTaskMu.Unlock()
+	usage := s.deferredResultUsage
+	s.deferredResultUsage = nil
+	return usage
+}
+
+func mergeTokenUsage(left, right *types.TokenUsage) *types.TokenUsage {
+	switch {
+	case left == nil:
+		return right
+	case right == nil:
+		return left
+	}
+	merged := &types.TokenUsage{
+		InputTokens:  left.InputTokens + right.InputTokens,
+		OutputTokens: left.OutputTokens + right.OutputTokens,
+	}
+	if left.CacheReadTokens != nil || right.CacheReadTokens != nil {
+		value := tokenUsageValue(left.CacheReadTokens) + tokenUsageValue(right.CacheReadTokens)
+		merged.CacheReadTokens = &value
+	}
+	if left.CacheWriteTokens != nil || right.CacheWriteTokens != nil {
+		value := tokenUsageValue(left.CacheWriteTokens) + tokenUsageValue(right.CacheWriteTokens)
+		merged.CacheWriteTokens = &value
+	}
+	return merged
+}
+
+func tokenUsageValue(value *int) int {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
 func (s *session) trackTaskInfo(taskID string, update claudeTaskInfo) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
@@ -2270,6 +2518,20 @@ func (s *session) hasPendingToolCall(callID string) bool {
 	return ok
 }
 
+// forgetPendingToolCall drops a pending call whose outcome is reported by
+// another channel (a task notification) instead of a tool_result message.
+func (s *session) forgetPendingToolCall(callID string) {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return
+	}
+	s.pendingToolMu.Lock()
+	defer s.pendingToolMu.Unlock()
+	if _, ok := s.pendingToolCalls[callID]; ok {
+		s.deletePendingToolCallLocked(callID)
+	}
+}
+
 func (s *session) cancelPendingToolCall(callID, reason string) (types.ToolCall, bool) {
 	callID = strings.TrimSpace(callID)
 	if callID == "" {
@@ -2300,6 +2562,12 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 		// parent_tool_use_id: complete the oldest matching subagent call.
 		return s.subagentToolResultUpdate(msg)
 	}
+	if update, emit, handled := s.handleAgentTaskToolResult(msg.ToolUseResult); handled {
+		if !emit {
+			return types.ToolCall{}, false
+		}
+		return update, true
+	}
 
 	parentToolUseID := ""
 	if msg.ParentToolUseID != nil {
@@ -2321,29 +2589,35 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 	if result == "" {
 		result = summarizeUserToolResultMessage(msg)
 	}
+	failed := claudeToolResultIsError(msg.ToolUseResult)
 	update := base
 	update.Status = "complete"
+	if failed {
+		update.Status = "failed"
+	}
 	if result != "" {
 		update.Meta = mergeToolCallMeta(update.Meta, map[string]any{"output": result})
-		if base.Kind != types.ToolKindEdit || len(base.Content) == 0 {
+		if failed || base.Kind != types.ToolKindEdit || len(base.Content) == 0 {
 			update.Content = []types.ToolCallContentItem{{Type: "text", Text: result}}
 		}
 	}
 	return update, true
 }
 
-// subagentToolResultUpdate completes a tool call that belongs to a subagent.
-// Claude reports the parent Task id for those messages while the tool result
-// itself carries no tool_use_result, so neither the call id nor the output is
-// available. Completing the oldest pending call under the parent keeps later
-// top-level results from being attributed to a stale subagent entry.
+// subagentToolResultUpdate completes a tool call whose result message carries
+// no tool_use_result. Claude reports the parent Task id for subagent results
+// while the SDK drops the tool_result block's tool_use_id, so neither the call
+// id nor the output is available. Completing the oldest pending call under the
+// same parent keeps later results from being attributed to a stale entry. A
+// top-level result without tool_use_result (older CLI versions) falls back to
+// the oldest top-level call so it at least drains the pending set.
 func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall, bool) {
-	if msg.ParentToolUseID == nil || !userMessageHasToolResultBlock(msg) {
+	if !userMessageHasToolResultBlock(msg) {
 		return types.ToolCall{}, false
 	}
-	parentToolUseID := strings.TrimSpace(*msg.ParentToolUseID)
-	if parentToolUseID == "" {
-		return types.ToolCall{}, false
+	parentToolUseID := ""
+	if msg.ParentToolUseID != nil {
+		parentToolUseID = strings.TrimSpace(*msg.ParentToolUseID)
 	}
 
 	s.pendingToolMu.Lock()
@@ -2356,6 +2630,100 @@ func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.T
 		s.deletePendingToolCallLocked(key)
 		toolCall.Status = "complete"
 		return toolCall, true
+	}
+	return types.ToolCall{}, false
+}
+
+// handleAgentTaskToolResult recognizes Agent/Task tool results. Claude runs
+// agents in the background by default: the tool result is then only an
+// "async_launched" acknowledgement and the card must stay running until the
+// task notification reports the actual outcome. A synchronous completion is
+// likewise reported by task_updated/task_notification, which carry the
+// readable summary, so its tool result only drains the pending call.
+func (s *session) handleAgentTaskToolResult(raw any) (types.ToolCall, bool, bool) {
+	payload, ok := toolResultPayload(raw)
+	if !ok {
+		return types.ToolCall{}, false, false
+	}
+	agentID := strings.TrimSpace(stringField(payload, "agentId"))
+	if agentID == "" {
+		return types.ToolCall{}, false, false
+	}
+	isAsync, _ := payload["isAsync"].(bool)
+	status := strings.ToLower(strings.TrimSpace(stringField(payload, "status")))
+	// TaskOutput/TaskStop payloads can reference an agent without being the
+	// Agent tool's own result; require the launch/completion signature.
+	if !isAsync && status != "async_launched" && strings.TrimSpace(stringField(payload, "agentType")) == "" {
+		return types.ToolCall{}, false, false
+	}
+	base, popped := s.popPendingAgentTaskCall(agentID, stringField(payload, "description"))
+	if status != "async_launched" && !isAsync {
+		return types.ToolCall{}, false, true
+	}
+	if !popped {
+		return types.ToolCall{}, false, true
+	}
+	update := base
+	update.Status = "running"
+	meta := map[string]any{
+		"backgrounded":  true,
+		"asyncLaunched": true,
+		"taskId":        agentID,
+	}
+	if outputFile := strings.TrimSpace(stringField(payload, "outputFile")); outputFile != "" {
+		meta["outputFile"] = outputFile
+	}
+	update.Meta = mergeToolCallMeta(update.Meta, meta)
+	s.markBackgroundedAgentTask(agentID)
+	return update, true, true
+}
+
+// popPendingAgentTaskCall removes the pending Agent/Task call a result belongs
+// to. Claude reports the agent's task id while task_started stored the
+// tool_use_id for that task, so identity comes from the tracked task info
+// instead of the result payload.
+func (s *session) popPendingAgentTaskCall(agentID, description string) (types.ToolCall, bool) {
+	agentID = strings.TrimSpace(agentID)
+	description = strings.TrimSpace(description)
+	toolUseID := ""
+	if agentID != "" {
+		toolUseID = strings.TrimSpace(s.taskInfo(agentID).ToolUseID)
+	}
+
+	s.pendingToolMu.Lock()
+	defer s.pendingToolMu.Unlock()
+	isAgentCall := func(toolCall types.ToolCall) bool {
+		return toolCall.Kind == types.ToolKindTask &&
+			canonicalTaskListToolName(stringMeta(toolCall.Meta, "taskTool")) == ""
+	}
+	if toolUseID != "" {
+		if toolCall, ok := s.pendingToolCalls[toolUseID]; ok && isAgentCall(toolCall) {
+			s.deletePendingToolCallLocked(toolUseID)
+			return toolCall, true
+		}
+	}
+	keys := s.pendingKeysInOrderLocked()
+	if agentID != "" {
+		for _, key := range keys {
+			toolCall, ok := s.pendingToolCalls[key]
+			if ok && isAgentCall(toolCall) && stringMeta(toolCall.Meta, "taskId") == agentID {
+				s.deletePendingToolCallLocked(key)
+				return toolCall, true
+			}
+		}
+	}
+	if description != "" {
+		for _, key := range keys {
+			toolCall, ok := s.pendingToolCalls[key]
+			if !ok || !isAgentCall(toolCall) {
+				continue
+			}
+			if stringMeta(toolCall.Meta, "description") == description ||
+				stringMeta(toolCall.Meta, "taskDescription") == description {
+				s.deletePendingToolCallLocked(key)
+				return toolCall, true
+			}
+		}
 	}
 	return types.ToolCall{}, false
 }
@@ -3003,8 +3371,33 @@ func (s *session) popPendingToolCallForResult(callID string, raw any) (types.Too
 		if len(scoped) > 0 {
 			keys = scoped
 		}
+	} else {
+		// Top-level results carry no parent reference. Never let one drain a
+		// subagent's child call: that child's own parented result is still
+		// coming, and consuming the child here shifts every later match.
+		topLevel := make([]string, 0, len(keys))
+		for _, key := range keys {
+			if stringMeta(s.pendingToolCalls[key].Meta, "parentToolUseId") == "" {
+				topLevel = append(topLevel, key)
+			}
+		}
+		keys = topLevel
+	}
+	if len(keys) == 0 {
+		return types.ToolCall{}, false
 	}
 
+	if callID == "" && claudeToolResultIsRejection(raw) {
+		// A rejected/interrupted tool use arrives as a plain-string error that
+		// names no tool. The CLI interrupts the call it is running right now,
+		// which is the newest pending top-level call.
+		key := keys[len(keys)-1]
+		toolCall := s.pendingToolCalls[key]
+		s.deletePendingToolCallLocked(key)
+		return toolCall, true
+	}
+
+	scopeKeys := keys
 	if hasKind {
 		candidates := make([]string, 0, len(keys))
 		for _, key := range keys {
@@ -3031,11 +3424,28 @@ func (s *session) popPendingToolCallForResult(callID string, raw any) (types.Too
 		keys = plausible
 	}
 	if len(keys) == 0 {
-		if len(s.pendingToolCalls) == 1 {
-			for key, toolCall := range s.pendingToolCalls {
+		// An error we could not classify must still consume a call: leaving it
+		// pending lets it steal the next result of its kind, shifting every
+		// later card. Skip long-lived kinds that may legitimately outlive the
+		// tool that just failed.
+		if !hasKind && claudeToolResultIsError(raw) {
+			for _, key := range scopeKeys {
+				if !isAmbiguousErrorResultCandidate(s.pendingToolCalls[key]) {
+					continue
+				}
+				toolCall := s.pendingToolCalls[key]
 				s.deletePendingToolCallLocked(key)
 				return toolCall, true
 			}
+			return types.ToolCall{}, false
+		}
+		// Keep the pending set draining when exactly one call was in scope
+		// and the result carries no kind information to contradict it.
+		if !hasKind && len(scopeKeys) == 1 {
+			key := scopeKeys[0]
+			toolCall := s.pendingToolCalls[key]
+			s.deletePendingToolCallLocked(key)
+			return toolCall, true
 		}
 		return types.ToolCall{}, false
 	}
@@ -3050,6 +3460,18 @@ func (s *session) popPendingToolCallForResult(callID string, raw any) (types.Too
 	toolCall := s.pendingToolCalls[key]
 	s.deletePendingToolCallLocked(key)
 	return toolCall, true
+}
+
+// isAmbiguousErrorResultCandidate reports whether a pending call can plausibly
+// produce an unclassified error result. Task/ask/todo calls have their own
+// completion paths and may legitimately outlive an unrelated string result.
+func isAmbiguousErrorResultCandidate(toolCall types.ToolCall) bool {
+	switch toolCall.Kind {
+	case types.ToolKindTask, types.ToolKindAskUser, types.ToolKindTodo,
+		types.ToolKindThink, types.ToolKindSwitchMode:
+		return false
+	}
+	return true
 }
 
 func (s *session) deletePendingToolCallLocked(key string) {
@@ -3086,8 +3508,13 @@ func (s *session) pendingKeysInOrderLocked() []string {
 }
 
 // claudeToolResultKind infers the ToolKind from the per-tool tool_use_result
-// shape Claude sends with each result.
+// shape Claude sends with each result. Failed tools report a plain error
+// string instead of a structured payload, so the text itself has to identify
+// the kind.
 func claudeToolResultKind(raw any) (types.ToolKind, bool) {
+	if text, ok := raw.(string); ok {
+		return claudeToolResultKindFromText(text)
+	}
 	payload, ok := toolResultPayload(raw)
 	if !ok {
 		return "", false
@@ -3125,6 +3552,85 @@ func claudeToolResultKind(raw any) (types.ToolKind, bool) {
 	return "", false
 }
 
+// claudeToolResultKindFromText infers a ToolKind from the plain error string
+// Claude sends for failed tool calls.
+func claudeToolResultKindFromText(text string) (types.ToolKind, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "error: exit code"),
+		strings.HasPrefix(lower, "error: command exited"):
+		return types.ToolKindExecute, true
+	case strings.HasPrefix(lower, "error: file does not exist"),
+		strings.HasPrefix(lower, "error: file content "),
+		strings.HasPrefix(lower, "error: no such file"):
+		return types.ToolKindRead, true
+	case strings.HasPrefix(lower, "error: string to replace"),
+		strings.HasPrefix(lower, "error: no changes to make"),
+		strings.HasPrefix(lower, "error: found ") && strings.Contains(lower, "of the string to replace"):
+		return types.ToolKindEdit, true
+	case strings.HasPrefix(lower, "error: path does not exist"),
+		strings.HasPrefix(lower, "error: regex parse"),
+		strings.HasPrefix(lower, "error: invalid pattern"):
+		return types.ToolKindSearch, true
+	}
+	if name, ok := permissionDeniedToolName(trimmed); ok {
+		return mapToolKind(name), true
+	}
+	return "", false
+}
+
+// claudeToolResultIsError reports whether tool_use_result is an error payload.
+// Claude serializes tool failures (including rejections and interruptions) as
+// plain strings, while successful fetch results are strings too: the prefix
+// and the rejection phrases keep the two apart.
+func claudeToolResultIsError(raw any) bool {
+	text, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(trimmed), "error:") ||
+		claudeToolResultIsRejection(raw)
+}
+
+func claudeToolResultIsRejection(raw any) bool {
+	text, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.Contains(lower, "user rejected tool use") ||
+		strings.Contains(lower, "user doesn't want to proceed with this tool use") ||
+		strings.Contains(lower, "tool use was rejected") ||
+		strings.Contains(lower, "request interrupted by user for tool use")
+}
+
+// permissionDeniedToolName extracts the tool named by "Permission to use X
+// has been denied" permission errors.
+func permissionDeniedToolName(text string) (string, bool) {
+	const marker = "permission to use "
+	index := strings.Index(strings.ToLower(text), marker)
+	if index < 0 {
+		return "", false
+	}
+	rest := text[index+len(marker):]
+	if end := strings.IndexAny(rest, " \t\r\n`'\""); end >= 0 {
+		rest = rest[:end]
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
 func toolResultPayload(raw any) (map[string]any, bool) {
 	var payload map[string]any
 	if !decodeToolResult(raw, &payload) || len(payload) == 0 {
@@ -3135,8 +3641,11 @@ func toolResultPayload(raw any) (map[string]any, bool) {
 
 // matchPendingToolCallIdentity narrows same-kind parallel calls using the
 // identifiers Claude repeats in tool_use_result (file paths, search queries,
-// task tool subtype).
+// task tool subtype). Error strings repeat the failing command or path.
 func matchPendingToolCallIdentity(pending map[string]types.ToolCall, candidates []string, raw any) (string, bool) {
+	if text, ok := raw.(string); ok {
+		return matchPendingToolResultText(pending, candidates, text)
+	}
 	payload, ok := toolResultPayload(raw)
 	if !ok {
 		return "", false
@@ -3202,6 +3711,57 @@ func matchPendingToolCallIdentity(pending map[string]types.ToolCall, candidates 
 		}
 	}
 	return "", false
+}
+
+// matchPendingToolResultText narrows same-kind calls by the identifiers a
+// failed tool repeats in its error text: the failing command for Bash, the
+// path or pattern for file/search tools.
+func matchPendingToolResultText(pending map[string]types.ToolCall, candidates []string, text string) (string, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", false
+	}
+	matches := make([]string, 0, 1)
+	for _, key := range candidates {
+		if pendingToolCallMentionedInText(pending[key], text) {
+			matches = append(matches, key)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	return "", false
+}
+
+func pendingToolCallMentionedInText(toolCall types.ToolCall, text string) bool {
+	meta := toolCall.Meta
+	switch toolCall.Kind {
+	case types.ToolKindExecute:
+		for _, line := range strings.Split(stringMeta(meta, "command"), "\n") {
+			line = strings.TrimSpace(line)
+			if len(line) >= 8 && strings.Contains(text, line) {
+				return true
+			}
+			// Parallel commands usually fail with a path from their arguments
+			// (e.g. `node --check b.js`) rather than the command itself.
+			for _, token := range strings.Fields(line) {
+				token = strings.Trim(token, `"'`+"`")
+				if len(token) >= 4 && strings.ContainsAny(token, `/\`) && strings.Contains(text, token) {
+					return true
+				}
+			}
+		}
+	case types.ToolKindRead, types.ToolKindEdit, types.ToolKindDelete, types.ToolKindMove:
+		path := firstNonEmpty(stringMeta(meta, "filePath"), stringMeta(meta, "path"))
+		return len(path) >= 3 && strings.Contains(text, path)
+	case types.ToolKindSearch:
+		if path := stringMeta(meta, "path"); len(path) >= 3 && strings.Contains(text, path) {
+			return true
+		}
+		pattern := firstNonEmpty(stringMeta(meta, "pattern"), stringMeta(meta, "query"))
+		return len(pattern) >= 8 && strings.Contains(text, pattern)
+	}
+	return false
 }
 
 func toolResultFilePath(payload map[string]any) string {
@@ -3547,8 +4107,14 @@ func (s *session) emitMessageChunk(content string) {
 }
 
 func (s *session) emitMessageChunkWithMeta(content string, meta subagentMeta) {
-	if strings.TrimSpace(content) != "" && !meta.hasSubagentRef() {
-		s.sawMessageText = true
+	if !meta.hasSubagentRef() {
+		if s.pendingTextSeparator && strings.TrimSpace(content) != "" {
+			content = "\n\n" + content
+			s.pendingTextSeparator = false
+		}
+		if strings.TrimSpace(content) != "" {
+			s.sawMessageText = true
+		}
 	}
 	s.emit(types.Event{
 		Type:      types.EventTypeMessageChunk,
@@ -3763,6 +4329,7 @@ func (s *session) completeTurn(err error) {
 }
 
 func (s *session) failPendingTurns(err error) {
+	s.settleAbandonedToolCalls(abandonedToolCallStreamEndedReason)
 	s.turnMu.Lock()
 	pending := s.turns
 	s.turns = nil
@@ -3770,6 +4337,47 @@ func (s *session) failPendingTurns(err error) {
 	s.turnMu.Unlock()
 	for _, ch := range pending {
 		ch <- err
+	}
+}
+
+const (
+	abandonedToolCallTurnEndedReason   = "turn ended before the tool reported a result"
+	abandonedToolCallCanceledReason    = "request canceled before the tool reported a result"
+	abandonedToolCallStreamEndedReason = "agent stream ended before the tool reported a result"
+)
+
+// settleAbandonedToolCalls fails top-level calls that are still pending at a
+// turn boundary. Claude discards the results of tool calls that an interrupt
+// cancels; leaving them pending lets them steal the next result of the same
+// kind, which shifts the output of every later card. Subagent calls are left
+// alone because their parented results still arrive with the child stream.
+func (s *session) settleAbandonedToolCalls(reason string) {
+	s.pendingToolMu.Lock()
+	settled := make([]types.ToolCall, 0)
+	for _, key := range s.pendingKeysInOrderLocked() {
+		toolCall, ok := s.pendingToolCalls[key]
+		if !ok {
+			continue
+		}
+		if stringMeta(toolCall.Meta, "parentToolUseId") != "" {
+			continue
+		}
+		s.deletePendingToolCallLocked(key)
+		toolCall.Status = "failed"
+		toolCall.Meta = mergeToolCallMeta(toolCall.Meta, map[string]any{
+			"error":     reason,
+			"abandoned": true,
+		})
+		settled = append(settled, toolCall)
+	}
+	s.pendingToolMu.Unlock()
+
+	for _, toolCall := range settled {
+		s.emit(types.Event{
+			Type:      types.EventTypeToolUpdate,
+			SessionID: s.SessionID(),
+			Data:      toolCall,
+		})
 	}
 }
 

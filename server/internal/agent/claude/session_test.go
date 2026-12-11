@@ -3,6 +3,7 @@ package claude
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -221,6 +222,271 @@ func TestClaudeLocalBashTaskLifecycleIsIgnored(t *testing.T) {
 
 	if len(events) != 0 {
 		t.Fatalf("events = %#v, want none", events)
+	}
+}
+
+func TestClaudeAsyncAgentLaunchKeepsTaskCardRunning(t *testing.T) {
+	events := make([]types.Event, 0, 4)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:       "task-1",
+		ToolUseID:    "tool-1",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+		Description:  "sleep test",
+		Prompt:       "Run the Bash command `sleep 6`.",
+	})
+	if !s.hasRunningAgentTasks() {
+		t.Fatal("agent task was not tracked as running")
+	}
+	if !s.hasPendingToolCall("tool-1") {
+		t.Fatal("task_started did not track the pending Task call")
+	}
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"isAsync":     true,
+			"status":      "async_launched",
+			"agentId":     "task-1",
+			"description": "sleep test",
+			"outputFile":  "/tmp/task-1.output",
+		},
+	})
+	if !ok {
+		t.Fatal("async launch result returned ok=false")
+	}
+	if update.CallID != "tool-1" || update.Status != "running" {
+		t.Fatalf("update = %#v, want tool-1 still running", update)
+	}
+	if update.Meta["backgrounded"] != true || update.Meta["asyncLaunched"] != true {
+		t.Fatalf("meta = %#v, want backgrounded async launch", update.Meta)
+	}
+	if update.Meta["taskId"] != "task-1" {
+		t.Fatalf("meta task id = %v, want task-1", update.Meta["taskId"])
+	}
+	if s.hasPendingToolCall("tool-1") {
+		t.Fatal("async launch result did not drain the pending Task call")
+	}
+
+	s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
+		Subtype:   "task_notification",
+		TaskID:    "task-1",
+		ToolUseID: "tool-1",
+		Status:    claudeagent.TaskNotificationStatusCompleted,
+		Summary:   "PONG",
+	})
+	if s.hasRunningAgentTasks() {
+		t.Fatal("terminal task notification did not settle the agent task")
+	}
+}
+
+func TestClaudeSynchronousAgentTaskResultDrainsPendingCall(t *testing.T) {
+	events := make([]types.Event, 0, 2)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:      "task-1",
+		ToolUseID:   "tool-1",
+		TaskType:    "local_agent",
+		Description: "sleep test",
+	})
+	events = events[:0]
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"status":      "completed",
+			"agentId":     "task-1",
+			"agentType":   "general-purpose",
+			"description": "sleep test",
+			"prompt":      "Run the Bash command `sleep 4`.",
+		},
+	})
+	if ok {
+		t.Fatalf("synchronous agent result emitted %#v; the task notification owns the final card", update)
+	}
+	if s.hasPendingToolCall("tool-1") {
+		t.Fatal("synchronous agent result did not drain the pending Task call")
+	}
+}
+
+func TestClaudeResultDefersUntilAgentTasksSettle(t *testing.T) {
+	events := make([]types.Event, 0, 2)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+	s.markRunningAgentTask("task-1")
+
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Status:  "success",
+		Subtype: "success",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 10, OutputTokens: 2},
+	}, nil)
+	for _, event := range events {
+		if event.Type == types.EventTypeMessageDone {
+			t.Fatal("turn ended while a background agent task was still running")
+		}
+	}
+
+	s.markAgentTaskSettled("task-1")
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Status:  "success",
+		Subtype: "success",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 3, OutputTokens: 1},
+	}, nil)
+
+	var done *types.MessageDone
+	for _, event := range events {
+		if event.Type != types.EventTypeMessageDone {
+			continue
+		}
+		value, ok := event.Data.(types.MessageDone)
+		if !ok {
+			t.Fatalf("message done data = %T", event.Data)
+		}
+		done = &value
+	}
+	if done == nil {
+		t.Fatal("settled agent task did not end the turn")
+	}
+	if done.TokenUsage == nil {
+		t.Fatal("token usage was not carried into the final result")
+	}
+	if done.TokenUsage.InputTokens != 13 || done.TokenUsage.OutputTokens != 3 {
+		t.Fatalf("token usage = %#v, want the deferred result usage merged in", done.TokenUsage)
+	}
+}
+
+func TestClaudeResultDefersForQueuedBackgroundAgentReports(t *testing.T) {
+	events := make([]types.Event, 0, 4)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:       "task-1",
+		ToolUseID:    "tool-1",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+		Description:  "quick",
+	})
+	if _, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"isAsync": true, "status": "async_launched", "agentId": "task-1",
+			"description": "quick", "outputFile": "/tmp/task-1.output",
+		},
+	}); !ok {
+		t.Fatal("async launch result was not handled")
+	}
+	// The agent finishes while the main query is still generating, so its
+	// report is queued behind that query's result.
+	s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
+		Subtype:   "task_notification",
+		TaskID:    "task-1",
+		ToolUseID: "tool-1",
+		Status:    claudeagent.TaskNotificationStatusCompleted,
+		Summary:   "PONG",
+	})
+
+	countDone := func() int {
+		count := 0
+		for _, event := range events {
+			if event.Type == types.EventTypeMessageDone {
+				count++
+			}
+		}
+		return count
+	}
+
+	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
+	if got := countDone(); got != 0 {
+		t.Fatalf("message done events after initial result = %d, want 0", got)
+	}
+	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
+	if got := countDone(); got != 1 {
+		t.Fatalf("message done events after follow-up result = %d, want 1", got)
+	}
+}
+
+func TestClaudeResultConsumesOneAgentFollowupPerResult(t *testing.T) {
+	events := make([]types.Event, 0, 4)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+	launch := func(taskID, toolUseID string) {
+		s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+			TaskID: taskID, ToolUseID: toolUseID, TaskType: "local_agent",
+			SubagentType: "general-purpose", Description: taskID,
+		})
+		s.toolResultUpdate(claudeagent.UserMessage{ToolUseResult: map[string]any{
+			"isAsync": true, "status": "async_launched", "agentId": taskID,
+			"description": taskID,
+		}})
+		s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
+			Subtype: "task_notification", TaskID: taskID, ToolUseID: toolUseID,
+			Status: claudeagent.TaskNotificationStatusCompleted, Summary: "PONG",
+		})
+	}
+	launch("task-1", "tool-1")
+	launch("task-2", "tool-2")
+
+	countDone := func() int {
+		count := 0
+		for _, event := range events {
+			if event.Type == types.EventTypeMessageDone {
+				count++
+			}
+		}
+		return count
+	}
+	for index := 0; index < 2; index++ {
+		s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
+		if got := countDone(); got != 0 {
+			t.Fatalf("message done emitted after result %d, want none until both follow-ups are consumed", index+1)
+		}
+	}
+	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
+	if got := countDone(); got != 1 {
+		t.Fatalf("message done events = %d, want the final result only", got)
+	}
+}
+
+func TestClaudeDeferredAgentFollowupStartsNewParagraph(t *testing.T) {
+	chunks := make([]string, 0, 4)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		if event.Type != types.EventTypeMessageChunk {
+			return
+		}
+		chunk, ok := event.Data.(types.MessageChunk)
+		if ok && chunk.ParentToolUseID == "" {
+			chunks = append(chunks, chunk.Content)
+		}
+	}}
+	s.markRunningAgentTask("task-1")
+	s.emitMessageChunk("initial reply")
+	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
+	s.emitMessageChunk("background agent finished")
+
+	if len(chunks) != 2 {
+		t.Fatalf("chunks = %#v, want two", chunks)
+	}
+	if chunks[1] != "\n\nbackground agent finished" {
+		t.Fatalf("follow-up chunk = %q, want a paragraph break", chunks[1])
+	}
+}
+
+func TestClaudeLocalBashTaskDoesNotHoldTurn(t *testing.T) {
+	s := &session{sessionID: "claude-session", onUpdate: func(types.Event) {}}
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:    "bash-1",
+		ToolUseID: "tool-bash",
+		TaskType:  "local_bash",
+	})
+	if s.hasRunningAgentTasks() {
+		t.Fatal("bash task must not hold the turn open")
 	}
 }
 
@@ -796,6 +1062,257 @@ func TestToolResultUpdateFallsBackToOnlyPendingTool(t *testing.T) {
 	}
 	if len(update.Content) != 1 || !strings.Contains(update.Content[0].Text, "command output") {
 		t.Fatalf("content = %#v, want command output", update.Content)
+	}
+}
+
+func TestToolResultUpdateMarksFailedResultAndMatchesCommand(t *testing.T) {
+	s := &session{}
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "exec-fail",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"command": "this-command-does-not-exist-xyz"},
+	})
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "exec-ok",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"command": "echo HELLO"},
+	})
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: "Error: Exit code 127\n/usr/bin/bash: line 1: this-command-does-not-exist-xyz: command not found",
+	})
+	if !ok {
+		t.Fatal("failed toolResultUpdate returned ok=false")
+	}
+	if update.CallID != "exec-fail" {
+		t.Fatalf("update call id = %q, want exec-fail", update.CallID)
+	}
+	if update.Status != "failed" {
+		t.Fatalf("status = %q, want failed", update.Status)
+	}
+	if len(update.Content) != 1 || !strings.Contains(update.Content[0].Text, "command not found") {
+		t.Fatalf("content = %#v, want the error text", update.Content)
+	}
+	if !s.hasPendingToolCall("exec-ok") {
+		t.Fatal("exec-ok should still be pending")
+	}
+
+	update, ok = s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{"stdout": "HELLO\n", "stderr": ""},
+	})
+	if !ok {
+		t.Fatal("second toolResultUpdate returned ok=false")
+	}
+	if update.CallID != "exec-ok" {
+		t.Fatalf("second update call id = %q, want exec-ok (a failure must not shift later results)", update.CallID)
+	}
+	if len(s.pendingToolCalls) != 0 {
+		t.Fatalf("pending calls = %#v, want empty", s.pendingToolCalls)
+	}
+}
+
+func TestToolResultUpdateFailedParallelCallsKeepLaterResultsAligned(t *testing.T) {
+	s := &session{}
+	commands := []string{
+		`node --check "C:\work\a.js"`,
+		`node --check "C:\work\b.js"`,
+		`node --check "C:\work\c.js"`,
+	}
+	for index, command := range commands {
+		callID := fmt.Sprintf("exec-%d", index+1)
+		s.trackPendingToolCall(types.ToolCall{
+			CallID: callID,
+			Status: "running",
+			Kind:   types.ToolKindExecute,
+			Meta:   map[string]any{"command": command},
+		})
+	}
+	for index := range commands {
+		update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+			ToolUseResult: fmt.Sprintf("Error: Exit code 1\nC:\\work\\%c.js:83\nsyntax error", 'a'+index),
+		})
+		if !ok {
+			t.Fatalf("failed result %d returned ok=false", index)
+		}
+		if want := fmt.Sprintf("exec-%d", index+1); update.CallID != want {
+			t.Fatalf("failed result %d matched %q, want %q", index, update.CallID, want)
+		}
+		if update.Status != "failed" {
+			t.Fatalf("failed result %d status = %q, want failed", index, update.Status)
+		}
+	}
+	if len(s.pendingToolCalls) != 0 {
+		t.Fatalf("pending calls = %#v, want empty", s.pendingToolCalls)
+	}
+
+	s.trackPendingToolCall(types.ToolCall{CallID: "exec-next", Status: "running", Kind: types.ToolKindExecute})
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{"stdout": "next output\n", "stderr": ""},
+	})
+	if !ok || update.CallID != "exec-next" {
+		t.Fatalf("next update = %#v, ok=%v; want exec-next", update, ok)
+	}
+}
+
+func TestToolResultUpdateFailedParallelCallsMatchByCommandPath(t *testing.T) {
+	s := &session{}
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "exec-a",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"command": `node --check "C:\work\a.js"`},
+	})
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "exec-b",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"command": `node --check "C:\work\b.js"`},
+	})
+
+	// Results arrive in completion order, not tool_use order; the failing
+	// path has to identify the call.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{`C:\work\b.js`, "exec-b"},
+		{`C:\work\a.js`, "exec-a"},
+	} {
+		update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+			ToolUseResult: "Error: Exit code 1\n" + tc.path + ":83\nsyntax error",
+		})
+		if !ok {
+			t.Fatalf("failed result for %s returned ok=false", tc.path)
+		}
+		if update.CallID != tc.want {
+			t.Fatalf("failed result for %s matched %q, want %q", tc.path, update.CallID, tc.want)
+		}
+	}
+	if len(s.pendingToolCalls) != 0 {
+		t.Fatalf("pending calls = %#v, want empty", s.pendingToolCalls)
+	}
+}
+
+func TestToolResultUpdateWithoutPayloadCompletesOldestTopLevelCall(t *testing.T) {
+	s := &session{}
+	s.trackPendingToolCall(types.ToolCall{CallID: "exec-1", Status: "running", Kind: types.ToolKindExecute})
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		Message: claudeagent.APIUserMessage{
+			Role:    "user",
+			Content: []claudeagent.UserContentBlock{{Type: "tool_result"}},
+		},
+	})
+	if !ok {
+		t.Fatal("toolResultUpdate returned ok=false")
+	}
+	if update.CallID != "exec-1" || update.Status != "complete" {
+		t.Fatalf("update = %#v, want exec-1 complete", update)
+	}
+}
+
+func TestToolResultUpdateFailedEditMatchesPendingCall(t *testing.T) {
+	s := &session{}
+	s.trackPendingToolCall(types.ToolCall{CallID: "read-1", Status: "running", Kind: types.ToolKindRead, Meta: map[string]any{"filePath": "a.ts"}})
+	s.trackPendingToolCall(types.ToolCall{CallID: "edit-1", Status: "running", Kind: types.ToolKindEdit, Meta: map[string]any{"filePath": "b.ts"}})
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: "Error: String to replace not found in file.\nString: --- a\n+++ b",
+	})
+	if !ok {
+		t.Fatal("toolResultUpdate returned ok=false")
+	}
+	if update.CallID != "edit-1" || update.Status != "failed" {
+		t.Fatalf("update = %#v, want edit-1 failed", update)
+	}
+	if !s.hasPendingToolCall("read-1") {
+		t.Fatal("read-1 should still be pending")
+	}
+}
+
+func TestToolResultUpdateRejectionCompletesNewestPendingCall(t *testing.T) {
+	s := &session{}
+	s.trackPendingToolCall(types.ToolCall{CallID: "exec-1", Status: "running", Kind: types.ToolKindExecute})
+	s.trackPendingToolCall(types.ToolCall{CallID: "exec-2", Status: "running", Kind: types.ToolKindExecute})
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: "User rejected tool use",
+	})
+	if !ok {
+		t.Fatal("toolResultUpdate returned ok=false")
+	}
+	if update.CallID != "exec-2" {
+		t.Fatalf("update call id = %q, want newest call exec-2", update.CallID)
+	}
+	if update.Status != "failed" {
+		t.Fatalf("status = %q, want failed", update.Status)
+	}
+	if !s.hasPendingToolCall("exec-1") {
+		t.Fatal("exec-1 should still be pending")
+	}
+}
+
+func TestToolResultUpdateDoesNotPopSubagentCallForTopLevelResult(t *testing.T) {
+	s := &session{}
+	parent := "agent-call"
+	s.trackPendingToolCall(types.ToolCall{CallID: parent, Status: "running", Kind: types.ToolKindTask})
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "child-exec",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"parentToolUseId": parent},
+	})
+
+	if _, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{"stdout": "hi\n", "stderr": ""},
+	}); ok {
+		t.Fatal("top-level result consumed a call of another kind")
+	}
+	if !s.hasPendingToolCall("child-exec") {
+		t.Fatal("subagent child call should stay pending")
+	}
+}
+
+func TestSettleAbandonedToolCallsFailsTopLevelCalls(t *testing.T) {
+	var events []types.Event
+	s := &session{
+		sessionID: "claude-session",
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+	parent := "agent-call"
+	s.trackPendingToolCall(types.ToolCall{CallID: parent, Status: "running", Kind: types.ToolKindTask})
+	s.trackPendingToolCall(types.ToolCall{CallID: "exec-1", Status: "running", Kind: types.ToolKindExecute})
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "child-exec",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"parentToolUseId": parent},
+	})
+
+	s.settleAbandonedToolCalls("test reason")
+
+	if s.hasPendingToolCall("exec-1") || s.hasPendingToolCall(parent) {
+		t.Fatalf("top-level calls were not settled: %#v", s.pendingToolCalls)
+	}
+	if !s.hasPendingToolCall("child-exec") {
+		t.Fatal("subagent child call should stay pending")
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %#v, want two failed tool updates", events)
+	}
+	for _, event := range events {
+		toolCall, ok := event.Data.(types.ToolCall)
+		if event.Type != types.EventTypeToolUpdate || !ok {
+			t.Fatalf("event = %#v, want tool update", event)
+		}
+		if toolCall.Status != "failed" {
+			t.Fatalf("status = %q, want failed", toolCall.Status)
+		}
+		if stringMeta(toolCall.Meta, "error") != "test reason" {
+			t.Fatalf("meta error = %q, want test reason", stringMeta(toolCall.Meta, "error"))
+		}
 	}
 }
 
