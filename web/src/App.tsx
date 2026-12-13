@@ -2641,6 +2641,12 @@ export function App({ onGoHome }: AppProps) {
   const [svnActionOutput, setSvnActionOutput] = useState("");
   const svnStatusRequestSeqRef = useRef(0);
   const activeSvnDiffRequestRef = useRef<ActiveSvnDiffRequest | null>(null);
+  // The websocket subscription closure is not re-created when gitDiff changes,
+  // so watcher-driven refreshes read the displayed diff through a ref.
+  const gitDiffRef = useRef<GitDiffPayload | null>(null);
+  useEffect(() => {
+    gitDiffRef.current = gitDiff;
+  }, [gitDiff]);
   const [relatedSelectedFileKey, setRelatedSelectedFileKey] = useState("");
   const [treeSortMode, setTreeSortMode] = useState<DirectorySortMode>(() => {
     if (typeof window === "undefined") {
@@ -5647,7 +5653,7 @@ export function App({ onGoHome }: AppProps) {
       if (!rootID || !item?.path) {
         return;
       }
-      fileOpenRequestRef.current += 1;
+      const requestToken = ++fileOpenRequestRef.current;
       if (!options?.preserveRelatedSelection) {
         setRelatedSelectedFileKey("");
       }
@@ -5668,6 +5674,9 @@ export function App({ onGoHome }: AppProps) {
           cacheSignature: buildGitDiffCacheSignature(item),
           repoPath: options?.repoPath,
         });
+        if (requestToken !== fileOpenRequestRef.current) {
+          return;
+        }
         setGitDiff(next);
         if (currentRootIdRef.current !== rootID) {
           setCurrentRootId(rootID);
@@ -5735,7 +5744,7 @@ export function App({ onGoHome }: AppProps) {
       if (!rootID || !commit?.hash || !item?.path) {
         return;
       }
-      fileOpenRequestRef.current += 1;
+      const requestToken = ++fileOpenRequestRef.current;
       setRelatedSelectedFileKey("");
       setMainViewPreferenceForRoot(rootID, "git-diff");
       setSelectedSession(null);
@@ -5751,6 +5760,9 @@ export function App({ onGoHome }: AppProps) {
       });
       try {
         const next = await fetchGitCommitDiff(rootID, commit.hash, item);
+        if (requestToken !== fileOpenRequestRef.current) {
+          return;
+        }
         setGitDiff(next);
         if (currentRootIdRef.current !== rootID) {
           setCurrentRootId(rootID);
@@ -10452,10 +10464,16 @@ export function App({ onGoHome }: AppProps) {
             }
             return;
           }
-          const changedDiffPath = gitDiff?.path || "";
+          const activeDiff = gitDiffRef.current;
+          const changedDiffPath = activeDiff?.path || "";
+          // Commit and commit-range diffs are immutable snapshots; only the
+          // worktree diff of the displayed file may be refreshed in place.
+          const refreshableDiff =
+            activeDiff?.source !== "commit" && activeDiff?.source !== "commit_range";
           if (
             rootID === currentRootIdRef.current &&
             changedDiffPath &&
+            refreshableDiff &&
             paths.includes(changedDiffPath)
           ) {
             const target = next.items.find(
@@ -10465,10 +10483,20 @@ export function App({ onGoHome }: AppProps) {
               setGitDiff(null);
               return;
             }
+            const requestToken = fileOpenRequestRef.current;
             void fetchGitDiff(rootID, changedDiffPath, {
               cacheSignature: buildGitDiffCacheSignature(target),
             })
-              .then(setGitDiff)
+              .then((diff) => {
+                if (
+                  requestToken !== fileOpenRequestRef.current ||
+                  currentRootIdRef.current !== rootID ||
+                  gitDiffRef.current?.path !== changedDiffPath
+                ) {
+                  return;
+                }
+                setGitDiff(diff);
+              })
               .catch((err) => {
                 console.error("[git.diff.refresh] failed", {
                   rootID,
