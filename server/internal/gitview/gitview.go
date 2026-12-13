@@ -25,6 +25,11 @@ type StatusItem struct {
 	Additions int    `json:"additions"`
 	Deletions int    `json:"deletions"`
 	IsDir     bool   `json:"is_dir,omitempty"`
+	// MTime is the worktree file's modification time in Unix milliseconds.
+	// Clients fold it into the diff cache signature: the line stats alone can
+	// stay identical when a file is edited again, which used to serve a stale
+	// diff for the previous version of the file.
+	MTime int64 `json:"mtime,omitempty"`
 }
 
 type StatusResult struct {
@@ -834,8 +839,12 @@ func (r repoContext) statusItems(ctx context.Context) ([]StatusItem, error) {
 
 		var additions, deletions int
 		isDir := false
+		var mtime int64
+		target := filepath.Join(r.rootPath, filepath.FromSlash(path))
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			mtime = info.ModTime().UnixMilli()
+		}
 		if item.Status == "??" {
-			target := filepath.Join(r.rootPath, filepath.FromSlash(path))
 			if info, err := os.Stat(target); err == nil && info.IsDir() {
 				isDir = true
 			} else {
@@ -861,6 +870,7 @@ func (r repoContext) statusItems(ctx context.Context) ([]StatusItem, error) {
 			Additions: additions,
 			Deletions: deletions,
 			IsDir:     isDir,
+			MTime:     mtime,
 		})
 	}
 	return items, nil

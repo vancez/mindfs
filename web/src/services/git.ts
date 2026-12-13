@@ -13,6 +13,8 @@ export type GitStatusItem = {
   additions: number;
   deletions: number;
   is_dir?: boolean;
+  /** Worktree mtime in Unix milliseconds; server-side freshness marker. */
+  mtime?: number;
 };
 
 export type GitStatusPayload = {
@@ -535,11 +537,15 @@ export function buildGitDiffCacheSignature(item?: Partial<GitStatusItem> | null)
   if (!item) {
     return "";
   }
+  // Line stats alone are not unique: editing the file again often keeps the
+  // same +N/-M, which used to reuse the diff of the previous file content.
   return [
     item.status || "",
     item.old_path || "",
+    item.staged === true ? "1" : "0",
     Number(item.additions) || 0,
     Number(item.deletions) || 0,
+    Number(item.mtime) || 0,
   ].join(":");
 }
 
