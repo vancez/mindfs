@@ -66,6 +66,57 @@ registerSessionViewerChecks([
       assert.ok(result.finalGap < 2, `streamed content was not followed (${result.finalGap}px)`);
     },
   },
+  // Completing a real streamed turn (sessionPending true -> false) must not
+  // reset streamVersion in a way that looks like new streamed content and
+  // snaps a reader who returned to the visible tail down to the hard bottom.
+  {
+    run: "runStreamingCompletionTailHoldChecks",
+    label: "completing a streamed turn keeps a reader who returned to the visible tail",
+    verify: (result) => {
+      assert.ok(result.stoppedGap > 35, `should stop above hard bottom (${result.stoppedGap}px)`);
+      assert.ok(
+        Math.abs(result.afterDoneGap - result.stoppedGap) < 12,
+        `completion snapped tail-armed reader (${result.stoppedGap}px -> ${result.afterDoneGap}px)`,
+      );
+      assert.ok(result.finalGap < 2, `next streamed turn was not followed (${result.finalGap}px)`);
+    },
+  },
+  // An active finger hold past the 150ms settle timer must not yank to bottom,
+  // 120Hz slow drags (<2px per frame) must pause following, and a -2px thumb
+  // lift jitter without downward scroll must not re-arm following.
+  {
+    run: "runSlowTouchAndHoldChecks",
+    label: "active touch hold, 120Hz slow drag, and thumb-lift jitter stay stable",
+    viewports: [
+      { ...MOBILE, hasTouch: true, userAgent: IPHONE_USER_AGENT },
+    ],
+    verify: (result) => {
+      assert.ok(result.gapDuringHold > 80, `active hold yanked to bottom (${result.gapDuringHold}px)`);
+      assert.ok(result.afterChunkGap > 150, `slow drag/jitter got snapped (${result.afterChunkGap}px)`);
+    },
+  },
+  // Switching from a paused short session to a long virtualized session must
+  // start at the bottom without inheriting old heights/offset, and sending a
+  // message while paused must reach the bottom even if an ack lands immediately.
+  {
+    run: "runSendWhilePausedAndSwitchChecks",
+    label: "switching short-to-long sessions and sending while paused both pin to bottom",
+    verify: (result) => {
+      assert.ok(result.switchGap < 4, `session switch left gap ${result.switchGap}px`);
+      assert.ok(result.sendGap < 4, `send while paused left gap ${result.sendGap}px`);
+    },
+  },
+  // Shifting exchange indices on completion must not anchor assistant_text to
+  // a different reply via its index-scoped id, and completing mid-fling must
+  // not lock the viewport against the reader's momentum.
+  {
+    run: "runAnchorShiftAndFlingChecks",
+    label: "index-shifted assistant anchor stays put and mid-fling completion does not snap",
+    verify: (result) => {
+      assert.ok(Math.abs(result.shiftPx) < 24, `shifted anchor moved by ${result.shiftPx}px`);
+      assert.ok(Math.abs(result.flingDrift) < 24, `mid-fling completion snapped by ${result.flingDrift}px`);
+    },
+  },
   // Editing a message regenerates the conversation from that point. There is
   // no optimistic pending_ack row to re-arm following, so submitting the
   // inline editor must return the viewport to the tail itself.

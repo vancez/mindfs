@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   sessionService,
   type CompactNotice,
@@ -604,6 +604,8 @@ export function useSessionStream(
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamVersion, setStreamVersion] = useState(0);
   const [streamStatusText, setStreamStatusText] = useState("");
+  const sessionPendingRef = useRef(sessionPending);
+  sessionPendingRef.current = sessionPending;
 
   const baseTimeline = useMemo(
     () =>
@@ -614,6 +616,10 @@ export function useSessionStream(
     [exchanges, exchangeAux, sessionContextWindow],
   );
 
+  // Only reset streamVersion and re-subscribe when switching sessions. Resetting
+  // streamVersion when sessionPending flips true -> false made the viewer's
+  // version comparison mistake a turn-completion rebuild for new streamed
+  // content and snap a reader who returned to the tail down to the hard bottom.
   useEffect(() => {
     setStreamVersion(0);
     setStreamStatusText("");
@@ -662,7 +668,7 @@ export function useSessionStream(
     // the turn finished during that time, those stale events would re-enter
     // the generating state forever: recompute from the authoritative live
     // stream flag, which session.done/session.error already cleared.
-    const streaming = sessionPending && sessionService.isSessionStreaming(sessionKey);
+    const streaming = sessionPendingRef.current && sessionService.isSessionStreaming(sessionKey);
     setIsStreaming(streaming);
     if (!streaming) {
       setStreamStatusText("");
@@ -671,6 +677,22 @@ export function useSessionStream(
     return () => {
       unsubscribe();
     };
+  }, [sessionKey]);
+
+  useEffect(() => {
+    if (!sessionKey) {
+      setIsStreaming(false);
+      setStreamStatusText("");
+      return;
+    }
+    if (!sessionPending) {
+      setIsStreaming(false);
+      setStreamStatusText("");
+      return;
+    }
+    if (sessionService.isSessionStreaming(sessionKey)) {
+      setIsStreaming(true);
+    }
   }, [sessionKey, sessionPending]);
 
   // Keep live running tool statuses intact while a turn is active so expanded

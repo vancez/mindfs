@@ -2401,3 +2401,351 @@ Object.assign(window, { runMarkdownOverflowChecks: async () => {
     codeBlockScrolls: pre.scrollWidth > pre.clientWidth,
   };
 }});
+
+// A streaming turn increments streamVersion; when the turn completes,
+// sessionPending flips true -> false. Resetting streamVersion to 0 on that
+// flip used to make SessionViewer treat the completion rebuild as new streamed
+// content and yank a reader who had returned to the visible tail (above the
+// hard bottom) down to the hard bottom.
+Object.assign(window, { runStreamingCompletionTailHoldChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试流式结束后不误判新内容拉底的文本。';
+  const key = 'stream-completion-tail-hold';
+  const build = (pending: boolean, extra = '') => {
+    const exchanges: any[] = [];
+    const exchange_aux: Record<string, any[]> = {};
+    for (let i = 0; i < 45; i += 1) {
+      exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+      exchanges.push({
+        seq: i * 2 + 2,
+        role: 'agent',
+        content: `回答 ${i}\n\n${line.repeat(4)}${i === 44 ? extra : ''}`,
+        timestamp: stamp,
+      });
+      exchange_aux[String(i * 2 + 2)] = [{
+        seq: i * 2 + 2,
+        line: 0,
+        toolcall: {
+          callId: `stream-hold-tool-${i}`,
+          kind: 'read',
+          status: 'complete',
+          title: `Tool ${i}`,
+          meta: {},
+          content: [{ type: 'text', text: `result ${i}` }],
+        },
+      }];
+    }
+    return { key, pending, exchanges, exchange_aux };
+  };
+  (window as any).check.replaceSession(build(true));
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  el.style.overflowAnchor = 'none';
+  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+  const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
+  const endBelow = () =>
+    Math.round(endMarker().getBoundingClientRect().top - el.getBoundingClientRect().bottom);
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  // Stream multiple chunks so streamVersion > 0 while sessionPending is true.
+  for (let i = 0; i < 3; i += 1) {
+    (window as any).check.replaceSession(build(true, `\n\n流式块 ${i}：${line}`));
+    dispatchStreamChunk(key, `流式块 ${i}`);
+    await settle(80);
+  }
+  await settle(250);
+  assert(gap() < 2, `fixture should follow stream at the tail (${gap()}px)`);
+
+  // Pause well above the tail, then slowly return to the visible tail inside
+  // the reserved padding (above the hard bottom).
+  fireTouch('touchstart', 300);
+  el.scrollTop = Math.max(0, el.scrollTop - 420);
+  fireTouch('touchmove', 360);
+  fireTouch('touchend', 360);
+  await settle(300);
+  assert(gap() > 250, `fixture should be paused above tail (${gap()}px)`);
+
+  fireTouch('touchstart', 440);
+  const targetTop = Math.max(0, maxTop() - 55);
+  let y = 440;
+  for (let step = 1; step <= 6; step += 1) {
+    y -= 20;
+    fireTouch('touchmove', y);
+    el.scrollTop = Math.round(el.scrollTop + ((targetTop - el.scrollTop) * step) / 6);
+    await settle(40);
+  }
+  fireTouch('touchend', y);
+  await settle(350);
+  assert(endBelow() <= 8, `end marker should be visible at stopped position (${endBelow()}px)`);
+  const stoppedGap = gap();
+  assert(stoppedGap > 35, `return should have stopped above hard bottom (${stoppedGap}px)`);
+
+  // Complete the turn (session.done + pending: true -> false + persisted rebuild).
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession(build(false, `\n\n流式块 2：${line}`));
+  await settle(500);
+  const afterDoneGap = gap();
+  assert(
+    Math.abs(afterDoneGap - stoppedGap) < 12,
+    `turn completion snapped a tail-armed reader (${stoppedGap}px -> ${afterDoneGap}px)`,
+  );
+
+  // Next real streamed chunk in a new turn must still follow to the bottom.
+  (window as any).check.replaceSession(build(true, `\n\n新一轮输出：${line.repeat(4)}`));
+  dispatchStreamChunk(key, '新一轮输出');
+  await settle(400);
+  const finalGap = gap();
+  assert(finalGap < 2, `new streamed content was not followed (${finalGap}px)`);
+  return { passed: true, stoppedGap, afterDoneGap, finalGap };
+}});
+
+// iOS 120Hz ProMotion slow drags move <2px per touchmove, and holding a finger
+// still while streaming exceeds the 150ms settle timer. Neither may yank the
+// viewport back to the tail, and a -2px thumb-lift jitter after scrolling up
+// must not look like a return-to-tail gesture.
+Object.assign(window, { runSlowTouchAndHoldChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试 120Hz 慢滑与长按不跳底的中文内容。';
+  const key = 'slow-touch-hold';
+  const history: any[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    history.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    history.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  let content = line.repeat(6);
+  const render = () => (window as any).check.replaceSession({
+    key,
+    pending: true,
+    exchanges: [...history, { seq: 41, role: 'user', content: '继续', timestamp: stamp }, { role: 'agent', content, timestamp: stamp }],
+    exchange_aux: {},
+  });
+  render();
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  el.style.overflowAnchor = 'none';
+  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+  const scrollToTail = async () => {
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+  };
+  await scrollToTail();
+  assert(gap() < 2, `fixture should start at bottom (${gap()}px)`);
+
+  // 1) Active finger hold for >250ms while streaming: settle timer must NOT
+  // yank scrollTop to the bottom while the finger is still down.
+  const holdTop = el.scrollTop;
+  fireTouch('touchstart', 300);
+  fireTouch('touchmove', 303);
+  content += '\n\n' + line.repeat(12);
+  render();
+  dispatchStreamChunk(key, line);
+  await settle(300);
+  const gapDuringHold = gap();
+  assert(gapDuringHold > 80, `settle timer yanked viewport while finger was still down (${gapDuringHold}px)`);
+  assert(Math.abs(el.scrollTop - holdTop) <= 4, `scrollTop moved while finger held (${holdTop} -> ${el.scrollTop})`);
+  fireTouch('touchend', 303);
+  await settle(350);
+
+  // 2) 120Hz slow upward drag (1px per touchmove inside the reserved tail area)
+  // must pause following instead of being swallowed by the 2px per-frame gate.
+  await scrollToTail();
+  fireTouch('touchstart', 300);
+  let y = 300;
+  for (let i = 0; i < 45; i += 1) {
+    y += 1;
+    fireTouch('touchmove', y);
+    el.scrollTop = Math.max(0, el.scrollTop - 1);
+  }
+  // 3) Thumb-lift -2px jitter without any downward scroll must NOT resume following.
+  fireTouch('touchmove', y - 2);
+  fireTouch('touchend', y - 2);
+  await settle(300);
+  const slowDragGap = gap();
+  assert(slowDragGap >= 35, `slow 120Hz drag should remain paused (${slowDragGap}px)`);
+  content += '\n\n' + line.repeat(10);
+  render();
+  dispatchStreamChunk(key, line);
+  await settle(300);
+  const afterChunkGap = gap();
+  assert(afterChunkGap > 150, `slow drag or lift jitter got snapped to bottom (${afterChunkGap}px)`);
+  return { passed: true, gapDuringHold, slowDragGap, afterChunkGap };
+}});
+
+// Switching from a paused short session to a long virtualized session must land
+// at the new session's bottom without inheriting the old session's row heights
+// or scroll offset. Sending a pending_ack message while paused must pin to the
+// bottom even if another timeline update arrives before the next animation frame.
+Object.assign(window, { runSendWhilePausedAndSwitchChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试短长会话切换和暂停态发送滚底的中文内容。';
+
+  // Start in a short (non-virtualized, 85-row) session and pause in the middle.
+  const shortExchanges: any[] = [];
+  for (let i = 0; i < 42; i += 1) {
+    shortExchanges.push({ seq: i * 2 + 1, role: 'user', content: `短会话问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    shortExchanges.push({ seq: i * 2 + 2, role: 'agent', content: `短会话回答 ${i}\n\n${line.repeat(4)}`, timestamp: stamp });
+  }
+  (window as any).check.replaceSession({ key: 'short-switch-src', pending: false, exchanges: shortExchanges, exchange_aux: {} });
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!el.querySelector('[data-index]'), 'source session should be non-virtualized');
+  el.style.overflowAnchor = 'none';
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
+  el.scrollTop = Math.max(0, Math.round(el.scrollHeight * 0.3));
+  await settle(350);
+  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  assert(gap() > 400, `short session should be paused in middle (${gap()}px)`);
+
+  // Switch to a long virtualized session: must land at the bottom, not at the
+  // old short session's scrollTop.
+  const longExchanges: any[] = [];
+  for (let i = 0; i < 65; i += 1) {
+    longExchanges.push({ seq: i * 2 + 1, role: 'user', content: `长会话问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    longExchanges.push({ seq: i * 2 + 2, role: 'agent', content: `长会话回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  (window as any).check.replaceSession({ key: 'long-switch-dst', pending: false, exchanges: longExchanges, exchange_aux: {} });
+  await settle(800);
+  assert(!!el.querySelector('[data-index]'), 'destination session should be virtualized');
+  const switchGap = gap();
+  assert(switchGap < 4, `switching from paused short session to long session did not land at bottom (${switchGap}px)`);
+
+  // Pause well above the bottom in the long session, then send a pending_ack
+  // user message followed immediately (same tick) by an ack update.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = Math.max(0, el.scrollTop - 1600);
+  await settle(350);
+  assert(gap() > 1000, `long session should be paused above tail (${gap()}px)`);
+
+  const optimistic = { role: 'user', content: '刚发送的新消息', timestamp: stamp, pending_ack: true };
+  (window as any).check.replaceSession({
+    key: 'long-switch-dst',
+    pending: true,
+    exchanges: [...longExchanges, optimistic],
+    exchange_aux: {},
+  });
+  // Immediate follow-up timeline update before rAF (simulates quick server ack).
+  await settle(5);
+  (window as any).check.replaceSession({
+    key: 'long-switch-dst',
+    pending: true,
+    exchanges: [...longExchanges, { seq: 131, role: 'user', content: '刚发送的新消息', timestamp: stamp }],
+    exchange_aux: {},
+  });
+  await settle(450);
+  const sendGap = gap();
+  assert(sendGap < 4, `sending a message while paused did not scroll to bottom (${sendGap}px)`);
+  return { passed: true, switchGap, sendGap };
+}});
+
+// Completion / replay anchor hardening:
+// 1) When transient rows above a paused assistant_text row collapse on re-sync,
+//    exchange indices shift so the old assistant:${idx}:0 id now belongs to a
+//    different reply. The anchor must verify contentHint and stay on the
+//    original reply instead of jumping to the shifted one.
+// 2) If a turn completes while the user is actively flinging (scroll movement
+//    within the settle window), the anchor must not lock onto a mid-fling row
+//    and fight the fling.
+Object.assign(window, { runAnchorShiftAndFlingChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试索引平移锚点校验与惯性滑行完成不锁死的中文内容。';
+  const key = 'anchor-shift-fling';
+
+  const makeHistory = (withTransient: boolean) => {
+    const exchanges: any[] = [];
+    for (let i = 0; i < 55; i += 1) {
+      exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+      if (withTransient && i === 25) {
+        exchanges.push({ role: 'thought', content: `临时思考 ${line.repeat(4)}`, thought_id: 'transient-thought-25', timestamp: stamp });
+      }
+      exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `唯一标识回答-${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+    }
+    return exchanges;
+  };
+
+  (window as any).check.replaceSession({ key, pending: true, exchanges: makeHistory(true), exchange_aux: {} });
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  el.style.overflowAnchor = 'none';
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+
+  // Scroll up to reply 35 (which sits after the transient thought at i=25).
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = Math.round(el.scrollHeight * 0.62);
+  await settle(400);
+  const findVisibleReply = () => {
+    const top = el.getBoundingClientRect().top;
+    const rows = [...el.querySelectorAll<HTMLElement>('[data-index]')];
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > top + 8 && rect.top < top + 200) {
+        const match = (row.innerText || '').match(/唯一标识回答-(\d+)/);
+        if (match) return { id: match[0], top: rect.top - top };
+      }
+    }
+    return null;
+  };
+  const before = findVisibleReply();
+  assert(!!before, 'missing visible assistant reply before re-sync');
+
+  // Foreground replay (pending stays false, or completion drops transient row)
+  // shifts exchange indices so the old assistant:${idx}:0 id now belongs to the
+  // next reply. The reader must stay on the same reply.
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession({ key, pending: false, exchanges: makeHistory(false), exchange_aux: {} });
+  await settle(500);
+  const afterRow = [...el.querySelectorAll<HTMLElement>('[data-index]')]
+    .find((node) => (node.innerText || '').includes(before!.id));
+  assert(!!afterRow, `anchored reply ${before!.id} disappeared after index shift`);
+  const shiftPx = Math.round(
+    (afterRow!.getBoundingClientRect().top - el.getBoundingClientRect().top) - before!.top,
+  );
+  assert(Math.abs(shiftPx) < 24, `index-shifted assistant id anchored to wrong reply (${shiftPx}px)`);
+
+  // Now simulate a new turn finishing right in the middle of an active fling:
+  // scroll events keep moving upward during completion; the anchor must NOT
+  // lock and snap scrollTop backward.
+  (window as any).check.replaceSession({ key, pending: true, exchanges: makeHistory(false), exchange_aux: {} });
+  await settle(300);
+  const startFlingTop = el.scrollTop;
+  el.scrollTop = Math.max(0, startFlingTop - 120);
+  await settle(30);
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession({ key, pending: false, exchanges: makeHistory(false), exchange_aux: {} });
+  for (let step = 1; step <= 4; step += 1) {
+    await settle(30);
+    el.scrollTop = Math.max(0, el.scrollTop - 100);
+  }
+  const flingEndTop = el.scrollTop;
+  await settle(250);
+  const flingDrift = Math.round(el.scrollTop - flingEndTop);
+  assert(
+    Math.abs(flingDrift) < 24,
+    `completion during active fling snapped scrollTop back (${flingEndTop} -> ${el.scrollTop})`,
+  );
+  return { passed: true, shiftPx, flingDrift };
+}});
