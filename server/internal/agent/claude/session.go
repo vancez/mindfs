@@ -3530,6 +3530,15 @@ func claudeToolResultKind(raw any) (types.ToolKind, bool) {
 	switch {
 	case has("stdout", "stderr", "interrupted", "noOutputExpected"):
 		return types.ToolKindExecute, true
+	// TaskOutput reports {retrieval_status, task:{task_id,...}} and TaskStop
+	// reports {message, task_id, task_type, command}. Both are generic tools
+	// whose cards are Other; without these cases the nested "task" reads as
+	// TaskCreate and "message" reads as Think, so the result never matches the
+	// pending call and the card stays running until the turn settles it failed.
+	case has("retrieval_status"):
+		return types.ToolKindOther, true
+	case has("task_id") && has("task_type"):
+		return types.ToolKindOther, true
 	case has("file"):
 		return types.ToolKindRead, true
 	case has("oldString", "newString", "structuredPatch", "originalFile"):
@@ -3674,6 +3683,20 @@ func matchPendingToolCallIdentity(pending map[string]types.ToolCall, candidates 
 		}
 		if len(matches) == 1 {
 			return matches[0], true
+		}
+	}
+	if taskID := toolResultTaskID(payload); taskID != "" {
+		matches := make([]string, 0, 1)
+		for _, key := range candidates {
+			if pendingToolCallTaskID(pending[key].Meta) == taskID {
+				matches = append(matches, key)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0], true
+		}
+		if len(matches) > 1 {
+			return "", false
 		}
 	}
 	if tool := taskToolForResult(payload); tool != "" {
@@ -3850,6 +3873,32 @@ func taskResultID(payload map[string]any) string {
 		}
 	}
 	return strings.TrimSpace(stringField(payload, "taskId"))
+}
+
+// toolResultTaskID returns the background task id a TaskOutput or TaskStop
+// result refers to. Both tool inputs name it "task_id" (snake case), which is
+// distinct from the TaskUpdate tool's camelCase "taskId".
+func toolResultTaskID(payload map[string]any) string {
+	if task, ok := payload["task"].(map[string]any); ok {
+		if id := strings.TrimSpace(stringField(task, "task_id")); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(stringField(payload, "task_id"))
+}
+
+func pendingToolCallTaskID(meta map[string]any) string {
+	raw := stringMeta(meta, "input")
+	if raw == "" {
+		return ""
+	}
+	var input struct {
+		TaskID string `json:"task_id"`
+	}
+	if json.Unmarshal([]byte(raw), &input) != nil {
+		return ""
+	}
+	return strings.TrimSpace(input.TaskID)
 }
 
 func pendingTaskID(meta map[string]any) string {
@@ -4093,7 +4142,13 @@ func summarizeGenericToolResultValue(value any) string {
 		}
 		return strings.Join(parts, "\n")
 	case map[string]any:
-		for _, key := range []string{"stdout", "stderr", "output", "content", "text", "error"} {
+		// TaskOutput nests the command output under task.output.
+		if task, ok := v["task"].(map[string]any); ok {
+			if text := summarizeGenericToolResultValue(task["output"]); text != "" {
+				return text
+			}
+		}
+		for _, key := range []string{"stdout", "stderr", "output", "content", "text", "error", "message"} {
 			if text := summarizeGenericToolResultValue(v[key]); text != "" {
 				return text
 			}

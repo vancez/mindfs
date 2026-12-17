@@ -1040,6 +1040,106 @@ func TestToolResultUpdateMatchesTaskListCalls(t *testing.T) {
 	}
 }
 
+func TestToolResultUpdateMatchesTaskOutputAfterParallelBashResult(t *testing.T) {
+	s := &session{}
+	bash := newRunningToolCall("call-bash", "Bash", "tool_use", json.RawMessage(`{"command":"acemusic update --json"}`))
+	taskOutput := newRunningToolCall(
+		"call-task-output",
+		"TaskOutput",
+		"tool_use",
+		json.RawMessage(`{"task_id":"bk8udgasq","block":true,"timeout":600000}`),
+	)
+	s.trackPendingToolCall(bash)
+	s.trackPendingToolCall(taskOutput)
+
+	bashUpdate, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{"stdout": "{\"available\":false}", "stderr": ""},
+	})
+	if !ok || bashUpdate.CallID != "call-bash" || bashUpdate.Status != "complete" {
+		t.Fatalf("bash update = %#v, ok=%v", bashUpdate, ok)
+	}
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"retrieval_status": "success",
+			"task": map[string]any{
+				"task_id":   "bk8udgasq",
+				"task_type": "local_bash",
+				"status":    "completed",
+				"output":    "dependency install complete\n",
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("task output result returned ok=false")
+	}
+	if update.CallID != "call-task-output" || update.Status != "complete" {
+		t.Fatalf("update = %#v, want completed TaskOutput call", update)
+	}
+	if len(update.Content) != 1 || update.Content[0].Text != "dependency install complete\n" {
+		t.Fatalf("content = %#v, want task output text", update.Content)
+	}
+	if s.hasPendingToolCall("call-task-output") {
+		t.Fatal("task output result did not drain the pending call")
+	}
+}
+
+func TestToolResultUpdateMatchesParallelTaskOutputsByTaskID(t *testing.T) {
+	s := &session{}
+	first := newRunningToolCall("call-output-a", "TaskOutput", "tool_use", json.RawMessage(`{"task_id":"task-a","block":true}`))
+	second := newRunningToolCall("call-output-b", "TaskOutput", "tool_use", json.RawMessage(`{"task_id":"task-b","block":true}`))
+	s.trackPendingToolCall(first)
+	s.trackPendingToolCall(second)
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"retrieval_status": "success",
+			"task": map[string]any{
+				"task_id":   "task-b",
+				"task_type": "local_bash",
+				"status":    "completed",
+				"output":    "task b output",
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("task output result returned ok=false")
+	}
+	if update.CallID != "call-output-b" || update.Status != "complete" {
+		t.Fatalf("update = %#v, want TaskOutput call for task-b", update)
+	}
+	if !s.hasPendingToolCall("call-output-a") || s.hasPendingToolCall("call-output-b") {
+		t.Fatal("task_id matching popped the wrong TaskOutput call")
+	}
+}
+
+func TestToolResultUpdateMatchesTaskStopResult(t *testing.T) {
+	s := &session{}
+	stop := newRunningToolCall("call-stop", "TaskStop", "tool_use", json.RawMessage(`{"task_id":"bk8udgasq"}`))
+	s.trackPendingToolCall(stop)
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"message":   "Successfully stopped task: bk8udgasq (acemusic setup)",
+			"task_id":   "bk8udgasq",
+			"task_type": "local_bash",
+			"command":   "acemusic setup",
+		},
+	})
+	if !ok {
+		t.Fatal("task stop result returned ok=false")
+	}
+	if update.CallID != "call-stop" || update.Status != "complete" {
+		t.Fatalf("update = %#v, want completed TaskStop call", update)
+	}
+	if len(update.Content) != 1 || update.Content[0].Text != "Successfully stopped task: bk8udgasq (acemusic setup)" {
+		t.Fatalf("content = %#v, want stop message", update.Content)
+	}
+	if s.hasPendingToolCall("call-stop") {
+		t.Fatal("task stop result did not drain the pending call")
+	}
+}
+
 func TestToolResultUpdateFallsBackToOnlyPendingTool(t *testing.T) {
 	s := &session{
 		pendingToolCalls: map[string]types.ToolCall{
