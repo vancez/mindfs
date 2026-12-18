@@ -1188,7 +1188,7 @@ func (s *Service) BuildPrompt(in BuildPromptInput) string {
 		if in.Session.TaskID != "" {
 			prompt += " task_id=" + in.Session.TaskID
 		}
-		prompt += ". Use MindFS task orchestration only when the user explicitly requests it or clearly expresses intent to use it. General requests to plan, split, or execute work, task complexity, and the presence of this context do not imply that intent. Only when that intent is clear, read mindfs -orchestration; create a task group with this parent session_key, then create ordinary template tasks in that group.\n"
+		prompt += ". Use MindFS task orchestration only when the user explicitly requests it or clearly expresses intent to use it. General requests to plan, split, or execute work, task complexity, and the presence of this context do not imply that intent. Only when that intent is clear, read mindfs -orchestration; create a task group with this parent session_key, then create ordinary template tasks in that group. Once orchestration is in use, do not write code in this main session: dispatch concrete requests to the relevant existing task session with -to-task; if that session's context is too large or the request is unrelated, create a new task or task group instead.\n"
 	}
 	return prependSwitchHint(in, prompt)
 }
