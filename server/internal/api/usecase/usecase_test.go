@@ -3296,6 +3296,9 @@ func TestBuildPromptAddsMindFSContextOnlyToInitialMessage(t *testing.T) {
 			if initial && taskID != "" && !strings.Contains(prompt, "task_id="+taskID) {
 				t.Fatalf("missing task identity: %s", prompt)
 			}
+			if initial && !strings.Contains(prompt, "do not write code in this main session") {
+				t.Fatalf("missing main session delegation rule: %s", prompt)
+			}
 		}
 	}
 }
