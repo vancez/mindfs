@@ -8101,7 +8101,9 @@ export function App({ onGoHome }: AppProps) {
         }
         if (isActuallyRoot) {
           setCurrentRootId(path);
-          if (!suppressTreeExpand) {
+          // Projects stay collapsed by default; only an explicit tree toggle
+          // (or revealing a file inside the project) expands the root node.
+          if (isToggle && !suppressTreeExpand) {
             setExpanded((prev) => Array.from(new Set([...prev, path])));
           }
           if (!forceDirectory) {
