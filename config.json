@@ -9,5 +9,6 @@
   "tls": false,
   "cert": "",
   "key": "",
-  "agent-config": ""
+  "agent-config": "",
+  "remote-agents": false
 }

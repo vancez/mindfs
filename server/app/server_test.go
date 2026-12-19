@@ -71,6 +71,18 @@ func TestResolveStaticDirFromExecutableUsesBuiltWebDistWhenSourceWebIsPresent(t 
 	}
 }
 
+func TestShouldSyncHostedAgentConfigDefaultsToLocalOnly(t *testing.T) {
+	if shouldSyncHostedAgentConfig(StartOptions{}) {
+		t.Fatal("default StartOptions should not fetch remote hosted agents config")
+	}
+	if !shouldSyncHostedAgentConfig(StartOptions{RemoteAgents: true}) {
+		t.Fatal("RemoteAgents=true should enable remote hosted agents config sync")
+	}
+	if shouldSyncHostedAgentConfig(StartOptions{RemoteAgents: true, NoRelayer: true}) {
+		t.Fatal("NoRelayer=true should disable remote hosted agents config sync")
+	}
+}
+
 func TestAutoAddExternalProjectRootsSkipsGitWorktrees(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found")

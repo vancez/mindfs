@@ -303,6 +303,7 @@ mindfs -agent-config /path/to/agents.json
 | `-remove` | `false` | Remove `root` from the managed directory list. If the server is running, it is removed through the local API; otherwise it is removed from the local registry. |
 | `-config string` | empty | Read startup options from a JSON file. See [`config.json`](./config.json) for a template. Explicit command-line flags override file values. |
 | `-agent-config string` | empty | Load one extra `agents.json` file. |
+| `-remote-agents` | `false` | Fetch remote `agents.json` from the relay server and merge it with local configuration (disabled by default; local config only). |
 | `-no-relayer` | `false` | Disable relay integration. Local and private-network access still work. |
 | `-e2ee` | `false` | Enable end-to-end encryption for sensitive data. The pairing code can also be used as an authentication mechanism: unpaired frontends cannot access node content. LAN access requires `-tls` to work correctly. On first enablement, the CLI prints the pairing secret. |
 | `-web-push` | `true` | Enable PWA Web Push notifications. VAPID keys are generated automatically on first start. |

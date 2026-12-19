@@ -21,6 +21,7 @@ func main() {
 	webPushFlag := flag.Bool("web-push", true, "enable PWA Web Push notifications")
 	configFlag := flag.String("config", "", "mindfs startup config file; command-line flags override file values")
 	agentConfigFlag := flag.String("agent-config", "", "extra agents.json file")
+	remoteAgentsFlag := flag.Bool("remote-agents", false, "fetch remote agents.json from relay and merge with local config")
 	notifyScriptFlag := flag.String("notify-script", "", "executable script for notification events; receives JSON payload on stdin")
 	uiTitle := flag.String("title", "MindFS", "browser tab title for the web UI; useful to tell multiple instances apart (e.g. MindFS-TX)")
 	flag.Parse()
@@ -30,7 +31,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
-	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, webPushFlag, agentConfigFlag, notifyScriptFlag)
+	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, webPushFlag, agentConfigFlag, remoteAgentsFlag, notifyScriptFlag)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -40,6 +41,7 @@ func main() {
 		Version:         version,
 		Args:            os.Args[1:],
 		AgentConfigPath: *agentConfigFlag,
+		RemoteAgents:    *remoteAgentsFlag,
 		WebPushEnabled:  *webPushFlag,
 		NotifyScript:    *notifyScriptFlag,
 		UITitle:         *uiTitle,
@@ -50,13 +52,15 @@ func main() {
 }
 
 type startupConfig struct {
-	Addr          *string `json:"addr"`
-	NoRelayer     *bool   `json:"noRelayer"`
-	NoRelayerFlag *bool   `json:"no-relayer"`
-	WebPush       *bool   `json:"webPush"`
-	WebPushFlag   *bool   `json:"web-push"`
-	AgentConfig   *string `json:"agent-config"`
-	NotifyScript  *string `json:"notify-script"`
+	Addr             *string `json:"addr"`
+	NoRelayer        *bool   `json:"noRelayer"`
+	NoRelayerFlag    *bool   `json:"no-relayer"`
+	WebPush          *bool   `json:"webPush"`
+	WebPushFlag      *bool   `json:"web-push"`
+	AgentConfig      *string `json:"agent-config"`
+	RemoteAgents     *bool   `json:"remoteAgents"`
+	RemoteAgentsFlag *bool   `json:"remote-agents"`
+	NotifyScript     *string `json:"notify-script"`
 }
 
 func loadStartupConfig(path string) (startupConfig, error) {
@@ -83,7 +87,7 @@ func visitedFlags(flags *flag.FlagSet) map[string]bool {
 	return visited
 }
 
-func applyStartupConfig(cfg startupConfig, explicit map[string]bool, addr *string, noRelayer *bool, webPush *bool, agentConfig *string, notifyScript *string) {
+func applyStartupConfig(cfg startupConfig, explicit map[string]bool, addr *string, noRelayer *bool, webPush *bool, agentConfig *string, remoteAgents *bool, notifyScript *string) {
 	if cfg.Addr != nil && !explicit["addr"] {
 		*addr = strings.TrimSpace(*cfg.Addr)
 	}
@@ -95,6 +99,9 @@ func applyStartupConfig(cfg startupConfig, explicit map[string]bool, addr *strin
 	}
 	if cfg.AgentConfig != nil && !explicit["agent-config"] {
 		*agentConfig = strings.TrimSpace(*cfg.AgentConfig)
+	}
+	if value := firstBool(cfg.RemoteAgents, cfg.RemoteAgentsFlag); value != nil && !explicit["remote-agents"] {
+		*remoteAgents = *value
 	}
 	if cfg.NotifyScript != nil && !explicit["notify-script"] {
 		*notifyScript = strings.TrimSpace(*cfg.NotifyScript)

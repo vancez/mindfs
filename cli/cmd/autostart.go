@@ -310,7 +310,7 @@ func removeAutoStart() error {
 	return nil
 }
 
-func autoStartArguments(addr string, noRelayer, e2ee, webPush, tlsEnabled bool, cert, key, agentConfig, notifyScript string) []string {
+func autoStartArguments(addr string, noRelayer, e2ee, webPush, tlsEnabled bool, cert, key, agentConfig string, remoteAgents bool, notifyScript string) []string {
 	args := []string{"--internal-autostart", "--addr", addr}
 	if noRelayer {
 		args = append(args, "--no-relayer")
@@ -323,6 +323,9 @@ func autoStartArguments(addr string, noRelayer, e2ee, webPush, tlsEnabled bool, 
 	}
 	if tlsEnabled {
 		args = append(args, "--tls")
+	}
+	if remoteAgents {
+		args = append(args, "--remote-agents")
 	}
 	for _, item := range []struct {
 		flag  string
