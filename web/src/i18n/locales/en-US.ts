@@ -650,6 +650,8 @@ export const enUS = {
   "association.noMatches": "No matching related files",
   "session.jumpLatest": "Jump to latest message",
   "session.jumpBottom": "Jump to bottom",
+  "session.loadEarlier": "Load earlier messages ({count} more)",
+  "session.loadNewer": "Load newer messages ({count} more)",
   "session.userSummary": "User message summary",
   "session.hideUserSummary": "Hide user message summary",
   "session.showUserSummary": "Show user message summary",

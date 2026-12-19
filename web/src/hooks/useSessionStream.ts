@@ -104,8 +104,7 @@ function stableTimelineID(
 // while a tool call is still running, its completion is persisted into the next
 // turn, so the same callId shows up twice. Timeline identity has to include the
 // exchange that recorded the item; duplicate keys made React reuse the wrong
-// card state (expanding B showed A's details) and collided in the virtualizer's
-// size cache, which stacked rows on top of each other.
+// card state (expanding B showed A's details).
 function exchangeScopedID(prefix: string, index: number, id: string): string {
   return `${prefix}:${index}:${id}`;
 }

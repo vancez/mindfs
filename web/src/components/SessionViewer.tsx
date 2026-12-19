@@ -1,5 +1,13 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { defaultRangeExtractor, elementScroll, useVirtualizer } from "@tanstack/react-virtual";
+import {
+  WINDOW_MAX_SNAP_ITEMS,
+  buildTurnTimeline,
+  computeEarlierWindowStart,
+  computeJumpWindow,
+  computeNewerWindowEnd,
+  computeTailWindow,
+  type TranscriptWindow,
+} from "./sessionTurns";
 import { useSessionStream, type TimelineItem } from "../hooks/useSessionStream";
 import { sessionService, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
 import { ThinkingBlock } from "./stream/ThinkingBlock";
@@ -1058,20 +1066,45 @@ function ForkIcon() {
   );
 }
 
-// Ask-user cards are virtualized and can unmount while the server is still
-// persisting an accepted answer. Keep submitted answers for the lifetime of
-// the page so a remount does not reopen the form and invite a duplicate answer.
+// Ask-user cards can unmount when the transcript window shifts away while the
+// server is still persisting an accepted answer or while a user is editing a
+// draft. Keep submitted answers and in-progress drafts for the lifetime of the
+// page so a remount preserves them.
 const submittedAskUserAnswers = new Map<string, Record<string, string>>();
+const draftAskUserAnswers = new Map<string, Record<string, AskUserQuestionDraft>>();
 const submittedAskUserAnswersLimit = 200;
 
 function submittedAskUserAnswersFor(key: string): Record<string, string> | undefined {
   return key ? submittedAskUserAnswers.get(key) : undefined;
 }
 
+function draftAskUserAnswersFor(
+  key: string,
+): Record<string, AskUserQuestionDraft> | undefined {
+  return key ? draftAskUserAnswers.get(key) : undefined;
+}
+
+function rememberDraftAskUserAnswers(
+  key: string,
+  drafts: Record<string, AskUserQuestionDraft>,
+) {
+  if (!key) {
+    return;
+  }
+  draftAskUserAnswers.set(key, drafts);
+  if (draftAskUserAnswers.size > submittedAskUserAnswersLimit) {
+    const oldest = draftAskUserAnswers.keys().next().value;
+    if (oldest) {
+      draftAskUserAnswers.delete(oldest);
+    }
+  }
+}
+
 function rememberSubmittedAskUserAnswers(key: string, answers: Record<string, string>) {
   if (!key) {
     return;
   }
+  draftAskUserAnswers.delete(key);
   submittedAskUserAnswers.set(key, { ...answers });
   if (submittedAskUserAnswers.size > submittedAskUserAnswersLimit) {
     const oldest = submittedAskUserAnswers.keys().next().value;
@@ -1121,9 +1154,12 @@ function AskUserQuestionCard({
       ? `${rootId}::${sessionKey}::${toolUseId}`
       : "";
   const cachedAnswers = submittedAskUserAnswersFor(answerStateKey);
-  const [drafts, setDrafts] = useState<Record<string, AskUserQuestionDraft>>(() =>
-    askUserQuestionDrafts(questions, cachedAnswers || persistedAnswers),
-  );
+  const [drafts, setDrafts] = useState<Record<string, AskUserQuestionDraft>>(() => {
+    if (cachedAnswers || hasPersistedAnswers) {
+      return askUserQuestionDrafts(questions, cachedAnswers || persistedAnswers);
+    }
+    return draftAskUserAnswersFor(answerStateKey) || askUserQuestionDrafts(questions, {});
+  });
   const [submitted, setSubmitted] = useState(hasPersistedAnswers || !!cachedAnswers);
   const answerStateKeyRef = useRef(answerStateKey);
   const answers: Record<string, string> = {};
@@ -1171,7 +1207,7 @@ function AskUserQuestionCard({
       return;
     }
     if (keyChanged) {
-      setDrafts({});
+      setDrafts(draftAskUserAnswersFor(answerStateKey) || {});
       setSubmitted(false);
       setSubmitError("");
     }
@@ -1190,10 +1226,14 @@ function AskUserQuestionCard({
     update: (draft: AskUserQuestionDraft) => AskUserQuestionDraft,
   ) => {
     const key = `q_${index}`;
-    setDrafts((prev) => ({
-      ...prev,
-      [key]: update(prev[key] || { selected: [], custom: "" }),
-    }));
+    setDrafts((prev) => {
+      const next = {
+        ...prev,
+        [key]: update(prev[key] || { selected: [], custom: "" }),
+      };
+      rememberDraftAskUserAnswers(answerStateKey, next);
+      return next;
+    });
   };
   const toggleAnswer = (
     index: number,
@@ -1474,257 +1514,6 @@ function timelineItemSpacing(
   return "16px";
 }
 
-// Row height used by the virtualizer until a row is measured. An estimate far
-// from the real height shows up as a blank band between rows, inflates the
-// scroll range, and — on iOS, where the virtualizer defers its scrollTop
-// corrections until the finger lifts — makes the transcript visibly slide
-// under the gesture. The old estimate assumed 90 characters per 22px line,
-// which is ~4x too small for a phone-width (390px) transcript: a 1,500
-// character reply measured ~2,100px but was estimated at ~450px, so every row
-// entering from the top during an upward drag shifted the content by more than
-// a screen and the deferred correction yanked it back after the swipe.
-//
-// Estimate from the rendered layout instead: measure the text with the
-// transcript's own font, wrap it at the real column width, then add the line
-// height and the 1em paragraph margin MarkdownViewer applies. Collapsed tool
-// cards and thinking blocks are ~36-40px; todo/plan cards are ~64px.
-const TRANSCRIPT_ESTIMATE_HORIZONTAL_PADDING = 32;
-const ASSISTANT_ESTIMATE_FONT_SIZE = 15;
-const ASSISTANT_ESTIMATE_LINE_HEIGHT = 1.75;
-const USER_ESTIMATE_FONT_SIZE = 14;
-const USER_ESTIMATE_LINE_HEIGHT = 1.5;
-const USER_ESTIMATE_HORIZONTAL_PADDING = 32;
-const USER_ESTIMATE_MAX_WIDTH_RATIO = 0.8;
-const CODE_ESTIMATE_LINE_HEIGHT = 20.8;
-const CODE_ESTIMATE_BLOCK_OVERHEAD = 77;
-const LIST_ESTIMATE_INDENT_EM = 1.4;
-const HEADING_ESTIMATE_FONT_SCALES = [1.6, 1.333, 1.133, 1, 1, 1];
-
-type EstimateTextMetrics = {
-  fontFamily: string;
-  fontScale: number;
-  context: CanvasRenderingContext2D | null;
-  configuredFont: string;
-};
-
-function createEstimateTextMetrics(
-  fontFamily: string,
-  fontScale: number,
-): EstimateTextMetrics {
-  let context: CanvasRenderingContext2D | null = null;
-  if (typeof document !== "undefined") {
-    try {
-      context = document.createElement("canvas").getContext("2d");
-    } catch {
-      context = null;
-    }
-  }
-  return { fontFamily, fontScale, context, configuredFont: "" };
-}
-
-function isWideEstimateCharacter(code: number): boolean {
-  return (
-    (code >= 0x1100 && code <= 0x115f) ||
-    (code >= 0x2e80 && code <= 0x303f) ||
-    (code >= 0x3040 && code <= 0x33ff) ||
-    (code >= 0x3400 && code <= 0x4dbf) ||
-    (code >= 0x4e00 && code <= 0x9fff) ||
-    (code >= 0xa000 && code <= 0xa4cf) ||
-    (code >= 0xac00 && code <= 0xd7a3) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    (code >= 0xfe30 && code <= 0xfe4f) ||
-    (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f300 && code <= 0x1faff) ||
-    (code >= 0x20000 && code <= 0x3fffd)
-  );
-}
-
-function estimateFallbackTextWidth(text: string, fontSize: number): number {
-  let width = 0;
-  for (const character of text) {
-    if (character === "\t") {
-      width += fontSize * 1.2;
-    } else if (character === " ") {
-      width += fontSize * 0.3;
-    } else if (isWideEstimateCharacter(character.codePointAt(0) || 0)) {
-      width += fontSize;
-    } else {
-      width += fontSize * 0.5;
-    }
-  }
-  return width;
-}
-
-function measureEstimateTextWidth(
-  text: string,
-  fontSize: number,
-  metrics?: EstimateTextMetrics | null,
-): number {
-  const context = metrics?.context;
-  if (metrics && context) {
-    const font = `${fontSize}px ${metrics.fontFamily || "sans-serif"}`;
-    if (metrics.configuredFont !== font) {
-      context.font = font;
-      metrics.configuredFont = font;
-    }
-    return context.measureText(text).width;
-  }
-  return estimateFallbackTextWidth(text, fontSize);
-}
-
-// Inline Markdown tokens do not consume width when rendered. Strip the common
-// ones so a link target or emphasis marker does not add phantom lines.
-function stripMarkdownTokensForEstimate(line: string): string {
-  return line
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/<[^>]+>/g, "")
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(/(\*\*|__|~~)/g, "")
-    .replace(/^\s{0,3}(>\s?)+/, "")
-    .replace(/^\s{0,3}([-*+]|\d+[.)])\s+/, "");
-}
-
-function estimateWrappedLineCount(
-  line: string,
-  width: number,
-  fontSize: number,
-  metrics?: EstimateTextMetrics | null,
-): number {
-  if (!line) {
-    return 1;
-  }
-  const textWidth = measureEstimateTextWidth(line, fontSize, metrics);
-  if (width <= 0) {
-    return Math.max(1, Math.ceil(textWidth / (fontSize * 14)));
-  }
-  // Word-wrapped Latin text leaves part of each line unused; CJK breaks
-  // between characters and fills the line.
-  const effectiveWidth = /\s/.test(line.trim()) ? width * 0.96 : width;
-  return Math.max(1, Math.ceil(textWidth / effectiveWidth));
-}
-
-function estimateAssistantTextHeight(
-  content: string,
-  width: number,
-  metrics?: EstimateTextMetrics | null,
-): number {
-  const fontScale = metrics?.fontScale || 1;
-  const fontSize = ASSISTANT_ESTIMATE_FONT_SIZE * fontScale;
-  const lineHeight = fontSize * ASSISTANT_ESTIMATE_LINE_HEIGHT;
-  const paragraphMargin = fontSize;
-  let height = 0;
-  let paragraphLines = 0;
-  let inCodeBlock = false;
-  const flushParagraph = () => {
-    if (paragraphLines > 0) {
-      height += paragraphLines * lineHeight + paragraphMargin;
-      paragraphLines = 0;
-    }
-  };
-  for (const rawLine of content.split("\n")) {
-    if (rawLine.trim().startsWith("```")) {
-      flushParagraph();
-      if (inCodeBlock) {
-        // Code blocks carry their own padding and 1.5em margins.
-        height += CODE_ESTIMATE_BLOCK_OVERHEAD * fontScale;
-      }
-      inCodeBlock = !inCodeBlock;
-      continue;
-    }
-    if (inCodeBlock) {
-      // Code blocks render at a smaller monospace size with one line box per
-      // source line.
-      height += CODE_ESTIMATE_LINE_HEIGHT * fontScale;
-      continue;
-    }
-    if (!rawLine.trim()) {
-      flushParagraph();
-      continue;
-    }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(rawLine);
-    if (heading) {
-      flushParagraph();
-      const headingFontSize =
-        fontSize *
-        HEADING_ESTIMATE_FONT_SCALES[Math.min(heading[1].length, 6) - 1];
-      const headingLines = estimateWrappedLineCount(
-        stripMarkdownTokensForEstimate(heading[2]),
-        width,
-        headingFontSize,
-        metrics,
-      );
-      height += headingLines * headingFontSize * ASSISTANT_ESTIMATE_LINE_HEIGHT;
-      continue;
-    }
-    const isListItem = /^\s{0,3}([-*+]|\d+[.)])\s+/.test(rawLine);
-    paragraphLines += estimateWrappedLineCount(
-      stripMarkdownTokensForEstimate(rawLine),
-      isListItem ? Math.max(40, width - fontSize * LIST_ESTIMATE_INDENT_EM) : width,
-      fontSize,
-      metrics,
-    );
-  }
-  flushParagraph();
-  return height;
-}
-
-function estimateUserTextHeight(
-  content: string,
-  width: number,
-  metrics?: EstimateTextMetrics | null,
-): number {
-  const fontScale = metrics?.fontScale || 1;
-  const fontSize = USER_ESTIMATE_FONT_SIZE * fontScale;
-  const lineHeight = fontSize * USER_ESTIMATE_LINE_HEIGHT;
-  let lines = 0;
-  for (const rawLine of content.split("\n")) {
-    lines += estimateWrappedLineCount(rawLine, width, fontSize, metrics);
-  }
-  return lines * lineHeight;
-}
-
-function estimateTimelineRowSize(
-  item: TimelineItem | undefined,
-  layoutWidth = 0,
-  metrics?: EstimateTextMetrics | null,
-  rowSpacing = 0,
-): number {
-  if (!item) {
-    return 40 + rowSpacing;
-  }
-  if (item.type === "tool" || item.type === "thought") {
-    // Collapsed header rows: 6px vertical padding, a 12px/1.5 title line and
-    // a border. Isolated rows add the 16px transcript spacing, auxiliary runs
-    // only 6px. 40px overestimated a dense think/tool sequence by ~8px per
-    // row, which is exactly the kind of accumulated delta iOS applies in a
-    // burst after an upward drag.
-    return 32 + rowSpacing;
-  }
-  if (item.type === "todo" || item.type === "tasks" || item.type === "plan" || item.type === "compact") {
-    return 64 + rowSpacing;
-  }
-  const content = item.content || "";
-  if (!content.trim()) {
-    return 56 + rowSpacing;
-  }
-  const innerWidth = Math.max(
-    0,
-    layoutWidth - TRANSCRIPT_ESTIMATE_HORIZONTAL_PADDING,
-  );
-  if (item.type === "user_text") {
-    const bubbleWidth = Math.max(
-      80,
-      innerWidth * USER_ESTIMATE_MAX_WIDTH_RATIO - USER_ESTIMATE_HORIZONTAL_PADDING,
-    );
-    // 20px bubble padding + the timestamp line under the bubble.
-    return 40 + estimateUserTextHeight(content, bubbleWidth, metrics) + rowSpacing;
-  }
-  // Assistant meta row (when visible) plus the measured row spacing.
-  return 22 + estimateAssistantTextHeight(content, innerWidth, metrics) + rowSpacing;
-}
-
 function shouldDefaultCollapseRelatedFiles(
   isMobile: boolean,
   relatedFileCount: number,
@@ -1766,40 +1555,60 @@ const SESSION_TAIL_CONTROLS_OFFSET = 16;
 const SESSION_TAIL_CONTROLS_SIZE = 34;
 const SESSION_TAIL_CONTROLS_BADGE_OVERHANG = 7;
 const SESSION_TAIL_CONTROLS_GAP = 8;
-// How long after the last real transcript scroll the reader still owns the
-// viewport. Tail-following must not write scrollTop during that window unless
-// new content actually arrived: resuming following near the tail arms the next
-// content update instead of yanking the viewport out from under an in-flight
-// gesture (iOS momentum keeps firing scroll events after touchend, and
-// virtualizer measurement changes look like content growth).
 const SESSION_USER_SCROLL_SETTLE_MS = 160;
-// A completion re-sync can land well after the stream flag flips (network,
-// E2EE, large sessions) and the re-keyed rows keep settling after it. Keep the
-// completion reading anchor available across that window, bounded so a stale
-// hold can never fight the reader forever. Real wheel/touch/key input releases
-// it immediately; bare scroll events are ignored while a rebuild is being laid
-// out (see SESSION_COMPLETION_REBUILD_GRACE_MS).
-const SESSION_COMPLETION_HOLD_MAX_MS = 12000;
-// After the last post-completion timeline rebuild, hold for this long so the
-// re-keyed rows and late markdown/code layout finish under the anchor.
-const SESSION_COMPLETION_HOLD_SETTLE_MS = 2000;
-// Scroll events that arrive while a completion rebuild is being laid out are
-// the browser/scroller correcting itself, not a reading gesture. The hold
-// ignores them for this long after the rebuild and after it is first armed.
-const SESSION_COMPLETION_REBUILD_GRACE_MS = 400;
+const SESSION_EDGE_LOAD_SETTLE_MS = 180;
+const SESSION_EDGE_LOAD_MIN_PX = 720;
+const SESSION_EDGE_LOAD_COOLDOWN_MS = 200;
+// Silently hydrate older turns while the reader is idle so upward flings
+// already have plenty of real DOM runway above the viewport.
+const SESSION_IDLE_PRELOAD_INITIAL_DELAY_MS = 950;
+const SESSION_IDLE_PRELOAD_STEP_DELAY_MS = 600;
+const SESSION_IDLE_PRELOAD_QUIET_MS = 700;
+const SESSION_IDLE_PRELOAD_MAX_ITEMS = 480;
 
-type ReadingAnchor = {
-  itemId: string;
-  // Stable identities. Timeline ids include the live exchange index, so tools
-  // and thoughts are often re-keyed when the turn is persisted; the callId /
-  // thoughtId still identify the same row.
-  toolCallId: string;
-  thoughtId: string;
-  contentHint: string;
-  type: string;
+// Coordinate helpers for the flex-direction: column-reverse transcript:
+//   scrollTop = 0                              -> bottom (newest messages)
+//   scrollTop = -(scrollHeight - clientHeight) -> top (oldest messages)
+// Prepending older messages at the visual top extends the negative range
+// without changing scrollTop or interrupting iOS 120fps native momentum.
+function getMaxScroll(el: HTMLElement): number {
+  return Math.max(0, el.scrollHeight - el.clientHeight);
+}
+
+function getDistanceFromBottom(el: HTMLElement): number {
+  return Math.max(0, -el.scrollTop);
+}
+
+function getDistanceFromTop(el: HTMLElement): number {
+  return Math.max(0, getMaxScroll(el) + el.scrollTop);
+}
+
+function clampReverseScrollTop(el: HTMLElement, top: number): number {
+  return Math.max(-getMaxScroll(el), Math.min(0, top));
+}
+
+type DomReadingAnchor = {
+  sessionId: string;
+  renderKey: string;
   index: number;
-  offset: number;
-  sessionKey: string;
+  callId: string;
+  thoughtId: string;
+  itemType: string;
+  contentHint: string;
+  top: number;
+};
+
+type BottomAppendAnchor = {
+  anchorKey: string;
+  beforeTop: number;
+};
+
+type WindowState = {
+  sessionId: string;
+  initialized: boolean;
+  start: number;
+  end: number;
+  attachedToTail: boolean;
 };
 
 const EMPTY_EXCHANGES: NonNullable<SessionItem["exchanges"]> = [];
@@ -1844,69 +1653,30 @@ function SessionViewerInner({
   });
   const replyInfoPreferences = useReplyInfoPreferences();
   const visibleReplyInfo = isMobile ? replyInfoPreferences : DEFAULT_REPLY_INFO_PREFERENCES;
-  const [savedPromptKeys, setSavedPromptKeys] = useState<Record<string, true>>(
-    {},
-  );
-  const [copiedMessageKeys, setCopiedMessageKeys] = useState<
-    Record<string, true>
-  >({});
+  const [savedPromptKeys, setSavedPromptKeys] = useState<Record<string, true>>({});
+  const [copiedMessageKeys, setCopiedMessageKeys] = useState<Record<string, true>>({});
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const onFileClickRef = useRef(onFileClick);
+  const handleMarkdownFileClick = useCallback((path: string) => {
+    onFileClickRef.current?.({ path });
+  }, []);
   const copyResetTimersRef = useRef<Record<string, number>>({});
   const relatedFilesDefaultStateRef = useRef<string>("");
   const userSummaryRootRef = useRef<HTMLDivElement | null>(null);
   const userSummaryListRef = useRef<HTMLDivElement | null>(null);
-  // The transcript swaps between the regular list and the virtualizer at 100
-  // items. That swap rebuilds the scroll body from size estimates; keep the
-  // measured row heights and the reading offset so the viewport survives it.
-  const nonVirtualItemHeightsRef = useRef<Map<number, number> | null>(null);
-  // Text estimates scan the whole message, and the virtualizer re-estimates
-  // every unmeasured row whenever one row is measured. Cache by stable item id
-  // and layout width so scrolling through a long history does not re-scan
-  // every message on each frame.
-  const estimateRowSizeCacheRef = useRef<Map<string, number>>(new Map());
-  const estimateTextMetricsRef = useRef<EstimateTextMetrics | null>(null);
-  const lastKnownScrollTopRef = useRef(0);
-  const pendingScrollRestoreRef = useRef<number | null>(null);
-  const pendingScrollRestoreDeadlineRef = useRef(0);
-  const previousVirtualizedRef = useRef<boolean | null>(null);
-  const previousVirtualizedSessionRef = useRef<string | null>(null);
-  // The virtualizer compensates row-height corrections by writing scrollTop.
-  // Remember both the clamped and raw write so the scroll listener can still
-  // recognize a write that the browser clamped to 0 or maxTop.
-  const virtualizerScrollWriteRef = useRef({ at: 0, offset: 0, rawOffset: 0 });
-  // Tail pins write scrollTop themselves; remember the last write so the
-  // scroll listener does not mistake it for a reading gesture.
-  const sessionStickWriteRef = useRef({ at: 0, offset: 0, rawOffset: 0 });
-  // Explicit navigation jumps (user summary, search target) write scrollTop
-  // without wanting to look like a user return gesture near the tail.
-  const programmaticScrollWriteRef = useRef({ at: 0, offset: 0, rawOffset: 0 });
-  // Timestamp of the last scroll movement that came from the reader (wheel,
-  // touch/momentum, scrollbar, keyboard) rather than from a tail pin, a
-  // virtualizer measurement or a reading-anchor correction.
-  const lastUserViewportMovementAtRef = useRef(0);
-  // True while a finger is on the transcript, including the stationary pauses
-  // of a slow drag. Scroll events are sparse during those pauses, so the
-  // timestamp window alone expired and a late measurement could pin the tail
-  // out from under the gesture.
-  const touchActiveRef = useRef(false);
-  // True when streamed content arrived while a finger was still down on a
-  // following transcript; deferred until the finger lifts so we never fight
-  // an active iOS drag.
-  const pendingStreamPinAfterTouchRef = useRef(false);
-  // Following was re-armed by a return gesture while the viewport still sits
-  // above the hard bottom (inside the reserved tail padding). The reader owns
-  // that position until they reach the bottom or new content streams in: a
-  // completion re-sync or a late layout change must not pin the tail.
-  const followArmedAboveBottomRef = useRef(false);
-  // Last stream version seen by the tail-following effect. A timeline change
-  // with an unchanged version is a re-sync / row rebuild, not new content.
-  const followStreamVersionRef = useRef(0);
-  const sessionStickSettleTimersRef = useRef<number[]>([]);
-  const previousLoadingRef = useRef(loading);
+
   const sessionKey = session?.key || session?.session_key || null;
-  const [editingMessage, setEditingMessage] = useState<{ seq: number; original: string; timestamp: string; content: string } | null>(null);
+  const currentSessionId = `${rootId || ""}:${sessionKey || ""}`;
+  const currentSessionIdRef = useRef(currentSessionId);
+  currentSessionIdRef.current = currentSessionId;
+
+  const [editingMessage, setEditingMessage] = useState<{
+    seq: number;
+    original: string;
+    timestamp: string;
+    content: string;
+  } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState("");
   const editSubmitting = useRef(false);
@@ -1917,91 +1687,111 @@ function SessionViewerInner({
     editSubmitting.current = false;
     editComposing.current = false;
     setSavingEdit(false);
-    return () => { ++editVersion.current; };
+    return () => {
+      ++editVersion.current;
+    };
   }, [rootId, sessionKey]);
-  const submitEdit = async () => {
-    if (!rootId || !sessionKey || !editingMessage?.content.trim() || editSubmitting.current) return;
-    const version = editVersion.current;
-    editSubmitting.current = true;
-    setSavingEdit(true);
+  useEffect(() => {
+    setEditingMessage(null);
     setEditError("");
-    try {
-      await sessionService.editMessage(rootId, sessionKey, editingMessage.seq, editingMessage.content, editingMessage.original, editingMessage.timestamp);
-      if (version === editVersion.current) {
-        setEditingMessage(null);
-        // Editing restarts the conversation from the edited message, and the
-        // regenerated reply streams at the tail. Unlike a normal send there
-        // is no optimistic pending_ack row to re-arm following, so the edit
-        // taps or the scroll used to reach the message could leave the
-        // reader paused above the new reply. Return to the tail like a send.
-        resumeFollowing();
-        window.requestAnimationFrame(() => {
-          if (shouldStickToBottomRef.current) {
-            stickSessionToBottom("auto");
-          }
-        });
-      }
-    } catch (error) {
-      if (version === editVersion.current) setEditError(error instanceof Error ? error.message : String(error));
-    } finally {
-      if (version === editVersion.current) { editSubmitting.current = false; setSavingEdit(false); }
-    }
-  };
-  useEffect(() => { setEditingMessage(null); setEditError(""); }, [rootId, sessionKey]);
+  }, [rootId, sessionKey]);
+
   const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : EMPTY_EXCHANGES;
   const isAwaiting = !!(session as any)?.pending;
-  const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } = useSessionStream(
-    sessionKey,
-    exchanges,
-    session?.exchange_aux || EMPTY_EXCHANGE_AUX,
-    session?.context_window,
-    isAwaiting,
-  );
+  const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } =
+    useSessionStream(
+      sessionKey,
+      exchanges,
+      session?.exchange_aux || EMPTY_EXCHANGE_AUX,
+      session?.context_window,
+      isAwaiting,
+    );
   const timeline = useMemo(() => sanitizeAskUserTimeline(rawTimeline), [rawTimeline]);
-  const shouldStickToBottomRef = useRef(true);
-  // Set when the reader explicitly pauses tail-following (wheel up, upward
-  // touch drag, expanded card, summary/search jump). While set, the tail-slop
-  // rule must not silently re-enable following: a streamed append can land
-  // while the viewport is still within a few pixels of the tail, and
-  // re-arming there drags the reader back down on every chunk.
-  const userPausedFollowingRef = useRef(false);
-  // scrollTop where the current reading pause began. The transcript reserves
-  // tall tail space for the floating controls, so the newest message can be
-  // fully visible long before the hard scroll bottom. Comparing against this
-  // origin (instead of the content height, which keeps growing while the
-  // reply streams) tells the settle check whether the reader actually moved
-  // up or simply stopped where the tail was when they touched.
-  const pauseOriginTopRef = useRef(0);
-  // The pause was an explicit navigation (expanded card, summary/search jump),
-  // not a reading gesture. The settle check may re-arm a stray gesture pause,
-  // but it must never undo one of these: the reader asked to stay there.
-  const intentionalPauseRef = useRef(false);
-  // The current pause began with a finger drag, which on a phone can be a
-  // 2-3px tap drift rather than a reading scroll. Wheel pauses are explicit
-  // even when the view did not move, so only touch pauses may re-arm purely
-  // because the position did not change.
-  const touchPauseRef = useRef(false);
-  // Last time the reader moved toward the tail (wheel down, finger up). Only
-  // explicit downward intent may resume following from the reserved tail
-  // area; virtualizer/layout corrections must not re-arm it by themselves.
-  const lastDownwardIntentAtRef = useRef(0);
-  // Last time a non-layout scroll event actually moved scrollTop downward.
-  // Prevents a -2px thumb-lift jitter after an upward swipe from looking like
-  // a return-to-tail gesture inside the settle timer.
-  const lastDownwardScrollAtRef = useRef(0);
-  const lastPendingUserKeyRef = useRef("");
-  const latestUserIndex = timeline.reduce((last, item, index) => item.type === "user_text" ? index : last, -1);
-  const latestCompletedReplyIndex = useMemo(() => {
-    for (let index = timeline.length - 1; index >= 0; index--) {
-      if (timeline[index].type === "assistant_text" &&
-          (timeline[index + 1]?.type === "user_text" || (index === timeline.length - 1 && !isStreaming))) return index;
+  const turnModel = useMemo(() => buildTurnTimeline(timeline), [timeline]);
+  const turnModelRef = useRef(turnModel);
+  turnModelRef.current = turnModel;
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
+
+  // Bounded turn-aligned normal-flow window. Long sessions mount only the
+  // active slice of turns in regular DOM flow so iOS momentum scrolling never
+  // fights dynamic row measurement or deferred scrollTop writes.
+  const [windowState, setWindowState] = useState<WindowState>(() => ({
+    sessionId: currentSessionId,
+    initialized: timeline.length > 0,
+    ...computeTailWindow(turnModel.turns, timeline.length),
+  }));
+  const isWindowInitialized =
+    windowState.sessionId === currentSessionId && windowState.initialized;
+  const effectiveWindow: TranscriptWindow = isWindowInitialized
+    ? {
+        start: Math.max(0, Math.min(windowState.start, timeline.length)),
+        end: windowState.attachedToTail
+          ? timeline.length
+          : Math.max(
+              Math.max(0, Math.min(windowState.start, timeline.length)),
+              Math.min(windowState.end, timeline.length),
+            ),
+        attachedToTail: windowState.attachedToTail,
+      }
+    : computeTailWindow(turnModel.turns, timeline.length);
+  const effectiveWindowRef = useRef(effectiveWindow);
+  effectiveWindowRef.current = effectiveWindow;
+
+  useLayoutEffect(() => {
+    if (timeline.length === 0) {
+      if (windowState.sessionId !== currentSessionId) {
+        setWindowState({
+          sessionId: currentSessionId,
+          initialized: false,
+          start: 0,
+          end: 0,
+          attachedToTail: true,
+        });
+      }
+      return;
     }
-    return -1;
-  }, [timeline, isStreaming]);
-  const lastSessionKeyRef = useRef<string | null>(null);
+    if (windowState.sessionId === currentSessionId && windowState.initialized) {
+      return;
+    }
+    const initial = computeTailWindow(turnModel.turns, timeline.length);
+    setWindowState({
+      sessionId: currentSessionId,
+      initialized: true,
+      ...initial,
+    });
+  }, [currentSessionId, timeline.length, turnModel.turns, windowState.sessionId, windowState.initialized]);
+
+  // Minimal scroll & tail-following state machine for normal DOM flow.
+  const isFollowingRef = useRef(true);
+  const holdAboveBottomRef = useRef(false);
+  const intentionalPauseRef = useRef(false);
+  const touchActiveRef = useRef(false);
+  const touchPauseRef = useRef(false);
+  const pauseOriginTopRef = useRef(0);
+  const pendingStreamPinAfterTouchRef = useRef(false);
+  const lastUserScrollAtRef = useRef(0);
+  const lastAutoEdgeLoadAtRef = useRef(0);
+  const edgeLoadArmedRef = useRef(true);
+  const lastDownwardIntentAtRef = useRef(0);
+  const lastDownwardScrollAtRef = useRef(0);
+  const ownScrollWriteRef = useRef({ at: 0, offset: 0, rawOffset: 0 });
+  const readingAnchorRef = useRef<DomReadingAnchor | null>(null);
+  const bottomAppendAnchorRef = useRef<BottomAppendAnchor | null>(null);
+  const momentumStopRef = useRef<{
+    cancel: () => void;
+    done: () => void;
+  } | null>(null);
+  const pendingJumpIndexRef = useRef<number | null>(null);
+  const pendingTailScrollRef = useRef(false);
+  const prevTimelineForAnchorRef = useRef<TimelineItem[] | null>(null);
+  const followStreamVersionRef = useRef(0);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const previousLoadingRef = useRef(loading);
+  const lastPendingUserKeyRef = useRef("");
   const targetSeqScrollKeyRef = useRef("");
-  const targetSeqFrameRef = useRef<number | null>(null);
-  const targetSeqTimerRefs = useRef<number[]>([]);
+  const viewportStickFrameRef = useRef<number | null>(null);
+
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [userSummaryHoverOpen, setUserSummaryHoverOpen] = useState(false);
   const [userSummaryPinnedOpen, setUserSummaryPinnedOpen] = useState(false);
@@ -2014,48 +1804,28 @@ function SessionViewerInner({
     return status === "complete" || status === "completed" || status === "done";
   }).length;
   const [currentUserMessageIndex, setCurrentUserMessageIndex] = useState(0);
-  const viewportStickFrameRef = useRef<number | null>(null);
-  // Completion re-syncs the transcript with the persisted exchanges. Rows
-  // above the reader (a transient optimistic user copy, thought/tool exchanges
-  // folded into exchange_aux) can disappear or be re-keyed in one commit, and
-  // the virtualizer does not compensate for rows removed above the viewport:
-  // the text under the reader jumps. Pin the top visible row's screen offset
-  // across the completion re-sync and the layout settling that follows.
-  const previousStreamingRef = useRef(isStreaming);
-  const previousAwaitingRef = useRef(isAwaiting);
-  const previousCompletionSessionRef = useRef(sessionKey);
-  // The completion update can render in the same commit that flips the
-  // stream flag, so the post-commit effect is already too late to see the
-  // pre-update layout. Track the reader's top row on every paused scroll.
-  const liveReadingAnchorRef = useRef<ReadingAnchor | null>(null);
-  const readingAnchorRef = useRef<ReadingAnchor | null>(null);
-  const readingAnchorFrameRef = useRef<number | null>(null);
-  const readingAnchorDeadlineRef = useRef(0);
-  // Hard cap for the current completion hold and the timeline it started from.
-  // Each later rebuild shortens the deadline to a settle window (bounded by
-  // the cap) instead of leaving the scroll unlocked.
-  const completionHoldCapRef = useRef(0);
-  const completionHeldTimelineRef = useRef<TimelineItem[] | null>(null);
-  const previousAnchorTimelineRef = useRef<TimelineItem[] | null>(null);
-  const readingAnchorArmedAtRef = useRef(0);
-  // Last timeline rebuild. Scroll events right after one are layout
-  // corrections, not a reading gesture.
-  const timelineRebuildAtRef = useRef(0);
-  const readingAnchorWriteRef = useRef({ at: 0, offset: 0 });
-  const timelineRef = useRef(timeline);
-  timelineRef.current = timeline;
-  const readingSessionKeyRef = useRef(sessionKey);
-  readingSessionKeyRef.current = sessionKey;
+
+  const latestUserIndex = timeline.reduce(
+    (last, item, index) => (item.type === "user_text" ? index : last),
+    -1,
+  );
+  const latestCompletedReplyIndex = useMemo(() => {
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      if (
+        timeline[index].type === "assistant_text" &&
+        (timeline[index + 1]?.type === "user_text" ||
+          (index === timeline.length - 1 && !isStreaming))
+      ) {
+        return index;
+      }
+    }
+    return -1;
+  }, [timeline, isStreaming]);
+
   const toolViewCache = useMemo<ToolCallViewCache>(
     () => ({ expanded: new Map(), details: new Map() }),
     [rootId, sessionKey],
   );
-  // Tool timeline ids include the exchange index because a call persisted in
-  // two exchanges renders twice. That index is not stable across a live turn:
-  // a call starts in a transient role:"tool" exchange and moves into the agent
-  // exchange's aux list when the finished turn is re-synced, so the card is
-  // remounted under a new key. Use the callId as the expansion key whenever it
-  // is unambiguous, otherwise an expanded card closed itself on completion.
   const duplicatedToolCallIds = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of timeline) {
@@ -2070,10 +1840,6 @@ function SessionViewerInner({
         .map(([callId]) => callId),
     );
   }, [timeline]);
-  // Thoughts move from a transient role:"thought" exchange into the agent
-  // exchange's aux list the same way, so their expansion cache must be keyed by
-  // the server thought id instead of the exchange-scoped timeline id. Thoughts
-  // without an id keep the timeline key.
   const duplicatedThoughtIds = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of timeline) {
@@ -2086,550 +1852,132 @@ function SessionViewerInner({
         .map(([thoughtId]) => thoughtId),
     );
   }, [timeline]);
-  const timelineNavigation = useMemo(() => {
-    let userIndex = 0;
-    let previousTimestamp = "";
-    const seqIndices = new Map<number, number>();
-    const userIndices: number[] = [];
-    const pendingQuestionIndices: number[] = [];
-    const rows = timeline.map((item, index) => {
-      const previousUserTime = previousTimestamp;
-      if (item.type === "user_text") {
-        userIndex += 1;
-        previousTimestamp = item.timestamp || "";
-        userIndices.push(index);
+
+  const writeScrollTop = useCallback(
+    (container: HTMLDivElement, top: number, behavior: ScrollBehavior = "auto") => {
+      const clamped = clampReverseScrollTop(container, top);
+      ownScrollWriteRef.current = {
+        at: performance.now(),
+        offset: clamped,
+        rawOffset: top,
+      };
+      if (behavior === "auto" || behavior === "instant") {
+        container.scrollTop = clamped;
+      } else {
+        container.scrollTo({ top: clamped, behavior });
       }
-      if ("seq" in item && item.seq && !seqIndices.has(item.seq)) seqIndices.set(item.seq, index);
-      // Keep unanswered forms mounted so scrolling cannot discard a user's draft.
-      if (item.type === "tool" && isAskUserToolCall(item.toolCall) &&
-          Object.keys(getAskUserAnswers(item.toolCall)).length === 0) {
-        pendingQuestionIndices.push(index);
+    },
+    [],
+  );
+
+  const cancelMomentumStop = useCallback(() => {
+    const active = momentumStopRef.current;
+    if (!active) {
+      return;
+    }
+    momentumStopRef.current = null;
+    active.cancel();
+  }, []);
+
+  // On iOS WebKit / PWA, writing scrollTop during an active momentum fling
+  // leaves UIKit's deceleration animation running so the transcript either
+  // overwrites our write or keeps gliding after tapping "Jump to bottom".
+  // Briefly toggling overflow-y: hidden across two frames tears down the
+  // native momentum animation; the clientWidth guard skips non-overlay desktop
+  // scrollbars so desktop layouts never shift.
+  const stopScrollMomentum = useCallback(
+    (container: HTMLDivElement | null, onRestored?: () => void) => {
+      if (!container || typeof window === "undefined") {
+        onRestored?.();
+        return;
       }
-      return { userIndex, previousUserTime };
-    });
-    return { rows, seqIndices, userIndices, pendingQuestionIndices };
-  }, [timeline]);
-  const virtualized = timeline.length > 100;
-  const virtualizedRef = useRef(virtualized);
-  virtualizedRef.current = virtualized;
-  // While a reading gesture or its momentum is still moving the transcript,
-  // layout/measurement updates must not pin the tail. Content that actually
-  // arrives still pins through the timeline effect below.
-  const isViewportHeldByUser = () =>
-    touchActiveRef.current ||
-    performance.now() - lastUserViewportMovementAtRef.current <
-      SESSION_USER_SCROLL_SETTLE_MS;
-  // A return gesture that stopped inside the reserved tail padding re-arms
-  // following without moving the reader to the hard bottom. Until real
-  // streamed content arrives (the timeline effect pins that) or the reader
-  // reaches the bottom, layout/measurement corrections must keep the position
-  // they stopped at; otherwise every late rebuild snaps them past the newest
-  // message.
-  const shouldHoldTailPin = () => {
-    if (!followArmedAboveBottomRef.current) {
+      if (momentumStopRef.current) {
+        momentumStopRef.current.done = () => onRestored?.();
+        onRestored?.();
+        return;
+      }
+      const { style } = container;
+      const prevValue = style.getPropertyValue("overflow-y");
+      const prevPriority = style.getPropertyPriority("overflow-y");
+      const widthBefore = container.clientWidth;
+      style.setProperty("overflow-y", "hidden", "important");
+      if (container.clientWidth !== widthBefore) {
+        style.setProperty("overflow-y", prevValue, prevPriority);
+        onRestored?.();
+        return;
+      }
+      onRestored?.();
+      let frame1: number | null = null;
+      let frame2: number | null = null;
+      const restore = () => {
+        if (
+          style.getPropertyValue("overflow-y") === "hidden" &&
+          style.getPropertyPriority("overflow-y") === "important"
+        ) {
+          style.setProperty("overflow-y", prevValue, prevPriority);
+        }
+      };
+      const entry = {
+        cancel: () => {
+          if (frame1 !== null) window.cancelAnimationFrame(frame1);
+          if (frame2 !== null) window.cancelAnimationFrame(frame2);
+          restore();
+        },
+        done: () => onRestored?.(),
+      };
+      momentumStopRef.current = entry;
+      frame1 = window.requestAnimationFrame(() => {
+        frame1 = null;
+        frame2 = window.requestAnimationFrame(() => {
+          frame2 = null;
+          if (momentumStopRef.current !== entry) {
+            return;
+          }
+          momentumStopRef.current = null;
+          restore();
+          entry.done();
+        });
+      });
+    },
+    [],
+  );
+
+  const stickSessionToBottom = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      const container = scrollRef.current;
+      if (!container) {
+        return;
+      }
+      holdAboveBottomRef.current = false;
+      pendingStreamPinAfterTouchRef.current = false;
+      writeScrollTop(container, 0, behavior);
+    },
+    [writeScrollTop],
+  );
+
+  const isViewportHeldByUser = useCallback(
+    () =>
+      touchActiveRef.current ||
+      performance.now() - lastUserScrollAtRef.current < SESSION_USER_SCROLL_SETTLE_MS,
+    [],
+  );
+
+  const shouldHoldTailPin = useCallback(() => {
+    if (!holdAboveBottomRef.current) {
       return isViewportHeldByUser();
     }
     const container = scrollRef.current;
-    if (
-      container &&
-      container.scrollHeight - container.clientHeight - container.scrollTop <= 8
-    ) {
-      followArmedAboveBottomRef.current = false;
+    if (container && getDistanceFromBottom(container) <= 8) {
+      holdAboveBottomRef.current = false;
       return isViewportHeldByUser();
     }
     return true;
-  };
-  const virtualizer = useVirtualizer({
-    count: timeline.length,
-    getScrollElement: () => scrollRef.current,
-    enabled: virtualized,
-    getItemKey: (index) => `${rootId}:${sessionKey}:${timeline[index].id || index}`,
-    estimateSize: (index) => {
-      const item = timeline[index];
-      if (!item) {
-        return 40;
-      }
-      const rowSpacing =
-        index > 0
-          ? isAuxiliaryTimelineItem(timeline[index - 1]) &&
-            isAuxiliaryTimelineItem(item)
-            ? 6
-            : 16
-          : 0;
-      if (item.type === "thought") {
-        const timelineItemKey = `${rootId}:${sessionKey}:${item.id || `${item.type}-${index}`}`;
-        const thoughtCacheKey =
-          item.thoughtId && !duplicatedThoughtIds.has(item.thoughtId)
-            ? `thought:${item.thoughtId}`
-            : `thought:${timelineItemKey}`;
-        if (toolViewCache.expanded.get(thoughtCacheKey)) {
-          return 232 + rowSpacing;
-        }
-        return estimateTimelineRowSize(item, 0, null, rowSpacing);
-      }
-      if (item.type === "tool") {
-        const tc = item.toolCall || {};
-        if (isAskUserToolCall(tc)) {
-          return 240 + rowSpacing;
-        }
-        const timelineItemKey = `${rootId}:${sessionKey}:${item.id || `${item.type}-${index}`}`;
-        const toolCacheKey =
-          tc.callId && !duplicatedToolCallIds.has(tc.callId)
-            ? `tool:${tc.callId}`
-            : timelineItemKey;
-        const isUserShell =
-          `${tc.kind || ""}`.toLowerCase() === "execute" &&
-          tc.meta?.source === "userShell";
-        if (toolViewCache.expanded.get(toolCacheKey) ?? isUserShell) {
-          return 220 + rowSpacing;
-        }
-        return estimateTimelineRowSize(item, 0, null, rowSpacing);
-      }
-      if (item.type !== "user_text" && item.type !== "assistant_text") {
-        return estimateTimelineRowSize(item, 0, null, rowSpacing);
-      }
-      const container = scrollRef.current;
-      if (!estimateTextMetricsRef.current && container && typeof window !== "undefined") {
-        const computed = window.getComputedStyle(container);
-        const parsedScale = Number.parseFloat(
-          computed.getPropertyValue("--mindfs-font-scale"),
-        );
-        estimateTextMetricsRef.current = createEstimateTextMetrics(
-          computed.fontFamily || "sans-serif",
-          Number.isFinite(parsedScale) && parsedScale > 0 ? parsedScale : 1,
-        );
-      }
-      const metrics = estimateTextMetricsRef.current;
-      const containerWidth =
-        container?.clientWidth ||
-        (typeof window !== "undefined" ? window.innerWidth : 0);
-      const width = Math.round(containerWidth / 8) * 8;
-      const contentLen = (item.content || "").length;
-      const cacheKey = `${item.id || index}:${contentLen}:${width}:${metrics?.fontScale || 1}:${rowSpacing}`;
-      const cache = estimateRowSizeCacheRef.current;
-      const cached = cache.get(cacheKey);
-      if (cached !== undefined) {
-        return cached;
-      }
-      const size = estimateTimelineRowSize(item, width, metrics, rowSpacing);
-      if (cache.size > 4000) {
-        cache.clear();
-      }
-      cache.set(cacheKey, size);
-      return size;
-    },
-    overscan: 8,
-    // Defer ResizeObserver work to the next frame. Measuring rows
-    // synchronously while the reader scrolls caused the transcript to fight
-    // the gesture (and triggered "ResizeObserver loop" warnings).
-    useAnimationFrameWithResizeObserver: true,
-    scrollToFn: (offset, scrollOptions, instance) => {
-      const container = scrollRef.current;
-      const rawTarget = offset + (scrollOptions.adjustments || 0);
-      const maxTop = container
-        ? Math.max(0, container.scrollHeight - container.clientHeight)
-        : rawTarget;
-      const clampedTarget = Math.max(0, Math.min(maxTop, rawTarget));
-      virtualizerScrollWriteRef.current = {
-        at: performance.now(),
-        offset: clampedTarget,
-        rawOffset: rawTarget,
-      };
-      elementScroll(offset, scrollOptions, instance);
-    },
-    rangeExtractor: (range) => Array.from(new Set([
-      ...defaultRangeExtractor(range), ...timelineNavigation.pendingQuestionIndices,
-    ])).sort((a, b) => a - b),
-    onChange: (instance) => {
-      if (!shouldStickToBottomRef.current || instance.isScrolling) return;
-      // The range change may be the reader's own scroll (rows mounting as the
-      // tail approaches). Resuming following arms the next content update; it
-      // must not pin here and turn the gesture into a jump.
-      if (shouldHoldTailPin()) return;
-      if (viewportStickFrameRef.current !== null) cancelAnimationFrame(viewportStickFrameRef.current);
-      viewportStickFrameRef.current = requestAnimationFrame(() => {
-        viewportStickFrameRef.current = null;
-        if (!shouldStickToBottomRef.current || shouldHoldTailPin()) return;
-        stickSessionToBottom();
-      });
-    },
-  });
+  }, [isViewportHeldByUser]);
 
-  const captureReadingAnchor = useCallback(() => {
-    const container = scrollRef.current;
-    if (!container) {
-      return null;
-    }
-    let index = -1;
-    let offset = 0;
-    if (virtualizedRef.current) {
-      const rows = virtualizer.getVirtualItems();
-      const first =
-        rows.find((row) => row.end > container.scrollTop + 1) || rows[0];
-      if (!first) {
-        return null;
-      }
-      index = first.index;
-      offset = first.start - container.scrollTop;
-    } else {
-      const containerTop = container.getBoundingClientRect().top;
-      const node = Array.from(
-        container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
-      ).find((candidate) => candidate.getBoundingClientRect().bottom > containerTop);
-      if (!node) {
-        return null;
-      }
-      const parsed = Number(node.dataset.timelineIndex || "");
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        return null;
-      }
-      index = parsed;
-      offset = node.getBoundingClientRect().top - containerTop;
-    }
-    const item = timelineRef.current[index];
-    if (!item) {
-      return null;
-    }
-    return {
-      itemId: item.id || "",
-      toolCallId: item.type === "tool" ? item.toolCall?.callId || "" : "",
-      thoughtId: item.type === "thought" ? item.thoughtId || "" : "",
-      contentHint: "content" in item ? (item.content || "").slice(0, 80) : "",
-      type: item.type,
-      index,
-      offset,
-      sessionKey: readingSessionKeyRef.current || "",
-    };
-  }, [virtualizer]);
-
-  const releaseReadingAnchor = useCallback(() => {
-    readingAnchorRef.current = null;
-    completionHoldCapRef.current = 0;
-    completionHeldTimelineRef.current = null;
-    readingAnchorArmedAtRef.current = 0;
-    if (readingAnchorFrameRef.current !== null) {
-      window.cancelAnimationFrame(readingAnchorFrameRef.current);
-      readingAnchorFrameRef.current = null;
-    }
-  }, []);
-
-  // Re-resolve the anchor row every frame: completion re-syncs usually land a
-  // few frames after the stream flag flips, and rows above the reader shift
-  // the document when they are added, removed, or re-keyed. Keep the anchored
-  // row at the same screen offset until the settle window expires, a user
-  // gesture takes over, or tail-following resumes.
-  const holdReadingAnchor = useCallback(() => {
-    readingAnchorFrameRef.current = null;
-    const anchor = readingAnchorRef.current;
-    const container = scrollRef.current;
-    if (
-      !anchor ||
-      !container ||
-      shouldStickToBottomRef.current ||
-      readingSessionKeyRef.current !== anchor.sessionKey
-    ) {
-      releaseReadingAnchor();
-      return;
-    }
-    const items = timelineRef.current;
-    // The completion re-sync re-keys rows (timeline ids are exchange-scoped)
-    // and drops transient rows, so resolve by stable identity first. The
-    // callId / thoughtId survive the move from the live exchange list into the
-    // agent's aux list; the exchange index inside the timeline id does not.
-    // Content matches are the last resort, still resolved by the occurrence
-    // *nearest* the recorded index: short messages like "继续" repeat across a
-    // session, and the first content match can sit thousands of pixels above
-    // the reader. Pinning it yanked the viewport back to an earlier
-    // conversation.
-    const nearestToAnchor = (candidates: number[]) =>
-      candidates.reduce((best, candidate) =>
-        Math.abs(candidate - anchor.index) < Math.abs(best - anchor.index)
-          ? candidate
-          : best,
-      );
-    let index = -1;
-    if (anchor.toolCallId) {
-      const matches: number[] = [];
-      items.forEach((item, itemIndex) => {
-        if (
-          item.type === "tool" &&
-          (item.toolCall?.callId || "") === anchor.toolCallId
-        ) {
-          matches.push(itemIndex);
-        }
-      });
-      if (matches.length > 0) {
-        index = nearestToAnchor(matches);
-      }
-    }
-    if (index < 0 && anchor.thoughtId) {
-      const matches: number[] = [];
-      items.forEach((item, itemIndex) => {
-        if (item.type === "thought" && item.thoughtId === anchor.thoughtId) {
-          matches.push(itemIndex);
-        }
-      });
-      if (matches.length > 0) {
-        index = nearestToAnchor(matches);
-      }
-    }
-    if (index < 0 && anchor.itemId) {
-      const matches: number[] = [];
-      items.forEach((item, itemIndex) => {
-        if ((item.id || "") !== anchor.itemId) {
-          return;
-        }
-        // assistant_text ids are exchange-index scoped without a content hash.
-        // If transient rows were folded/removed on re-sync, the same id can
-        // point to a different reply; require the content prefix to agree.
-        if (
-          anchor.type === "assistant_text" &&
-          anchor.contentHint &&
-          (!("content" in item) ||
-            !(item.content || "").startsWith(anchor.contentHint))
-        ) {
-          return;
-        }
-        matches.push(itemIndex);
-      });
-      if (matches.length > 0) {
-        index = nearestToAnchor(matches);
-      }
-    }
-    if (index < 0 && anchor.contentHint) {
-      const matches: number[] = [];
-      items.forEach((item, itemIndex) => {
-        if (
-          item.type === anchor.type &&
-          "content" in item &&
-          (item.content || "").startsWith(anchor.contentHint)
-        ) {
-          matches.push(itemIndex);
-        }
-      });
-      if (matches.length > 0) {
-        index = nearestToAnchor(matches);
-      }
-    }
-    if (index < 0) {
-      index = Math.min(anchor.index, Math.max(0, items.length - 1));
-    }
-    let start: number | null = null;
-    if (virtualizedRef.current) {
-      const mounted = virtualizer
-        .getVirtualItems()
-        .find((row) => row.index === index);
-      if (mounted) {
-        start = mounted.start;
-      } else {
-        // Read the raw measurement start instead of getOffsetForIndex(), which
-        // clamps to maxOffset and would defeat the maxTop guard below while
-        // rebuilt rows are temporarily shorter than the anchored position.
-        // getVirtualItems() above already synchronized measurementsCache.
-        const measurement = virtualizer.measurementsCache[index];
-        start = measurement ? measurement.start : null;
-      }
-    } else {
-      const node = container.querySelector<HTMLElement>(
-        `[data-timeline-index="${index}"]`,
-      );
-      if (node) {
-        start =
-          node.getBoundingClientRect().top -
-          container.getBoundingClientRect().top +
-          container.scrollTop;
-      }
-    }
-    if (start !== null) {
-      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-      const desired = start - anchor.offset;
-      // While a rebuild replaces measured rows with estimates, the anchor row
-      // can resolve beyond the current scroll body. Writing the clamped
-      // bottom would drag the reader to the tail; keep the frame loop armed
-      // and restore the row once the rebuilt layout gives it room again.
-      if (desired <= maxTop + 1) {
-        const target = Math.max(0, desired);
-        if (Math.abs(container.scrollTop - target) > 1) {
-          readingAnchorWriteRef.current = { at: performance.now(), offset: target };
-          container.scrollTop = target;
-        }
-      }
-    }
-    if (performance.now() < readingAnchorDeadlineRef.current) {
-      readingAnchorFrameRef.current =
-        window.requestAnimationFrame(holdReadingAnchor);
-    } else {
-      releaseReadingAnchor();
-    }
-  }, [releaseReadingAnchor, virtualizer]);
-
-  // Capture real row heights while the regular list is mounted. When the
-  // timeline crosses into virtualization those measurements seed the
-  // virtualizer, so its scroll body keeps the existing height instead of
-  // collapsing to estimates.
-  useLayoutEffect(() => {
-    // Only sessions near the virtualization threshold need the measurement;
-    // shorter ones never swap layouts.
-    if (virtualized || timeline.length < 80) {
-      return;
-    }
-    const container = scrollRef.current;
-    if (!container || !scrollEndRef.current) {
-      return;
-    }
-    const heights = new Map<number, number>();
-    container.querySelectorAll<HTMLElement>("[data-timeline-index]").forEach((node) => {
-      const index = Number(node.dataset.timelineIndex || "");
-      if (!Number.isInteger(index) || index < 0) {
-        return;
-      }
-      const marginTop = Number.parseFloat(node.style.marginTop || "0") || 0;
-      heights.set(index, Math.ceil(node.getBoundingClientRect().height + marginTop));
-    });
-    nonVirtualItemHeightsRef.current = heights;
-    lastKnownScrollTopRef.current = container.scrollTop;
-  });
-
-  useLayoutEffect(() => {
-    const sessionChanged = previousVirtualizedSessionRef.current !== sessionKey;
-    previousVirtualizedSessionRef.current = sessionKey;
-    const wasVirtualized = previousVirtualizedRef.current;
-    previousVirtualizedRef.current = virtualized;
-    if (sessionChanged) {
-      // Never carry measured heights, scroll-restore offsets, in-flight
-      // virtualizer reconciliations or gesture timestamps across sessions:
-      // this layout effect runs before the session-switch effect resets
-      // shouldStickToBottomRef, so skipping the guard seeded the new long
-      // session with the previous short session's row heights.
-      nonVirtualItemHeightsRef.current = null;
-      pendingScrollRestoreRef.current = null;
-      pendingScrollRestoreDeadlineRef.current = 0;
-      lastUserViewportMovementAtRef.current = 0;
-      lastDownwardIntentAtRef.current = 0;
-      lastDownwardScrollAtRef.current = 0;
-      pendingStreamPinAfterTouchRef.current = false;
-      virtualizerScrollWriteRef.current = { at: 0, offset: 0, rawOffset: 0 };
-      sessionStickWriteRef.current = { at: 0, offset: 0, rawOffset: 0 };
-      programmaticScrollWriteRef.current = { at: 0, offset: 0, rawOffset: 0 };
-      readingAnchorWriteRef.current = { at: 0, offset: 0 };
-      virtualizer.cancelScroll();
-      if (virtualizer.itemSizeCache.size > 2000) {
-        virtualizer.measure();
-      }
-      return;
-    }
-    if (wasVirtualized === null || wasVirtualized === virtualized) {
-      return;
-    }
-    if (shouldStickToBottomRef.current) {
-      // Following the tail re-anchors itself; only a reading gesture needs
-      // the viewport preserved across the layout swap.
-      pendingScrollRestoreRef.current = null;
-      return;
-    }
-    if (virtualized) {
-      const heights = nonVirtualItemHeightsRef.current;
-      heights?.forEach((height, index) => {
-        if (index < timeline.length) {
-          virtualizer.resizeItem(index, height);
-        }
-      });
-    }
-    pendingScrollRestoreRef.current = lastKnownScrollTopRef.current;
-    pendingScrollRestoreDeadlineRef.current = performance.now() + 600;
-  }, [sessionKey, virtualized, virtualizer, timeline.length]);
-
-  useLayoutEffect(() => {
-    const target = pendingScrollRestoreRef.current;
-    if (target === null) {
-      return;
-    }
-    if (shouldStickToBottomRef.current) {
-      pendingScrollRestoreRef.current = null;
-      return;
-    }
-    const container = scrollRef.current;
-    if (!container) {
-      return;
-    }
-    let cancelled = false;
-    let frame: number | null = null;
-    let attempts = 0;
-    // The virtualizer publishes the seeded row sizes on a follow-up render.
-    // Wait for that height before writing the offset; writing while the sizer
-    // still uses estimates clamps to the estimated bottom and re-enables
-    // following, which is the jump this restore exists to prevent.
-    const restore = () => {
-      if (cancelled || pendingScrollRestoreRef.current === null) {
-        return;
-      }
-      if (shouldStickToBottomRef.current) {
-        pendingScrollRestoreRef.current = null;
-        return;
-      }
-      attempts += 1;
-      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-      const settled = performance.now() >= pendingScrollRestoreDeadlineRef.current;
-      if (virtualized && !settled && maxTop < target && attempts < 24) {
-        frame = window.requestAnimationFrame(restore);
-        return;
-      }
-      container.scrollTop = Math.min(target, maxTop);
-      pendingScrollRestoreRef.current = null;
-    };
-    restore();
-    return () => {
-      cancelled = true;
-      if (frame !== null) {
-        window.cancelAnimationFrame(frame);
-      }
-    };
-  });
-
-  const cancelTargetSeqScroll = () => {
-    if (targetSeqFrameRef.current !== null) {
-      window.cancelAnimationFrame(targetSeqFrameRef.current);
-      targetSeqFrameRef.current = null;
-    }
-    targetSeqTimerRefs.current.forEach((timer) => window.clearTimeout(timer));
-    targetSeqTimerRefs.current = [];
-  };
-
-  const stickSessionToBottom = (behavior: ScrollBehavior = "auto") => {
-    const container = scrollRef.current;
-    if (!container) {
-      return;
-    }
-    // Cancel any active or queued scrollToIndex reconciliation before writing
-    // scrollTop directly so TanStack Virtual cannot jump back to an earlier
-    // target once an iOS gesture tail closes.
-    virtualizer.cancelScroll();
-    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    lastKnownScrollTopRef.current = maxTop;
-    // An explicit tail pin ends the return-gesture hold: the reader is at the
-    // bottom again (or new content asked for it), so layout may follow.
-    followArmedAboveBottomRef.current = false;
-    pendingStreamPinAfterTouchRef.current = false;
-    sessionStickWriteRef.current = {
-      at: performance.now(),
-      offset: maxTop,
-      rawOffset: maxTop,
-    };
-    container.scrollTo({ top: maxTop, behavior });
-  };
-
-  const clearSessionStickSettle = () => {
-    sessionStickSettleTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-    sessionStickSettleTimersRef.current = [];
-  };
-
-  // "The reader is at the tail" must include the reserved controls padding
-  // below the last row: the newest message is fully visible there, and an iOS
-  // fling often decays just past the point where the end marker leaves the
-  // viewport. Allow one more line of slack below the fold. Shared by the
-  // scroll handler and the content observer so an intentional pause (expanded
-  // card, summary/search jump) ends exactly where following can re-arm.
   const isNearSessionTail = useCallback(() => {
+    if (!effectiveWindowRef.current.attachedToTail) {
+      return false;
+    }
     const container = scrollRef.current;
     if (!container) {
       return false;
@@ -2637,113 +1985,451 @@ function SessionViewerInner({
     const end = scrollEndRef.current;
     if (
       end &&
-      end.getBoundingClientRect().top <=
-        container.getBoundingClientRect().bottom + 8
+      end.getBoundingClientRect().top <= container.getBoundingClientRect().bottom + 8
     ) {
       return true;
     }
-    return (
-      container.scrollHeight - container.clientHeight - container.scrollTop <=
-      sessionTailPaddingBottom + 40
-    );
+    return getDistanceFromBottom(container) <= sessionTailPaddingBottom + 40;
   }, [sessionTailPaddingBottom]);
 
-  // A freshly opened long session starts from estimated row heights. When the
-  // measured heights (or a restored scroll offset) land later, the viewport can
-  // settle above the tail. Re-assert the bottom for a short window after the
-  // session opens or its history finishes loading. Wheel/touch reading gestures
-  // set userPaused, so this never fights a reader; a scrollbar/keyboard scroll
-  // in that first moment is the only gesture it can override.
-  const scheduleSessionStickSettle = () => {
-    clearSessionStickSettle();
-    [0, 150, 450].forEach((delay) => {
-      const timer = window.setTimeout(() => {
-        sessionStickSettleTimersRef.current = sessionStickSettleTimersRef.current.filter(
-          (item) => item !== timer,
-        );
-        if (
-          userPausedFollowingRef.current ||
-          !shouldStickToBottomRef.current ||
-          shouldHoldTailPin()
-        ) {
-          return;
-        }
-        stickSessionToBottom("auto");
-      }, delay);
-      sessionStickSettleTimersRef.current.push(timer);
-    });
-  };
+  const captureReadingAnchor = useCallback((): DomReadingAnchor | null => {
+    const container = scrollRef.current;
+    if (!container) {
+      return null;
+    }
+    const containerTop = container.getBoundingClientRect().top;
+    const nodes = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+    );
+    const node =
+      nodes.find((candidate) => candidate.getBoundingClientRect().bottom > containerTop + 1) ||
+      nodes[0];
+    if (!node) {
+      return null;
+    }
+    const index = Number(node.dataset.timelineIndex || "");
+    if (!Number.isInteger(index) || index < 0) {
+      return null;
+    }
+    const entry = turnModelRef.current.entries[index];
+    if (!entry) {
+      return null;
+    }
+    const item = entry.item;
+    return {
+      sessionId: currentSessionIdRef.current,
+      renderKey: entry.renderKey,
+      index,
+      callId: item.type === "tool" ? item.toolCall?.callId || "" : "",
+      thoughtId: item.type === "thought" ? item.thoughtId || "" : "",
+      itemType: item.type,
+      contentHint: "content" in item ? (item.content || "").slice(0, 80) : "",
+      top: node.getBoundingClientRect().top - containerTop,
+    };
+  }, []);
 
-  // Every path that resumes following clears the pause guards together, so a
-  // stale intentional/touch marker cannot leak into the next pause. Only a
-  // return gesture stopping inside the reserved tail padding should hold
-  // above the hard bottom; explicit tail jumps (session switch, send, edit,
-  // jump button) pin all the way to the bottom immediately.
   const resumeFollowing = useCallback((options?: { holdAboveBottom?: boolean }) => {
     intentionalPauseRef.current = false;
     touchPauseRef.current = false;
-    userPausedFollowingRef.current = false;
-    shouldStickToBottomRef.current = true;
+    isFollowingRef.current = true;
     const container = scrollRef.current;
-    followArmedAboveBottomRef.current =
+    holdAboveBottomRef.current =
       !!options?.holdAboveBottom &&
       !!container &&
-      container.scrollHeight - container.clientHeight - container.scrollTop > 8;
-    // Drop the live capture too. It only describes a paused reader; keeping
-    // it meant the next pause (for example expanding a thought block) could
-    // apply a completion anchor from a position the reader had already left,
-    // yanking the viewport back to that earlier conversation.
-    liveReadingAnchorRef.current = null;
+      getDistanceFromBottom(container) > 8;
+    readingAnchorRef.current = null;
     setShowJumpToLatest(false);
   }, []);
 
-  // Expanding a card is a reading gesture. Stop tail-following so the added
-  // content (and later stream updates) cannot drag the viewport back down.
+  const jumpToLatest = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      pendingJumpIndexRef.current = null;
+      bottomAppendAnchorRef.current = null;
+      resumeFollowing();
+      const win = effectiveWindowRef.current;
+      const total = timelineRef.current.length;
+      const needsWindowReset =
+        !win.attachedToTail || win.end - win.start > WINDOW_MAX_SNAP_ITEMS * 2;
+      if (needsWindowReset) {
+        const tail = computeTailWindow(turnModelRef.current.turns, total);
+        pendingTailScrollRef.current = true;
+        setWindowState({
+          sessionId: currentSessionIdRef.current,
+          initialized: total > 0,
+          ...tail,
+        });
+        stopScrollMomentum(scrollRef.current, () => {
+          if (isFollowingRef.current && !touchActiveRef.current) {
+            stickSessionToBottom("auto");
+          }
+        });
+        return;
+      }
+      stopScrollMomentum(scrollRef.current, () => {
+        if (isFollowingRef.current && !touchActiveRef.current) {
+          stickSessionToBottom(behavior);
+        }
+      });
+    },
+    [resumeFollowing, stickSessionToBottom, stopScrollMomentum],
+  );
+
   const pauseSessionFollowing = useCallback(() => {
-    // A card expansion moves the tail without a scroll event, so this is the
-    // reader's position at the pause. Capture it now: the completion re-sync
-    // needs the pre-completion layout to resolve the same row afterwards.
-    liveReadingAnchorRef.current = captureReadingAnchor();
-    if (!userPausedFollowingRef.current) {
+    readingAnchorRef.current = captureReadingAnchor();
+    if (isFollowingRef.current) {
       pauseOriginTopRef.current = scrollRef.current?.scrollTop ?? 0;
     }
     intentionalPauseRef.current = true;
     touchPauseRef.current = false;
-    shouldStickToBottomRef.current = false;
-    userPausedFollowingRef.current = true;
-    followArmedAboveBottomRef.current = false;
+    isFollowingRef.current = false;
+    holdAboveBottomRef.current = false;
     pendingStreamPinAfterTouchRef.current = false;
-    clearSessionStickSettle();
-    virtualizer.cancelScroll();
-    releaseReadingAnchor();
-    if (targetSeqFrameRef.current !== null) {
-      window.cancelAnimationFrame(targetSeqFrameRef.current);
-      targetSeqFrameRef.current = null;
-    }
-    targetSeqTimerRefs.current.forEach((timer) => window.clearTimeout(timer));
-    targetSeqTimerRefs.current = [];
+    pendingJumpIndexRef.current = null;
     if (viewportStickFrameRef.current !== null) {
       window.cancelAnimationFrame(viewportStickFrameRef.current);
       viewportStickFrameRef.current = null;
     }
-    // The expanded card moves the tail away without producing a scroll event;
-    // surface the jump button now that following is paused.
     window.requestAnimationFrame(() => {
       const container = scrollRef.current;
-      if (!container || shouldStickToBottomRef.current) {
+      if (!container || isFollowingRef.current) {
         return;
       }
-      const distanceFromBottom = container.scrollHeight - container.clientHeight - container.scrollTop;
-      if (distanceFromBottom > 40) {
+      const distanceFromBottom = getDistanceFromBottom(container);
+      if (!effectiveWindowRef.current.attachedToTail || distanceFromBottom > 40) {
         setShowJumpToLatest(true);
       }
     });
-  }, [captureReadingAnchor, releaseReadingAnchor]);
+  }, [captureReadingAnchor]);
 
-  // Sending a message always returns the view to the tail, even when the user
-  // had scrolled up to read history. The optimistic user exchange carries
-  // pending_ack until the server acknowledges it, which makes it a precise
-  // "user just sent this" signal (unlike history loads or edits).
+  // In a flex-direction: column-reverse scroller, prepending older messages at
+  // the visual top extends the negative scroll range without changing scrollTop
+  // or interrupting native iOS 120fps momentum.
+  const loadEarlier = useCallback(
+    (options?: { background?: boolean }) => {
+      const background = options?.background === true;
+      const win = effectiveWindowRef.current;
+      if (win.start <= 0) {
+        return;
+      }
+      const nextStart = computeEarlierWindowStart(
+        turnModelRef.current.turns,
+        win.start,
+        background ? 80 : 120,
+        background ? 120 : 160,
+      );
+      if (nextStart >= win.start) {
+        return;
+      }
+      if (!background) {
+        isFollowingRef.current = false;
+        touchPauseRef.current = false;
+        holdAboveBottomRef.current = false;
+        pendingStreamPinAfterTouchRef.current = false;
+        lastAutoEdgeLoadAtRef.current = performance.now();
+      }
+      setWindowState({
+        sessionId: currentSessionIdRef.current,
+        initialized: true,
+        start: nextStart,
+        end: win.end,
+        attachedToTail: win.attachedToTail,
+      });
+    },
+    [],
+  );
+
+  const loadNewer = useCallback(() => {
+    const win = effectiveWindowRef.current;
+    const total = timelineRef.current.length;
+    if (win.attachedToTail || win.end >= total) {
+      return;
+    }
+    const next = computeNewerWindowEnd(turnModelRef.current.turns, win.end, total);
+    const container = scrollRef.current;
+    if (container) {
+      const containerTop = container.getBoundingClientRect().top;
+      const firstVisible =
+        Array.from(
+          container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+        ).find((node) => node.getBoundingClientRect().bottom > containerTop + 1) ||
+        container.querySelector<HTMLElement>("[data-timeline-index]");
+      if (firstVisible?.dataset.anchorKey) {
+        bottomAppendAnchorRef.current = {
+          anchorKey: firstVisible.dataset.anchorKey,
+          beforeTop: firstVisible.getBoundingClientRect().top - containerTop,
+        };
+      }
+    }
+    touchPauseRef.current = false;
+    lastAutoEdgeLoadAtRef.current = performance.now();
+    setWindowState({
+      sessionId: currentSessionIdRef.current,
+      initialized: true,
+      start: win.start,
+      end: next.end,
+      attachedToTail: next.attachedToTail,
+    });
+  }, []);
+
+  const scrollNodeToCenter = useCallback(
+    (container: HTMLDivElement, node: HTMLElement) => {
+      const containerRect = container.getBoundingClientRect();
+      const nodeRect = node.getBoundingClientRect();
+      const desired =
+        container.scrollTop +
+        nodeRect.top -
+        containerRect.top -
+        container.clientHeight / 2 +
+        nodeRect.height / 2;
+      const clamped = clampReverseScrollTop(container, desired);
+      writeScrollTop(container, clamped, "auto");
+      setShowJumpToLatest(
+        !effectiveWindowRef.current.attachedToTail || Math.max(0, -clamped) > 40,
+      );
+      readingAnchorRef.current = captureReadingAnchor();
+    },
+    [captureReadingAnchor, writeScrollTop],
+  );
+
+  const jumpToTimelineIndex = useCallback(
+    (targetIndex: number) => {
+      const total = timelineRef.current.length;
+      if (targetIndex < 0 || targetIndex >= total) {
+        return;
+      }
+      intentionalPauseRef.current = true;
+      touchPauseRef.current = false;
+      isFollowingRef.current = false;
+      holdAboveBottomRef.current = false;
+      pendingStreamPinAfterTouchRef.current = false;
+      bottomAppendAnchorRef.current = null;
+      const win = effectiveWindowRef.current;
+      const container = scrollRef.current;
+      if (targetIndex >= win.start && targetIndex < win.end && container) {
+        const node = container.querySelector<HTMLElement>(
+          `[data-timeline-index="${targetIndex}"]`,
+        );
+        if (node) {
+          stopScrollMomentum(container, () => {
+            const latestContainer = scrollRef.current;
+            const latestNode = latestContainer?.querySelector<HTMLElement>(
+              `[data-timeline-index="${targetIndex}"]`,
+            );
+            if (latestContainer && latestNode && !touchActiveRef.current) {
+              scrollNodeToCenter(latestContainer, latestNode);
+            }
+          });
+          return;
+        }
+      }
+      pendingJumpIndexRef.current = targetIndex;
+      stopScrollMomentum(container);
+      const nextWin = computeJumpWindow(turnModelRef.current.turns, targetIndex, total);
+      setWindowState({
+        sessionId: currentSessionIdRef.current,
+        initialized: true,
+        ...nextWin,
+      });
+      setShowJumpToLatest(true);
+    },
+    [scrollNodeToCenter, stopScrollMomentum],
+  );
+
+  const submitEdit = async () => {
+    if (!rootId || !sessionKey || !editingMessage?.content.trim() || editSubmitting.current) {
+      return;
+    }
+    const version = editVersion.current;
+    editSubmitting.current = true;
+    setSavingEdit(true);
+    setEditError("");
+    try {
+      await sessionService.editMessage(
+        rootId,
+        sessionKey,
+        editingMessage.seq,
+        editingMessage.content,
+        editingMessage.original,
+        editingMessage.timestamp,
+      );
+      if (version === editVersion.current) {
+        setEditingMessage(null);
+        jumpToLatest("auto");
+        window.requestAnimationFrame(() => {
+          if (isFollowingRef.current) {
+            stickSessionToBottom("auto");
+          }
+        });
+      }
+    } catch (error) {
+      if (version === editVersion.current) {
+        setEditError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (version === editVersion.current) {
+        editSubmitting.current = false;
+        setSavingEdit(false);
+      }
+    }
+  };
+
+  // Synchronous pre-paint scroll reconciliation for:
+  // 1) jumping to a target index after a window shift,
+  // 2) returning to the tail after resetting the window,
+  // 3) preserving scroll position when appending newer history in a detached jump window,
+  // 4) holding a paused reader's viewport row across completion/re-sync edits.
+  useLayoutEffect(() => {
+    const prevTimeline = prevTimelineForAnchorRef.current;
+    prevTimelineForAnchorRef.current = timeline;
+    const container = scrollRef.current;
+    if (!container) {
+      return;
+    }
+
+    if (pendingJumpIndexRef.current !== null) {
+      const targetIndex = pendingJumpIndexRef.current;
+      const node = container.querySelector<HTMLElement>(
+        `[data-timeline-index="${targetIndex}"]`,
+      );
+      if (node) {
+        pendingJumpIndexRef.current = null;
+        scrollNodeToCenter(container, node);
+      }
+      return;
+    }
+
+    if (pendingTailScrollRef.current) {
+      pendingTailScrollRef.current = false;
+      if (isFollowingRef.current) {
+        stickSessionToBottom("auto");
+      }
+      return;
+    }
+
+    if (bottomAppendAnchorRef.current) {
+      const anchor = bottomAppendAnchorRef.current;
+      bottomAppendAnchorRef.current = null;
+      const containerTop = container.getBoundingClientRect().top;
+      const node = Array.from(
+        container.querySelectorAll<HTMLElement>("[data-anchor-key]"),
+      ).find((candidate) => candidate.dataset.anchorKey === anchor.anchorKey);
+      if (node) {
+        const delta = node.getBoundingClientRect().top - containerTop - anchor.beforeTop;
+        if (Math.abs(delta) > 0.5) {
+          writeScrollTop(container, container.scrollTop + delta, "auto");
+        }
+      }
+      readingAnchorRef.current = captureReadingAnchor();
+      return;
+    }
+
+    const activelyScrolling =
+      performance.now() - lastUserScrollAtRef.current < SESSION_USER_SCROLL_SETTLE_MS;
+    if (
+      prevTimeline === null ||
+      prevTimeline === timeline ||
+      isFollowingRef.current ||
+      activelyScrolling
+    ) {
+      return;
+    }
+
+    const anchor = readingAnchorRef.current;
+    if (!anchor || anchor.sessionId !== currentSessionId) {
+      return;
+    }
+
+    const nodes = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+    );
+    if (nodes.length === 0) {
+      return;
+    }
+    const pickNearest = (candidates: HTMLElement[]) =>
+      candidates.reduce((best, candidate) => {
+        const bestDist = Math.abs(Number(best.dataset.timelineIndex || 0) - anchor.index);
+        const candDist = Math.abs(Number(candidate.dataset.timelineIndex || 0) - anchor.index);
+        return candDist < bestDist ? candidate : best;
+      });
+
+    let matchedNode: HTMLElement | null = null;
+    if (anchor.callId) {
+      const matches = nodes.filter((node) => node.dataset.callId === anchor.callId);
+      if (matches.length > 0) {
+        matchedNode = pickNearest(matches);
+      }
+    }
+    if (!matchedNode && anchor.thoughtId) {
+      const matches = nodes.filter((node) => node.dataset.thoughtId === anchor.thoughtId);
+      if (matches.length > 0) {
+        matchedNode = pickNearest(matches);
+      }
+    }
+    if (!matchedNode && anchor.renderKey) {
+      const exact = nodes.find((node) => node.dataset.anchorKey === anchor.renderKey);
+      if (exact) {
+        const exactIdx = Number(exact.dataset.timelineIndex || -1);
+        const exactItem = turnModel.entries[exactIdx]?.item;
+        const assistantMatches =
+          anchor.itemType !== "assistant_text" ||
+          !anchor.contentHint ||
+          (!!exactItem &&
+            "content" in exactItem &&
+            (exactItem.content || "").startsWith(anchor.contentHint));
+        if (assistantMatches) {
+          matchedNode = exact;
+        }
+      }
+    }
+    if (!matchedNode && anchor.contentHint) {
+      const matches = nodes.filter((node) => {
+        const idx = Number(node.dataset.timelineIndex || -1);
+        const entryItem = turnModel.entries[idx]?.item;
+        return (
+          entryItem?.type === anchor.itemType &&
+          "content" in entryItem &&
+          (entryItem.content || "").startsWith(anchor.contentHint)
+        );
+      });
+      if (matches.length > 0) {
+        matchedNode = pickNearest(matches);
+      }
+    }
+    if (!matchedNode) {
+      return;
+    }
+
+    const containerTop = container.getBoundingClientRect().top;
+    const afterTop = matchedNode.getBoundingClientRect().top - containerTop;
+    const delta = afterTop - anchor.top;
+    const maxScroll = getMaxScroll(container);
+    const desired = container.scrollTop + delta;
+    // In column-reverse coordinates [-maxScroll, 0], desired > 1 means content
+    // below the reader shrank so the anchor cannot sit at its old offset yet;
+    // clamp toward the anchor so it stays in view, but keep the original
+    // anchor intact until room returns instead of memorizing the clamp.
+    const nextTop = clampReverseScrollTop(container, desired);
+    if (Math.abs(container.scrollTop - nextTop) > 0.5) {
+      const applied = nextTop - container.scrollTop;
+      writeScrollTop(container, nextTop, "auto");
+      pauseOriginTopRef.current += applied;
+    }
+    if (desired <= 1 && desired >= -maxScroll - 1) {
+      readingAnchorRef.current = captureReadingAnchor();
+    }
+  }, [
+    timeline,
+    turnModel,
+    effectiveWindow.start,
+    effectiveWindow.end,
+    currentSessionId,
+    captureReadingAnchor,
+    scrollNodeToCenter,
+    stickSessionToBottom,
+    writeScrollTop,
+  ]);
+
+  // Sending a message always returns the view to the tail.
   useEffect(() => {
     let pendingUserId = "";
     for (let index = timeline.length - 1; index >= 0; index -= 1) {
@@ -2761,17 +2447,14 @@ function SessionViewerInner({
       return;
     }
     lastPendingUserKeyRef.current = key;
-    cancelTargetSeqScroll();
-    clearSessionStickSettle();
-    resumeFollowing();
-    stickSessionToBottom("auto");
+    jumpToLatest("auto");
     const frame = window.requestAnimationFrame(() => {
-      if (shouldStickToBottomRef.current) {
+      if (isFollowingRef.current) {
         stickSessionToBottom("auto");
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [timeline, sessionKey, resumeFollowing]);
+  }, [timeline, sessionKey, jumpToLatest, stickSessionToBottom]);
 
   useEffect(() => {
     onFileClickRef.current = onFileClick;
@@ -2798,9 +2481,10 @@ function SessionViewerInner({
     setUserSummaryHoverOpen(false);
     setUserSummaryPinnedOpen(false);
     setCurrentUserMessageIndex(0);
-    estimateRowSizeCacheRef.current.clear();
-    estimateTextMetricsRef.current = null;
-    releaseReadingAnchor();
+    readingAnchorRef.current = null;
+    bottomAppendAnchorRef.current = null;
+    pendingJumpIndexRef.current = null;
+    cancelMomentumStop();
     relatedFilesDefaultStateRef.current = "";
     Object.values(copyResetTimersRef.current).forEach((timer) =>
       window.clearTimeout(timer),
@@ -2823,7 +2507,10 @@ function SessionViewerInner({
   const userMessageSummaries = useMemo(
     () =>
       timeline
-        .filter((item): item is TimelineItem & { type: "user_text"; id: string; content: string } => item.type === "user_text")
+        .filter(
+          (item): item is TimelineItem & { type: "user_text"; id: string; content: string } =>
+            item.type === "user_text",
+        )
         .map((item, index) => ({
           id: item.id || `user-${index}`,
           index: index + 1,
@@ -2832,33 +2519,26 @@ function SessionViewerInner({
     [timeline, t],
   );
   const userSummaryOpen = userSummaryHoverOpen || userSummaryPinnedOpen;
+  const userSummaryOpenRef = useRef(userSummaryOpen);
+  userSummaryOpenRef.current = userSummaryOpen;
 
   const readCurrentUserMessageIndex = useCallback(() => {
     const container = scrollRef.current;
     if (!container) {
       return 0;
     }
-    if (virtualized) {
-      const first = virtualizer.getVirtualItems().find((item) => item.end >= container.scrollTop - 24);
-      return first ? Math.max(1, timelineNavigation.rows[first.index]?.userIndex || 0) : 0;
-    }
-    const nodes = Array.from(
-      container.querySelectorAll<HTMLElement>("[data-user-message-index]"),
-    );
-    if (nodes.length === 0) {
-      return 0;
-    }
     const containerRect = container.getBoundingClientRect();
     const viewportTop = containerRect.top;
     const viewportBottom = containerRect.bottom;
+    const nodes = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-user-message-index]"),
+    );
     let firstVisible = 0;
     let firstFullyEntered = 0;
     let lastBeforeViewport = 0;
     for (const node of nodes) {
       const index = Number(node.dataset.userMessageIndex || 0);
-      if (!index) {
-        continue;
-      }
+      if (!index) continue;
       const rect = node.getBoundingClientRect();
       if (rect.bottom < viewportTop) {
         lastBeforeViewport = index;
@@ -2875,92 +2555,40 @@ function SessionViewerInner({
         firstFullyEntered = index;
       }
     }
-    return (
-      firstFullyEntered ||
-      firstVisible ||
-      lastBeforeViewport ||
-      Number(nodes[0]?.dataset.userMessageIndex || 0)
-    );
-  }, [virtualized, virtualizer, timelineNavigation]);
+    if (firstFullyEntered || firstVisible || lastBeforeViewport) {
+      return firstFullyEntered || firstVisible || lastBeforeViewport;
+    }
+    // Windowed slice may start mid-turn (after the turn's user bubble).
+    const firstRow = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+    ).find((node) => node.getBoundingClientRect().bottom >= viewportTop);
+    if (firstRow) {
+      const rowIdx = Number(firstRow.dataset.timelineIndex || -1);
+      const userIdx = turnModelRef.current.entries[rowIdx]?.userIndex || 0;
+      if (userIdx > 0) {
+        return userIdx;
+      }
+    }
+    return Number(nodes[0]?.dataset.userMessageIndex || 0);
+  }, []);
 
   const refreshCurrentUserMessageIndex = useCallback(() => {
     setCurrentUserMessageIndex(readCurrentUserMessageIndex());
   }, [readCurrentUserMessageIndex]);
-  // The scroll listener must keep reading the newest timeline without being
-  // torn down on every streamed chunk. Update the mirrored callbacks during
-  // render and call them through refs from the listener effect.
   const refreshCurrentUserMessageIndexRef = useRef(refreshCurrentUserMessageIndex);
   refreshCurrentUserMessageIndexRef.current = refreshCurrentUserMessageIndex;
 
   const scrollToUserMessageSummary = (index: number) => {
-    if (virtualized) {
-      const target = timelineNavigation.userIndices[index - 1];
-      if (target === undefined) return;
-      intentionalPauseRef.current = true;
-      touchPauseRef.current = false;
-      shouldStickToBottomRef.current = false;
-      userPausedFollowingRef.current = true;
-      followArmedAboveBottomRef.current = false;
-      pendingStreamPinAfterTouchRef.current = false;
-      clearSessionStickSettle();
-      releaseReadingAnchor();
-      cancelTargetSeqScroll();
-      virtualizer.scrollToIndex(target, { align: "center" });
-      setShowJumpToLatest(true);
-      setUserSummaryPinnedOpen(false);
-      setUserSummaryHoverOpen(false);
-      setCurrentUserMessageIndex(index);
+    const target = turnModel.userIndices[index - 1];
+    if (target === undefined) {
       return;
     }
-    const container = scrollRef.current;
-    if (!container) {
-      return;
-    }
-    const node = container.querySelector<HTMLElement>(
-      `[data-user-message-index="${index}"]`,
-    );
-    if (!node) {
-      return;
-    }
-    intentionalPauseRef.current = true;
-    touchPauseRef.current = false;
-    shouldStickToBottomRef.current = false;
-    userPausedFollowingRef.current = true;
-    followArmedAboveBottomRef.current = false;
-    pendingStreamPinAfterTouchRef.current = false;
-    clearSessionStickSettle();
-    releaseReadingAnchor();
-    cancelTargetSeqScroll();
-    const containerRect = container.getBoundingClientRect();
-    const nodeRect = node.getBoundingClientRect();
-    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    const nextTop = Math.max(
-      0,
-      Math.min(
-        maxTop,
-        container.scrollTop +
-          nodeRect.top -
-          containerRect.top -
-          container.clientHeight / 2 +
-          nodeRect.height / 2,
-      ),
-    );
-    programmaticScrollWriteRef.current = {
-      at: performance.now(),
-      offset: nextTop,
-      rawOffset: nextTop,
-    };
-    container.scrollTop = nextTop;
-    setShowJumpToLatest(nextTop < maxTop - 40);
+    jumpToTimelineIndex(target);
     setUserSummaryPinnedOpen(false);
     setUserSummaryHoverOpen(false);
     setCurrentUserMessageIndex(index);
   };
 
-  // Keep the active row centered inside the summary popup. Run only when the
-  // popup opens or the active message actually changes: depending on the
-  // timeline reader here re-centered the list on every streamed chunk and
-  // fought a user who was scrolling the popup.
   useEffect(() => {
     if (!userSummaryOpen || !currentUserMessageIndex) {
       return;
@@ -3011,75 +2639,124 @@ function SessionViewerInner({
         window.clearTimeout(timer),
       );
       copyResetTimersRef.current = {};
-      if (targetSeqFrameRef.current !== null) {
-        window.cancelAnimationFrame(targetSeqFrameRef.current);
-        targetSeqFrameRef.current = null;
-      }
       if (viewportStickFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportStickFrameRef.current);
         viewportStickFrameRef.current = null;
       }
-      targetSeqTimerRefs.current.forEach((timer) => window.clearTimeout(timer));
-      targetSeqTimerRefs.current = [];
-      sessionStickSettleTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-      sessionStickSettleTimersRef.current = [];
-      releaseReadingAnchor();
+      cancelMomentumStop();
     };
-  }, [releaseReadingAnchor]);
+  }, [cancelMomentumStop]);
 
+  // Silently hydrate older batches while the reader is stationary so upward
+  // flings enjoy full native 120fps iOS momentum without hitting load walls.
   useEffect(() => {
-    const container = scrollRef.current;
-    if (!container) {
+    if (
+      typeof window === "undefined" ||
+      loading ||
+      isStreaming ||
+      isAwaiting ||
+      effectiveWindow.start <= 0 ||
+      !effectiveWindow.attachedToTail ||
+      effectiveWindow.end - effectiveWindow.start >= SESSION_IDLE_PRELOAD_MAX_ITEMS
+    ) {
       return;
     }
-    if (!scrollEndRef.current) {
+    const mountedCount = effectiveWindow.end - effectiveWindow.start;
+    const delay =
+      mountedCount <= WINDOW_MAX_SNAP_ITEMS
+        ? SESSION_IDLE_PRELOAD_INITIAL_DELAY_MS
+        : SESSION_IDLE_PRELOAD_STEP_DELAY_MS;
+    let timer: number | null = null;
+    const schedule = (waitMs: number) => {
+      timer = window.setTimeout(() => {
+        timer = null;
+        const win = effectiveWindowRef.current;
+        if (
+          win.start <= 0 ||
+          !win.attachedToTail ||
+          win.end - win.start >= SESSION_IDLE_PRELOAD_MAX_ITEMS
+        ) {
+          return;
+        }
+        const now = performance.now();
+        const busy =
+          touchActiveRef.current ||
+          momentumStopRef.current !== null ||
+          now - lastUserScrollAtRef.current < SESSION_IDLE_PRELOAD_QUIET_MS;
+        if (busy) {
+          schedule(SESSION_IDLE_PRELOAD_STEP_DELAY_MS);
+          return;
+        }
+        loadEarlier({ background: true });
+      }, waitMs);
+    };
+    schedule(delay);
+    return () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [
+    currentSessionId,
+    loading,
+    isStreaming,
+    isAwaiting,
+    effectiveWindow.start,
+    effectiveWindow.end,
+    effectiveWindow.attachedToTail,
+    loadEarlier,
+  ]);
+
+  // Follow session switches, initial loads, and genuine streamed content.
+  useLayoutEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !scrollEndRef.current) {
       return;
     }
     const loadingFinished = previousLoadingRef.current && !loading;
     previousLoadingRef.current = loading;
-    const nextKey = sessionKey;
-    const isSessionChanged = lastSessionKeyRef.current !== nextKey;
-    // A timeline change with a strictly higher stream version carries new
-    // streamed content. Drops (e.g. session switch reset to 0) or unchanged
-    // versions are re-syncs / row rebuilds, not new content.
+    const isSessionChanged = lastSessionIdRef.current !== currentSessionId;
     const streamedContent =
       !isSessionChanged && streamVersion > followStreamVersionRef.current;
     followStreamVersionRef.current = streamVersion;
+
     if (isSessionChanged) {
-      lastSessionKeyRef.current = nextKey;
+      lastSessionIdRef.current = currentSessionId;
+      lastUserScrollAtRef.current = 0;
+      lastDownwardIntentAtRef.current = 0;
+      lastDownwardScrollAtRef.current = 0;
+      pendingStreamPinAfterTouchRef.current = false;
+      ownScrollWriteRef.current = { at: 0, offset: 0, rawOffset: 0 };
       resumeFollowing();
     }
+
     const pendingTargetSeq =
       !!targetSeq &&
       targetSeqScrollKeyRef.current !==
         `${sessionKey || ""}:${targetSeq}:${targetSeqRequestKey}` &&
-      timelineNavigation.seqIndices.has(targetSeq);
+      turnModel.seqIndices.has(targetSeq);
     if (pendingTargetSeq) {
-      clearSessionStickSettle();
       return;
     }
-    if (isSessionChanged || loadingFinished) {
-      scheduleSessionStickSettle();
+
+    if (!isFollowingRef.current) {
+      return;
     }
-    if (shouldStickToBottomRef.current) {
-      // Following is armed, but the reader returned to the visible tail
-      // without reaching the hard bottom. A rebuild landing now (typically
-      // the completion re-sync after the reply finished) must keep the
-      // position they stopped at; only actual streamed content follows.
-      if (followArmedAboveBottomRef.current && !streamedContent) {
-        return;
-      }
-      // Never yank scrollTop out from under an active finger drag on iOS;
-      // defer the catch-up pin until the finger lifts.
-      if (!isSessionChanged && !loadingFinished && touchActiveRef.current) {
-        if (streamedContent) {
-          pendingStreamPinAfterTouchRef.current = true;
-        }
-        return;
-      }
-      stickSessionToBottom("auto");
+    if (!effectiveWindowRef.current.attachedToTail) {
+      return;
     }
+    if (holdAboveBottomRef.current && !streamedContent && !isSessionChanged && !loadingFinished) {
+      return;
+    }
+    if (!isSessionChanged && !loadingFinished && touchActiveRef.current) {
+      if (streamedContent) {
+        pendingStreamPinAfterTouchRef.current = true;
+      }
+      return;
+    }
+    stickSessionToBottom("auto");
   }, [
+    currentSessionId,
     sessionKey,
     timeline,
     isStreaming,
@@ -3088,150 +2765,19 @@ function SessionViewerInner({
     loading,
     targetSeq,
     targetSeqRequestKey,
-    timelineNavigation,
+    turnModel,
     resumeFollowing,
+    stickSessionToBottom,
   ]);
 
-  // Stamp each timeline rebuild so the scroll handler can tell a layout
-  // correction from a reading gesture while a completion anchor is held.
-  useLayoutEffect(() => {
-    timelineRebuildAtRef.current = performance.now();
-  }, [timeline]);
-
-  // A turn finishes in two steps: the stream flag flips, then the App
-  // re-syncs the persisted exchanges (which can remove or re-key rows above
-  // the reader). Capture the row at the top of the viewport while the layout
-  // still matches what the reader sees, then hold its screen offset across the
-  // completion updates.
-  useLayoutEffect(() => {
-    const sessionChanged = previousCompletionSessionRef.current !== sessionKey;
-    previousCompletionSessionRef.current = sessionKey;
-    const prevTimeline = previousAnchorTimelineRef.current;
-    previousAnchorTimelineRef.current = timeline;
-    const wasStreaming = previousStreamingRef.current;
-    const wasAwaiting = previousAwaitingRef.current;
-    previousStreamingRef.current = isStreaming;
-    previousAwaitingRef.current = isAwaiting;
-    const completed =
-      !sessionChanged &&
-      ((wasStreaming && !isStreaming) || (wasAwaiting && !isAwaiting));
-    const turnStarted =
-      !sessionChanged &&
-      ((!wasStreaming && isStreaming) || (!wasAwaiting && isAwaiting));
-    const now = performance.now();
-    if (turnStarted) {
-      // A new turn supersedes any completion hold left over from the previous
-      // turn; otherwise every streamed update of the new turn would keep
-      // refreshing completionRebuildGrace for up to 12s.
-      releaseReadingAnchor();
-    }
-    // The re-sync and the late layout it triggers keep changing the timeline.
-    // Once the anchor is armed, every rebuild re-arms a short settle window
-    // (bounded by the completion cap) so a re-sync that lands after the
-    // initial window is still covered.
-    if (
-      !sessionChanged &&
-      readingAnchorRef.current &&
-      now < readingAnchorDeadlineRef.current &&
-      completionHeldTimelineRef.current !== timeline
-    ) {
-      completionHeldTimelineRef.current = timeline;
-      readingAnchorDeadlineRef.current = Math.min(
-        completionHoldCapRef.current,
-        now + SESSION_COMPLETION_HOLD_SETTLE_MS,
-      );
-      if (readingAnchorFrameRef.current === null) {
-        holdReadingAnchor();
-      }
-    }
-    if (sessionChanged) {
-      liveReadingAnchorRef.current = null;
-      releaseReadingAnchor();
-      return;
-    }
-    if (shouldStickToBottomRef.current) {
-      releaseReadingAnchor();
-      return;
-    }
-    // Never arm a reading anchor while the user's finger or iOS momentum fling
-    // owns the viewport: locking onto a mid-fling row and applying the 400ms
-    // rebuild grace would fight the compositor and snap the fling backward.
-    if (isViewportHeldByUser()) {
-      return;
-    }
-    if (!completed) {
-      // A foreground replay / reconnect re-sync can replace or re-key rows
-      // above a paused reader without toggling isStreaming/isAwaiting. Only
-      // arm a short settle anchor when the anchored row's identity at its
-      // index actually changed (ordinary tail appends leave it untouched).
-      if (
-        readingAnchorRef.current === null &&
-        prevTimeline !== null &&
-        prevTimeline !== timeline
-      ) {
-        const live = liveReadingAnchorRef.current;
-        if (live && live.sessionKey === (sessionKey || "") && live.itemId) {
-          const atIndex = timeline[live.index];
-          const shifted = !atIndex || (atIndex.id || "") !== live.itemId;
-          if (shifted) {
-            readingAnchorRef.current = live;
-            readingAnchorArmedAtRef.current = now;
-            completionHoldCapRef.current = now + SESSION_COMPLETION_HOLD_SETTLE_MS;
-            completionHeldTimelineRef.current = timeline;
-            readingAnchorDeadlineRef.current = completionHoldCapRef.current;
-            if (readingAnchorFrameRef.current === null) {
-              holdReadingAnchor();
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (
-      readingAnchorRef.current &&
-      performance.now() < readingAnchorDeadlineRef.current
-    ) {
-      return;
-    }
-    const live = liveReadingAnchorRef.current;
-    const anchor =
-      live && live.sessionKey === (sessionKey || "")
-        ? live
-        : captureReadingAnchor();
-    if (!anchor) {
-      return;
-    }
-    readingAnchorRef.current = anchor;
-    readingAnchorArmedAtRef.current = now;
-    completionHoldCapRef.current = now + SESSION_COMPLETION_HOLD_MAX_MS;
-    completionHeldTimelineRef.current = timeline;
-    readingAnchorDeadlineRef.current = completionHoldCapRef.current;
-    if (readingAnchorFrameRef.current === null) {
-      // Re-resolve now, before this commit paints: the completion update can
-      // already have moved the rows above the reader in this commit, and on
-      // iOS nothing (Safari has no scroll anchoring) undoes that shift. The
-      // frame loop keeps the anchor held while later re-sync commits land.
-      holdReadingAnchor();
-    }
-  }, [
-    isStreaming,
-    isAwaiting,
-    timeline,
-    virtualized,
-    virtualizer,
-    sessionKey,
-    captureReadingAnchor,
-    holdReadingAnchor,
-    releaseReadingAnchor,
-  ]);
-
+  // Keep the tail pinned when visualViewport (iOS keyboard) or safe areas change.
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || typeof window === "undefined") {
       return;
     }
     const queueStickToBottom = () => {
-      if (!shouldStickToBottomRef.current) {
+      if (!isFollowingRef.current || !effectiveWindowRef.current.attachedToTail) {
         return;
       }
       if (viewportStickFrameRef.current !== null) {
@@ -3239,7 +2785,11 @@ function SessionViewerInner({
       }
       viewportStickFrameRef.current = window.requestAnimationFrame(() => {
         viewportStickFrameRef.current = null;
-        if (!shouldStickToBottomRef.current || shouldHoldTailPin()) {
+        if (
+          !isFollowingRef.current ||
+          !effectiveWindowRef.current.attachedToTail ||
+          shouldHoldTailPin()
+        ) {
           return;
         }
         stickSessionToBottom("auto");
@@ -3251,18 +2801,20 @@ function SessionViewerInner({
     return () => {
       window.visualViewport?.removeEventListener("resize", queueStickToBottom);
       window.visualViewport?.removeEventListener("scroll", queueStickToBottom);
-      window.removeEventListener("mindfs:safe-area-updated", queueStickToBottom as EventListener);
+      window.removeEventListener(
+        "mindfs:safe-area-updated",
+        queueStickToBottom as EventListener,
+      );
       if (viewportStickFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportStickFrameRef.current);
         viewportStickFrameRef.current = null;
       }
     };
-  }, [sessionKey]);
+  }, [sessionKey, shouldHoldTailPin, stickSessionToBottom]);
 
+  // User scroll & touch gesture listener for the column-reverse transcript.
   useEffect(() => {
     const el = scrollRef.current;
-    // The listener set is rebuilt on session switches; never carry a stale
-    // in-flight touch into the new transcript.
     touchActiveRef.current = false;
     if (!el) {
       resumeFollowing();
@@ -3274,29 +2826,11 @@ function SessionViewerInner({
     let touchStartTop: number | null = null;
     let touchStartedInNestedScroller = false;
     let settleTimer: number | null = null;
-    // Finger jitter and sub-pixel scroll positions can leave a few pixels of
-    // slack at the tail; treat that as bottom rather than pausing following.
+    let edgeLoadTimer: number | null = null;
     const bottomSlop = 8;
-    const atBottom = () => el.scrollHeight - el.clientHeight - el.scrollTop <= bottomSlop;
-    // The content reserves tall space below the last row for the floating
-    // jump/task controls (SESSION_TAIL_CONTROLS_*). A reader who scrolled down
-    // until the newest message is fully visible is still that far from the
-    // scrollable bottom; requiring the hard bottom here stranded them: later
-    // streamed chunks landed below the viewport and only the jump button
-    // could recover following. The end marker sits after all content.
-    const tailEndVisible = () => {
-      const end = scrollEndRef.current;
-      if (!end) {
-        return false;
-      }
-      return (
-        end.getBoundingClientRect().top <=
-        el.getBoundingClientRect().bottom + 8
-      );
-    };
-    // Does an ancestor between the event target and the transcript own this
-    // gesture? Scrolling an expanded tool result or another nested scroller
-    // says nothing about the reader's position in the transcript.
+    const atBottom = () =>
+      effectiveWindowRef.current.attachedToTail &&
+      getDistanceFromBottom(el) <= bottomSlop;
     const hasNestedVerticalScroller = (target: EventTarget | null): boolean => {
       let node = target instanceof Element ? target : null;
       while (node && node !== el) {
@@ -3331,61 +2865,90 @@ function SessionViewerInner({
       }
       return false;
     };
-    const resumeFollowingAtBottom = () => {
-      // A completion hold is armed, so no wheel/touch/key input has arrived
-      // since the turn finished (those release the hold in their own capture
-      // handlers). Whatever moved the viewport is the re-sync settling; a
-      // clamp can land it on the tail without the reader going there, and
-      // re-arming here is exactly the snap to the bottom this hold exists to
-      // prevent.
-      // Likewise, never resume or yank scrollTop while a finger is still on
-      // the transcript (slow drag or stationary hold to read); onTouchEnd will
-      // re-run the settle check once the finger lifts.
-      if (readingAnchorRef.current !== null || touchActiveRef.current) {
-        return;
+    const clearEdgeLoadTimer = () => {
+      if (edgeLoadTimer !== null) {
+        window.clearTimeout(edgeLoadTimer);
+        edgeLoadTimer = null;
       }
-      // An expanded card or a summary/search jump is a deliberate stop even
-      // while the viewport is still at the hard bottom (for example a short
-      // card or async tool details that have not finished growing yet).
-      if (intentionalPauseRef.current) {
+    };
+    const edgeLoadThreshold = () =>
+      Math.max(SESSION_EDGE_LOAD_MIN_PX, Math.round(el.clientHeight * 1.2));
+    const tryLoadEarlier = () => {
+      if (isFollowingRef.current || momentumStopRef.current !== null) {
+        return false;
+      }
+      const now = performance.now();
+      if (now - lastAutoEdgeLoadAtRef.current < SESSION_EDGE_LOAD_COOLDOWN_MS) {
+        return false;
+      }
+      const win = effectiveWindowRef.current;
+      const distTopSigned = getMaxScroll(el) + el.scrollTop;
+      if (distTopSigned >= 0 && distTopSigned <= edgeLoadThreshold() && win.start > 0) {
+        loadEarlier();
+        return true;
+      }
+      return false;
+    };
+    const tryLoadNewer = () => {
+      if (
+        touchActiveRef.current ||
+        isFollowingRef.current ||
+        !edgeLoadArmedRef.current ||
+        momentumStopRef.current !== null
+      ) {
+        return false;
+      }
+      const now = performance.now();
+      if (now - lastAutoEdgeLoadAtRef.current < SESSION_EDGE_LOAD_COOLDOWN_MS) {
+        return false;
+      }
+      const win = effectiveWindowRef.current;
+      if (!win.attachedToTail && getDistanceFromBottom(el) <= edgeLoadThreshold()) {
+        edgeLoadArmedRef.current = false;
+        loadNewer();
+        return true;
+      }
+      return false;
+    };
+    const scheduleEdgeLoad = () => {
+      clearEdgeLoadTimer();
+      edgeLoadTimer = window.setTimeout(() => {
+        edgeLoadTimer = null;
+        if (!tryLoadEarlier()) {
+          tryLoadNewer();
+        }
+      }, SESSION_EDGE_LOAD_SETTLE_MS);
+    };
+    const resumeFollowingAtBottom = () => {
+      if (
+        touchActiveRef.current ||
+        intentionalPauseRef.current ||
+        !touchPauseRef.current ||
+        !effectiveWindowRef.current.attachedToTail
+      ) {
         return;
       }
       let strayOrGrowth = false;
       if (!atBottom()) {
-        // A gesture that never moved the view away from the pause origin is
-        // not a reading pause — a tap's finger drift, or streamed growth
-        // pushing the tail down while the finger rested. Re-arm regardless of
-        // where the content end is now; requiring it to still be visible
-        // stranded following until the jump button was clicked. A gesture
-        // that did move up only returns through an explicit downward gesture
-        // that actually scrolled back toward the tail (not a -2px thumb-lift
-        // jitter after an upward swipe).
-        const movedUpSincePause =
-          el.scrollTop < pauseOriginTopRef.current - bottomSlop;
+        const movedUpSincePause = el.scrollTop < pauseOriginTopRef.current - bottomSlop;
         if (movedUpSincePause) {
           const now = performance.now();
           const returnedDown =
             now - lastDownwardIntentAtRef.current < 600 &&
             now - lastDownwardScrollAtRef.current < 600;
           if (!returnedDown || !isNearSessionTail()) {
+            // The reader genuinely scrolled upward away from the tail; this
+            // pause is no longer a potential stray tap.
+            touchPauseRef.current = false;
             return;
           }
-        } else if (touchPauseRef.current) {
-          // A finger that never moved the transcript was a tap, not a reading
-          // gesture; streamed growth may have pushed the tail away in the
-          // meantime, but following must continue.
+        } else {
+          // A tap that never moved the transcript upward is not a reading pause.
           strayOrGrowth = true;
-        } else if (!isNearSessionTail()) {
-          return;
         }
       }
       resumeFollowing({ holdAboveBottom: !strayOrGrowth });
-      releaseReadingAnchor();
       if (strayOrGrowth) {
-        // The viewport never left the tail; it only lagged behind streamed
-        // growth. Catch up now instead of waiting for the next chunk, which
-        // would otherwise leave the newest lines below the fold with no jump
-        // button to recover them.
         stickSessionToBottom("auto");
       }
     };
@@ -3395,17 +2958,15 @@ function SessionViewerInner({
       }
       settleTimer = window.setTimeout(() => {
         settleTimer = null;
-        resumeFollowingAtBottom();
+        if (!isFollowingRef.current) {
+          resumeFollowingAtBottom();
+        }
       }, 150);
     };
     const pauseFollowing = (fromTouch: boolean) => {
-      if (!userPausedFollowingRef.current) {
-        // Measure the pause from where the finger landed, not from the
-        // position this handler happens to observe. iOS applies the swipe in
-        // the compositor first, so scrollTop can already be the reading
-        // position by the time touchmove reaches us; the settle check then
-        // saw "no upward movement", treated the gesture as a stray tap and
-        // re-armed following, snapping the reader back to the tail.
+      if (isFollowingRef.current) {
+        // iOS applies a swipe in the compositor before touchmove fires; record
+        // the higher of touchStartTop and current scrollTop as the pause origin.
         pauseOriginTopRef.current =
           fromTouch && touchStartTop !== null
             ? Math.max(el.scrollTop, touchStartTop)
@@ -3413,34 +2974,21 @@ function SessionViewerInner({
         intentionalPauseRef.current = false;
         touchPauseRef.current = fromTouch;
       }
-      shouldStickToBottomRef.current = false;
-      userPausedFollowingRef.current = true;
-      followArmedAboveBottomRef.current = false;
+      isFollowingRef.current = false;
+      holdAboveBottomRef.current = false;
       pendingStreamPinAfterTouchRef.current = false;
-      // A fresh gesture owns the viewport; don't fight it with a pending
-      // layout-swap, initial settle timer, virtualizer reconcile, or
-      // completion-anchor restore.
-      pendingScrollRestoreRef.current = null;
-      clearSessionStickSettle();
-      virtualizer.cancelScroll();
-      releaseReadingAnchor();
-      // Touching or wheeling at the tail can pause following without moving
-      // the view. Only surface the jump button once the content is away from
-      // the bottom.
-      setShowJumpToLatest(!atBottom());
-      cancelTargetSeqScroll();
+      pendingJumpIndexRef.current = null;
       if (viewportStickFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportStickFrameRef.current);
         viewportStickFrameRef.current = null;
       }
-      liveReadingAnchorRef.current = captureReadingAnchor();
-      // Re-check after the gesture settles so a jittery or lateral swipe at
-      // the tail does not strand following in the paused state.
+      setShowJumpToLatest(!atBottom());
+      readingAnchorRef.current = captureReadingAnchor();
       settleFollowing();
     };
     const onWheel = (event: WheelEvent) => {
-      releaseReadingAnchor();
-      virtualizer.cancelScroll();
+      cancelMomentumStop();
+      edgeLoadArmedRef.current = true;
       if (wheelHitsNestedScroller(event.target, event.deltaY)) {
         return;
       }
@@ -3451,12 +2999,12 @@ function SessionViewerInner({
       }
     };
     const onTouchStart = (event: TouchEvent) => {
-      releaseReadingAnchor();
-      virtualizer.cancelScroll();
+      clearEdgeLoadTimer();
+      cancelMomentumStop();
+      edgeLoadArmedRef.current = true;
       touchActiveRef.current = true;
       touchStartedInNestedScroller =
-        event.touches.length === 1 &&
-        hasNestedVerticalScroller(event.target);
+        event.touches.length === 1 && hasNestedVerticalScroller(event.target);
       touchY = event.touches.length === 1 ? event.touches[0].clientY : null;
       touchStartTop = event.touches.length === 1 ? el.scrollTop : null;
     };
@@ -3464,9 +3012,7 @@ function SessionViewerInner({
       const nextY = event.touches.length === 1 ? event.touches[0].clientY : null;
       if (touchY !== null && nextY !== null) {
         const fingerDelta = nextY - touchY;
-        // Accumulate until movement crosses 2px before advancing touchY:
-        // resetting touchY on every frame dropped slow drags (<2px per 8ms
-        // frame on 120Hz iOS ProMotion displays).
+        // Accumulate until crossing 2px so slow 120Hz drags are not dropped.
         if (fingerDelta >= 2) {
           touchY = nextY;
           if (!touchStartedInNestedScroller) pauseFollowing(true);
@@ -3478,156 +3024,83 @@ function SessionViewerInner({
         touchY = nextY;
       }
     };
-    const onTouchEnd = (event: TouchEvent) => {
-      // A multi-touch gesture keeps the viewport held until the last finger
-      // leaves; a single lift ends it.
-      const stillTouching = event.touches.length > 0;
-      touchActiveRef.current = stillTouching;
-      touchY = null;
-      touchStartTop = null;
-      touchStartedInNestedScroller = false;
-      if (!stillTouching) {
-        if (pendingStreamPinAfterTouchRef.current) {
-          pendingStreamPinAfterTouchRef.current = false;
-          if (shouldStickToBottomRef.current && !userPausedFollowingRef.current) {
-            stickSessionToBottom("auto");
-          }
-        }
-        if (userPausedFollowingRef.current && !intentionalPauseRef.current) {
-          settleFollowing();
-        }
-      }
-    };
-    const clearStaleTouch = () => {
-      if (!touchActiveRef.current) {
-        return;
-      }
+    const finishTouch = () => {
       touchActiveRef.current = false;
       touchY = null;
       touchStartTop = null;
       touchStartedInNestedScroller = false;
       if (pendingStreamPinAfterTouchRef.current) {
         pendingStreamPinAfterTouchRef.current = false;
-        if (shouldStickToBottomRef.current && !userPausedFollowingRef.current) {
+        if (isFollowingRef.current && effectiveWindowRef.current.attachedToTail) {
           stickSessionToBottom("auto");
         }
       }
+      if (!isFollowingRef.current) {
+        if (!intentionalPauseRef.current) {
+          settleFollowing();
+        }
+        scheduleEdgeLoad();
+      }
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      if (event.touches.length > 0) {
+        return;
+      }
+      finishTouch();
+    };
+    const clearStaleTouch = () => {
+      if (!touchActiveRef.current) {
+        return;
+      }
+      finishTouch();
     };
     const updateStickiness = (event?: Event) => {
-      // Scroll events captured from nested scrollers (expanded tool output,
-      // code blocks) are not transcript movement. Treating them as such
-      // re-armed tail-following while the reader scrolled inside an expanded
-      // card, and the next stream update yanked the transcript to the tail.
-      if (event && event.target !== el) return;
+      if (event && event.target !== el) {
+        return;
+      }
       const elBottom = el.getBoundingClientRect().bottom;
       const visibleBottom = window.visualViewport
         ? window.visualViewport.offsetTop + window.visualViewport.height
         : window.innerHeight;
-      // Only subtract the portion of this scroller that actually extends below
-      // the visual viewport. When #root already shrinks to visualViewport.height
-      // (iOS PWA with keyboard open), elBottom <= visibleBottom so viewportGap
-      // is 0 instead of double-subtracting the 300px+ keyboard height.
       const viewportGap = Math.max(0, elBottom - visibleBottom);
-      const rawDistanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+      const rawDistanceFromBottom = getDistanceFromBottom(el);
       const distanceFromBottom = Math.max(0, rawDistanceFromBottom - viewportGap);
-      const isNearBottom = distanceFromBottom < 40;
+      const isNearBottom =
+        effectiveWindowRef.current.attachedToTail && distanceFromBottom < 40;
       const movedUp = el.scrollTop < lastScrollTop;
       const movedDown = el.scrollTop > lastScrollTop;
       const contentShrank = el.scrollHeight < lastScrollHeight;
-      // Distinguish a genuine shrink-clamp (document shrank and the browser
-      // clamped scrollTop onto the new bottom) from an ordinary user scroll in
-      // a virtualized list where a newly measured row happened to be slightly
-      // shorter than its estimate.
       const shrinkClamped =
         contentShrank &&
-        movedUp &&
-        rawDistanceFromBottom <= 2 &&
-        lastScrollTop - el.scrollTop <= lastScrollHeight - el.scrollHeight + 2;
+        movedDown &&
+        (rawDistanceFromBottom <= 2 || getDistanceFromTop(el) <= 2);
       const now = performance.now();
-      const matchesOwnWrite = (write: { at: number; offset: number; rawOffset: number }) =>
+      const write = ownScrollWriteRef.current;
+      const maxScroll = getMaxScroll(el);
+      const isOwnWrite =
         write.at > 0 &&
-        now - write.at < 200 &&
-        (Math.abs(el.scrollTop - write.offset) <= 2 ||
-          Math.abs(el.scrollTop - write.rawOffset) <= 2 ||
-          (write.rawOffset <= 0 && el.scrollTop <= 2) ||
-          (write.rawOffset >= el.scrollHeight - el.clientHeight &&
-            rawDistanceFromBottom <= 2));
-      // The virtualizer keeps the reading position stable by writing scrollTop
-      // when row heights are corrected. On iOS those writes are deferred and
-      // applied in a burst after a tap/scroll, which can look like an upward
-      // reading gesture and stop following right after a session opens.
-      const measurementAdjusted = matchesOwnWrite(virtualizerScrollWriteRef.current);
-      const anchorWrite = readingAnchorWriteRef.current;
-      const anchorAdjusted =
-        anchorWrite.at > 0 &&
-        now - anchorWrite.at < 200 &&
-        Math.abs(el.scrollTop - anchorWrite.offset) <= 2;
-      // A tail pin is our own write; it must not look like the reader moving
-      // the viewport, or following would suppress its own catch-up.
-      const sessionStickAdjusted = matchesOwnWrite(sessionStickWriteRef.current);
-      const programmaticAdjusted = matchesOwnWrite(programmaticScrollWriteRef.current);
-      // The completion re-sync replaces the whole row set, and the browser /
-      // scroller corrects scrollTop while the new layout settles. Those scroll
-      // events are not reading gestures; real wheel/touch/key input releases
-      // the anchor through its own handler. Without this grace a bare
-      // correction released the hold exactly when the transcript needed it.
-      const completionRebuildGrace =
-        readingAnchorRef.current !== null &&
-        (now - timelineRebuildAtRef.current < SESSION_COMPLETION_REBUILD_GRACE_MS ||
-          now - readingAnchorArmedAtRef.current < SESSION_COMPLETION_REBUILD_GRACE_MS);
-      // A movement that is either a virtualizer height correction, the
-      // completion anchor write, a tail pin, an explicit programmatic jump, a
-      // shrink-clamp or a rebuild correction is not a user reading gesture.
+        now - write.at < 300 &&
+        (Math.abs(el.scrollTop - write.offset) <= 4 ||
+          Math.abs(el.scrollTop - write.rawOffset) <= 4 ||
+          (write.rawOffset >= 0 && rawDistanceFromBottom <= 4) ||
+          (write.rawOffset <= -maxScroll && getDistanceFromTop(el) <= 4));
       const layoutCorrection =
-        shrinkClamped ||
-        measurementAdjusted ||
-        anchorAdjusted ||
-        sessionStickAdjusted ||
-        programmaticAdjusted ||
-        completionRebuildGrace;
-      // iOS momentum keeps scrolling for far longer than the wheel/touch
-      // intent window. While real scroll events keep moving down, refresh both
-      // the downward intent and observed downward scroll timestamps.
+        shrinkClamped || isOwnWrite || momentumStopRef.current !== null;
+
       if (movedDown && !layoutCorrection) {
         lastDownwardScrollAtRef.current = now;
         if (now - lastDownwardIntentAtRef.current < 600) {
           lastDownwardIntentAtRef.current = now;
         }
       }
-      // Any movement that is none of those came from the reader (a scrollbar
-      // drag emits no wheel/touch event). Stop pinning the reading anchor and
-      // remember that the reader owns the viewport until the gesture and its
-      // momentum settle.
       if ((movedUp || movedDown) && !layoutCorrection) {
-        releaseReadingAnchor();
-        lastUserViewportMovementAtRef.current = now;
+        lastUserScrollAtRef.current = now;
+        edgeLoadArmedRef.current = true;
       }
-      // Once a completion hold survives the release above, no wheel/touch/key
-      // input has arrived since the turn finished: those handlers release the
-      // hold before this runs. Every scroll event left is the re-sync
-      // rebuilding rows, so position alone must never re-arm following here —
-      // otherwise a row-set rebuild that lands the viewport on the tail turns
-      // a paused reader into a tail-follower again.
-      const completionHold = readingAnchorRef.current !== null;
-      // The tail wins over direction: an iOS overscroll bounce reports upward
-      // movement while the view is still at (or beyond) the bottom, and the
-      // bounce must not pause following or surface the jump button. Resuming
-      // here also hides the button as soon as the bounce returns to the tail
-      // instead of waiting for the settle timer. An explicit reading pause is
-      // the exception: a streamed append can land while the viewport is still
-      // inside the slop, and re-arming here would drag the reader down.
-      // The content end being visible counts as the tail too: a non-explicit
-      // upward movement there (virtualizer/layout correction) must not latch
-      // following off while the newest message is on screen.
-      // The tail also ends an intentional pause (expanded card, summary or
-      // search jump) ONLY when a shrink brings the viewport back inside the
-      // 40px threshold where the jump button hides — not on a 2px virtualizer
-      // estimate correction while the reader is still 90px above the bottom.
+
       if (
-        !completionHold &&
-        ((!userPausedFollowingRef.current &&
-          (rawDistanceFromBottom <= bottomSlop ||
-            (!shouldStickToBottomRef.current && tailEndVisible()))) ||
+        effectiveWindowRef.current.attachedToTail &&
+        ((isFollowingRef.current && rawDistanceFromBottom <= bottomSlop) ||
           (intentionalPauseRef.current &&
             !touchActiveRef.current &&
             contentShrank &&
@@ -3635,54 +3108,45 @@ function SessionViewerInner({
       ) {
         resumeFollowing({ holdAboveBottom: true });
       } else if (movedUp && !layoutCorrection) {
-        // Upward motion wins outside the tail threshold. Stationary
-        // measurements, shrink-clamps, and our own writes must not be read as
-        // an upward reading gesture.
-        pendingScrollRestoreRef.current = null;
-        shouldStickToBottomRef.current = false;
-        followArmedAboveBottomRef.current = false;
+        isFollowingRef.current = false;
+        holdAboveBottomRef.current = false;
         pendingStreamPinAfterTouchRef.current = false;
-        clearSessionStickSettle();
-        virtualizer.cancelScroll();
+        if (touchPauseRef.current && el.scrollTop < pauseOriginTopRef.current - bottomSlop) {
+          touchPauseRef.current = false;
+        }
       } else if (
         movedDown &&
         !layoutCorrection &&
+        effectiveWindowRef.current.attachedToTail &&
         (isNearBottom ||
-          (now - lastDownwardIntentAtRef.current < 600 &&
-            isNearSessionTail()))
+          (now - lastDownwardIntentAtRef.current < 600 && isNearSessionTail()))
       ) {
-        // Scrolling back toward the tail is an explicit return gesture.
-        // Clear the pause guard so the tail-slop rule can re-arm following.
-        // The visible content end is enough even when the reserved controls
-        // padding below it is still unscrolled (wheel down / finger up).
         resumeFollowing({ holdAboveBottom: true });
       }
+
       setShowJumpToLatest(
-        !shouldStickToBottomRef.current && !atBottom(),
+        !effectiveWindowRef.current.attachedToTail ||
+          (!isFollowingRef.current && !atBottom()),
       );
-      refreshCurrentUserMessageIndexRef.current();
-      if (!shouldStickToBottomRef.current) {
-        liveReadingAnchorRef.current = captureReadingAnchor();
+      if (userSummaryOpenRef.current) {
+        refreshCurrentUserMessageIndexRef.current();
+      }
+      if (!isFollowingRef.current && !layoutCorrection) {
+        readingAnchorRef.current = captureReadingAnchor();
+        if (movedUp && tryLoadEarlier()) {
+          // Preloaded smoothly at the top without touching scrollTop or momentum.
+        } else {
+          scheduleEdgeLoad();
+        }
       }
       lastScrollTop = el.scrollTop;
       lastScrollHeight = el.scrollHeight;
-      lastKnownScrollTopRef.current = el.scrollTop;
-      // Safety net for pauses that never produce another scroll event;
-      // scroll events at the tail already resume following above.
-      settleFollowing();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        ["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(
-          event.key,
-        )
-      ) {
-        releaseReadingAnchor();
-        virtualizer.cancelScroll();
+      if (!isFollowingRef.current && !layoutCorrection && touchPauseRef.current) {
+        settleFollowing();
       }
     };
+
     updateStickiness();
-    // Observe intent and position before virtualizer scroll callbacks rerender.
     const options = { passive: true, capture: true };
     el.addEventListener("scroll", updateStickiness, options);
     el.addEventListener("wheel", onWheel, options);
@@ -3690,97 +3154,102 @@ function SessionViewerInner({
     el.addEventListener("touchmove", onTouchMove, options);
     el.addEventListener("touchend", onTouchEnd, options);
     el.addEventListener("touchcancel", onTouchEnd, options);
-    window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", clearStaleTouch);
     document.addEventListener("visibilitychange", clearStaleTouch);
     return () => {
       if (settleTimer !== null) {
         window.clearTimeout(settleTimer);
-        settleTimer = null;
       }
+      clearEdgeLoadTimer();
       el.removeEventListener("scroll", updateStickiness, true);
       el.removeEventListener("wheel", onWheel, true);
       el.removeEventListener("touchstart", onTouchStart, true);
       el.removeEventListener("touchmove", onTouchMove, true);
       el.removeEventListener("touchend", onTouchEnd, true);
       el.removeEventListener("touchcancel", onTouchEnd, true);
-      window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", clearStaleTouch);
       document.removeEventListener("visibilitychange", clearStaleTouch);
       touchActiveRef.current = false;
-      releaseReadingAnchor();
     };
   }, [
     sessionKey,
-    isNearSessionTail,
+    cancelMomentumStop,
     captureReadingAnchor,
-    releaseReadingAnchor,
+    isNearSessionTail,
+    loadEarlier,
+    loadNewer,
     resumeFollowing,
+    stickSessionToBottom,
   ]);
 
-  // Row content can grow after the timeline render that triggered the tail
-  // follow: Markdown highlights, images, diagrams, code blocks and streamed
-  // chunks all settle a frame or more later. For a short first conversation
-  // (no virtualizer scroll-body events) nothing re-asserted the bottom, so the
-  // rest of the reply landed below the viewport. The same growth while the
-  // reader is paused must surface the jump button instead of waiting for a
-  // scroll event that never comes.
+  // Follow late content growth (images, diagrams, code blocks, streamed layout)
+  // and keep a paused reader anchored when content grows below them in
+  // column-reverse coordinates.
   useEffect(() => {
     const container = scrollRef.current;
-    const content = scrollEndRef.current?.parentElement?.parentElement;
-    if (
-      !container ||
-      !content ||
-      typeof ResizeObserver === "undefined"
-    ) {
+    const content = scrollEndRef.current?.parentElement;
+    if (!container || !content || typeof ResizeObserver === "undefined") {
       return;
     }
     let frame: number | null = null;
-    // Content height as of the previous observation. Only a shrink may end an
-    // intentional pause: streamed growth below a short expanded card also
-    // leaves the reader near the tail, and re-arming there followed the
-    // growth, dragging slow upward drags back down chunk by chunk.
     let lastContentHeight = content.getBoundingClientRect().height;
     const update = () => {
       frame = null;
       const contentHeight = content.getBoundingClientRect().height;
+      const contentGrew = contentHeight > lastContentHeight + 1;
       const contentShrank = contentHeight < lastContentHeight - 1;
       lastContentHeight = contentHeight;
-      const distanceFromBottom =
-        container.scrollHeight - container.clientHeight - container.scrollTop;
-      if (shouldStickToBottomRef.current) {
+      if (isFollowingRef.current && effectiveWindowRef.current.attachedToTail) {
         setShowJumpToLatest((prev) => (prev ? false : prev));
-        // A gesture/momentum still owns the viewport, or the reader returned
-        // to the visible tail but has not reached the hard bottom. The growth
-        // is not stranded: following is already armed, so real streamed
-        // content or the next change after the reader settles pins the tail.
         if (shouldHoldTailPin()) {
           return;
         }
         stickSessionToBottom("auto");
         return;
       }
-      // A layout shrink can bring the reader back to the tail without a
-      // scroll event. Re-arm following like the scroll handler does, unless
-      // the reader explicitly paused there. An intentional pause (expanded
-      // card, summary/search jump) ends there only on a shrink: a
-      // merge/collapse hides the jump button at the tail, so keeping
-      // following off would be an invisible pause, while streamed growth
-      // must leave the deliberate pause alone.
-      // A completion hold means the reader paused before the turn finished
-      // and no input has arrived since: the re-sync's own shrink/growth must
-      // not re-arm following and pull them to the tail.
+      // In column-reverse, growth or shrinkage below a paused reader shifts
+      // their anchored row; adjust scrollTop to keep the reading row still.
       if (
-        readingAnchorRef.current === null &&
+        (contentGrew || contentShrank) &&
+        performance.now() - lastUserScrollAtRef.current >= SESSION_USER_SCROLL_SETTLE_MS &&
+        readingAnchorRef.current &&
+        readingAnchorRef.current.sessionId === currentSessionIdRef.current
+      ) {
+        const anchor = readingAnchorRef.current;
+        const containerTop = container.getBoundingClientRect().top;
+        const anchorNode = Array.from(
+          container.querySelectorAll<HTMLElement>("[data-anchor-key]"),
+        ).find((node) => node.dataset.anchorKey === anchor.renderKey);
+        if (anchorNode) {
+          const delta = anchorNode.getBoundingClientRect().top - containerTop - anchor.top;
+          if (Math.abs(delta) > 0.5) {
+            const maxScroll = getMaxScroll(container);
+            const desired = container.scrollTop + delta;
+            const nextTop = clampReverseScrollTop(container, desired);
+            if (Math.abs(container.scrollTop - nextTop) > 0.5) {
+              const applied = nextTop - container.scrollTop;
+              writeScrollTop(container, nextTop, "auto");
+              pauseOriginTopRef.current += applied;
+            }
+            if (desired <= 1 && desired >= -maxScroll - 1) {
+              readingAnchorRef.current = captureReadingAnchor();
+            }
+          }
+        }
+      }
+      const distanceFromBottom = getDistanceFromBottom(container);
+      if (
+        effectiveWindowRef.current.attachedToTail &&
         !touchActiveRef.current &&
-        ((distanceFromBottom <= 8 && !userPausedFollowingRef.current) ||
-          (intentionalPauseRef.current && contentShrank && distanceFromBottom <= 40))
+        intentionalPauseRef.current &&
+        contentShrank &&
+        distanceFromBottom <= 40
       ) {
         resumeFollowing({ holdAboveBottom: true });
         return;
       }
       setShowJumpToLatest((prev) => {
-        const next = distanceFromBottom > 40;
+        const next = !effectiveWindowRef.current.attachedToTail || distanceFromBottom > 40;
         return prev === next ? prev : next;
       });
     };
@@ -3797,12 +3266,17 @@ function SessionViewerInner({
         window.cancelAnimationFrame(frame);
       }
     };
-  }, [sessionKey, isNearSessionTail]);
+  }, [
+    sessionKey,
+    captureReadingAnchor,
+    resumeFollowing,
+    shouldHoldTailPin,
+    stickSessionToBottom,
+    writeScrollTop,
+  ]);
 
-  // The composer growing (multi-line draft) or the iOS keyboard opening
-  // resizes the transcript without adding timeline content. While the reader
-  // is following the tail, re-assert the bottom; otherwise the newest lines
-  // stay hidden behind the input until the next streamed chunk.
+  // Keep the tail pinned when the transcript container itself resizes
+  // (growing composer or mobile keyboard).
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || typeof ResizeObserver === "undefined") {
@@ -3810,7 +3284,7 @@ function SessionViewerInner({
     }
     let frame: number | null = null;
     const observer = new ResizeObserver(() => {
-      if (!shouldStickToBottomRef.current) {
+      if (!isFollowingRef.current || !effectiveWindowRef.current.attachedToTail) {
         return;
       }
       if (frame !== null) {
@@ -3819,7 +3293,8 @@ function SessionViewerInner({
       frame = window.requestAnimationFrame(() => {
         frame = null;
         if (
-          shouldStickToBottomRef.current &&
+          isFollowingRef.current &&
+          effectiveWindowRef.current.attachedToTail &&
           !shouldHoldTailPin()
         ) {
           stickSessionToBottom("auto");
@@ -3833,8 +3308,9 @@ function SessionViewerInner({
         window.cancelAnimationFrame(frame);
       }
     };
-  }, [sessionKey]);
+  }, [sessionKey, shouldHoldTailPin, stickSessionToBottom]);
 
+  // Search target jump (targetSeq).
   useEffect(() => {
     if (!targetSeq) {
       targetSeqScrollKeyRef.current = "";
@@ -3844,85 +3320,13 @@ function SessionViewerInner({
     if (targetSeqScrollKeyRef.current === scrollKey) {
       return;
     }
-    const container = scrollRef.current;
-    if (!container || !timeline.length) {
-      return;
-    }
-    if (virtualized) {
-      const index = timelineNavigation.seqIndices.get(targetSeq);
-      if (index === undefined) return;
-      targetSeqScrollKeyRef.current = scrollKey;
-      intentionalPauseRef.current = true;
-      touchPauseRef.current = false;
-      shouldStickToBottomRef.current = false;
-      userPausedFollowingRef.current = true;
-      followArmedAboveBottomRef.current = false;
-      pendingStreamPinAfterTouchRef.current = false;
-      clearSessionStickSettle();
-      releaseReadingAnchor();
-      cancelTargetSeqScroll();
-      virtualizer.scrollToIndex(index, { align: "center" });
-      setShowJumpToLatest(true);
-      return;
-    }
-    const node = container.querySelector<HTMLElement>(
-      `[data-session-seq="${targetSeq}"]`,
-    );
-    if (!node) {
+    const index = turnModel.seqIndices.get(targetSeq);
+    if (index === undefined) {
       return;
     }
     targetSeqScrollKeyRef.current = scrollKey;
-    intentionalPauseRef.current = true;
-    touchPauseRef.current = false;
-    shouldStickToBottomRef.current = false;
-    userPausedFollowingRef.current = true;
-    followArmedAboveBottomRef.current = false;
-    pendingStreamPinAfterTouchRef.current = false;
-    clearSessionStickSettle();
-    releaseReadingAnchor();
-    cancelTargetSeqScroll();
-    const scrollToNode = () => {
-      const latestContainer = scrollRef.current;
-      const latestNode = latestContainer?.querySelector<HTMLElement>(
-        `[data-session-seq="${targetSeq}"]`,
-      );
-      if (!latestContainer || !latestNode) {
-        return;
-      }
-      shouldStickToBottomRef.current = false;
-      const maxTop = Math.max(0, latestContainer.scrollHeight - latestContainer.clientHeight);
-      const nextTop = Math.max(
-        0,
-        latestNode.offsetTop -
-          latestContainer.clientHeight / 2 +
-          latestNode.offsetHeight / 2,
-      );
-      programmaticScrollWriteRef.current = {
-        at: performance.now(),
-        offset: Math.min(maxTop, nextTop),
-        rawOffset: nextTop,
-      };
-      latestContainer.scrollTo({ top: nextTop, behavior: "auto" });
-    };
-    targetSeqFrameRef.current = window.requestAnimationFrame(() => {
-      targetSeqFrameRef.current = window.requestAnimationFrame(() => {
-        targetSeqFrameRef.current = null;
-        scrollToNode();
-      });
-    });
-    [80, 220, 480].forEach((delay) => {
-      const timer = window.setTimeout(() => {
-        targetSeqTimerRefs.current = targetSeqTimerRefs.current.filter(
-          (item) => item !== timer,
-        );
-        if (targetSeqScrollKeyRef.current !== scrollKey) {
-          return;
-        }
-        scrollToNode();
-      }, delay);
-      targetSeqTimerRefs.current.push(timer);
-    });
-  }, [sessionKey, targetSeq, targetSeqRequestKey, timeline, virtualized, virtualizer, timelineNavigation]);
+    jumpToTimelineIndex(index);
+  }, [sessionKey, targetSeq, targetSeqRequestKey, turnModel, jumpToTimelineIndex]);
 
   const rawRelated = session?.related_files || (session as any)?.outputs || [];
   const relatedFiles = (Array.isArray(rawRelated) ? rawRelated : [])
@@ -4103,14 +3507,26 @@ function SessionViewerInner({
     idx: number,
     spacing: string = "0",
   ) => {
-    const timelineItemKey = `${rootId}:${sessionKey}:${item.id || `${item.type}-${idx}`}`;
+    const entry = turnModel.entries[idx];
+    const renderKey = entry?.renderKey || item.id || `${item.type}-${idx}`;
+    const timelineItemKey = `${rootId}:${sessionKey}:${renderKey}`;
+    const rowAttrs = {
+      "data-timeline-index": idx,
+      "data-anchor-key": renderKey,
+      "data-item-type": item.type,
+    };
     if (item.type === "thought") {
       const thoughtCacheKey =
         item.thoughtId && !duplicatedThoughtIds.has(item.thoughtId)
           ? `thought:${item.thoughtId}`
           : `thought:${timelineItemKey}`;
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          data-thought-id={item.thoughtId || undefined}
+          style={{ marginTop: spacing }}
+        >
           <ThinkingBlock
             content={item.content || ""}
             defaultExpanded={toolViewCache.expanded.get(thoughtCacheKey) ?? false}
@@ -4132,7 +3548,12 @@ function SessionViewerInner({
         tc.callId ||
         (typeof tc.meta?.toolUseId === "string" ? tc.meta.toolUseId : "");
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          data-call-id={tc.callId || undefined}
+          style={{ marginTop: spacing }}
+        >
           {isAskUser ? (
             <AskUserQuestionCard
               toolCall={tc}
@@ -4176,28 +3597,28 @@ function SessionViewerInner({
     }
     if (item.type === "todo") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <TodoUpdateCard todoUpdate={item.todoUpdate} />
         </div>
       );
     }
     if (item.type === "tasks") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <TaskListCard tasksUpdate={item.tasksUpdate} />
         </div>
       );
     }
     if (item.type === "plan") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <PlanUpdateCard content={item.planUpdate?.content || ""} rootId={rootId} />
         </div>
       );
     }
     if (item.type === "compact") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <CompactNoticeCard
             status={item.compactNotice?.status}
             summary={item.compactNotice?.summary}
@@ -4207,7 +3628,7 @@ function SessionViewerInner({
     }
     const isUser = item.type === "user_text";
     const userMessageIndex = isUser
-      ? timelineNavigation.rows[idx].userIndex
+      ? entry?.userIndex
       : undefined;
     const next = idx + 1 < timeline.length ? timeline[idx + 1] : null;
     const hasFollowingAssistantFlow =
@@ -4240,7 +3661,7 @@ function SessionViewerInner({
       ? formatAssistantExchangeMeta(item, agents)
       : "";
     const assistantDurationLabel = !isUser
-      ? formatSessionDuration(timelineNavigation.rows[idx].previousUserTime, item.timestamp)
+      ? formatSessionDuration(entry?.previousUserTime, item.timestamp)
       : "";
     // Forking needs a server-assigned seq. Streaming replies only exist in the
     // client cache until the turn is persisted, so their inferred seq would be
@@ -4255,6 +3676,7 @@ function SessionViewerInner({
     return (
       <div
         key={timelineItemKey}
+        {...rowAttrs}
         data-session-seq={item.seq || undefined}
         data-user-message-index={userMessageIndex}
         style={{
@@ -4585,7 +4007,7 @@ function SessionViewerInner({
               <MarkdownViewer
                 content={item.content || ""}
                 root={rootId || undefined}
-                onFileClick={(path) => onFileClickRef.current?.({ path })}
+                onFileClick={handleMarkdownFileClick}
               />
             </div>
             {!hideAssistantMeta && (
@@ -5007,11 +4429,29 @@ function SessionViewerInner({
 
       {/* 滚动容器 */}
       <div style={{ flex: 1, minHeight: 0, minWidth: 0, position: "relative" }}>
-        <div ref={scrollRef} style={{ flex: 1, minHeight: 0, minWidth: 0, height: "100%", overflowY: "auto", overflowX: "hidden", position: "relative", WebkitOverflowScrolling: "touch" }}>
+        <div
+          ref={scrollRef}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            height: "100%",
+            overflowY: "auto",
+            overflowX: "hidden",
+            overflowAnchor: "none",
+            position: "relative",
+            WebkitOverflowScrolling: "touch",
+            display: "flex",
+            flexDirection: "column-reverse",
+          }}
+        >
           <div style={{
             width: "100%",
             minWidth: 0,
-            display: "block",
+            minHeight: "100%",
+            flexShrink: 0,
+            display: "flex",
+            flexDirection: "column",
             padding: `24px 16px ${sessionTailPaddingBottom}px`,
             boxSizing: "border-box",
             overflowX: "hidden",
@@ -5049,29 +4489,75 @@ function SessionViewerInner({
                 ))}
               </div>
             ) : null}
-            {virtualized ? (
-              <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%", overflowAnchor: "none" }}>
-                {virtualizer.getVirtualItems().map((row) => (
-                  <div
-                    key={row.key}
-                    data-index={row.index}
-                    ref={virtualizer.measureElement}
-                    style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)`, display: "flex", flexDirection: "column" }}
-                  >
-                    {renderTimelineItem(timeline[row.index], row.index, timelineItemSpacing(row.index > 0 ? timeline[row.index - 1] : null, timeline[row.index]))}
-                  </div>
-                ))}
+            {effectiveWindow.start > 0 ? (
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "center",
+                  marginBottom: "14px",
+                }}
+              >
+                <button
+                  type="button"
+                  data-mindfs-load-earlier="1"
+                  onClick={() => loadEarlier()}
+                  style={{
+                    border: "1px solid var(--border-color)",
+                    background: "var(--content-bg)",
+                    color: "var(--text-secondary)",
+                    borderRadius: "999px",
+                    padding: "6px 14px",
+                    fontSize: "12px",
+                    lineHeight: "18px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("session.loadEarlier", { count: effectiveWindow.start })}
+                </button>
               </div>
-            ) : timeline.map((item, idx) =>
-              React.cloneElement(
-                renderTimelineItem(
+            ) : null}
+            {timeline
+              .slice(effectiveWindow.start, effectiveWindow.end)
+              .map((item, offset) => {
+                const idx = effectiveWindow.start + offset;
+                return renderTimelineItem(
                   item,
                   idx,
-                  timelineItemSpacing(idx > 0 ? timeline[idx - 1] : null, item),
-                ),
-                { "data-timeline-index": idx } as any,
-              ),
-            )}
+                  timelineItemSpacing(
+                    offset > 0 ? timeline[idx - 1] : null,
+                    item,
+                  ),
+                );
+              })}
+            {!effectiveWindow.attachedToTail && effectiveWindow.end < timeline.length ? (
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "center",
+                  marginTop: "14px",
+                }}
+              >
+                <button
+                  type="button"
+                  data-mindfs-load-newer="1"
+                  onClick={loadNewer}
+                  style={{
+                    border: "1px solid var(--border-color)",
+                    background: "var(--content-bg)",
+                    color: "var(--text-secondary)",
+                    borderRadius: "999px",
+                    padding: "6px 14px",
+                    fontSize: "12px",
+                    lineHeight: "18px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("session.loadNewer", {
+                    count: timeline.length - effectiveWindow.end,
+                  })}
+                </button>
+              </div>
+            ) : null}
             {renderSlashCommandResult()}
             {(isAwaiting || isStreaming) && (
               <div
@@ -5374,12 +4860,10 @@ function SessionViewerInner({
               <button
                 type="button"
                 onClick={() => {
-                  cancelTargetSeqScroll();
                   if (targetSeq) {
                     targetSeqScrollKeyRef.current = `${sessionKey || ""}:${targetSeq}:${targetSeqRequestKey}`;
                   }
-                  resumeFollowing();
-                  stickSessionToBottom("instant");
+                  jumpToLatest("instant");
                 }}
                 aria-label={t("session.jumpLatest")}
                 title={t("session.jumpLatest")}

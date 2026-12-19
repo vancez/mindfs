@@ -32,7 +32,7 @@ regressions. One Vite server and browser run all 15 SessionViewer checks at a
   re-keys/late syncs, a pause measured after iOS applies the swipe (before
   `touchmove`), and a completion shrink-clamp that must not re-arm following.
 - Tail clearance for the floating user-message-summary control.
-- Virtualizer row/text estimates at phone width (iPhone UA, touch enabled).
+- Bounded turn-window mounting and preload at phone width (iPhone UA, touch enabled).
 - Expanded tool cards across streamed updates and turn completion, and duplicate
   callIds recorded in two exchanges.
 
@@ -51,8 +51,7 @@ On a fresh page in the browser console:
   reopening, tail following, short sessions, large diff expansion, pending
   question retention, and default user-shell expansion.
 - `await window.runVirtualizationSwitchChecks()` — a paused reader keeps their
-  offset when tools push the timeline across the 100-item virtualization
-  threshold.
+  offset when tools grow the timeline across a long-session window boundary.
 - `await window.runStreamingTextChecks()` — 16 content/timestamp updates in
   short and virtualized histories; the row, Markdown wrapper, unchanged
   paragraph, and code block keep their DOM identity.

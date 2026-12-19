@@ -216,20 +216,20 @@ registerSessionViewerChecks([
     },
   },
   // Completion hardening: ensure the anchor resolves tools by callId across
-  // the live -> persisted re-key, ignores layout-induced scroll events during
-  // the rebuild, and stays armed for a re-sync that lands after the old 2s
-  // settle window.
+  // the live -> persisted re-key, respects user scrollbar movement immediately
+  // after completion without a fighting rAF lock, and stays anchored across a
+  // late re-sync (>2s later).
   {
     run: "runCompletionAnchorHardeningChecks",
-    label: "completion keeps the anchor through re-keys, rebuild scrolls and late syncs",
+    label: "completion keeps the anchor through re-keys, user scrolls and late syncs",
     verify: (result) => {
       assert.ok(
         Math.abs(result.toolShift) < 8,
         `completion pinned a different row after the tool re-key (${result.toolShift}px)`,
       );
       assert.ok(
-        Math.abs(result.rebuildNudgeShift) < 8,
-        `a rebuild scroll released the completion hold (${result.rebuildNudgeShift}px)`,
+        Math.abs(result.rebuildNudgeShift) < 4,
+        `completion snapped back a user scroll (${result.rebuildNudgeShift}px)`,
       );
       assert.ok(
         Math.abs(result.lateSyncShift) < 8,
@@ -285,42 +285,40 @@ registerSessionViewerChecks([
       assert.ok(result.clearance >= 0, `expected no overlap, got ${result.clearance}px`),
   },
 
-  // --- Virtualizer estimates ------------------------------------------------
-  // Collapsed thinking rows are ~36px; the old generic 160px estimate left
-  // blank bands between rows while measurements lagged and inflated the
-  // scroll range, making thought-heavy sessions feel endlessly scrollable.
+  // --- Turn-windowed long sessions -----------------------------------------
+  // Thought-heavy long sessions mount only a bounded tail window in normal DOM
+  // flow, and loading earlier batches must preserve the anchored screen row.
   {
     run: "runTimelineEstimateChecks",
-    label: "the scroll range tracks real row heights",
-    verify: (result) =>
+    label: "long sessions mount a bounded window and load earlier without jumping",
+    verify: (result) => {
       assert.ok(
-        result.scrollHeight < result.thoughtCount * 60 + 500,
-        `scroll range ${result.scrollHeight}px is inflated for ${result.thoughtCount} collapsed rows`,
-      ),
+        result.initialRows > 0 && result.initialRows <= 120,
+        `expected bounded initial window, got ${result.initialRows} rows`,
+      );
+      assert.ok(
+        Math.abs(result.prependShift) <= 4,
+        `load earlier shifted viewport by ${result.prependShift}px`,
+      );
+    },
   },
-  // A 1,500-character reply on a 390px screen measures ~2,100px. The old
-  // 90-characters-per-line estimate corrected by more than a screen; iOS
-  // applies those scrollTop corrections after the finger lifts, sliding the
-  // content under an upward drag. Estimates must track width and font metrics.
+  // Dragging upward through long text replies on mobile PWA must have zero
+  // height-estimate drift under the finger and zero post-touch jump.
   {
     run: "runTextEstimateChecks",
-    label: "long text rows estimate close to their measured height",
+    label: "long text rows drag smoothly without drift or post-touch jump",
     viewports: [
       { ...MOBILE, hasTouch: true, userAgent: IPHONE_USER_AGENT },
       { ...DESKTOP, hasTouch: true },
     ],
     verify: (result) => {
       assert.ok(
-        result.estimateError < 8,
-        `estimated scroll range is ${result.estimateError}% off (${result.estimatedHeight}px vs ${result.measuredHeight}px)`,
-      );
-      assert.ok(
-        Math.abs(result.fingerDrag) < 250,
+        Math.abs(result.fingerDrag) < 20,
         `content slid ${result.fingerDrag}px under an upward drag`,
       );
       assert.ok(
-        Math.abs(result.flushed) < 250,
-        `deferred scroll correction jumped ${result.flushed}px after the touch`,
+        Math.abs(result.flushed) < 20,
+        `post-touch scroll jumped ${result.flushed}px after the touch`,
       );
     },
   },

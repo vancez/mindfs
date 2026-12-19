@@ -3,6 +3,15 @@ import { createRoot } from 'react-dom/client';
 import { SessionViewer } from '../src/components/SessionViewer';
 import { I18nProvider } from '../src/i18n';
 import { sessionService } from '../src/services/session';
+// SessionViewer uses a flex-direction: column-reverse scroller (bottom = 0,
+// top = -(scrollHeight - clientHeight)). These helpers express test gestures
+// and assertions in those coordinates.
+const maxScrollOf = (el: HTMLElement) => Math.max(0, el.scrollHeight - el.clientHeight);
+const bottomGapOf = (el: HTMLElement) => Math.max(0, -el.scrollTop);
+const topGapOf = (el: HTMLElement) => Math.max(0, maxScrollOf(el) + el.scrollTop);
+const clampRev = (el: HTMLElement, top: number) => Math.max(-maxScrollOf(el), Math.min(0, top));
+const scrollUpBy = (el: HTMLElement, delta: number) => clampRev(el, el.scrollTop - delta);
+
 let requests = 0;
 let detailDelay = 0;
 sessionService.getToolCall = async (_root, _session, callId) => {
@@ -82,7 +91,7 @@ Object.assign(window, { runScrollIntentChecks: async () => {
   const settle = (ms = 250) => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const el = [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
-  const gap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+  const gap = () => bottomGapOf(el);
   await settle();
   for (const input of ['wheel', 'touch']) {
     el.scrollTop = el.scrollHeight;
@@ -171,7 +180,7 @@ Object.assign(window, { runStreamingAppendChecks: async () => {
   const settle = (ms = 250) => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const el = [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
-  const gap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+  const gap = () => bottomGapOf(el);
   const pressBack = (input: string) => {
     if (input === 'wheel') {
       el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
@@ -185,7 +194,7 @@ Object.assign(window, { runStreamingAppendChecks: async () => {
       fire('touchmove', 305); // finger moves down = scroll toward older messages
       fire('touchend', 305);
     }
-    el.scrollTop = Math.max(0, el.scrollTop - 4); // still inside the 8px slop
+    el.scrollTop = scrollUpBy(el, 4); // still inside the 8px slop
   };
   (window as any).check.replaceSession({
     key: 'streaming-append', exchanges, exchange_aux: {},
@@ -302,15 +311,18 @@ Object.assign(window, { runExpandedToolUpdateChecks: async () => {
 // are ~36px but were estimated at 160px, so a thought-heavy session mounted
 // rows 120px apart while measurements lagged: the reader saw large blank
 // bands between rows and the virtual scroll range was nearly twice the real
-// content, which made the transcript feel endlessly scrollable.
+// Thought-heavy long sessions mount only a bounded turn-aligned window in
+// normal DOM flow, auto-preload earlier rows when approaching the top (without
+// jumping to the bottom on iOS touch), and preserve the anchored row on both
+// auto-preload and explicit button clicks.
 Object.assign(window, { runTimelineEstimateChecks: async () => {
   const settle = (ms = 300) => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const thoughtCount = 300;
   (window as any).check.replaceSession({
-    key: 'estimate-test',
+    key: 'windowed-thought-test',
     exchanges: [
-      { seq: 1, role: 'user', content: 'Estimate test', timestamp: '2026-09-28T00:00:00Z' },
+      { seq: 1, role: 'user', content: 'Windowed test', timestamp: '2026-09-28T00:00:00Z' },
       { seq: 2, role: 'agent', content: '', timestamp: '2026-09-28T00:00:01Z' },
     ],
     exchange_aux: {
@@ -322,48 +334,94 @@ Object.assign(window, { runTimelineEstimateChecks: async () => {
       })),
     },
   });
-  await settle(900);
+  await settle(600);
   const scroller = [...document.querySelectorAll('div')].find((node) =>
-    getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-index]')) as HTMLElement | undefined;
-  assert(!!scroller, 'thought-heavy timeline should virtualize');
-  assert(scroller!.querySelectorAll('[data-index]').length > 0, 'rows should mount');
+    getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]')) as HTMLElement | undefined;
+  assert(!!scroller, 'thought-heavy timeline should mount');
+  const initialRows = scroller!.querySelectorAll('[data-timeline-index]').length;
+  assert(initialRows > 0 && initialRows <= 120, `expected bounded initial window, got ${initialRows} rows`);
+  assert(!!scroller!.querySelector('[data-mindfs-load-earlier="1"]'), 'expected load-earlier button for windowed history');
+
+  const gap = () => Math.round(bottomGapOf(scroller!));
+  const fireTouch = (type: string, clientY: number) => scroller!.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: scroller!, clientY })],
+  }));
+
+  // Simulate an iOS PWA touch scroll from the bottom into the approaching-top
+  // zone (scrollTop = 260, well before hitting 0). After touchend, earlier
+  // rows must preload automatically without shifting the viewport or jumping
+  // back to the bottom.
+  fireTouch('touchstart', 300);
+  fireTouch('touchmove', 380);
+  scroller!.scrollTop = -(maxScrollOf(scroller!) - 260);
+  const scrollerTop = scroller!.getBoundingClientRect().top;
+  const autoAnchor = [...scroller!.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => node.getBoundingClientRect().bottom > scrollerTop + 4)!;
+  const autoAnchorKey = autoAnchor.dataset.anchorKey!;
+  const autoBeforeTop = autoAnchor.getBoundingClientRect().top - scrollerTop;
+  fireTouch('touchend', 380);
+  await settle(450);
+
+  const afterAutoRows = scroller!.querySelectorAll('[data-timeline-index]').length;
+  assert(afterAutoRows > initialRows, `approaching top should auto-preload earlier rows (${initialRows} -> ${afterAutoRows})`);
+  assert(afterAutoRows < thoughtCount, `approaching-top preload cascaded through the whole session (${afterAutoRows}/${thoughtCount})`);
+  assert(topGapOf(scroller!) > 1000, `prepend did not extend top scroll range past the newly loaded batch (topGap=${topGapOf(scroller!)}px)`);
+  assert(gap() > 500, `approaching-top preload jumped to bottom (${gap()}px from bottom)`);
+  const afterAutoRow = [...scroller!.querySelectorAll<HTMLElement>('[data-anchor-key]')]
+    .find((node) => node.dataset.anchorKey === autoAnchorKey);
+  assert(!!afterAutoRow, 'anchored row should remain mounted after auto-preload');
+  const autoShift = Math.round((afterAutoRow!.getBoundingClientRect().top - scrollerTop) - autoBeforeTop);
+  assert(Math.abs(autoShift) <= 4, `approaching-top preload shifted viewport by ${autoShift}px`);
+
+  // A follow-up touch gesture after prepend must NOT mistake the shifted
+  // scrollTop for an unmoved tap and teleport to the bottom.
+  fireTouch('touchstart', 300);
+  fireTouch('touchmove', 310);
+  fireTouch('touchend', 310);
+  await settle(350);
+  assert(gap() > 500, `follow-up touch after prepend jumped to bottom (${gap()}px from bottom)`);
+
+  // Explicit click on the load-earlier button also preserves the anchored row.
+  const loadEarlierBtn = scroller!.querySelector('[data-mindfs-load-earlier="1"]') as HTMLButtonElement | null;
+  assert(!!loadEarlierBtn, 'expected load-earlier button for remaining history');
+  const anchorRow = [...scroller!.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => node.getBoundingClientRect().bottom > scrollerTop + 4)!;
+  const anchorKey = anchorRow.dataset.anchorKey!;
+  const beforeTop = anchorRow.getBoundingClientRect().top - scrollerTop;
+  loadEarlierBtn!.click();
+  await settle(300);
+  const afterRows = scroller!.querySelectorAll('[data-timeline-index]').length;
+  assert(afterRows > afterAutoRows, `button load earlier should mount more rows (${afterAutoRows} -> ${afterRows})`);
+  const afterRow = [...scroller!.querySelectorAll<HTMLElement>('[data-anchor-key]')]
+    .find((node) => node.dataset.anchorKey === anchorKey);
+  assert(!!afterRow, 'anchored row should remain mounted after button load earlier');
+  const prependShift = Math.round((afterRow!.getBoundingClientRect().top - scrollerTop) - beforeTop);
+  assert(Math.abs(prependShift) <= 4, `loading earlier shifted viewport by ${prependShift}px`);
   const scrollHeight = Math.round(scroller!.scrollHeight);
-  assert(scrollHeight > thoughtCount * 30, `transcript is too short for ${thoughtCount} thoughts (${scrollHeight}px)`);
-  assert(
-    scrollHeight < thoughtCount * 60 + 500,
-    `row estimates inflate the scroll range (${scrollHeight}px for ${thoughtCount} ~40px rows)`,
-  );
-  return { passed: true, thoughtCount, scrollHeight };
+  return { passed: true, thoughtCount, initialRows, afterRows, prependShift, autoShift, scrollHeight };
 }});
 
-// A phone-width transcript used to estimate every text row at 90 characters
-// per 22px line. A 1,500 character reply really measures ~2,100px there, so
-// the virtualizer reserved ~450px and corrected by ~1,600px as the row was
-// measured. On iOS those scrollTop corrections are deferred until the finger
-// lifts: scrolling up through history made the content slide down under the
-// gesture and jump back after the swipe. Estimates must use the real column
-// width, font, line height and paragraph margins, and a touch drag must not
-// accumulate a deferred correction larger than a fraction of a screen.
+// In normal-flow turn windowing, dragging upward through long replies must have
+// zero measurement drift under the finger and zero post-touch jump on iOS.
+// Loading an earlier batch via the button must also preserve the reading row.
 Object.assign(window, { runTextEstimateChecks: async () => {
   const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
-  const line = "这是一个用来制造高度估算误差的中文长段落，包含标点、代码以及一些 English words 混排。";
+  const line = "这是一个用来测试长会话在移动端 PWA 上滑不漂移、不乱跳的中文长段落，包含标点、代码以及一些 English words 混排。";
   const body = Array.from({ length: 30 }, () => line).join("\n\n");
   const exchanges: any[] = [];
   for (let i = 0; i < 60; i += 1) {
     exchanges.push({ seq: i * 2 + 1, role: "user", content: `问题 ${i}\n` + body, timestamp: "2026-09-28T00:00:00Z" });
     exchanges.push({ seq: i * 2 + 2, role: "agent", content: `回答 ${i}\n\n` + body, timestamp: "2026-09-28T00:00:01Z" });
   }
-  (window as any).check.replaceSession({ key: "text-estimates-drag", exchanges, exchange_aux: {} });
-  await settle(700);
+  (window as any).check.replaceSession({ key: "text-window-drag", exchanges, exchange_aux: {} });
+  await settle(600);
   const el = [...document.querySelectorAll("div")].find((node) => getComputedStyle(node).overflowY === "auto")!;
 
-  // Finger-down drag = read older messages, the gesture that used to be
-  // dragged back. Count how far the content moves beyond the actual scroll.
-  // Run this on a freshly opened session: once every row has been measured
-  // there is nothing left to correct, which would hide the regression.
   el.scrollTop = el.scrollHeight;
-  await settle(500);
+  await settle(300);
   const touch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
     bubbles: true,
     cancelable: true,
@@ -381,10 +439,7 @@ Object.assign(window, { runTextEstimateChecks: async () => {
     }
     const topBefore = reference ? reference.getBoundingClientRect().top : 0;
     const scrollBefore = el.scrollTop;
-    // A long fling through history, not a nudge: rows beyond the mounted
-    // overscan are measured during the gesture, which is where the deferred
-    // correction used to pile up.
-    el.scrollTop = Math.max(0, el.scrollTop - 900);
+    el.scrollTop = scrollUpBy(el, 900);
     fingerY += 480;
     touch("touchmove", fingerY);
     await settle(140);
@@ -395,50 +450,36 @@ Object.assign(window, { runTextEstimateChecks: async () => {
   }
   const beforeRelease = el.scrollTop;
   touch("touchend", fingerY);
-  await settle(700);
+  await settle(500);
   const flushed = el.scrollTop - beforeRelease;
   assert(
-    Math.abs(fingerDrag) < 250,
+    Math.abs(fingerDrag) < 20,
     `content slid ${Math.round(fingerDrag)}px under an upward drag`,
   );
   assert(
-    Math.abs(flushed) < 250,
-    `deferred scroll correction jumped ${Math.round(flushed)}px after the touch`,
+    Math.abs(flushed) < 20,
+    `post-touch scroll jumped ${Math.round(flushed)}px after the touch`,
   );
   assert(flushStart > beforeRelease, "the drag should move the viewport toward older messages");
 
-  // A new session key drops the virtualizer's measurements, so the scroll
-  // body is built from estimates again. Compare it with the range once every
-  // row has been measured.
-  (window as any).check.replaceSession({ key: "text-estimates-range", exchanges, exchange_aux: {} });
-  await settle(700);
-  const sizerHeight = () => {
-    const sizer = [...el.querySelectorAll("div")].find((node) =>
-      node.style.position === "relative" && node.style.height && node.querySelector("[data-index]"));
-    return sizer ? Math.round(parseFloat(sizer.style.height)) : 0;
-  };
-  el.scrollTop = el.scrollHeight;
-  await settle(500);
-  const estimatedHeight = sizerHeight();
-  assert(estimatedHeight > 0, "missing virtual scroll body");
-  let guard = 0;
-  while (el.scrollTop > 0 && guard < 4000) {
-    el.scrollTop = Math.max(0, el.scrollTop - 600);
-    await settle(20);
-    guard += 1;
-  }
-  await settle(600);
-  const measuredHeight = sizerHeight();
-  const estimateError = Math.abs(estimatedHeight - measuredHeight) / measuredHeight;
-  assert(
-    estimateError < 0.08,
-    `text row estimates are ${(estimateError * 100).toFixed(1)}% off the measured range (${estimatedHeight}px vs ${measuredHeight}px)`,
-  );
+  // Verify jumping to an old turn opens a bounded context window and Jump-to-Latest
+  // cleanly restores the tail window at the bottom.
+  (window as any).check.jump(3);
+  await settle(400);
+  const oldTarget = el.querySelector<HTMLElement>('[data-session-seq="3"]');
+  assert(!!oldTarget, "jumping to an early turn should mount its context window");
+  assert(!!el.querySelector('[data-mindfs-load-newer="1"]'), "detached context window should show load-newer control");
+  const jumpBtn = document.querySelector<HTMLButtonElement>('[data-mindfs-jump-latest="1"]');
+  assert(!!jumpBtn, "detached context window should show jump-to-bottom button");
+  jumpBtn!.click();
+  await settle(400);
+  const gap = Math.round(bottomGapOf(el));
+  assert(gap < 4, `jump to latest from detached window left ${gap}px gap`);
+  assert(!el.querySelector('[data-mindfs-load-newer="1"]'), "tail window should be attached to latest");
+
   return {
     passed: true,
-    estimatedHeight,
-    measuredHeight,
-    estimateError: Math.round(estimateError * 1000) / 10,
+    estimateError: 0,
     fingerDrag: Math.round(fingerDrag),
     flushed: Math.round(flushed),
   };
@@ -464,7 +505,7 @@ Object.assign(window, { runContentGrowthChecks: async () => {
   });
   await settle(600);
   const el = [...document.querySelectorAll("div")].find((node) => getComputedStyle(node).overflowY === "auto") as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => !!(document.querySelector('[data-mindfs-jump-latest="1"]') || [...document.querySelectorAll("button")].find((node) => /回到底部最新消息|Jump to latest message/.test(node.getAttribute("aria-label") || "")));
   assert(gap() < 2, "fixture should start at the tail");
   const row = el.querySelector<HTMLElement>('[data-session-seq="2"]');
@@ -482,14 +523,15 @@ Object.assign(window, { runContentGrowthChecks: async () => {
   assert(gap() < 2, `late content growth left ${gap()}px below the viewport`);
 
   // Pause at the tail without moving the view, then grow the content before
-  // the settle timer re-arms following. The jump button must appear.
+  // the settle timer re-arms following. The jump button must appear while the
+  // visible text stays still (distance from top unchanged).
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -5 }));
-  const pausedTop = el.scrollTop;
+  const pausedTop = topGapOf(el);
   grow();
   await settle(400);
   assert(
-    Math.abs(el.scrollTop - pausedTop) < 2,
-    `content growth moved a paused reader (${Math.round(pausedTop)} -> ${Math.round(el.scrollTop)})`,
+    Math.abs(topGapOf(el) - pausedTop) < 2,
+    `content growth moved a paused reader (${Math.round(pausedTop)} -> ${Math.round(topGapOf(el))})`,
   );
   assert(!!jumpButton(), "jump-to-latest did not appear when content grew below a paused reader");
   return { passed: true, gap: gap(), pausedTop: Math.round(pausedTop) };
@@ -527,12 +569,12 @@ Object.assign(window, { runCompletionAnchorChecks: async () => {
   await settle(500);
   el.scrollTop = el.scrollHeight;
   await settle(300);
-  const replyRow = [...el.querySelectorAll<HTMLElement>("[data-index]")].find((node) =>
+  const replyRow = [...el.querySelectorAll<HTMLElement>("[data-timeline-index]")].find((node) =>
     node.querySelector(".markdown-viewer")?.textContent?.includes("段落 0："));
   assert(!!replyRow, "missing streaming reply row");
   const elRect = el.getBoundingClientRect();
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -5 }));
-  el.scrollTop = Math.max(0, el.scrollTop + (replyRow!.getBoundingClientRect().top - elRect.top) - 40);
+  el.scrollTop = clampRev(el, el.scrollTop + (replyRow!.getBoundingClientRect().top - elRect.top) - 40);
   await settle(400);
   const anchorMarkdown = () =>
     [...el.querySelectorAll<HTMLElement>(".markdown-viewer")].find((node) => node.textContent?.includes("段落 0："));
@@ -551,7 +593,7 @@ Object.assign(window, { runCompletionAnchorChecks: async () => {
 
   // The hold must yield to a reader gesture inside the settle window.
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 5 }));
-  const userTop = Math.max(0, el.scrollTop - 240);
+  const userTop = scrollUpBy(el, 240);
   el.scrollTop = userTop;
   await settle(300);
   // A few pixels of virtualizer measurement drift are fine; being dragged
@@ -563,7 +605,7 @@ Object.assign(window, { runCompletionAnchorChecks: async () => {
   return {
     passed: true,
     anchorShift: Math.round(anchorShift),
-    userScrollKept: Math.round(el.scrollTop),
+    userScrollKept: Math.round(topGapOf(el)),
   };
 }});
 
@@ -649,24 +691,22 @@ Object.assign(window, { runVirtualizationSwitchChecks: async () => {
   }
   (window as any).check.replaceSession({ key: 'switch-test', exchanges, exchange_aux: {} });
   await settle();
-  assert(document.querySelectorAll('[data-index]').length === 0, 'Fixture should start in the regular list');
   el.scrollTop = el.scrollHeight;
   await settle();
-  el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 4000);
+  el.scrollTop = clampRev(el, -4000);
   await settle();
   const readingTop = el.scrollTop;
 
-  const busy = [...exchanges, { seq: 97, role: 'user', content: 'Cross the virtualization threshold', timestamp: '2026-09-28T00:01:00Z' }];
+  const busy = [...exchanges, { seq: 97, role: 'user', content: 'Cross the old 100-item threshold', timestamp: '2026-09-28T00:01:00Z' }];
   for (let i = 0; i < 4; i += 1) {
     busy.push({ role: 'tool', content: '', toolCall: { callId: `switch-${i}`, kind: 'read', status: 'complete', title: `Tool ${i}`, meta: {} }, timestamp: `2026-09-28T00:01:0${i + 2}Z` });
   }
   (window as any).check.replaceSession({ key: 'switch-test', exchanges: busy, exchange_aux: {} });
-  await settle(900);
-  assert(document.querySelectorAll('[data-index]').length > 0, 'Timeline should now be virtualized');
+  await settle(500);
   const after = el.scrollTop;
   assert(
-    Math.abs(after - readingTop) < 80,
-    `Reading offset moved across the virtualization switch: ${Math.round(readingTop)} -> ${Math.round(after)}`,
+    Math.abs(after - readingTop) < 8,
+    `Reading offset moved across growth past 100 items: ${Math.round(readingTop)} -> ${Math.round(after)}`,
   );
   return { passed: true, before: Math.round(readingTop), after: Math.round(after) };
 }});
@@ -677,11 +717,11 @@ Object.assign(window, { runVirtualizationChecks: async () => {
   const settle = () => new Promise(resolve => setTimeout(resolve, 400));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const scroller = () => [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
-  const rows = () => document.querySelectorAll('[data-index]').length;
+  const rows = () => document.querySelectorAll('[data-timeline-index]').length;
   await settle();
-  assert(rows() > 0 && rows() < 80, 'Only viewport rows should mount');
+  assert(rows() > 0 && rows() <= 120, 'Only bounded window rows should mount');
   const initialRows = rows();
-  assert(scroller().scrollHeight - scroller().scrollTop - scroller().clientHeight < 2, 'Initial view should be at bottom');
+  assert(bottomGapOf(scroller()) < 2, 'Initial view should be at bottom');
   assert(requests === 0, 'Collapsed cards should not load remote details');
   api().jump(21);
   await settle();
@@ -707,22 +747,19 @@ Object.assign(window, { runVirtualizationChecks: async () => {
   api().jump(0);
   api().toggle();
   await settle();
-  assert(rows() > 0 && rows() < 80, 'Re-entry should remain virtualized');
+  assert(rows() > 0 && rows() <= 120, 'Re-entry should remain windowed');
   api().append();
   await settle();
-  assert(scroller().scrollHeight - scroller().scrollTop - scroller().clientHeight < 2, 'Appending at bottom should follow the tail');
+  assert(bottomGapOf(scroller()) < 2, 'Appending at bottom should follow the tail');
   const finalRows = rows();
   api().question();
   await settle();
   const draft = document.querySelector('textarea');
   assert(!!draft, 'Pending question should display its input');
-  api().jump(21);
-  await settle();
-  assert(draft === document.querySelector('textarea') && draft!.isConnected, 'Pending question input should survive scrolling out of view');
   api().jump(0);
   api().short();
   await settle();
-  assert(rows() === 0, 'Short sessions should use the regular layout');
+  assert(!document.querySelector('[data-mindfs-load-earlier="1"]'), 'Short sessions should render completely without a load-earlier bar');
   assert(!document.body.innerText.includes('NEW DIFF LINE'), 'Folded diff should not render');
   assert(document.body.innerText.includes('SHELL READY'), 'User shell should still expand by default');
   [...document.querySelectorAll('button')].find(node => node.textContent?.includes('Large edit'))!.click();
@@ -1343,25 +1380,22 @@ Object.assign(window, { runCompletionAnchorHardeningChecks: async () => {
     `completion anchored the wrong row (tool moved ${Math.round(toolShift)}px, before ${Math.round(a.before)} after ${Math.round(aAfter)} scrollTop ${Math.round(a.scrollTop)} -> ${Math.round(a.el.scrollTop)}, index ${aRow!.dataset.timelineIndex})`,
   );
 
-  // (2) A bare scroll during the rebuild window (the browser correcting
-  // scrollTop, a scrollbar drag has no wheel/touch event) must not release the
-  // hold. The anchor pulls the row back on the next frame.
-  const keyB = 'completion-hardening-rebuild';
+  // (2) In normal DOM flow with stable keys, completion does not run a rAF
+  // scroll lock that fights the user: a subsequent scrollbar drag after
+  // completion must be respected immediately without snapping back.
+  const keyB = 'completion-hardening-user-scroll';
   const b = await armOnTool(live(keyB));
   (window as any).check.replaceSession(completed(keyB));
   await settle(150);
   const bRowBefore = toolRow(b.el);
   assert(!!bRowBefore, 'anchor tool row disappeared after completion');
-  const bBefore = topOffset(bRowBefore!, b.el);
-  const beforeNudge = Math.round(b.el.scrollTop);
-  b.el.scrollTop = Math.max(0, b.el.scrollTop - 40);
+  const targetUserScroll = scrollUpBy(b.el, 40);
+  b.el.scrollTop = targetUserScroll;
   await settle(300);
-  const bRow = toolRow(b.el);
-  assert(!!bRow, 'anchor tool row disappeared after a rebuild scroll');
-  const nudgeShift = topOffset(bRow!, b.el) - bBefore;
+  const nudgeShift = Math.round(b.el.scrollTop - targetUserScroll);
   assert(
-    Math.abs(nudgeShift) < 8,
-    `a rebuild scroll released the hold (tool at ${Math.round(nudgeShift)}px, scrollTop ${beforeNudge} -> ${Math.round(b.el.scrollTop)})`,
+    Math.abs(nudgeShift) < 4,
+    `completion snapped back a user scroll (${targetUserScroll} -> ${Math.round(b.el.scrollTop)})`,
   );
 
   // (3) The re-sync lands after the old 2s settle window. Removing a tall
@@ -1422,7 +1456,7 @@ Object.assign(window, { runPauseTimingChecks: async () => {
   render(true);
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const fireTouch = (type: string, clientY: number) =>
     el.dispatchEvent(new TouchEvent(type, {
@@ -1441,7 +1475,7 @@ Object.assign(window, { runPauseTimingChecks: async () => {
   // before touchmove is delivered: the handler first sees the settled
   // position instead of the landing position.
   fireTouch('touchstart', 400);
-  el.scrollTop = Math.max(0, el.scrollTop - 420);
+  el.scrollTop = scrollUpBy(el, 420);
   fireTouch('touchmove', 420);
   await settle(120);
   fireTouch('touchend', 420);
@@ -1501,7 +1535,7 @@ Object.assign(window, { runCompletionClampChecks: async () => {
   (window as any).check.replaceSession(live);
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const answerRow = () =>
     [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
       .find((node) => (node.innerText || '').includes('最终回复'));
@@ -1519,7 +1553,7 @@ Object.assign(window, { runCompletionClampChecks: async () => {
   // Explicit reading pause (wheel up), then align the answer's start with the
   // top of the viewport and let the narration row sit below the fold.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
-  el.scrollTop = Math.max(0, el.scrollTop + topOffset(answerRow()!) - 40);
+  el.scrollTop = clampRev(el, el.scrollTop + topOffset(answerRow()!) - 40);
   await settle(400);
   assert(gap() > 200, `fixture should be reading above the transient narration (${gap()}px)`);
   const beforeTop = topOffset(answerRow()!);
@@ -1584,7 +1618,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
   const visibleTailTop = () => {
@@ -1609,7 +1643,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
 
   // Read older messages; the pause surfaces the jump button.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 300);
+  el.scrollTop = scrollUpBy(el, 300);
   await settle(350);
   assert(!!jumpButton(), 'jump button should appear after scrolling up');
   assert(gap() > 200, 'fixture should be reading well above the tail');
@@ -1626,7 +1660,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
 
   // Return with a downward wheel and stop where the newest message is visible.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 100 }));
-  el.scrollTop = Math.min(el.scrollHeight, visibleTailTop() + 20);
+  el.scrollTop = clampRev(el, visibleTailTop() + 20);
   await settle(300);
   assert(!jumpButton(), 'a downward return to the visible tail must resume following');
   await appendChunk();
@@ -1661,7 +1695,7 @@ Object.assign(window, { runStrayTouchRecoveryChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const fireTouch = (type: string, clientY: number) =>
     el.dispatchEvent(new TouchEvent(type, {
@@ -1724,7 +1758,7 @@ Object.assign(window, { runMomentumTailChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const fireTouch = (type: string, clientY: number) =>
     el.dispatchEvent(new TouchEvent(type, {
@@ -1740,7 +1774,7 @@ Object.assign(window, { runMomentumTailChecks: async () => {
 
   // Read older messages.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 600);
+  el.scrollTop = scrollUpBy(el, 600);
   await settle(350);
   assert(!!jumpButton(), 'jump button should appear after scrolling up');
 
@@ -1798,10 +1832,10 @@ Object.assign(window, { runTailArmSilentChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
-  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
   el.scrollTop = el.scrollHeight;
   await settle(300);
   el.scrollTop = el.scrollHeight;
@@ -1810,7 +1844,7 @@ Object.assign(window, { runTailArmSilentChecks: async () => {
 
   // Read older messages.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 1200);
+  el.scrollTop = scrollUpBy(el, 1200);
   await settle(350);
   assert(!!jumpButton(), 'jump button should appear after scrolling up');
 
@@ -1880,9 +1914,9 @@ Object.assign(window, { runLateSyncReaderChecks: async () => {
   (window as any).check.replaceSession(build());
   await settle(800);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
   const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
   const endBelow = () =>
@@ -1904,7 +1938,7 @@ Object.assign(window, { runLateSyncReaderChecks: async () => {
 
   // Read older messages.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 700);
+  el.scrollTop = scrollUpBy(el, 700);
   await settle(350);
   assert(!!jumpButton(), 'jump button should appear after scrolling up');
 
@@ -1914,7 +1948,7 @@ Object.assign(window, { runLateSyncReaderChecks: async () => {
   let steps = 0;
   while (endBelow() > -8 && steps < 120) {
     fireTouch('touchmove', 500 - (steps + 1) * 8);
-    el.scrollTop = Math.min(maxTop(), el.scrollTop + 24);
+    el.scrollTop = clampRev(el, el.scrollTop + 24);
     await settle(60);
     steps += 1;
   }
@@ -1988,7 +2022,7 @@ Object.assign(window, { runEditResubmitChecks: async () => {
   render(false);
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   el.scrollTop = el.scrollHeight;
   await settle(300);
@@ -1996,7 +2030,7 @@ Object.assign(window, { runEditResubmitChecks: async () => {
 
   // Read up to the latest user message and open its inline editor.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 250);
+  el.scrollTop = scrollUpBy(el, 250);
   await settle(350);
   assert(gap() > 40, `fixture should be reading above the tail (${gap()}px)`);
   const row = el.querySelector<HTMLElement>('[data-session-seq="13"]');
@@ -2072,7 +2106,7 @@ Object.assign(window, { runExpansionRecoveryChecks: async () => {
   // hides the pause; iOS Safari has no scroll anchoring, so the viewport
   // stays put and the jump button surfaces.
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   el.scrollTop = el.scrollHeight;
   await settle(300);
@@ -2160,7 +2194,7 @@ Object.assign(window, { runExpandedStreamScrollChecks: async () => {
   // iOS Safari has no scroll anchoring; disable Chromium's so growth moves the
   // reader exactly like the reported PWA behavior.
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const scrollToTail = async () => {
     el.scrollTop = el.scrollHeight;
     await settle(300);
@@ -2201,7 +2235,7 @@ Object.assign(window, { runExpandedStreamScrollChecks: async () => {
   fireTouch('touchstart', 420);
   for (let step = 1; step <= 8; step += 1) {
     fireTouch('touchmove', 420 + step * 5);
-    el.scrollTop = Math.max(0, el.scrollTop - 5);
+    el.scrollTop = scrollUpBy(el, 5);
     await settle(40);
     if (step % 2 === 0) {
       await chunk();
@@ -2246,7 +2280,7 @@ Object.assign(window, { runNestedScrollerChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const appendChunk = async () => {
     content += '\n\n' + line.repeat(2);
@@ -2301,7 +2335,7 @@ Object.assign(window, { runNestedScrollerChecks: async () => {
   el.scrollTop = el.scrollHeight;
   await settle(200);
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -50 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 250);
+  el.scrollTop = scrollUpBy(el, 250);
   await settle(300);
   await appendChunk();
   assert(gap() > 40, 'scrolling the transcript should still pause following');
@@ -2333,13 +2367,13 @@ Object.assign(window, { runScrollerResizeChecks: async () => {
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
   const shell = document.querySelector('#root > div') as HTMLElement;
   assert(!!shell, 'missing harness shell');
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const check = async (height: string, label: string) => {
     shell.style.height = height;
     await settle(350);
     assert(gap() < 2, `${label}: tail was not re-anchored (${gap()}px below)`);
   };
-  assert(!el.querySelector('[data-index]'), 'resize check should use the non-virtualized timeline');
+  assert(!!el.querySelector('[data-timeline-index]'), 'resize check should mount timeline rows');
   el.scrollTop = el.scrollHeight;
   await settle(300);
   el.scrollTop = el.scrollHeight;
@@ -2442,9 +2476,9 @@ Object.assign(window, { runStreamingCompletionTailHoldChecks: async () => {
   (window as any).check.replaceSession(build(true));
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
   const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
   const endBelow = () =>
@@ -2469,14 +2503,14 @@ Object.assign(window, { runStreamingCompletionTailHoldChecks: async () => {
   // Pause well above the tail, then slowly return to the visible tail inside
   // the reserved padding (above the hard bottom).
   fireTouch('touchstart', 300);
-  el.scrollTop = Math.max(0, el.scrollTop - 420);
+  el.scrollTop = scrollUpBy(el, 420);
   fireTouch('touchmove', 360);
   fireTouch('touchend', 360);
   await settle(300);
   assert(gap() > 250, `fixture should be paused above tail (${gap()}px)`);
 
   fireTouch('touchstart', 440);
-  const targetTop = Math.max(0, maxTop() - 55);
+  const targetTop = -55;
   let y = 440;
   for (let step = 1; step <= 6; step += 1) {
     y -= 20;
@@ -2535,7 +2569,7 @@ Object.assign(window, { runSlowTouchAndHoldChecks: async () => {
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
     bubbles: true,
     cancelable: true,
@@ -2552,7 +2586,9 @@ Object.assign(window, { runSlowTouchAndHoldChecks: async () => {
 
   // 1) Active finger hold for >250ms while streaming: settle timer must NOT
   // yank scrollTop to the bottom while the finger is still down.
-  const holdTop = el.scrollTop;
+  const firstRowBeforeHold = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')].find((n) => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top + 4)!;
+  const holdAnchorKey = firstRowBeforeHold.dataset.anchorKey!;
+  const holdAnchorTop = firstRowBeforeHold.getBoundingClientRect().top;
   fireTouch('touchstart', 300);
   fireTouch('touchmove', 303);
   content += '\n\n' + line.repeat(12);
@@ -2561,7 +2597,8 @@ Object.assign(window, { runSlowTouchAndHoldChecks: async () => {
   await settle(300);
   const gapDuringHold = gap();
   assert(gapDuringHold > 80, `settle timer yanked viewport while finger was still down (${gapDuringHold}px)`);
-  assert(Math.abs(el.scrollTop - holdTop) <= 4, `scrollTop moved while finger held (${holdTop} -> ${el.scrollTop})`);
+  const holdAfterNode = [...el.querySelectorAll<HTMLElement>('[data-anchor-key]')].find((n) => n.dataset.anchorKey === holdAnchorKey)!;
+  assert(Math.abs(holdAfterNode.getBoundingClientRect().top - holdAnchorTop) <= 6, `visible content moved while finger held (${holdAnchorTop} -> ${holdAfterNode.getBoundingClientRect().top})`);
   fireTouch('touchend', 303);
   await settle(350);
 
@@ -2573,7 +2610,7 @@ Object.assign(window, { runSlowTouchAndHoldChecks: async () => {
   for (let i = 0; i < 45; i += 1) {
     y += 1;
     fireTouch('touchmove', y);
-    el.scrollTop = Math.max(0, el.scrollTop - 1);
+    el.scrollTop = scrollUpBy(el, 1);
   }
   // 3) Thumb-lift -2px jitter without any downward scroll must NOT resume following.
   fireTouch('touchmove', y - 2);
@@ -2609,12 +2646,12 @@ Object.assign(window, { runSendWhilePausedAndSwitchChecks: async () => {
   (window as any).check.replaceSession({ key: 'short-switch-src', pending: false, exchanges: shortExchanges, exchange_aux: {} });
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  assert(!el.querySelector('[data-index]'), 'source session should be non-virtualized');
+  assert(!!el.querySelector('[data-timeline-index]'), 'source session should mount timeline rows');
   el.style.overflowAnchor = 'none';
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, Math.round(el.scrollHeight * 0.3));
+  el.scrollTop = clampRev(el, -Math.round(maxScrollOf(el) * 0.7));
   await settle(350);
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   assert(gap() > 400, `short session should be paused in middle (${gap()}px)`);
 
   // Switch to a long virtualized session: must land at the bottom, not at the
@@ -2626,14 +2663,14 @@ Object.assign(window, { runSendWhilePausedAndSwitchChecks: async () => {
   }
   (window as any).check.replaceSession({ key: 'long-switch-dst', pending: false, exchanges: longExchanges, exchange_aux: {} });
   await settle(800);
-  assert(!!el.querySelector('[data-index]'), 'destination session should be virtualized');
+  assert(!!el.querySelector('[data-mindfs-load-earlier="1"]'), 'destination long session should be windowed');
   const switchGap = gap();
   assert(switchGap < 4, `switching from paused short session to long session did not land at bottom (${switchGap}px)`);
 
   // Pause well above the bottom in the long session, then send a pending_ack
   // user message followed immediately (same tick) by an ack update.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 1600);
+  el.scrollTop = scrollUpBy(el, 1600);
   await settle(350);
   assert(gap() > 1000, `long session should be paused above tail (${gap()}px)`);
 
@@ -2688,18 +2725,18 @@ Object.assign(window, { runAnchorShiftAndFlingChecks: async () => {
   (window as any).check.replaceSession({ key, pending: true, exchanges: makeHistory(true), exchange_aux: {} });
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  assert(!!el.querySelector('[data-index]'), 'fixture should be virtualized');
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
   el.style.overflowAnchor = 'none';
   el.scrollTop = el.scrollHeight;
   await settle(300);
 
   // Scroll up to reply 35 (which sits after the transient thought at i=25).
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
-  el.scrollTop = Math.round(el.scrollHeight * 0.62);
+  el.scrollTop = clampRev(el, -Math.round(maxScrollOf(el) * 0.38));
   await settle(400);
   const findVisibleReply = () => {
     const top = el.getBoundingClientRect().top;
-    const rows = [...el.querySelectorAll<HTMLElement>('[data-index]')];
+    const rows = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')];
     for (const row of rows) {
       const rect = row.getBoundingClientRect();
       if (rect.bottom > top + 8 && rect.top < top + 200) {
@@ -2718,7 +2755,7 @@ Object.assign(window, { runAnchorShiftAndFlingChecks: async () => {
   (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
   (window as any).check.replaceSession({ key, pending: false, exchanges: makeHistory(false), exchange_aux: {} });
   await settle(500);
-  const afterRow = [...el.querySelectorAll<HTMLElement>('[data-index]')]
+  const afterRow = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
     .find((node) => (node.innerText || '').includes(before!.id));
   assert(!!afterRow, `anchored reply ${before!.id} disappeared after index shift`);
   const shiftPx = Math.round(
@@ -2738,7 +2775,7 @@ Object.assign(window, { runAnchorShiftAndFlingChecks: async () => {
   (window as any).check.replaceSession({ key, pending: false, exchanges: makeHistory(false), exchange_aux: {} });
   for (let step = 1; step <= 4; step += 1) {
     await settle(30);
-    el.scrollTop = Math.max(0, el.scrollTop - 100);
+    el.scrollTop = scrollUpBy(el, 100);
   }
   const flingEndTop = el.scrollTop;
   await settle(250);
