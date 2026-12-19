@@ -303,6 +303,7 @@ mindfs -agent-config /path/to/agents.json
 | `-remove` | `false` | 从托管目录列表中移除 `root`。服务运行中时通过本地 API 移除；服务未运行时从本地注册表移除。 |
 | `-config string` | 空 | 从 JSON 文件读取启动参数。可参考 [`config.json`](./config.json) 模板；命令行显式传入的参数优先。 |
 | `-agent-config string` | 空 | 加载一个额外的 `agents.json` 文件。 |
+| `-remote-agents` | `false` | 从 Relay 服务器远程拉取 `agents.json` 并与本地配置合并（默认关闭，仅使用本地配置）。 |
 | `-no-relayer` | `false` | 禁用 Relay 集成。本地访问和私有网络访问仍可使用。 |
 | `-e2ee` | `false` | 启用敏感数据端到端加密。<br>启用时，CLI 会输出配对密钥。<br>配对码也可以作为一种认证手段，未配对前端无法访问节点内容。<br>局域网访问需要开启 `-tls` 才能正常使用。 |
 | `-web-push` | `true` | 启用 PWA Web Push 通知。VAPID key 会在首次启动时自动生成。 |

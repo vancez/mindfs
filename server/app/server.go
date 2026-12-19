@@ -39,6 +39,7 @@ type StartOptions struct {
 	Version         string
 	Args            []string
 	AgentConfigPath string
+	RemoteAgents    bool
 	E2EEConfig      E2EEConfig
 	WebPushEnabled  bool
 	NotifyScript    string
@@ -101,7 +102,9 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 	agentPool := agent.NewPool(agentConfig)
 	agentProber := agent.NewProber(&agentConfig, agentPool, 5*time.Minute)
 	agentProber.Start(ctx)
-	startHostedAgentConfigLoop(ctx, relayBaseURL, agentConfig, agentPool, agentProber)
+	if shouldSyncHostedAgentConfig(opts) {
+		startHostedAgentConfigLoop(ctx, relayBaseURL, agentConfig, agentPool, agentProber)
+	}
 	agentPool.StartIdleReleaseLoop(ctx, func() time.Duration {
 		hours := preferences.DefaultIdleSessionResourceReleaseHours
 		if prefs != nil {
@@ -209,6 +212,10 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 		return server.ServeTLS(listener, opts.CertFile, opts.KeyFile)
 	}
 	return server.Serve(listener)
+}
+
+func shouldSyncHostedAgentConfig(opts StartOptions) bool {
+	return opts.RemoteAgents && !opts.NoRelayer
 }
 
 func startHostedAgentConfigLoop(ctx context.Context, relayBaseURL string, localConfig agent.Config, pool *agent.Pool, prober *agent.Prober) {

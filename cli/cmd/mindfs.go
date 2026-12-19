@@ -93,6 +93,7 @@ func main() {
 	bindRelay := flag.Bool("bind-relay", false, "start relay binding and print the relayer bind URL")
 	configFlag := flag.String("config", "", "mindfs startup config file; command-line flags override file values")
 	agentConfigFlag := flag.String("agent-config", "", "extra agents.json file for customizable agent(ACP-protocol) and shell")
+	remoteAgentsFlag := flag.Bool("remote-agents", false, "fetch remote agents.json from relay and merge with local config")
 	notifyScriptFlag := flag.String("notify-script", "", "executable script for notification events; receives JSON payload on stdin")
 	uiTitle := flag.String("title", "MindFS", "browser tab title for the web UI; useful to tell multiple instances apart (e.g. MindFS-TX)")
 	remove := flag.Bool("remove", false, "remove the managed directory")
@@ -123,7 +124,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
-	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, e2eeFlag, webPushFlag, noBrowserFlag, foreground, bindRelay, tlsFlag, certFlag, keyFlag, agentConfigFlag, notifyScriptFlag)
+	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, e2eeFlag, webPushFlag, noBrowserFlag, foreground, bindRelay, tlsFlag, certFlag, keyFlag, agentConfigFlag, remoteAgentsFlag, notifyScriptFlag)
 	internalAutoStart := autoStartBoot || *internalAutoStartFlag
 	if internalAutoStart {
 		*foreground = true
@@ -294,6 +295,7 @@ func main() {
 				*certFlag,
 				*keyFlag,
 				*agentConfigFlag,
+				*remoteAgentsFlag,
 				*notifyScriptFlag,
 			)
 			if _, err := configureAutoStart(logPath, autoArgs); err != nil {
@@ -411,6 +413,7 @@ func main() {
 			Version:         version,
 			Args:            os.Args[1:],
 			AgentConfigPath: *agentConfigFlag,
+			RemoteAgents:    *remoteAgentsFlag,
 			E2EEConfig:      e2eeResult.Config,
 			WebPushEnabled:  *webPushFlag,
 			NotifyScript:    *notifyScriptFlag,
@@ -525,22 +528,24 @@ func sanitizeAddrForFile(addr string) string {
 }
 
 type startupConfig struct {
-	Addr          *string `json:"addr"`
-	NoRelayer     *bool   `json:"noRelayer"`
-	NoRelayerFlag *bool   `json:"no-relayer"`
-	E2EE          *bool   `json:"e2ee"`
-	WebPush       *bool   `json:"webPush"`
-	WebPushFlag   *bool   `json:"web-push"`
-	NoBrowser     *bool   `json:"noBrowser"`
-	NoBrowserFlag *bool   `json:"no-browser"`
-	Foreground    *bool   `json:"foreground"`
-	BindRelay     *bool   `json:"bindRelay"`
-	BindRelayFlag *bool   `json:"bind-relay"`
-	TLS           *bool   `json:"tls"`
-	Cert          *string `json:"cert"`
-	Key           *string `json:"key"`
-	AgentConfig   *string `json:"agent-config"`
-	NotifyScript  *string `json:"notify-script"`
+	Addr             *string `json:"addr"`
+	NoRelayer        *bool   `json:"noRelayer"`
+	NoRelayerFlag    *bool   `json:"no-relayer"`
+	E2EE             *bool   `json:"e2ee"`
+	WebPush          *bool   `json:"webPush"`
+	WebPushFlag      *bool   `json:"web-push"`
+	NoBrowser        *bool   `json:"noBrowser"`
+	NoBrowserFlag    *bool   `json:"no-browser"`
+	Foreground       *bool   `json:"foreground"`
+	BindRelay        *bool   `json:"bindRelay"`
+	BindRelayFlag    *bool   `json:"bind-relay"`
+	TLS              *bool   `json:"tls"`
+	Cert             *string `json:"cert"`
+	Key              *string `json:"key"`
+	AgentConfig      *string `json:"agent-config"`
+	RemoteAgents     *bool   `json:"remoteAgents"`
+	RemoteAgentsFlag *bool   `json:"remote-agents"`
+	NotifyScript     *string `json:"notify-script"`
 }
 
 func loadStartupConfig(path string) (startupConfig, error) {
@@ -581,6 +586,7 @@ func applyStartupConfig(
 	cert *string,
 	key *string,
 	agentConfig *string,
+	remoteAgents *bool,
 	notifyScript *string,
 ) {
 	if cfg.Addr != nil && !explicit["addr"] {
@@ -615,6 +621,9 @@ func applyStartupConfig(
 	}
 	if cfg.AgentConfig != nil && !explicit["agent-config"] {
 		*agentConfig = strings.TrimSpace(*cfg.AgentConfig)
+	}
+	if value := firstBool(cfg.RemoteAgents, cfg.RemoteAgentsFlag); value != nil && !explicit["remote-agents"] {
+		*remoteAgents = *value
 	}
 	if cfg.NotifyScript != nil && !explicit["notify-script"] {
 		*notifyScript = strings.TrimSpace(*cfg.NotifyScript)

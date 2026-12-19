@@ -97,3 +97,41 @@ func TestRestoreDefaultSignalsAfterCancellationCallsStop(t *testing.T) {
 		t.Fatal("signal notifications were not stopped after cancellation")
 	}
 }
+
+func TestApplyStartupConfigRemoteAgents(t *testing.T) {
+	trueVal := true
+	var (
+		addr         = "127.0.0.1:7331"
+		noRelayer    = false
+		e2ee         = false
+		webPush      = true
+		noBrowser    = false
+		foreground   = false
+		bindRelay    = false
+		tlsFlag      = false
+		cert         = ""
+		key          = ""
+		agentConfig  = ""
+		remoteAgents = false
+		notifyScript = ""
+	)
+
+	applyStartupConfig(
+		startupConfig{RemoteAgentsFlag: &trueVal},
+		map[string]bool{},
+		&addr, &noRelayer, &e2ee, &webPush, &noBrowser, &foreground, &bindRelay, &tlsFlag, &cert, &key, &agentConfig, &remoteAgents, &notifyScript,
+	)
+	if !remoteAgents {
+		t.Fatal("expected remote-agents from startup config to be applied")
+	}
+
+	remoteAgents = false
+	applyStartupConfig(
+		startupConfig{RemoteAgentsFlag: &trueVal},
+		map[string]bool{"remote-agents": true},
+		&addr, &noRelayer, &e2ee, &webPush, &noBrowser, &foreground, &bindRelay, &tlsFlag, &cert, &key, &agentConfig, &remoteAgents, &notifyScript,
+	)
+	if remoteAgents {
+		t.Fatal("explicit remote-agents flag should override startup config")
+	}
+}
