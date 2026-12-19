@@ -1,11 +1,20 @@
 package acp
 
 import (
+	"context"
+	"log"
 	"strings"
+	"time"
 
 	types "mindfs/server/internal/agent/types"
 
 	acpsdk "github.com/coder/acp-go-sdk"
+)
+
+const (
+	maxThoughtLevelProbeModels      = 32
+	thoughtLevelDiscoverySampleSize = 2
+	thoughtLevelProbeTimeout        = 5 * time.Second
 )
 
 func cloneConfigOptions(options []acpsdk.SessionConfigOption) []acpsdk.SessionConfigOption {
@@ -89,6 +98,72 @@ func mapModelConfigOptions(options []acpsdk.SessionConfigOption) types.ModelList
 		CurrentModelID: strings.TrimSpace(string(option.CurrentValue)),
 		Models:         models,
 	}
+}
+
+func probeModelThoughtLevels(
+	ctx context.Context,
+	initialOptions []acpsdk.SessionConfigOption,
+	models types.ModelList,
+	selectModel func(context.Context, string) ([]acpsdk.SessionConfigOption, error),
+) (types.ModelList, []acpsdk.SessionConfigOption) {
+	if selectModel == nil || len(models.Models) <= 1 || !hasSelectConfigOption(initialOptions, acpsdk.SessionConfigOptionCategoryModel) {
+		return models, initialOptions
+	}
+
+	initialModel := strings.TrimSpace(models.CurrentModelID)
+	sawThoughtLevel := hasSelectConfigOption(initialOptions, acpsdk.SessionConfigOptionCategoryThoughtLevel)
+	probeCtx, cancel := context.WithTimeout(ctx, thoughtLevelProbeTimeout)
+	defer cancel()
+
+	switched := false
+	sampledWithoutThoughtLevel := 0
+	probedCount := 0
+	for i := range models.Models {
+		modelID := strings.TrimSpace(models.Models[i].ID)
+		if modelID == "" || modelID == initialModel {
+			continue
+		}
+		if probedCount >= maxThoughtLevelProbeModels {
+			break
+		}
+		if !sawThoughtLevel && sampledWithoutThoughtLevel >= thoughtLevelDiscoverySampleSize {
+			break
+		}
+		if probeCtx.Err() != nil {
+			break
+		}
+		probedCount++
+		nextOptions, err := selectModel(probeCtx, modelID)
+		if err != nil {
+			log.Printf("[agent/acp] probe.model_thought_level.error model=%s err=%v", modelID, err)
+			if probeCtx.Err() != nil {
+				break
+			}
+			continue
+		}
+		switched = true
+		supportEffort := hasSelectConfigOption(nextOptions, acpsdk.SessionConfigOptionCategoryThoughtLevel)
+		efforts := thoughtLevelOptionValues(nextOptions)
+		models.Models[i].SupportEffort = supportEffort
+		models.Models[i].Efforts = efforts
+		if supportEffort {
+			sawThoughtLevel = true
+		} else if !sawThoughtLevel {
+			sampledWithoutThoughtLevel++
+		}
+	}
+
+	restoredOptions := initialOptions
+	if switched && initialModel != "" && ctx.Err() == nil {
+		restoreCtx, restoreCancel := context.WithTimeout(ctx, thoughtLevelProbeTimeout)
+		defer restoreCancel()
+		if opts, err := selectModel(restoreCtx, initialModel); err != nil {
+			log.Printf("[agent/acp] probe.model_thought_level.restore_error model=%s err=%v", initialModel, err)
+		} else {
+			restoredOptions = opts
+		}
+	}
+	return models, restoredOptions
 }
 
 func mapModeConfigOptions(options []acpsdk.SessionConfigOption) types.ModeList {

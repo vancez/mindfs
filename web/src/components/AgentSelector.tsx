@@ -309,7 +309,11 @@ export function AgentSelector({
   );
   const submenuSupportsServiceTier =
     !!submenuAgentStatus?.supports_fast_service;
-  const fallbackEffort = submenuAgentStatus?.default_effort || "";
+  const rawFallbackEffort = submenuAgentStatus?.default_effort || "";
+  const fallbackEffort =
+    rawFallbackEffort && submenuEfforts.includes(rawFallbackEffort)
+      ? rawFallbackEffort
+      : "";
   const displayedEffort = submenuIsCodex
     ? effort || fallbackEffort || "Auto"
     : effort || fallbackEffort || "Auto";
@@ -421,11 +425,15 @@ export function AgentSelector({
       setMenuHorizontalOffset((current) => current + correction);
     }
   }, [
+    effortSectionExpanded,
     errorAgent,
     isOpen,
     menuBodyHeight,
     menuHorizontalOffset,
     menuPlacement,
+    modeSectionExpanded,
+    modelSectionExpanded,
+    serviceTierSectionExpanded,
     submenuAgent,
     viewportMenu,
   ]);
@@ -440,8 +448,47 @@ export function AgentSelector({
       setModeSectionExpanded(false);
       setEffortSectionExpanded(false);
       setServiceTierSectionExpanded(false);
+      setMenuBodyHeight(null);
     },
     [onAgentChange],
+  );
+
+  const handleModelSelect = useCallback(
+    (newAgent: string, nextModel?: string) => {
+      onAgentChange(newAgent, nextModel);
+      const targetAgent = agents.find((item) => item.name === newAgent);
+      const targetModelID =
+        nextModel ||
+        targetAgent?.default_model_id ||
+        targetAgent?.current_model_id ||
+        "";
+      const targetModel = (targetAgent?.models ?? []).find(
+        (item) => item.id === targetModelID,
+      );
+      const targetEfforts = targetModel?.efforts ?? targetAgent?.efforts ?? [];
+      const supportsEffort =
+        !!onEffortChange &&
+        targetEfforts.length > 0 &&
+        !!targetModel?.supportEffort;
+      if (supportsEffort) {
+        setSubmenuAgent(newAgent);
+        setErrorAgent(null);
+        setModelSectionExpanded(false);
+        setModeSectionExpanded(false);
+        setEffortSectionExpanded(true);
+        setServiceTierSectionExpanded(false);
+        return;
+      }
+      setIsOpen(false);
+      setSubmenuAgent(null);
+      setErrorAgent(null);
+      setModelSectionExpanded(true);
+      setModeSectionExpanded(false);
+      setEffortSectionExpanded(false);
+      setServiceTierSectionExpanded(false);
+      setMenuBodyHeight(null);
+    },
+    [agents, onAgentChange, onEffortChange],
   );
 
   const handleAgentRowClick = useCallback(
@@ -1028,7 +1075,7 @@ export function AgentSelector({
                     filteredSubmenuModels.length > 0 ? (
                       <button
                         type="button"
-                        onClick={() => handleAgentSelect(submenuAgentStatus.name, "")}
+                        onClick={() => handleModelSelect(submenuAgentStatus.name, "")}
                         style={sectionItemStyle(
                           submenuAgentStatus.name === agent && !model,
                           false,
@@ -1067,7 +1114,7 @@ export function AgentSelector({
                               filteredSubmenuModels.length > 0) ||
                             index > 0
                           }
-                          onSelect={handleAgentSelect}
+                          onSelect={handleModelSelect}
                           agentName={submenuAgentStatus.name}
                           pinned={pinnedModelIDs.includes(item.id)}
                           pinDisabled={!pinReady || pinsSaving}

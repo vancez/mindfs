@@ -850,3 +850,135 @@ func TestMapModelConfigOptionsPopulatesThoughtLevelEfforts(t *testing.T) {
 		}
 	}
 }
+
+func makeTestACPConfigOptions(currentModel string, modelIDs []string, thoughtCurrent string, thoughtValues []string) []acpsdk.SessionConfigOption {
+	modelCategory := acpsdk.SessionConfigOptionCategoryModel
+	modelSelectOpts := make(acpsdk.SessionConfigSelectOptionsUngrouped, 0, len(modelIDs))
+	for _, id := range modelIDs {
+		modelSelectOpts = append(modelSelectOpts, acpsdk.SessionConfigSelectOption{
+			Value: acpsdk.SessionConfigValueId(id),
+			Name:  id,
+		})
+	}
+	options := []acpsdk.SessionConfigOption{
+		{
+			Select: &acpsdk.SessionConfigOptionSelect{
+				Id:           "model",
+				Category:     &modelCategory,
+				CurrentValue: acpsdk.SessionConfigValueId(currentModel),
+				Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &modelSelectOpts},
+			},
+		},
+	}
+	if len(thoughtValues) > 0 {
+		thoughtCategory := acpsdk.SessionConfigOptionCategoryThoughtLevel
+		thoughtSelectOpts := make(acpsdk.SessionConfigSelectOptionsUngrouped, 0, len(thoughtValues))
+		for _, val := range thoughtValues {
+			thoughtSelectOpts = append(thoughtSelectOpts, acpsdk.SessionConfigSelectOption{
+				Value: acpsdk.SessionConfigValueId(val),
+				Name:  val,
+			})
+		}
+		options = append(options, acpsdk.SessionConfigOption{
+			Select: &acpsdk.SessionConfigOptionSelect{
+				Id:           "thought_level",
+				Category:     &thoughtCategory,
+				CurrentValue: acpsdk.SessionConfigValueId(thoughtCurrent),
+				Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &thoughtSelectOpts},
+			},
+		})
+	}
+	return options
+}
+
+func TestProbeModelThoughtLevelsVariesPerModelAndRestoresInitial(t *testing.T) {
+	allModels := []string{"gemini-4-neon", "gemini-4-carbon", "gemini-pro-orchestrator-neon", "claude-opus-5-5"}
+	perModelEfforts := map[string][]string{
+		"gemini-4-neon":                {"low", "medium", "high", "xhigh"},
+		"gemini-4-carbon":              {"low", "medium", "high"},
+		"gemini-pro-orchestrator-neon": nil,
+		"claude-opus-5-5":              {"low", "medium", "high"},
+	}
+	initialOptions := makeTestACPConfigOptions("gemini-4-neon", allModels, "high", perModelEfforts["gemini-4-neon"])
+	initialList := mapModelConfigOptions(initialOptions)
+
+	var calls []string
+	probed, restored := probeModelThoughtLevels(context.Background(), initialOptions, initialList, func(_ context.Context, modelID string) ([]acpsdk.SessionConfigOption, error) {
+		calls = append(calls, modelID)
+		efforts := perModelEfforts[modelID]
+		currentEffort := ""
+		if len(efforts) > 0 {
+			currentEffort = efforts[len(efforts)-1]
+		}
+		return makeTestACPConfigOptions(modelID, allModels, currentEffort, efforts), nil
+	})
+
+	if len(calls) != 4 || calls[len(calls)-1] != "gemini-4-neon" {
+		t.Fatalf("selectModel calls = %v, want 3 other models + restore gemini-4-neon", calls)
+	}
+	if got := configOptionCurrentValue(restored, acpsdk.SessionConfigOptionCategoryModel); got != "gemini-4-neon" {
+		t.Fatalf("restored model = %q, want gemini-4-neon", got)
+	}
+	for _, model := range probed.Models {
+		want := perModelEfforts[model.ID]
+		wantSupport := len(want) > 0
+		if model.SupportEffort != wantSupport {
+			t.Fatalf("model %s SupportEffort = %v, want %v", model.ID, model.SupportEffort, wantSupport)
+		}
+		if len(model.Efforts) != len(want) {
+			t.Fatalf("model %s Efforts = %v, want %v", model.ID, model.Efforts, want)
+		}
+		for i := range want {
+			if model.Efforts[i] != want[i] {
+				t.Fatalf("model %s Efforts[%d] = %q, want %q", model.ID, i, model.Efforts[i], want[i])
+			}
+		}
+	}
+}
+
+func TestProbeModelThoughtLevelsDiscoversWhenInitialHasNoneAndStopsEarlyWhenUnsupported(t *testing.T) {
+	t.Run("discovers thought_level when initial model omits it", func(t *testing.T) {
+		allModels := []string{"orchestrator", "gemini-4-neon", "gemini-4-carbon"}
+		initialOptions := makeTestACPConfigOptions("orchestrator", allModels, "", nil)
+		initialList := mapModelConfigOptions(initialOptions)
+
+		probed, _ := probeModelThoughtLevels(context.Background(), initialOptions, initialList, func(_ context.Context, modelID string) ([]acpsdk.SessionConfigOption, error) {
+			switch modelID {
+			case "gemini-4-neon":
+				return makeTestACPConfigOptions(modelID, allModels, "high", []string{"low", "high", "xhigh"}), nil
+			case "gemini-4-carbon":
+				return makeTestACPConfigOptions(modelID, allModels, "high", []string{"low", "high"}), nil
+			default:
+				return makeTestACPConfigOptions(modelID, allModels, "", nil), nil
+			}
+		})
+		if probed.Models[0].SupportEffort {
+			t.Fatal("orchestrator should not support effort")
+		}
+		if !probed.Models[1].SupportEffort || len(probed.Models[1].Efforts) != 3 {
+			t.Fatalf("gemini-4-neon = %#v", probed.Models[1])
+		}
+		if !probed.Models[2].SupportEffort || len(probed.Models[2].Efforts) != 2 {
+			t.Fatalf("gemini-4-carbon = %#v", probed.Models[2])
+		}
+	})
+
+	t.Run("stops early when agent exposes no thought_level", func(t *testing.T) {
+		allModels := []string{"m1", "m2", "m3", "m4", "m5"}
+		initialOptions := makeTestACPConfigOptions("m1", allModels, "", nil)
+		initialList := mapModelConfigOptions(initialOptions)
+
+		var calls []string
+		_, restored := probeModelThoughtLevels(context.Background(), initialOptions, initialList, func(_ context.Context, modelID string) ([]acpsdk.SessionConfigOption, error) {
+			calls = append(calls, modelID)
+			return makeTestACPConfigOptions(modelID, allModels, "", nil), nil
+		})
+		// 2 discovery samples + 1 restore call
+		if len(calls) != 3 || calls[2] != "m1" {
+			t.Fatalf("calls = %v, want 2 samples + restore m1", calls)
+		}
+		if got := configOptionCurrentValue(restored, acpsdk.SessionConfigOptionCategoryModel); got != "m1" {
+			t.Fatalf("restored model = %q, want m1", got)
+		}
+	})
+}

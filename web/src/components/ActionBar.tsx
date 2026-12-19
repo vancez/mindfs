@@ -782,7 +782,8 @@ export function ActionBar({
       return;
     }
     if (effort && !availableEfforts.includes(effort)) {
-      setEffort(getAgentDefaults(selectedAgent).effort);
+      const defaultEffort = getAgentDefaults(selectedAgent).effort;
+      setEffort(defaultEffort && availableEfforts.includes(defaultEffort) ? defaultEffort : "");
     }
   }, [supportsEffort, effort, availableEfforts, selectedAgent, isCodexEffortAgent]);
 
