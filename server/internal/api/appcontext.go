@@ -1284,12 +1284,88 @@ func (s *AppContext) ValidateTaskAgent(stage kanban.StageTemplate) error {
 	if s.GetProber() == nil {
 		return nil
 	}
-	for _, status := range s.GetProber().GetConfiguredStatuses() {
-		if status.Name == stage.Agent {
-			return nil
+	return validateTaskAgentStage(stage, s.GetProber().GetConfiguredStatuses())
+}
+
+func validateTaskAgentStage(stage kanban.StageTemplate, statuses []agent.Status) error {
+	agentName := strings.TrimSpace(stage.Agent)
+	var status agent.Status
+	found := false
+	for _, candidate := range statuses {
+		if candidate.Name == agentName {
+			status = candidate
+			found = true
+			break
 		}
 	}
-	return fmt.Errorf("unknown agent %q; query available agents first", stage.Agent)
+	if !found {
+		return fmt.Errorf("unknown agent %q; query available agents first", stage.Agent)
+	}
+
+	model := strings.TrimSpace(stage.Model)
+	var selectedModel *agenttypes.ModelInfo
+	if model != "" && len(status.Models) > 0 {
+		for i := range status.Models {
+			if strings.TrimSpace(status.Models[i].ID) == model {
+				selectedModel = &status.Models[i]
+				break
+			}
+		}
+		if selectedModel == nil {
+			return fmt.Errorf("model %q is not supported by agent %q", model, status.Name)
+		}
+	}
+
+	mode := strings.TrimSpace(stage.Mode)
+	if mode != "" {
+		if len(status.Modes) > 0 {
+			modeSupported := false
+			for _, item := range status.Modes {
+				if strings.TrimSpace(item.ID) == mode {
+					modeSupported = true
+					break
+				}
+			}
+			if !modeSupported {
+				return fmt.Errorf("mode %q is not supported by agent %q", mode, status.Name)
+			}
+		} else if status.Available {
+			return fmt.Errorf("mode %q is not supported by agent %q", mode, status.Name)
+		}
+	}
+
+	effort := strings.TrimSpace(stage.Effort)
+	if effort != "" {
+		var allowedEfforts []string
+		if selectedModel != nil {
+			if !selectedModel.SupportEffort {
+				return fmt.Errorf("effort %q is not supported by model %q on agent %q", effort, selectedModel.ID, status.Name)
+			}
+			if len(selectedModel.Efforts) > 0 {
+				allowedEfforts = selectedModel.Efforts
+			} else {
+				allowedEfforts = status.Efforts
+			}
+		} else {
+			allowedEfforts = status.Efforts
+		}
+		if len(allowedEfforts) > 0 {
+			effortSupported := false
+			for _, item := range allowedEfforts {
+				if strings.TrimSpace(item) == effort {
+					effortSupported = true
+					break
+				}
+			}
+			if !effortSupported {
+				return fmt.Errorf("effort %q is not supported by agent %q (supported: %s)", effort, status.Name, strings.Join(allowedEfforts, ", "))
+			}
+		} else if status.Available || len(status.Models) > 0 {
+			return fmt.Errorf("effort %q is not supported by agent %q", effort, status.Name)
+		}
+	}
+
+	return nil
 }
 
 func (s *AppContext) TaskDeleted(root, id string) {

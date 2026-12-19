@@ -384,6 +384,13 @@ func (s *session) SetMode(ctx context.Context, mode string) error {
 	return s.proc.SetMode(ctx, s.sessionKey, mode)
 }
 
+func (s *session) SetEffort(ctx context.Context, effort string) error {
+	if s == nil || s.proc == nil {
+		return errors.New("acp session not initialized")
+	}
+	return s.proc.SetThoughtLevel(ctx, s.sessionKey, effort)
+}
+
 func (s *session) SetPlanMode(_ context.Context, _ bool) error {
 	return nil
 }

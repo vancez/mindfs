@@ -9,7 +9,7 @@ import (
 
 func (s *TaskStore) migrateOrchestration() error {
 	columns := map[string][]string{
-		"tasks":       {"agent_override TEXT NOT NULL DEFAULT ''", "model_override TEXT", "group_id TEXT NOT NULL DEFAULT ''", "published INTEGER NOT NULL DEFAULT 0", "block_reason TEXT NOT NULL DEFAULT ''"},
+		"tasks":       {"agent_override TEXT NOT NULL DEFAULT ''", "model_override TEXT", "mode_override TEXT", "effort_override TEXT", "group_id TEXT NOT NULL DEFAULT ''", "published INTEGER NOT NULL DEFAULT 0", "block_reason TEXT NOT NULL DEFAULT ''"},
 		"stage_runs":  {"trigger TEXT NOT NULL DEFAULT ''", "result TEXT NOT NULL DEFAULT ''"},
 		"task_events": {"receiver_task_id TEXT NOT NULL DEFAULT ''", "handled_at TEXT NOT NULL DEFAULT ''"},
 	}
@@ -32,7 +32,7 @@ func (s *TaskStore) migrateOrchestration() error {
 }
 
 func updateTaskOrchestration(ctx context.Context, tx *sql.Tx, t Task) error {
-	_, err := tx.ExecContext(ctx, `UPDATE tasks SET agent_override=?, model_override=?, group_id=?, published=?, block_reason=? WHERE id=?`, t.Agent, t.Model, t.GroupID, t.Published, t.BlockReason, t.ID)
+	_, err := tx.ExecContext(ctx, `UPDATE tasks SET agent_override=?, model_override=?, mode_override=?, effort_override=?, group_id=?, published=?, block_reason=? WHERE id=?`, t.Agent, t.Model, t.Mode, t.Effort, t.GroupID, t.Published, t.BlockReason, t.ID)
 	return err
 }
 

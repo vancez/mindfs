@@ -2032,6 +2032,19 @@ func (s *Service) ensureAgentSession(
 				}
 				log.Printf("[session/mode] switch.done session=%s agent=%s mode=%q pool_session=%s", current.Key, agentName, nextMode, poolSessionKey)
 			}
+			if current != nil && currentEffort != nextEffort && nextEffort != "" {
+				if effortSetter, ok := existing.(agenttypes.EffortSetter); ok {
+					log.Printf("[session/effort] switch.detected session=%s agent=%s from=%q to=%q action=set_runtime_effort", current.Key, agentName, currentEffort, nextEffort)
+					if err := effortSetter.SetEffort(ctx, nextEffort); err != nil {
+						if prober := s.Registry.GetProber(); prober != nil {
+							prober.ReportRuntimeFailure(agentName, err)
+						}
+						log.Printf("[session/effort] switch.error session=%s agent=%s effort=%q pool_session=%s err=%v", current.Key, agentName, nextEffort, poolSessionKey, err)
+						return nil, nil, err
+					}
+					log.Printf("[session/effort] switch.done session=%s agent=%s effort=%q pool_session=%s", current.Key, agentName, nextEffort, poolSessionKey)
+				}
+			}
 			if current != nil && currentPlanMode != nextPlanMode {
 				log.Printf("[session/plan] switch.detected session=%s agent=%s from=%t to=%t action=set_plan_mode", current.Key, agentName, currentPlanMode, nextPlanMode)
 				if err := existing.SetPlanMode(ctx, nextPlanMode); err != nil {

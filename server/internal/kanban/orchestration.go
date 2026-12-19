@@ -12,33 +12,40 @@ func (s *Service) TaskExecutionTemplate(task Task) (TaskTemplate, error) {
 	if err != nil {
 		return t, err
 	}
-	return applyTaskOverrides(t, task.Agent, task.Model), nil
+	return applyTaskOverrides(t, task.Agent, task.Model, task.Mode, task.Effort), nil
 }
 
-func applyTaskOverrides(t TaskTemplate, agent string, model *string) TaskTemplate {
+func applyTaskOverrides(t TaskTemplate, agent string, model, mode, effort *string) TaskTemplate {
 	t.Stages = append([]TaskTemplateStage(nil), t.Stages...)
 	for i := range t.Stages {
 		stage := &t.Stages[i].Snapshot
 		if stage.Role != RoleAgent {
 			continue
 		}
-		if agent != "" {
-			stage.Agent = agent
+		if strings.TrimSpace(agent) != "" {
+			stage.Agent = strings.TrimSpace(agent)
 			stage.Model, stage.Mode, stage.Effort, stage.FastService = "", "", "", ""
 		}
 		if model != nil {
-			stage.Model = *model
+			stage.Model = strings.TrimSpace(*model)
+		}
+		if mode != nil {
+			stage.Mode = strings.TrimSpace(*mode)
+		}
+		if effort != nil {
+			stage.Effort = strings.TrimSpace(*effort)
 		}
 		break
 	}
 	return t
 }
 
-func createModelOverride(in CreateTaskInput) *string {
-	if in.Model == "" {
+func optionalOverride(value string) *string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
 		return nil
 	}
-	return &in.Model
+	return &trimmed
 }
 
 func (s *Service) creationTemplate(ctx context.Context, store *TaskStore, in CreateTaskInput) (TaskTemplate, error) {
@@ -59,7 +66,7 @@ func (s *Service) creationTemplate(ctx context.Context, store *TaskStore, in Cre
 	if err != nil {
 		return TaskTemplate{}, err
 	}
-	t = applyTaskOverrides(t, in.Agent, createModelOverride(in))
+	t = applyTaskOverrides(t, in.Agent, optionalOverride(in.Model), optionalOverride(in.Mode), optionalOverride(in.Effort))
 
 	for _, stage := range t.Stages {
 		if stage.Snapshot.Role == RoleAgent {
@@ -116,6 +123,8 @@ type TaskPatch struct {
 	Input              *string   `json:"input"`
 	Agent              *string   `json:"agent"`
 	Model              *string   `json:"model"`
+	Mode               *string   `json:"mode"`
+	Effort             *string   `json:"effort"`
 	CreateWorktree     *bool     `json:"create_worktree"`
 	WorktreeBranchMode *string   `json:"worktree_branch_mode"`
 	WorktreeBranch     *string   `json:"worktree_branch"`
@@ -134,7 +143,7 @@ func (s *Service) PatchTask(ctx context.Context, root, id string, p TaskPatch) (
 	if isTerminalStatus(t.Status) && !preparationFailed {
 		return TaskDetail{}, errors.New("completed or cancelled task configuration cannot be edited; send execution instructions with -to-task for completed tasks")
 	}
-	config := p.Input != nil || p.Agent != nil || p.Model != nil || p.CreateWorktree != nil || p.WorktreeBranch != nil || p.WorktreeBranchMode != nil || p.DependsOn != nil
+	config := p.Input != nil || p.Agent != nil || p.Model != nil || p.Mode != nil || p.Effort != nil || p.CreateWorktree != nil || p.WorktreeBranch != nil || p.WorktreeBranchMode != nil || p.DependsOn != nil
 	if config && (t.MainSessionKey != "" || t.SchedulerAdmitted || t.CurrentStageIndex != 0 || (isTerminalStatus(t.Status) && !preparationFailed)) {
 		return TaskDetail{}, errors.New("execution configuration can only change before first execution")
 	}
@@ -187,9 +196,20 @@ func (s *Service) PatchTask(ctx context.Context, root, id string, p TaskPatch) (
 		}
 		t.Agent = strings.TrimSpace(*p.Agent)
 		t.Model = nil
+		t.Mode = nil
+		t.Effort = nil
 	}
 	if p.Model != nil {
-		t.Model = p.Model
+		v := strings.TrimSpace(*p.Model)
+		t.Model = &v
+	}
+	if p.Mode != nil {
+		v := strings.TrimSpace(*p.Mode)
+		t.Mode = &v
+	}
+	if p.Effort != nil {
+		v := strings.TrimSpace(*p.Effort)
+		t.Effort = &v
 	}
 	tmpl, err = s.TaskExecutionTemplate(t)
 	if err != nil {

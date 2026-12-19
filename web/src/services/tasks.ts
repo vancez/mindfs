@@ -50,6 +50,8 @@ export type KanbanTask = {
   group_id?: string;
   agent?: string;
   model?: string | null;
+  mode?: string | null;
+  effort?: string | null;
   published?: boolean;
   block_reason?: string;
   depends_on?: string[];
@@ -321,7 +323,7 @@ export async function createTask(
   createWorktree = false,
   worktreeBranchMode: "new" | "existing" = "new",
   worktreeBranch = "",
-  execution?: { agent?: string; model?: string },
+  execution?: { agent?: string; model?: string; mode?: string; effort?: string },
 ): Promise<TaskDetail> {
   return protectedJSON<TaskDetail>(appURL("/api/tasks"), {
     method: "POST",

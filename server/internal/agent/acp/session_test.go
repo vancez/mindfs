@@ -795,3 +795,58 @@ func TestSessionAnswerQuestionMarksAnsweredAsk(t *testing.T) {
 		t.Fatal("unrelated call tracked as answered")
 	}
 }
+
+func TestMapModelConfigOptionsPopulatesThoughtLevelEfforts(t *testing.T) {
+	modelCategory := acpsdk.SessionConfigOptionCategoryModel
+	thoughtCategory := acpsdk.SessionConfigOptionCategoryThoughtLevel
+	modelOpts := acpsdk.SessionConfigSelectOptions{
+		Ungrouped: &acpsdk.SessionConfigSelectOptionsUngrouped{
+			{Value: "gemini-4-neon", Name: "Gemini Neon"},
+			{Value: "gemini-4-carbon", Name: "Gemini Carbon"},
+		},
+	}
+	thoughtOpts := acpsdk.SessionConfigSelectOptions{
+		Ungrouped: &acpsdk.SessionConfigSelectOptionsUngrouped{
+			{Value: "low", Name: "Low"},
+			{Value: "medium", Name: "Medium"},
+			{Value: "high", Name: "High"},
+			{Value: "xhigh", Name: "Extra High"},
+			{Value: "high", Name: "Duplicate High"},
+		},
+	}
+	list := mapModelConfigOptions([]acpsdk.SessionConfigOption{
+		{
+			Select: &acpsdk.SessionConfigOptionSelect{
+				Id:           "model",
+				Category:     &modelCategory,
+				CurrentValue: "gemini-4-neon",
+				Options:      modelOpts,
+			},
+		},
+		{
+			Select: &acpsdk.SessionConfigOptionSelect{
+				Id:           "thought_level",
+				Category:     &thoughtCategory,
+				CurrentValue: "high",
+				Options:      thoughtOpts,
+			},
+		},
+	})
+	if list.CurrentModelID != "gemini-4-neon" || len(list.Models) != 2 {
+		t.Fatalf("models = %#v", list)
+	}
+	wantEfforts := []string{"low", "medium", "high", "xhigh"}
+	for _, model := range list.Models {
+		if !model.SupportEffort {
+			t.Fatalf("model %s SupportEffort = false, want true", model.ID)
+		}
+		if len(model.Efforts) != len(wantEfforts) {
+			t.Fatalf("model %s Efforts = %v, want %v", model.ID, model.Efforts, wantEfforts)
+		}
+		for i, want := range wantEfforts {
+			if model.Efforts[i] != want {
+				t.Fatalf("model %s Efforts[%d] = %q, want %q", model.ID, i, model.Efforts[i], want)
+			}
+		}
+	}
+}

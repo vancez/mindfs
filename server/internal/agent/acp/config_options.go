@@ -40,6 +40,30 @@ func configOptionCurrentValue(options []acpsdk.SessionConfigOption, category acp
 	return strings.TrimSpace(string(option.CurrentValue))
 }
 
+func thoughtLevelOptionValues(options []acpsdk.SessionConfigOption) []string {
+	option, ok := findSelectConfigOption(options, acpsdk.SessionConfigOptionCategoryThoughtLevel)
+	if !ok {
+		return nil
+	}
+	values := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, item := range flattenSelectOptions(option.Options) {
+		id := strings.TrimSpace(string(item.Value))
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		values = append(values, id)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
 func mapModelConfigOptions(options []acpsdk.SessionConfigOption) types.ModelList {
 	option, ok := findSelectConfigOption(options, acpsdk.SessionConfigOptionCategoryModel)
 	if !ok {
@@ -47,6 +71,7 @@ func mapModelConfigOptions(options []acpsdk.SessionConfigOption) types.ModelList
 	}
 	models := make([]types.ModelInfo, 0)
 	supportEffort := hasSelectConfigOption(options, acpsdk.SessionConfigOptionCategoryThoughtLevel)
+	efforts := thoughtLevelOptionValues(options)
 	for _, value := range flattenSelectOptions(option.Options) {
 		id := strings.TrimSpace(string(value.Value))
 		if id == "" {
@@ -57,6 +82,7 @@ func mapModelConfigOptions(options []acpsdk.SessionConfigOption) types.ModelList
 			Name:          firstNonEmpty(strings.TrimSpace(value.Name), id),
 			Description:   stringPtrValue(value.Description),
 			SupportEffort: supportEffort,
+			Efforts:       append([]string(nil), efforts...),
 		})
 	}
 	return types.ModelList{
