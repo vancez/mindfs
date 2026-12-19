@@ -59,6 +59,12 @@ type CommandWaiter interface {
 	WaitCommands(ctx context.Context, timeout time.Duration) error
 }
 
+// EffortSetter optionally updates the thinking/reasoning effort on a live
+// session without reopening it (e.g., ACP session/set_config_option).
+type EffortSetter interface {
+	SetEffort(ctx context.Context, effort string) error
+}
+
 type ForkPointKind string
 
 const (

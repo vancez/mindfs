@@ -718,8 +718,14 @@ func statusChanged(prev Status, next Status) bool {
 			prev.Models[i].Name != next.Models[i].Name ||
 			prev.Models[i].Description != next.Models[i].Description ||
 			prev.Models[i].Hidden != next.Models[i].Hidden ||
-			prev.Models[i].SupportEffort != next.Models[i].SupportEffort {
+			prev.Models[i].SupportEffort != next.Models[i].SupportEffort ||
+			len(prev.Models[i].Efforts) != len(next.Models[i].Efforts) {
 			return true
+		}
+		for j := range prev.Models[i].Efforts {
+			if prev.Models[i].Efforts[j] != next.Models[i].Efforts[j] {
+				return true
+			}
 		}
 	}
 	if len(prev.Modes) != len(next.Modes) {

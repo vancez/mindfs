@@ -70,6 +70,8 @@ type Task struct {
 	GroupID     string  `json:"group_id,omitempty"`
 	Agent       string  `json:"agent,omitempty"`
 	Model       *string `json:"model,omitempty"`
+	Mode        *string `json:"mode,omitempty"`
+	Effort      *string `json:"effort,omitempty"`
 	Published   bool    `json:"published"`
 	BlockReason string  `json:"block_reason,omitempty"`
 

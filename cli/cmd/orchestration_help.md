@@ -55,7 +55,7 @@ JSON 中的 group_id、depends_on 使用真实 ID，不是任务编号。
 | `-task-groups` | 开始编排或恢复工作时，查找当前父会话已有的任务组。 |
 | `-tasks` | 查看项目任务概况，定位需要检查或调整的任务。 |
 | `-task-templates` | 创建任务前选择模板并取得模板 ID。 |
-| `-agents` | 创建或修改任务执行配置前，查询可用 agent 和模型。 |
+| `-agents` | 创建或修改任务执行配置前，查询可用 agent、模型、模式和思考等级（`models`/`modes`/`efforts`）。 |
 | 任务组 `graph` / `status` | 查看 DAG、任务进度和最新计划版本，准备发布或验收。 |
 | 任务 `status` | 检查状态和执行记录，决定下一步操作。 |
 | `context` | 执行前或恢复工作时读取任务组约定；任务 context 用于读取该任务上下文。 |
@@ -94,7 +94,7 @@ session_key 必须指向本项目内已有的普通聊天会话。title 便于�
 
 ### 模板选择（必填）
 
-何时使用：创建任务前查询并选择执行模板；需要单独指定 agent、模型时查询 `-agents`。
+何时使用：创建任务前查询并选择执行模板；需要单独指定 agent、模型、模式或思考等级时查询 `-agents`。
 
 先运行 mindfs -task-templates 查询可用模板。
 每个新任务必须显式指定 task_template_id，独立任务、组内任务和批量建图均适用。
@@ -105,12 +105,12 @@ session_key 必须指向本项目内已有的普通聊天会话。title 便于�
 
 ```bash
 mindfs <root-id> -task-create <<'JSON'
-{"group_id":"<group-id>","task_template_id":"<template-id>","input":"实现查询接口并运行相关测试","agent":"<available-agent>","model":"<available-model>","create_worktree":true,"worktree_branch_mode":"new","worktree_branch":"feature/query","depends_on":[]}
+{"group_id":"<group-id>","task_template_id":"<template-id>","input":"实现查询接口并运行相关测试","agent":"<available-agent>","model":"<available-model>","mode":"<available-mode>","effort":"<available-effort>","create_worktree":true,"worktree_branch_mode":"new","worktree_branch":"feature/query","depends_on":[]}
 JSON
 ```
 
-省略 group_id 创建独立普通任务。task_template_id 必填，agent/model 可省略；agent/model
-未指定时沿用选中模板配置，可通过 -agents 查询可用配置。
+省略 group_id 创建独立普通任务。task_template_id 必填，agent/model/mode/effort 可省略；
+未指定时沿用选中模板配置（覆盖 agent 时会清空模板原有的 model/mode/effort），可通过 `-agents` 查询可用配置。
 create_worktree 决定工作区隔离；worktree_branch_mode=new 新建分支（名称省略则生成），
 existing 使用已有分支（worktree_branch 必填）。关闭配置不会删除已有 worktree。
 如何集成、提交和合并代码由父会话明确，系统不自动合并分支。
@@ -161,20 +161,20 @@ mindfs <root-id> -task-group <group-id> -plan <<'JSON'
 JSON
 ```
 
-一次 1–100 个任务；每个任务必须指定 task_template_id，可单独指定 agent/model/worktree。
+一次 1–100 个任务；每个任务必须指定 task_template_id，可单独指定 agent/model/mode/effort/worktree。
 ref 仅在本次请求内有效，可向前引用；返回实际任务 ID。错误整批回滚，禁止循环依赖。
 
 ### 修改任务
 
-何时使用：首次发布前根据用户反馈补充输入、验收要求或依赖；发布后尚未执行时调整 agent、模型、worktree 或分支；启动准备失败后修正配置。已开始执行的任务不通过 `update` 改写执行要求，统一使用 `-to-task` 发送要求。
+何时使用：首次发布前根据用户反馈补充输入、验收要求或依赖；发布后尚未执行时调整 agent、模型、模式、思考等级、worktree 或分支；启动准备失败后修正配置。已开始执行的任务不通过 `update` 改写执行要求，统一使用 `-to-task` 发送要求。
 
 ```bash
 mindfs <root-id> -task <task-id> -update <<'JSON'
-{"input":"补充验收要求","depends_on":["<upstream-id>"],"agent":"<agent>","model":"<model>","create_worktree":false}
+{"input":"补充验收要求","depends_on":["<upstream-id>"],"agent":"<agent>","model":"<model>","mode":"<mode>","effort":"<effort>","create_worktree":false}
 JSON
 ```
 
-支持 input、depends_on、agent、model、create_worktree、worktree_branch_mode、worktree_branch。
+支持 input、depends_on、agent、model、mode、effort、create_worktree、worktree_branch_mode、worktree_branch。
 执行配置及依赖限首次执行前修改，准备失败允许修正。修改已发布未执行的任务会撤出调度，
 需再次发布。-delete 可删除未执行、未发布、无工作区的草稿任务，或已结束（成功、失败、取消）的任务；仍被其他任务依赖时不能删除，执行中的任务需等待结束后再删除。
 

@@ -21,6 +21,7 @@ type OpenOptions struct {
 	Model           string
 	Mode            string
 	Effort          string
+	Probe           bool
 	RootPath        string
 	Command         string
 	Args            []string
@@ -84,6 +85,7 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 	return &session{
 		proc:          proc,
 		sessionKey:    opts.SessionKey,
+		probe:         opts.Probe,
 		agentDebugLog: logs.NewAgentLogger(opts.RootPath, opts.SessionKey, opts.AgentName),
 	}, nil
 }
@@ -306,6 +308,7 @@ func (r *Runtime) getOrCreateProcess(opts OpenOptions) (*Process, error) {
 type session struct {
 	proc          *Process
 	sessionKey    string
+	probe         bool
 	agentDebugLog *logs.AgentLogger
 	converter     acpEventConverter
 
@@ -367,11 +370,27 @@ func (s *session) SetModel(ctx context.Context, model string) error {
 	return s.proc.SetModel(ctx, s.sessionKey, model)
 }
 
-func (s *session) ListModels(_ context.Context) (types.ModelList, error) {
+func (s *session) ListModels(ctx context.Context) (types.ModelList, error) {
 	if s == nil || s.proc == nil {
 		return types.ModelList{}, errors.New("acp session not initialized")
 	}
-	if models := mapModelConfigOptions(s.proc.SessionConfigOptions(s.sessionKey)); len(models.Models) > 0 || models.CurrentModelID != "" {
+	options := s.proc.SessionConfigOptions(s.sessionKey)
+	if models := mapModelConfigOptions(options); len(models.Models) > 0 || models.CurrentModelID != "" {
+		if s.probe && len(models.Models) > 1 {
+			initialEffort := configOptionCurrentValue(options, acpsdk.SessionConfigOptionCategoryThoughtLevel)
+			var restoredOptions []acpsdk.SessionConfigOption
+			models, restoredOptions = probeModelThoughtLevels(ctx, options, models, func(probeCtx context.Context, modelID string) ([]acpsdk.SessionConfigOption, error) {
+				if err := s.proc.SetModel(probeCtx, s.sessionKey, modelID); err != nil {
+					return nil, err
+				}
+				return s.proc.SessionConfigOptions(s.sessionKey), nil
+			})
+			if initialEffort != "" && ctx.Err() == nil && configOptionCurrentValue(restoredOptions, acpsdk.SessionConfigOptionCategoryThoughtLevel) != initialEffort {
+				restoreCtx, cancel := context.WithTimeout(ctx, thoughtLevelProbeTimeout)
+				_ = s.proc.SetThoughtLevel(restoreCtx, s.sessionKey, initialEffort)
+				cancel()
+			}
+		}
 		return models, nil
 	}
 	return mapModelState(s.proc.SessionModelState(s.sessionKey)), nil
@@ -382,6 +401,13 @@ func (s *session) SetMode(ctx context.Context, mode string) error {
 		return errors.New("acp session not initialized")
 	}
 	return s.proc.SetMode(ctx, s.sessionKey, mode)
+}
+
+func (s *session) SetEffort(ctx context.Context, effort string) error {
+	if s == nil || s.proc == nil {
+		return errors.New("acp session not initialized")
+	}
+	return s.proc.SetThoughtLevel(ctx, s.sessionKey, effort)
 }
 
 func (s *session) SetPlanMode(_ context.Context, _ bool) error {

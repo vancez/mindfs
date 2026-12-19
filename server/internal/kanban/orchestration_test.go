@@ -109,18 +109,20 @@ func TestOrchestrationOverridesAndIndependentCreation(t *testing.T) {
 	b := child(t, s, p, "new")
 	agent := "claude"
 	model := "test-model"
+	agentMode := "accept-edits"
+	effort := "xhigh"
 	branch := "feature/custom"
 	mode := "new"
 	yes := true
-	d, e := s.PatchTask(ctx, p.Task.RootID, b.Task.ID, TaskPatch{Agent: &agent, Model: &model, CreateWorktree: &yes, WorktreeBranch: &branch, WorktreeBranchMode: &mode})
+	d, e := s.PatchTask(ctx, p.Task.RootID, b.Task.ID, TaskPatch{Agent: &agent, Model: &model, Mode: &agentMode, Effort: &effort, CreateWorktree: &yes, WorktreeBranch: &branch, WorktreeBranchMode: &mode})
 	if e != nil {
 		t.Fatal(e)
 	}
-	if d.Task.Agent != agent || d.Task.Model == nil || *d.Task.Model != model || d.Task.WorktreeBranch != branch {
+	if d.Task.Agent != agent || d.Task.Model == nil || *d.Task.Model != model || d.Task.Mode == nil || *d.Task.Mode != agentMode || d.Task.Effort == nil || *d.Task.Effort != effort || d.Task.WorktreeBranch != branch {
 		t.Fatal("instance config lost")
 	}
 	resolved, err := s.TaskExecutionTemplate(d.Task)
-	if err != nil || resolved.Stages[1].Snapshot.Agent != agent || resolved.Stages[1].Snapshot.Model != model {
+	if err != nil || resolved.Stages[1].Snapshot.Agent != agent || resolved.Stages[1].Snapshot.Model != model || resolved.Stages[1].Snapshot.Mode != agentMode || resolved.Stages[1].Snapshot.Effort != effort {
 		t.Fatalf("overrides not applied: %v", err)
 	}
 	original, _ := s.Templates.GetTaskTemplate(d.Task.TaskTemplateID)
@@ -128,26 +130,49 @@ func TestOrchestrationOverridesAndIndependentCreation(t *testing.T) {
 		t.Fatal("task override changed template")
 	}
 	persisted, err := s.GetTask(ctx, p.Task.RootID, d.Task.ID)
-	if err != nil || persisted.Task.Agent != agent || persisted.Task.Model == nil || *persisted.Task.Model != model {
+	if err != nil || persisted.Task.Agent != agent || persisted.Task.Model == nil || *persisted.Task.Model != model || persisted.Task.Mode == nil || *persisted.Task.Mode != agentMode || persisted.Task.Effort == nil || *persisted.Task.Effort != effort {
 		t.Fatal("overrides not persisted", err)
 	}
 
 	empty := ""
-	cleared, err := s.PatchTask(ctx, p.Task.RootID, d.Task.ID, TaskPatch{Model: &empty})
+	cleared, err := s.PatchTask(ctx, p.Task.RootID, d.Task.ID, TaskPatch{Model: &empty, Mode: &empty, Effort: &empty})
 	if err != nil {
 		t.Fatal(err)
 	}
 	effective, err := s.TaskExecutionTemplate(cleared.Task)
-	if err != nil || effective.Stages[1].Snapshot.Model != "" {
-		t.Fatal("explicit empty model was not respected", err)
+	if err != nil || effective.Stages[1].Snapshot.Model != "" || effective.Stages[1].Snapshot.Mode != "" || effective.Stages[1].Snapshot.Effort != "" {
+		t.Fatal("explicit empty overrides were not respected", err)
 	}
-	created, err := s.CreateTask(ctx, CreateTaskInput{RootID: p.Task.RootID, TaskTemplateID: p.Task.TaskTemplateID, Input: "override at creation", Agent: agent, Model: model})
+	created, err := s.CreateTask(ctx, CreateTaskInput{RootID: p.Task.RootID, TaskTemplateID: p.Task.TaskTemplateID, Input: "override at creation", Agent: agent, Model: model, Mode: agentMode, Effort: effort})
 	if err != nil {
 		t.Fatal(err)
 	}
 	effective, err = s.TaskExecutionTemplate(created.Task)
-	if err != nil || effective.Stages[1].Snapshot.Agent != agent || effective.Stages[1].Snapshot.Model != model {
+	if err != nil || effective.Stages[1].Snapshot.Agent != agent || effective.Stages[1].Snapshot.Model != model || effective.Stages[1].Snapshot.Mode != agentMode || effective.Stages[1].Snapshot.Effort != effort {
 		t.Fatal("creation overrides not applied", err)
+	}
+	switchedAgent := "antigravity"
+	switched, err := s.PatchTask(ctx, p.Task.RootID, created.Task.ID, TaskPatch{Agent: &switchedAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if switched.Task.Model != nil || switched.Task.Mode != nil || switched.Task.Effort != nil {
+		t.Fatalf("changing agent did not reset execution overrides: %+v", switched.Task)
+	}
+	batch, err := s.CreateGroupTasks(ctx, p.Task.RootID, p.Task.GroupID, []ChildPlanItem{
+		{Ref: "exec", CreateTaskInput: CreateTaskInput{TaskTemplateID: p.Task.TaskTemplateID, Input: "batch override", Agent: switchedAgent, Model: "gemini-4-neon", Mode: "default", Effort: "medium"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBatch := false
+	for _, item := range batch.Tasks {
+		if item.Task.Agent == switchedAgent && item.Task.Model != nil && *item.Task.Model == "gemini-4-neon" && item.Task.Mode != nil && *item.Task.Mode == "default" && item.Task.Effort != nil && *item.Task.Effort == "medium" {
+			foundBatch = true
+		}
+	}
+	if !foundBatch {
+		t.Fatalf("batch plan did not persist model/mode/effort overrides: %+v", batch.Tasks)
 	}
 
 }

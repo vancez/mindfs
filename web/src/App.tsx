@@ -263,7 +263,13 @@ function firstAgentStage(template: TaskTemplate | null): StageTemplate | null {
 function taskAgentStage(task: KanbanTask, template?: TaskTemplate): StageTemplate | null {
   const stage = firstAgentStage(template || null);
   if (!stage) return null;
-  return { ...stage, agent: task.agent || stage.agent, model: task.model ?? (task.agent ? "" : stage.model) };
+  return {
+    ...stage,
+    agent: task.agent || stage.agent,
+    model: task.model ?? (task.agent ? "" : stage.model),
+    mode: task.mode ?? (task.agent ? "" : stage.mode),
+    effort: task.effort ?? (task.agent ? "" : stage.effort),
+  };
 }
 
 function isUnfinishedKanbanTask(task: KanbanTask): boolean {
@@ -464,6 +470,8 @@ type TaskInlineAttachment = {
 type TaskInlineEditState = {
   agent?: string;
   model?: string;
+  mode?: string;
+  effort?: string;
   canEditExecution?: boolean;
   taskId?: string;
   templateId: string;
@@ -2113,6 +2121,8 @@ export function App({ onGoHome }: AppProps) {
 	        taskId: task.id,
             agent: agentStage?.agent,
             model: agentStage?.model,
+            mode: agentStage?.mode,
+            effort: agentStage?.effort,
             canEditExecution: !detail.task.main_session_key && !detail.task.scheduler_admitted && detail.task.current_stage_index===0,
 	        templateId: task.task_template_id,
 	        templateName: task.task_template_name || t("task.defaultTitle"),
@@ -2189,11 +2199,14 @@ export function App({ onGoHome }: AppProps) {
 	    const rootId = currentRootIdRef.current || "";
 	    const taskCanCreateWorktree = managedRootByIdRef.current[rootId]?.is_git_repo === true;
 	    const worktreePref = loadTaskCreateWorktreePreference(rootId);
+	    const firstAgent = template?.stages.find((s) => s.snapshot.role === "agent")?.snapshot;
 	    setTaskInlineEdit({
 	      templateId,
 	      templateName: template?.name || t("task.defaultTitle"),
-        agent: template?.stages.find(s=>s.snapshot.role==="agent")?.snapshot.agent,
-        model: template?.stages.find(s=>s.snapshot.role==="agent")?.snapshot.model,
+        agent: firstAgent?.agent,
+        model: firstAgent?.model,
+        mode: firstAgent?.mode,
+        effort: firstAgent?.effort,
         canEditExecution: true,
 	      text: initialText,
 	      previousInputs: [],
@@ -2361,11 +2374,11 @@ export function App({ onGoHome }: AppProps) {
       const detail = edit.taskId
         ? (edit.canEditExecution
           ? await patchTask(rootId, edit.taskId, {
-              ...(edit.canEditExecution ? {input:payload,agent:edit.agent,model:edit.model,
+              ...(edit.canEditExecution ? {input:payload,agent:edit.agent,model:edit.model,mode:edit.mode,effort:edit.effort,
                 ...(edit.canToggleWorktree ? {create_worktree:createWorktree,worktree_branch_mode:edit.worktreeBranchMode,worktree_branch:edit.worktreeBranch}:{})}:{}),
             })
           : await updateTaskInput(rootId,edit.taskId,payload))
-        : await createTask(rootId, edit.templateId, payload, createWorktree, edit.worktreeBranchMode, edit.worktreeBranch, {agent:edit.agent,model:edit.model});
+        : await createTask(rootId, edit.templateId, payload, createWorktree, edit.worktreeBranchMode, edit.worktreeBranch, {agent:edit.agent,model:edit.model,mode:edit.mode,effort:edit.effort});
       applyTaskDetails(rootId, [detail]);
       if (detail.task.worktree_path) {
         void refreshTaskWorktree(rootId, detail.task.worktree_path);
@@ -13523,10 +13536,12 @@ export function App({ onGoHome }: AppProps) {
     const isAllTaskTemplateFilter = allTemplates;
                     const firstInput = detail?.stage_runs[0]?.input || taskFirstInputById[task.id] || "";
                     const agentStage = taskAgentStage(task, taskTemplateById[task.task_template_id]);
+                    const agentExecutionTitle = [agentStage?.agent, agentStage?.model, agentStage?.mode, agentStage?.effort].filter(Boolean).join(" / ");
+                    const agentExecutionMeta = [agentStage?.model, agentStage?.mode, agentStage?.effort].filter(Boolean).join(" · ");
                     const agentBadge = agentStage?.agent ? (
                       <span
-                        title={[agentStage.agent, agentStage.model].filter(Boolean).join(" / ")}
-                        aria-label={[agentStage.agent, agentStage.model].filter(Boolean).join(" / ")}
+                        title={agentExecutionTitle}
+                        aria-label={agentExecutionTitle}
                         style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--text-secondary)" }}
                       >
                         <AgentIcon agentName={agentStage.agent} style={{ width: 14, height: 14, display: "block", flexShrink: 0 }} />
@@ -13705,6 +13720,22 @@ export function App({ onGoHome }: AppProps) {
                           ) : null}
                           {!isAllTaskTemplateFilter && agentBadge}
                         </div>
+                        {agentExecutionMeta ? (
+                          <div
+                            title={agentExecutionTitle}
+                            style={{
+                              marginTop: "4px",
+                              fontSize: "10px",
+                              lineHeight: "14px",
+                              color: "var(--text-secondary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {agentExecutionMeta}
+                          </div>
+                        ) : null}
                         {task.block_reason && <div style={{fontSize:11,color:"#b45309"}}>{task.block_reason}</div>}
                         <div style={{ marginTop: "8px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "4px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
@@ -16058,7 +16089,41 @@ export function App({ onGoHome }: AppProps) {
                     ) : null}
                   </>
                 ) : null}
-                {taskInlineEdit.canEditExecution ? <AgentSelector agent={taskInlineEdit.agent || "codex"} model={taskInlineEdit.model} agents={availableAgents} compact viewportMenu menuPlacement="bottom" onAgentChange={(agent,model)=>setTaskInlineEdit(prev=>prev?{...prev,agent,model:model||""}:prev)}/> : <span>{taskInlineEdit.agent} {taskInlineEdit.model}</span>}
+                {taskInlineEdit.canEditExecution ? (
+                  <AgentSelector
+                    agent={taskInlineEdit.agent || "codex"}
+                    model={taskInlineEdit.model}
+                    mode={taskInlineEdit.mode || ""}
+                    effort={taskInlineEdit.effort || ""}
+                    agents={availableAgents}
+                    compact
+                    viewportMenu
+                    menuPlacement="bottom"
+                    onAgentChange={(agent, model) =>
+                      setTaskInlineEdit((prev) => {
+                        if (!prev) return prev;
+                        const nextModel = model || "";
+                        if (agent !== prev.agent) {
+                          return { ...prev, agent, model: nextModel, mode: "", effort: "" };
+                        }
+                        const status = availableAgents.find((item) => item.name === agent);
+                        const modelInfo = nextModel ? status?.models?.find((item) => item.id === nextModel) : undefined;
+                        const allowedEfforts = modelInfo?.efforts ?? status?.efforts ?? [];
+                        const keepEffort =
+                          !!prev.effort &&
+                          (!modelInfo || !!modelInfo.supportEffort) &&
+                          (allowedEfforts.length === 0 || allowedEfforts.includes(prev.effort));
+                        return { ...prev, agent, model: nextModel, effort: keepEffort ? prev.effort : "" };
+                      })
+                    }
+                    onModeChange={(mode) => setTaskInlineEdit((prev) => (prev ? { ...prev, mode: mode || "" } : prev))}
+                    onEffortChange={(effort) => setTaskInlineEdit((prev) => (prev ? { ...prev, effort: effort || "" } : prev))}
+                  />
+                ) : (
+                  <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
+                    {[taskInlineEdit.agent, taskInlineEdit.model, taskInlineEdit.mode, taskInlineEdit.effort].filter(Boolean).join(" / ")}
+                  </span>
+                )}
               </div>
             </div>
             {taskInlineEdit.createWorktree && taskInlineEdit.worktreeBranchMode === "new" && taskInlineEdit.canToggleWorktree && <input aria-label={t("task.newBranchName")} placeholder={t("task.newBranchName")} value={taskInlineEdit.worktreeBranch} onChange={e=>setTaskInlineEdit(prev=>prev?{...prev,worktreeBranch:e.target.value}:prev)} style={{margin:"8px 12px",padding:8}}/>}

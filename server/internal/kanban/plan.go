@@ -69,7 +69,7 @@ func (s *Service) CreateGroupTasks(ctx context.Context, root, groupID string, it
 		g.Edges[ids[i]] = deps
 		now := time.Now().UTC()
 		mode, branch := normalizeTaskWorktreeBranch(in.WorktreeBranchMode, in.WorktreeBranch)
-		tasks[i] = Task{ID: ids[i], RootID: root, TaskTemplateID: tmpl.ID, TaskTemplateName: tmpl.Name, Agent: in.Agent, Model: createModelOverride(in), GroupID: in.GroupID, CreateWorktree: in.CreateWorktree, WorktreeBranchMode: mode, WorktreeBranch: branch, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Labels: []string{}}
+		tasks[i] = Task{ID: ids[i], RootID: root, TaskTemplateID: tmpl.ID, TaskTemplateName: tmpl.Name, Agent: strings.TrimSpace(in.Agent), Model: optionalOverride(in.Model), Mode: optionalOverride(in.Mode), Effort: optionalOverride(in.Effort), GroupID: in.GroupID, CreateWorktree: in.CreateWorktree, WorktreeBranchMode: mode, WorktreeBranch: branch, Status: StatusPending, CreatedAt: now, UpdatedAt: now, Labels: []string{}}
 		runs[i] = StageRun{ID: newID("run"), TaskID: ids[i], StageIndex: 0, StageName: tmpl.Stages[0].Snapshot.Name, Role: RoleUser, Status: StageStatusWaitingUser, Input: in.Input, CreatedAt: now, UpdatedAt: now}
 		events[i] = TaskEvent{ID: newID("event"), TaskID: ids[i], Type: "task_created", Payload: eventPayload(map[string]any{"input": in.Input}), CreatedAt: now}
 	}

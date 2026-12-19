@@ -189,16 +189,18 @@ func (h *HTTPHandler) handleKanbanTasksList(w http.ResponseWriter, r *http.Reque
 			if len(runes) > 240 {
 				input = string(runes[:240]) + "…"
 			}
-			agentName, model := "", ""
+			agentName, model, mode, effort := "", "", "", ""
 			tmpl, _ := svc.TaskExecutionTemplate(d.Task)
 			for _, stage := range tmpl.Stages {
 				if stage.Snapshot.Role == kanban.RoleAgent {
 					agentName = stage.Snapshot.Agent
 					model = stage.Snapshot.Model
+					mode = stage.Snapshot.Mode
+					effort = stage.Snapshot.Effort
 					break
 				}
 			}
-			summaries = append(summaries, map[string]any{"id": d.Task.ID, "task_number": d.Task.TaskNumber, "group_id": d.Task.GroupID, "status": d.Task.Status, "published": d.Task.Published, "input_summary": input, "block_reason": d.Task.BlockReason, "depends_on": d.Task.DependsOn, "agent": agentName, "model": model})
+			summaries = append(summaries, map[string]any{"id": d.Task.ID, "task_number": d.Task.TaskNumber, "group_id": d.Task.GroupID, "status": d.Task.Status, "published": d.Task.Published, "input_summary": input, "block_reason": d.Task.BlockReason, "depends_on": d.Task.DependsOn, "agent": agentName, "model": model, "mode": mode, "effort": effort})
 		}
 		respondJSON(w, http.StatusOK, map[string]any{"items": summaries, "next_cursor": nextCursor})
 		return

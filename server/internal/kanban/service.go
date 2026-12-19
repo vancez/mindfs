@@ -61,6 +61,8 @@ type CreateTaskInput struct {
 	DependsOn []string `json:"depends_on"`
 	Agent     string   `json:"agent"`
 	Model     string   `json:"model"`
+	Mode      string   `json:"mode"`
+	Effort    string   `json:"effort"`
 
 	RootID             string `json:"root_id"`
 	TaskTemplateID     string `json:"task_template_id"`
@@ -236,7 +238,7 @@ func (s *Service) createTask(ctx context.Context, in CreateTaskInput) (TaskDetai
 		RootID:           rootID,
 		TaskTemplateID:   tmpl.ID,
 		TaskTemplateName: tmpl.Name,
-		GroupID:          in.GroupID, Agent: in.Agent, Model: createModelOverride(in),
+		GroupID: in.GroupID, Agent: strings.TrimSpace(in.Agent), Model: optionalOverride(in.Model), Mode: optionalOverride(in.Mode), Effort: optionalOverride(in.Effort),
 		CreateWorktree:     in.CreateWorktree,
 		WorktreeBranchMode: branchMode,
 		WorktreeBranch:     branch,

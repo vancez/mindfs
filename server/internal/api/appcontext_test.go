@@ -3,10 +3,14 @@ package api
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"mindfs/server/internal/agent"
+	agenttypes "mindfs/server/internal/agent/types"
 	"mindfs/server/internal/fs"
+	"mindfs/server/internal/kanban"
 )
 
 func TestNextSessionWorktreeNameUsesDateAndNextSequence(t *testing.T) {
@@ -108,5 +112,55 @@ func TestGetRootContextRemovesDeletedManagedDirWithoutRecreatingIt(t *testing.T)
 	}
 	if _, err := os.Stat(projectPath); !os.IsNotExist(err) {
 		t.Fatalf("deleted project was recreated or stat failed unexpectedly: %v", err)
+	}
+}
+
+func TestValidateTaskAgentStage(t *testing.T) {
+	statuses := []agent.Status{
+		{
+			Name:      "antigravity",
+			Available: true,
+			Models: []agenttypes.ModelInfo{
+				{ID: "gemini-4-neon", Name: "Gemini Neon", SupportEffort: true, Efforts: []string{"low", "medium", "high", "xhigh"}},
+				{ID: "plain-model", Name: "Plain", SupportEffort: false},
+			},
+			Modes: []agenttypes.ModeInfo{
+				{ID: "default", Name: "Default"},
+				{ID: "accept-edits", Name: "Accept edits"},
+			},
+			Efforts: []string{"low", "medium", "high", "xhigh"},
+		},
+		{
+			Name:      "unprobed",
+			Available: false,
+		},
+	}
+
+	if err := validateTaskAgentStage(kanban.StageTemplate{Agent: "antigravity", Model: "gemini-4-neon", Mode: "accept-edits", Effort: "xhigh"}, statuses); err != nil {
+		t.Fatalf("valid stage rejected: %v", err)
+	}
+	if err := validateTaskAgentStage(kanban.StageTemplate{Agent: "antigravity", Effort: "medium"}, statuses); err != nil {
+		t.Fatalf("valid default-model effort rejected: %v", err)
+	}
+	if err := validateTaskAgentStage(kanban.StageTemplate{Agent: "unprobed", Model: "custom", Mode: "plan", Effort: "high"}, statuses); err != nil {
+		t.Fatalf("unprobed agent stage rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		stage kanban.StageTemplate
+		want  string
+	}{
+		{name: "unknown agent", stage: kanban.StageTemplate{Agent: "missing"}, want: "unknown agent"},
+		{name: "invalid model", stage: kanban.StageTemplate{Agent: "antigravity", Model: "bad-model"}, want: "model"},
+		{name: "invalid mode", stage: kanban.StageTemplate{Agent: "antigravity", Mode: "bad-mode"}, want: "mode"},
+		{name: "invalid effort", stage: kanban.StageTemplate{Agent: "antigravity", Model: "gemini-4-neon", Effort: "ultra"}, want: "effort"},
+		{name: "effort unsupported by model", stage: kanban.StageTemplate{Agent: "antigravity", Model: "plain-model", Effort: "high"}, want: "not supported by model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTaskAgentStage(tc.stage, statuses)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want substring %q", err, tc.want)
+			}
+		})
 	}
 }
