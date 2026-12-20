@@ -10,6 +10,7 @@ import { useI18n } from "../i18n";
 type GitStatusPanelProps = {
   rootId?: string;
   status: GitStatusPayload | null;
+  selectedPath?: string;
   loading?: boolean;
   isFiltered?: boolean;
   expanded?: boolean;
@@ -192,6 +193,7 @@ function GitIconButton({
 export function GitStatusPanel({
   rootId,
   status,
+  selectedPath,
   loading = false,
   isFiltered = false,
   expanded = true,
@@ -211,7 +213,9 @@ export function GitStatusPanel({
   onExpandedChange,
 }: GitStatusPanelProps) {
   const { t } = useI18n();
+  const panelRef = useRef<HTMLElement | null>(null);
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
+  const isSelectionControlled = selectedPath !== undefined;
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
   const [branches, setBranches] = useState<GitBranchItem[]>([]);
   const [branchesLoading, setBranchesLoading] = useState(false);
@@ -221,6 +225,26 @@ export function GitStatusPanel({
   const [actionBusy, setActionBusy] = useState("");
   const [selectedActionPath, setSelectedActionPath] = useState("");
   const [hoveredActionPath, setHoveredActionPath] = useState("");
+
+  useEffect(() => {
+    if (isSelectionControlled && !selectedPath) {
+      setHoveredActionPath("");
+      setSelectedActionPath("");
+    }
+  }, [isSelectionControlled, selectedPath]);
+
+  useEffect(() => {
+    if (!selectedActionPath) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!panelRef.current?.contains(event.target as Node)) {
+        setSelectedActionPath("");
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [selectedActionPath]);
 
   useEffect(() => {
     if (!branchMenuOpen) {
@@ -302,7 +326,7 @@ export function GitStatusPanel({
       : 0;
 
   return (
-    <section style={{ padding: 0, flexShrink: 0, minWidth: 0 }}>
+    <section ref={panelRef} style={{ padding: 0, flexShrink: 0, minWidth: 0 }}>
       {showHeader ? (
       <div
         className="mindfs-git-status-header"
@@ -617,22 +641,40 @@ export function GitStatusPanel({
         <div style={{ display: "flex", flexDirection: "column", gap: "6px", paddingLeft: compact ? 0 : "14px", minWidth: 0 }}>
           {items.map((item) => {
             const actionKey = `${item.status}:${item.path}`;
-            const showActions = selectedActionPath === actionKey || hoveredActionPath === actionKey;
+            const isSelected = isSelectionControlled
+              ? item.is_dir === true
+                ? selectedActionPath === actionKey
+                : selectedPath === item.path
+              : selectedActionPath === actionKey;
+            const isHovered = hoveredActionPath === actionKey;
+            const showActions = isSelected || isHovered;
             return (
               <div
                 key={actionKey}
                 role="button"
                 tabIndex={item.is_dir === true ? -1 : 0}
                 onClick={() => {
-                  setSelectedActionPath(actionKey);
-                  if (item.is_dir !== true && !actionBusy) {
+                  if (item.is_dir === true) {
+                    setSelectedActionPath((current) => current === actionKey ? "" : actionKey);
+                    return;
+                  }
+                  if (!isSelectionControlled) {
+                    setSelectedActionPath(actionKey);
+                  } else if (selectedActionPath) {
+                    setSelectedActionPath("");
+                  }
+                  if (!actionBusy) {
                     onSelectItem?.(item);
                   }
                 }}
                 onKeyDown={(event) => {
                   if ((event.key === "Enter" || event.key === " ") && item.is_dir !== true && !actionBusy) {
                     event.preventDefault();
-                    setSelectedActionPath(actionKey);
+                    if (!isSelectionControlled) {
+                      setSelectedActionPath(actionKey);
+                    } else if (selectedActionPath) {
+                      setSelectedActionPath("");
+                    }
                     onSelectItem?.(item);
                   }
                 }}
@@ -643,9 +685,11 @@ export function GitStatusPanel({
                   gap: compact ? "6px" : "10px",
                   width: "100%",
                   border: "none",
-                  background: selectedActionPath === actionKey
+                  background: isSelected
                     ? "linear-gradient(180deg, rgba(59, 130, 246, 0.14), rgba(59, 130, 246, 0.06))"
-                    : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))",
+                    : isHovered
+                      ? "linear-gradient(180deg, rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.05))"
+                      : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))",
                   padding: compact ? "6px 7px" : "6px 10px",
                   cursor: item.is_dir === true ? "default" : "pointer",
                   textAlign: "left",
@@ -653,15 +697,11 @@ export function GitStatusPanel({
                   transition: "background 0.15s",
                   opacity: item.is_dir === true ? 0.72 : 1,
                 }}
-                onMouseEnter={(e) => {
+                onMouseEnter={() => {
                   setHoveredActionPath(actionKey);
-                  e.currentTarget.style.background = "linear-gradient(180deg, rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.05))";
                 }}
-                onMouseLeave={(e) => {
+                onMouseLeave={() => {
                   setHoveredActionPath((current) => current === actionKey ? "" : current);
-                  e.currentTarget.style.background = selectedActionPath === actionKey
-                    ? "linear-gradient(180deg, rgba(59, 130, 246, 0.14), rgba(59, 130, 246, 0.06))"
-                    : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))";
                 }}
               >
                 <span style={{ width: compact ? "18px" : "24px", color: renderStatusColor(item.status), fontSize: "12px", fontWeight: 700, flexShrink: 0 }}>

@@ -2643,6 +2643,10 @@ export function App({ onGoHome }: AppProps) {
     loadStringBooleanRecord(GIT_HISTORY_EXPANDED_STORAGE_KEY),
   );
   const [gitDiff, setGitDiff] = useState<GitDiffPayload | null>(null);
+  const [activeGitDiffOrigin, setActiveGitDiffOrigin] = useState<{
+    rootId: string;
+    repoPath: string;
+  } | null>(null);
   const [svnStatus, setSvnStatus] = useState<SvnStatusPayload | null>(null);
   const [svnStatusRootID, setSvnStatusRootID] = useState("");
   const [svnStatusLoading, setSvnStatusLoading] = useState(false);
@@ -5676,6 +5680,10 @@ export function App({ onGoHome }: AppProps) {
       setSelectedSessionLoading(false);
       setFile(null);
       setGitDiff(null);
+      setActiveGitDiffOrigin({
+        rootId: rootID,
+        repoPath: String(options?.repoPath || "").trim(),
+      });
       replaceURLState({
         root: rootID,
         file: "",
@@ -5717,6 +5725,7 @@ export function App({ onGoHome }: AppProps) {
       setSelectedSessionLoading(false);
       setFile(null);
       setGitDiff(null);
+      setActiveGitDiffOrigin(null);
       activeSvnDiffRequestRef.current = null;
       replaceURLState({
         root: rootID,
@@ -5765,6 +5774,7 @@ export function App({ onGoHome }: AppProps) {
       setSelectedSessionLoading(false);
       setFile(null);
       setGitDiff(null);
+      setActiveGitDiffOrigin(null);
       replaceURLState({
         root: rootID,
         file: "",
@@ -8187,6 +8197,7 @@ export function App({ onGoHome }: AppProps) {
       setSelectedSessionLoading(false);
       setFile(null);
       setGitDiff(null);
+      setActiveGitDiffOrigin(null);
       replaceURLState({
         root: rootID,
         file: "",
@@ -12734,6 +12745,21 @@ export function App({ onGoHome }: AppProps) {
     gitHistoryLoading || (gitHistoryAvailable && (gitHistory?.items.length || 0) > 0);
   const activePendingPluginTrust =
     pendingPluginTrust && pendingPluginTrust.rootId === currentRootId ? pendingPluginTrust : null;
+  const activeWorktreeGitDiff =
+    !selectedSession &&
+    !activePendingPluginTrust &&
+    gitDiff &&
+    gitDiff.source !== "commit" &&
+    gitDiff.source !== "commit_range" &&
+    !gitDiff.commit &&
+    !gitDiff.svn_status &&
+    activeGitDiffOrigin
+      ? {
+          rootId: activeGitDiffOrigin.rootId,
+          repoPath: activeGitDiffOrigin.repoPath,
+          path: gitDiff.path,
+        }
+      : null;
   // Opening a file or a diff clears the main session selection. The related
   // list must keep following the session the user just left instead of
   // rebinding to the drawer/bound session (usually the newest one), otherwise
@@ -13002,6 +13028,14 @@ export function App({ onGoHome }: AppProps) {
                     <GitStatusPanel
                       rootId={targetRootId || currentRootId || undefined}
                       status={status}
+                      selectedPath={
+                        activeWorktreeGitDiff &&
+                        activeWorktreeGitDiff.rootId === (targetRootId || root) &&
+                        activeWorktreeGitDiff.repoPath ===
+                          (targetRootId ? "" : String(item.path || "").trim())
+                          ? activeWorktreeGitDiff.path
+                          : ""
+                      }
                       loading={statusLoading}
                       compact
                       expanded
@@ -13358,6 +13392,13 @@ export function App({ onGoHome }: AppProps) {
           <GitStatusPanel
             rootId={root}
             status={rootGitStatus}
+            selectedPath={
+              activeWorktreeGitDiff &&
+              activeWorktreeGitDiff.rootId === root &&
+              !activeWorktreeGitDiff.repoPath
+                ? activeWorktreeGitDiff.path
+                : ""
+            }
             loading={rootGitStatusLoading}
             compact
             expanded={rootGitStatusExpanded}
