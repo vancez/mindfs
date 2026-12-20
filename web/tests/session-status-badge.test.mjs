@@ -127,7 +127,7 @@ assert.match(
 );
 assert.match(
   actionBar,
-  /\{sessionStatusBadge\}\s*<AgentMemoryIndicator/,
+  /\{sessionStatusBadge\}[\s\S]*?<AgentMemoryIndicator/,
   "the context badge should stay in the persistent footer indicator row",
 );
 

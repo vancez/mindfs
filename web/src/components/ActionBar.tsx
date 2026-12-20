@@ -95,6 +95,7 @@ type ActionBarProps = {
   agentsVersion?: number;
   codexRateLimitsRefreshToken?: number;
   antigravityQuotaRefreshToken?: number;
+  onOverlayHeightChange?: (height: number) => void;
   currentRootId?: string | null;
   currentRootIsGitRepo?: boolean;
   currentSession?: SessionInfo | null;
@@ -415,6 +416,7 @@ export function ActionBar({
   agentsVersion = 0,
   codexRateLimitsRefreshToken = 0,
   antigravityQuotaRefreshToken = 0,
+  onOverlayHeightChange,
   currentRootId,
   currentRootIsGitRepo = false,
   currentSession,
@@ -450,6 +452,26 @@ export function ActionBar({
 }: ActionBarProps) {
   const { t } = useI18n();
   const [modelSelectorSignal, setModelSelectorSignal] = useState(0);
+  const overlayBarRef = useRef<HTMLDivElement | null>(null);
+  const lastOverlayHeightRef = useRef(-1);
+
+  useEffect(() => {
+    if (!onOverlayHeightChange) return;
+    const node = overlayBarRef.current;
+    if (!node) return;
+    const report = () => {
+      const next = Math.max(0, Math.ceil(node.getBoundingClientRect().height));
+      if (next !== lastOverlayHeightRef.current) {
+        lastOverlayHeightRef.current = next;
+        onOverlayHeightChange(next);
+      }
+    };
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(report);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [onOverlayHeightChange]);
   const [mode, setMode] = useState<SessionMode>("chat");
   const [agent, setAgent] = useState("");
   const [model, setModel] = useState("");
@@ -1364,7 +1386,7 @@ export function ActionBar({
       ? t(placeholderVariant === 1 ? "action.placeholder.tip" : "action.placeholder.quickSwitch")
       : t(currentSession ? "action.placeholder.continueSession" : "action.placeholder.newSession")
     : t(mode === "command" ? "action.placeholder.command" : "action.placeholder.plugin");
-  const inputControlsRightOffset = isMobile ? 4 : 8;
+  const inputControlsRightOffset = isMobile ? 6 : 8;
   const singleLineRightInset = mode === "command" ? (isMobile ? 84 : 108) : isMobile ? 116 : 140;
   const editorRightInset = isMultiLine
     ? 14
@@ -1404,18 +1426,20 @@ export function ActionBar({
     <div data-onboarding="action-bar" style={{ width: "100%", minWidth: 0, padding: isMobile ? "0 0 var(--mindfs-actionbar-bottom-padding, 12px)" : "0 16px 12px", display: "flex", justifyContent: "center", boxSizing: "border-box", background: "var(--content-bg)" }}>
       <div style={{ position: "relative", width: "100%", minWidth: 0, display: "flex", flexDirection: "column", gap: 0 }}>
         <div
+            ref={overlayBarRef}
             style={{
               position: "absolute",
-              left: "2px",
-              right: isMobile ? "2px" : "8px",
+              left: isMobile ? "8px" : "2px",
+              right: "8px",
               bottom: "100%",
+              paddingBottom: "5px",
               zIndex: 7,
               minWidth: 0,
               display: "flex",
               alignItems: "flex-end",
               justifyContent: "space-between",
               flexWrap: "wrap",
-              gap: "4px 8px",
+              gap: "4px 6px",
               pointerEvents: "none",
             }}
           >
@@ -1446,11 +1470,13 @@ export function ActionBar({
                 </>
               ) : null}
             </div>
-            <div style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "flex-end", flexWrap: "wrap", justifyContent: "flex-end", gap: "6px", minWidth: 0, maxWidth: "100%" }}>
+            <div style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "flex-end", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 5px", minWidth: 0, maxWidth: "100%" }}>
               {sessionStatusBadge}
-              <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
-              <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
-              <AntigravityQuotaIndicator agent={agent} model={model} refreshToken={antigravityQuotaRefreshToken} />
+              <div style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 5px", minWidth: 0 }}>
+                <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
+                <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
+                <AntigravityQuotaIndicator agent={agent} model={model} refreshToken={antigravityQuotaRefreshToken} compact={isMobile} />
+              </div>
             </div>
         </div>
         {queuedMessages.length > 0 ? (
@@ -1923,7 +1949,7 @@ export function ActionBar({
               }}
             />
 
-            <div ref={inputControlsRef} data-onboarding="input-controls" style={{ position: "absolute", right: `${inputControlsRightOffset}px`, bottom: isMultiLine ? "6px" : "50%", transform: isMultiLine ? "none" : "translateY(50%)", display: "flex", alignItems: "center", gap: isMobile ? "0px" : "2px", zIndex: 5, transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)" }}>
+            <div ref={inputControlsRef} data-onboarding="input-controls" style={{ position: "absolute", right: `${inputControlsRightOffset}px`, bottom: isMultiLine ? "6px" : "50%", transform: isMultiLine ? "none" : "translateY(50%)", display: "flex", alignItems: "center", gap: isMobile ? "3px" : "4px", zIndex: 5, transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)" }}>
               <SessionQuickActions currentRootId={currentRootId} currentSessionKey={currentSession?.key || currentSession?.session_key} currentDirPath={currentDirPath} gestureConfig={blueRingGestures} roots={roots} onNewSession={() => { resetForNewSession(); onNewSession(); }} onSelectProject={onSelectProject} onSelectSession={onSelectSession} onToggleFileSidebar={onToggleLeftSidebar} onToggleSessionSidebar={onToggleRightSidebar} onOpenModelSelector={() => setModelSelectorSignal((value) => value + 1)} onToggleRecentAgent={toggleRecentAgent} onPickAgent={pickAgent} onOpenRecentDirectory={onOpenRecentDirectory} onToggleMultiProjectSessions={onToggleMultiProjectSessions} onToggleEnterKeySends={onToggleEnterKeySends} onCycleMainFontScale={onCycleMainFontScale} onToggleMainContentView={onToggleMainContentView} onCycleKanbanTemplate={onCycleKanbanTemplate} onCreateTask={onCreateTask} onOpenScheduledTasks={onOpenScheduledTasks} />
               <>
                 <ModeSelector mode={mode} onModeChange={setMode} compact={true} disabled={isModeLocked} onboardingId="mode-selector" viewportMenu />
@@ -1981,7 +2007,6 @@ export function ActionBar({
                 onClick={() => attachmentInputRef.current?.click()}
                 disabled={!currentRootId || sending}
                 style={{
-                  marginLeft: "-4px",
                   width: "28px",
                   height: "28px",
                   borderRadius: "8px",

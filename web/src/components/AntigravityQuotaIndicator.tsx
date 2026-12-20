@@ -18,6 +18,7 @@ type Props = {
   agent: string;
   model?: string;
   refreshToken?: number;
+  compact?: boolean;
   onStatusChange?: (status: AntigravityQuotaStatus | null) => void;
 };
 
@@ -141,7 +142,7 @@ function toneForPercent(percent: number | null): {
   };
 }
 
-export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0, onStatusChange }: Props) {
+export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0, compact = false, onStatusChange }: Props) {
   const { t } = useI18n();
   const [status, setStatus] = useState<AntigravityQuotaStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -336,7 +337,8 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
     pillParts.push(`${t("antigravityQuota.fiveHourShort")} ${fiveHourPercent}%`);
   }
   if (weeklyPercent !== null) {
-    pillParts.push(`${t("antigravityQuota.weeklyShort")} ${weeklyPercent}%`);
+    const weeklyLabel = compact ? t("antigravityQuota.weeklyCompact") : t("antigravityQuota.weeklyShort");
+    pillParts.push(`${weeklyLabel} ${weeklyPercent}%`);
   }
   if (pillParts.length === 0 && fallbackPercent !== null) {
     pillParts.push(`${fallbackPercent}%`);
@@ -557,7 +559,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
           flex: "0 0 auto",
           alignItems: "center",
           height: "20px",
-          padding: "0 8px",
+          padding: compact ? "0 7px" : "0 8px",
           borderRadius: "999px",
           border: status?.available ? tone.border : "1px solid var(--border-color)",
           background: status?.available
@@ -568,6 +570,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
           fontWeight: 700,
           lineHeight: 1,
           whiteSpace: "nowrap",
+          fontVariantNumeric: "tabular-nums",
           cursor: status?.available ? "pointer" : "default",
           opacity: loading && status?.available ? 0.78 : 1,
         }}

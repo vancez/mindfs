@@ -910,6 +910,7 @@ export const zhCN = {
   "antigravityQuota.fiveHourShort": "5h",
   "antigravityQuota.weekly": "周限额",
   "antigravityQuota.weeklyShort": "周限",
+  "antigravityQuota.weeklyCompact": "周",
   "antigravityQuota.activeGroup": "当前模型",
   "antigravityQuota.bucketLine": "{label}剩余 {percent}%",
   "antigravityQuota.bucketLineWithReset": "{label}剩余 {percent}%，{time} 重置",

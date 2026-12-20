@@ -912,6 +912,7 @@ export const enUS = {
   "antigravityQuota.fiveHourShort": "5h",
   "antigravityQuota.weekly": "Weekly Limit",
   "antigravityQuota.weeklyShort": "Weekly",
+  "antigravityQuota.weeklyCompact": "7d",
   "antigravityQuota.activeGroup": "Current model",
   "antigravityQuota.bucketLine": "{label}: {percent}% left",
   "antigravityQuota.bucketLineWithReset": "{label}: {percent}% left, resets {time}",

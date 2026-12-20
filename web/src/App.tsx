@@ -1722,6 +1722,7 @@ export function App({ onGoHome }: AppProps) {
   const [agentsVersion, setAgentsVersion] = useState(0);
   const [codexRateLimitsRefreshToken, setCodexRateLimitsRefreshToken] = useState(0);
   const [antigravityQuotaRefreshToken, setAntigravityQuotaRefreshToken] = useState(0);
+  const [actionBarOverlayHeight, setActionBarOverlayHeight] = useState(20);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const { isMobile, isTablet } = useResponsive();
   const [mobileEnterKeySends, setMobileEnterKeySends] = useState(loadMobileEnterKeySends);
@@ -12476,9 +12477,10 @@ export function App({ onGoHome }: AppProps) {
     );
   };
   const currentRootSlashCommandResult = slashCommandResultForSession(currentRootId, null);
-  // The memory badge is always rendered above the composer, so floating
-  // session controls must always clear that overlay row.
-  const sessionViewerComposerOverlayInset = 20;
+  // The status/memory/quota overlay sits above the composer and may wrap to
+  // multiple rows on narrow viewports, so floating session controls track its
+  // measured height to avoid overlapping.
+  const sessionViewerComposerOverlayInset = Math.max(20, actionBarOverlayHeight);
   const sessionView = (
     <SessionViewer
       session={selectedSessionSnapshot}
@@ -15777,6 +15779,7 @@ export function App({ onGoHome }: AppProps) {
               agentsVersion={agentsVersion}
               codexRateLimitsRefreshToken={codexRateLimitsRefreshToken}
               antigravityQuotaRefreshToken={antigravityQuotaRefreshToken}
+              onOverlayHeightChange={setActionBarOverlayHeight}
               currentRootId={currentRootId}
               currentRootIsGitRepo={managedRootByIdRef.current[currentRootId || ""]?.is_git_repo === true}
               currentSession={actionBarSession ? { ...actionBarSession, name: actionBarSession.name || "", type: normalizeMode(actionBarSession.type), agent: actionBarSession.agent || "" } : null}
