@@ -2,6 +2,7 @@ import React from "react";
 import { useI18n } from "../i18n";
 import type { GitDiffPayload } from "../services/git";
 import { rootBadgeStyle } from "./rootBadgeStyle";
+import { BackToSessionButton } from "./BackToSessionButton";
 import {
   buildDiffLines,
   buildSideBySideRows,
@@ -17,6 +18,8 @@ type GitDiffViewerProps = {
   sideBySide?: boolean;
   onPathClick?: (path: string) => void;
   onSessionClick?: (sessionKey: string) => void;
+  onBackToSession?: () => void;
+  backToSessionName?: string;
   onSelectionChange?: (selection: {
     filePath: string;
     text?: string;
@@ -38,7 +41,7 @@ function Breadcrumbs({ root, path, onPathClick }: { root?: string | null; path: 
   const getPathAt = (index: number) => parts.slice(0, index + 1).join("/");
 
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "13px", color: "var(--text-secondary)", overflow: "hidden", whiteSpace: "nowrap", flexShrink: 1, justifyContent: "flex-start" }}>
+    <div style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "13px", color: "var(--text-secondary)", overflow: "hidden", whiteSpace: "nowrap", flexShrink: 1, minWidth: 0, justifyContent: "flex-start" }}>
       {root ? (
         <>
           <span
@@ -230,7 +233,7 @@ function normalizeRelatedSessions(raw: unknown): RelatedSession[] {
   });
 }
 
-export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onSessionClick, onSelectionChange }: GitDiffViewerProps) {
+export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onSessionClick, onBackToSession, backToSessionName, onSelectionChange }: GitDiffViewerProps) {
   const { t } = useI18n();
   const notice = diff.binary
     ? t("svn.binaryDiff")
@@ -322,8 +325,15 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <header style={{ height: "36px", padding: "0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", flexShrink: 0 }}>
+      <header style={{ height: "36px", padding: onBackToSession ? "0 16px 0 8px" : "0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", flexShrink: 0 }}>
         <div style={{ display: "flex", alignItems: "center", overflow: "hidden", flex: 1, minWidth: 0 }}>
+          {onBackToSession ? (
+            <BackToSessionButton
+              onClick={onBackToSession}
+              sessionName={backToSessionName}
+              compact={isMobile}
+            />
+          ) : null}
           <Breadcrumbs root={root} path={displayPath} onPathClick={onPathClick} />
 
           {relatedSessions.length > 0 ? (

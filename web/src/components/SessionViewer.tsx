@@ -7,6 +7,12 @@ import {
   computeTailWindow,
   type TranscriptWindow,
 } from "./sessionTurns";
+import {
+  findAnchoredTimelineIndex,
+  resolveRestoredTranscriptWindow,
+  type PendingSessionViewportRestore,
+  type SessionViewportController,
+} from "../services/sessionReturn";
 import { useSessionStream, type TimelineItem } from "../hooks/useSessionStream";
 import { sessionService, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
 import { ThinkingBlock } from "./stream/ThinkingBlock";
@@ -101,6 +107,8 @@ type SessionViewerProps = SessionHeaderActions & {
   targetSeqRequestKey?: string | number;
   agents?: AgentStatus[];
   composerOverlayInset?: number;
+  viewportControllerRef?: React.MutableRefObject<SessionViewportController | null>;
+  pendingViewportRestore?: PendingSessionViewportRestore | null;
 };
 
 type AskUserQuestionOption = {
@@ -1663,6 +1671,8 @@ function SessionViewerInner({
   onDetachSession,
   onHandoffPack,
   onScheduledTask,
+  viewportControllerRef,
+  pendingViewportRestore = null,
 }: SessionViewerProps) {
   const { locale, t } = useI18n();
   const sessionTailPaddingBottom =
@@ -1746,14 +1756,37 @@ function SessionViewerInner({
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
 
+  const appliedRestoreNonceRef = useRef<number>(0);
+  const appliedRestoreWindowNonceRef = useRef<number>(0);
+  const activeRestore =
+    pendingViewportRestore &&
+    pendingViewportRestore.nonce !== appliedRestoreNonceRef.current &&
+    pendingViewportRestore.snapshot.sessionId === currentSessionId
+      ? pendingViewportRestore
+      : null;
+
   // Bounded turn-aligned normal-flow window. Long sessions mount only the
   // active slice of turns in regular DOM flow so iOS momentum scrolling never
   // fights dynamic row measurement or deferred scrollTop writes.
-  const [windowState, setWindowState] = useState<WindowState>(() => ({
-    sessionId: currentSessionId,
-    initialized: timeline.length > 0,
-    ...computeTailWindow(turnModel.turns, timeline.length),
-  }));
+  const [windowState, setWindowState] = useState<WindowState>(() => {
+    if (timeline.length > 0 && activeRestore) {
+      appliedRestoreWindowNonceRef.current = activeRestore.nonce;
+      return {
+        sessionId: currentSessionId,
+        initialized: true,
+        ...resolveRestoredTranscriptWindow(
+          activeRestore.snapshot,
+          turnModel,
+          timeline.length,
+        ),
+      };
+    }
+    return {
+      sessionId: currentSessionId,
+      initialized: timeline.length > 0,
+      ...computeTailWindow(turnModel.turns, timeline.length),
+    };
+  });
   const isWindowInitialized =
     windowState.sessionId === currentSessionId && windowState.initialized;
   const effectiveWindow: TranscriptWindow = isWindowInitialized
@@ -1767,7 +1800,13 @@ function SessionViewerInner({
             ),
         attachedToTail: windowState.attachedToTail,
       }
-    : computeTailWindow(turnModel.turns, timeline.length);
+    : activeRestore && timeline.length > 0
+      ? resolveRestoredTranscriptWindow(
+          activeRestore.snapshot,
+          turnModel,
+          timeline.length,
+        )
+      : computeTailWindow(turnModel.turns, timeline.length);
   const effectiveWindowRef = useRef(effectiveWindow);
   effectiveWindowRef.current = effectiveWindow;
 
@@ -1784,6 +1823,23 @@ function SessionViewerInner({
       }
       return;
     }
+    if (
+      activeRestore &&
+      appliedRestoreWindowNonceRef.current !== activeRestore.nonce
+    ) {
+      appliedRestoreWindowNonceRef.current = activeRestore.nonce;
+      const restored = resolveRestoredTranscriptWindow(
+        activeRestore.snapshot,
+        turnModel,
+        timeline.length,
+      );
+      setWindowState({
+        sessionId: currentSessionId,
+        initialized: true,
+        ...restored,
+      });
+      return;
+    }
     if (windowState.sessionId === currentSessionId && windowState.initialized) {
       return;
     }
@@ -1793,7 +1849,14 @@ function SessionViewerInner({
       initialized: true,
       ...initial,
     });
-  }, [currentSessionId, timeline.length, turnModel.turns, windowState.sessionId, windowState.initialized]);
+  }, [
+    activeRestore,
+    currentSessionId,
+    timeline.length,
+    turnModel,
+    windowState.sessionId,
+    windowState.initialized,
+  ]);
 
   // Minimal scroll & tail-following state machine for normal DOM flow.
   const isFollowingRef = useRef(true);
@@ -3117,6 +3180,51 @@ function SessionViewerInner({
     };
   }, [cancelMomentumStop]);
 
+  useLayoutEffect(() => {
+    if (!viewportControllerRef) {
+      return;
+    }
+    viewportControllerRef.current = {
+      capture: () => {
+        const container = scrollRef.current;
+        const activeSessionId = currentSessionIdRef.current;
+        if (
+          !container ||
+          container.clientHeight <= 0 ||
+          !activeSessionId ||
+          activeSessionId.endsWith(":")
+        ) {
+          return null;
+        }
+        const anchor = captureReadingAnchor();
+        return {
+          sessionId: activeSessionId,
+          window: { ...effectiveWindowRef.current },
+          scrollTop: container.scrollTop,
+          isFollowing: isFollowingRef.current,
+          holdAboveBottom: holdAboveBottomRef.current,
+          intentionalPause: intentionalPauseRef.current,
+          anchor: anchor
+            ? {
+                renderKey: anchor.renderKey,
+                index: anchor.index,
+                callId: anchor.callId,
+                thoughtId: anchor.thoughtId,
+                itemType: anchor.itemType,
+                contentHint: anchor.contentHint,
+                top: anchor.top,
+                scrollTop: anchor.scrollTop,
+                clientHeight: anchor.clientHeight,
+              }
+            : null,
+          capturedAt: Date.now(),
+        };
+      },
+    };
+    return () => {
+      viewportControllerRef.current = null;
+    };
+  }, [viewportControllerRef, captureReadingAnchor]);
 
   // Follow session switches, initial loads, and genuine streamed content.
   useLayoutEffect(() => {
@@ -3138,7 +3246,13 @@ function SessionViewerInner({
       lastDownwardScrollAtRef.current = 0;
       pendingStreamPinAfterTouchRef.current = false;
       ownScrollWritesRef.current = [];
-      resumeFollowing();
+      if (!activeRestore) {
+        resumeFollowing();
+      }
+    }
+
+    if (activeRestore) {
+      return;
     }
 
     const pendingTargetSeq =
@@ -3173,6 +3287,7 @@ function SessionViewerInner({
     }
     stickSessionToBottom("auto");
   }, [
+    activeRestore,
     currentSessionId,
     sessionKey,
     timeline,
@@ -3185,6 +3300,87 @@ function SessionViewerInner({
     turnModel,
     resumeFollowing,
     stickSessionToBottom,
+  ]);
+
+  // Pre-paint viewport restoration when returning from a file/diff view to a
+  // previously read session (including detached mid-transcript windows in long
+  // sessions). Waits until the restored slice is mounted and visible.
+  useLayoutEffect(() => {
+    if (!activeRestore || timeline.length === 0) {
+      return;
+    }
+    if (
+      windowState.sessionId !== currentSessionId ||
+      !windowState.initialized ||
+      appliedRestoreWindowNonceRef.current !== activeRestore.nonce
+    ) {
+      return;
+    }
+    const container = scrollRef.current;
+    if (!container || container.clientHeight <= 0) {
+      return;
+    }
+    const snap = activeRestore.snapshot;
+    appliedRestoreNonceRef.current = activeRestore.nonce;
+    stopScrollMomentum(container);
+    endTopBounceAbsorb();
+    lastUserScrollAtRef.current = 0;
+    lastDownwardIntentAtRef.current = 0;
+    lastDownwardScrollAtRef.current = 0;
+    pendingStreamPinAfterTouchRef.current = false;
+    ownScrollWritesRef.current = [];
+
+    if (snap.isFollowing && snap.window.attachedToTail && !snap.holdAboveBottom) {
+      resumeFollowing();
+      stickSessionToBottom("auto");
+      refreshCurrentUserMessageIndexRef.current();
+      return;
+    }
+
+    isFollowingRef.current = snap.isFollowing;
+    holdAboveBottomRef.current = snap.holdAboveBottom;
+    intentionalPauseRef.current = snap.intentionalPause;
+    touchPauseRef.current = false;
+    setShowJumpToLatest(!snap.isFollowing || !effectiveWindowRef.current.attachedToTail);
+
+    writeScrollTop(container, snap.scrollTop, "auto");
+
+    const anchor = snap.anchor;
+    if (anchor) {
+      const anchoredIndex = findAnchoredTimelineIndex(anchor, turnModelRef.current);
+      const matchedNode =
+        anchoredIndex >= 0
+          ? container.querySelector<HTMLElement>(
+              `[data-timeline-index="${anchoredIndex}"]`,
+            )
+          : null;
+      if (matchedNode) {
+        const containerTop = container.getBoundingClientRect().top;
+        const currentTop = matchedNode.getBoundingClientRect().top - containerTop;
+        const delta = currentTop - anchor.top;
+        if (Math.abs(delta) > 0.5) {
+          writeScrollTop(container, container.scrollTop + delta, "auto");
+        }
+      }
+    }
+
+    pauseOriginTopRef.current = container.scrollTop;
+    readingAnchorRef.current = captureReadingAnchor();
+    refreshCurrentUserMessageIndexRef.current();
+  }, [
+    activeRestore,
+    currentSessionId,
+    timeline.length,
+    windowState.sessionId,
+    windowState.initialized,
+    windowState.start,
+    windowState.end,
+    captureReadingAnchor,
+    endTopBounceAbsorb,
+    resumeFollowing,
+    stickSessionToBottom,
+    stopScrollMomentum,
+    writeScrollTop,
   ]);
 
   // Keep the tail pinned when visualViewport (iOS keyboard) or safe areas change.
@@ -5768,5 +5964,7 @@ export const SessionViewer = memo(
     prev.onDeleteSession === next.onDeleteSession &&
     prev.onDetachSession === next.onDetachSession &&
     prev.onHandoffPack === next.onHandoffPack &&
-    prev.onScheduledTask === next.onScheduledTask,
+    prev.onScheduledTask === next.onScheduledTask &&
+    prev.viewportControllerRef === next.viewportControllerRef &&
+    prev.pendingViewportRestore === next.pendingViewportRestore,
 );

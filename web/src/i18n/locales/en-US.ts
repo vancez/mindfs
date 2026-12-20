@@ -1132,4 +1132,6 @@ export const enUS = {
   "error.skill.executeFailed": "Skill execution failed",
   "error.network.disconnected": "Network disconnected",
   "error.network.timeout": "Network request timed out",
+  "navigation.backToSession": "Back to session",
+  "navigation.backToSessionWithName": "Back to session: {name}",
 } satisfies Messages;

@@ -1130,4 +1130,6 @@ export const zhCN = {
   "error.skill.executeFailed": "技能执行失败",
   "error.network.disconnected": "网络连接断开",
   "error.network.timeout": "网络请求超时",
+  "navigation.backToSession": "返回会话",
+  "navigation.backToSessionWithName": "返回会话：{name}",
 } as const;

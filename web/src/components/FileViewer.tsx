@@ -7,6 +7,7 @@ import { DocumentViewer } from "./DocumentViewer";
 import { getDocumentPreviewKind } from "../services/documentPreview";
 import { isMarkdownOutlineEnabled, subscribeMarkdownOutline } from "./markdownOutline";
 import { rootBadgeStyle } from "./rootBadgeStyle";
+import { BackToSessionButton } from "./BackToSessionButton";
 import { downloadFile } from "../services/download";
 import { isNativeShellRuntime } from "../services/runtime";
 import { useI18n } from "../i18n";
@@ -61,6 +62,8 @@ type FileViewerProps = {
   onSessionClick?: (sessionKey: string) => void;
   onPathClick?: (path: string) => void;
   onFileClick?: (path: string) => void;
+  onBackToSession?: () => void;
+  backToSessionName?: string;
   onSelectionChange?: (selection: {
     filePath: string;
     text?: string;
@@ -111,7 +114,7 @@ function Breadcrumbs({ root, path, onPathClick }: { root?: string; path: string;
   const getPathAt = (index: number) => parts.slice(0, index + 1).join('/');
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '13px', color: 'var(--text-secondary)', overflow: 'hidden', whiteSpace: 'nowrap', flexShrink: 1, justifyContent: 'flex-start' }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '13px', color: 'var(--text-secondary)', overflow: 'hidden', whiteSpace: 'nowrap', flexShrink: 1, minWidth: 0, justifyContent: 'flex-start' }}>
       {root && (
         <>
           <span
@@ -147,7 +150,7 @@ function Breadcrumbs({ root, path, onPathClick }: { root?: string; path: string;
   );
 }
 
-export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFileUpdated, onFileSaved, file, onSessionClick, onPathClick, onFileClick, onSelectionChange, initialScrollTop = 0, onScrollTopChange, isVisible = true }: FileViewerProps) {
+export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFileUpdated, onFileSaved, file, onSessionClick, onPathClick, onFileClick, onBackToSession, backToSessionName, onSelectionChange, initialScrollTop = 0, onScrollTopChange, isVisible = true }: FileViewerProps) {
   const { t } = useI18n();
   const showOutline = useSyncExternalStore(subscribeMarkdownOutline, isMarkdownOutlineEnabled, () => true);
   const editKey = fileEditKey(file?.root || "", file?.path || "");
@@ -430,8 +433,15 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
           {downloadToast.msg}
         </div>
       )}
-      <header style={{ height: "36px", padding: "0 3px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
+      <header style={{ height: "36px", padding: onBackToSession ? "0 3px 0 8px" : "0 3px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
         <div style={{ display: "flex", alignItems: "center", overflow: "hidden", flex: 1, minWidth: 0 }}>
+          {onBackToSession ? (
+            <BackToSessionButton
+              onClick={onBackToSession}
+              sessionName={backToSessionName}
+              compact={isMobile}
+            />
+          ) : null}
           <Breadcrumbs root={file.root} path={file.path} onPathClick={onPathClick} />
 
           {relatedSessions.length > 0 && (

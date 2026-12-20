@@ -19,6 +19,12 @@ import {
   parseFileLocation,
   shouldRedirectToRelayNodes,
 } from "./services/fileNavigation";
+import type {
+  PendingSessionViewportRestore,
+  SessionReturnTarget,
+  SessionViewportController,
+} from "./services/sessionReturn";
+import { BackToSessionButton } from "./components/BackToSessionButton";
 import { getViewModeSystemPrompt } from "./renderer/viewCatalog";
 import { Renderer } from "./renderer/Renderer";
 import {
@@ -1591,6 +1597,17 @@ export function App({ onGoHome }: AppProps) {
   const handleSelectSessionRef = useRef<
     ((session: any) => Promise<void>) | null
   >(null);
+  const mainSessionViewportRef = useRef<SessionViewportController | null>(null);
+  const drawerSessionViewportRef = useRef<SessionViewportController | null>(null);
+  const sessionReturnNonceRef = useRef(0);
+  const [sessionReturnTarget, setSessionReturnTarget] =
+    useState<SessionReturnTarget | null>(null);
+  const sessionReturnTargetRef = useRef<SessionReturnTarget | null>(null);
+  sessionReturnTargetRef.current = sessionReturnTarget;
+  const [pendingMainSessionRestore, setPendingMainSessionRestore] =
+    useState<PendingSessionViewportRestore | null>(null);
+  const [pendingDrawerSessionRestore, setPendingDrawerSessionRestore] =
+    useState<PendingSessionViewportRestore | null>(null);
 
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const sessionsRef = useRef<SessionItem[]>([]);
@@ -5995,6 +6012,7 @@ export function App({ onGoHome }: AppProps) {
       if (!options?.preserveTaskSelection) {
         setSelectedKanbanTaskId("");
       }
+      setSessionReturnTarget(null);
       if (currentRootIdRef.current !== targetRoot) {
         setCurrentRootId(targetRoot);
       }
@@ -12140,10 +12158,26 @@ export function App({ onGoHome }: AppProps) {
         tab: "related",
         nonce: (prev?.nonce || 0) + 1,
       }));
+      const activeSession = selectedSessionRef.current;
       const root =
-        (selectedSessionRef.current?.root_id as string | undefined) ||
+        (activeSession?.root_id as string | undefined) ||
         currentRootIdRef.current;
       if (!root) return;
+      const activeSessionKey = String(
+        activeSession?.key || activeSession?.session_key || "",
+      ).trim();
+      if (activeSessionKey) {
+        const viewport = mainSessionViewportRef.current?.capture() ?? null;
+        setSessionReturnTarget({
+          rootId: root,
+          sessionKey: activeSessionKey,
+          sessionName: String(activeSession?.name || "").trim() || undefined,
+          mode: "main",
+          taskId: activeSession?.task_id,
+          viewport,
+          nonce: ++sessionReturnNonceRef.current,
+        });
+      }
       setExpanded((prev) => Array.from(new Set([...prev, root])));
       const file =
         typeof target === "string" ? { path: target } : target;
@@ -12202,12 +12236,122 @@ export function App({ onGoHome }: AppProps) {
     (target: string | RelatedFileClickTarget) => {
       const root = currentRootIdRef.current;
       if (!root) return;
+      const activeDrawerSession =
+        drawerSessionByRootRef.current[root] || currentSessionRef.current;
+      const activeDrawerKey = String(
+        activeDrawerSession?.key || activeDrawerSession?.session_key || "",
+      ).trim();
+      if (activeDrawerKey && drawerOpenByRootRef.current[root]) {
+        const viewport = drawerSessionViewportRef.current?.capture() ?? null;
+        setSessionReturnTarget({
+          rootId: root,
+          sessionKey: activeDrawerKey,
+          sessionName: String(activeDrawerSession?.name || "").trim() || undefined,
+          mode: "drawer",
+          taskId: activeDrawerSession?.task_id,
+          viewport,
+          nonce: ++sessionReturnNonceRef.current,
+        });
+      }
       const file =
         typeof target === "string" ? { path: target } : target;
       void openRelatedFileDiff(root, file);
     },
     [openRelatedFileDiff],
   );
+
+  const handleReturnToSession = useCallback(() => {
+    const target = sessionReturnTargetRef.current;
+    if (!target) return;
+    setSessionReturnTarget(null);
+    if (target.mode === "drawer") {
+      if (target.viewport) {
+        setPendingDrawerSessionRestore({
+          nonce: target.nonce,
+          snapshot: target.viewport,
+        });
+      }
+      if (currentRootIdRef.current !== target.rootId) {
+        setCurrentRootId(target.rootId);
+      }
+      interactionModeRef.current = "drawer";
+      setInteractionMode("drawer");
+      setDrawerOpenForRoot(target.rootId, true);
+      return;
+    }
+
+    if (target.viewport) {
+      setPendingMainSessionRestore({
+        nonce: target.nonce,
+        snapshot: target.viewport,
+      });
+    }
+    const cacheKey = rootSessionKey(target.rootId, target.sessionKey);
+    const cached = sessionCacheRef.current[cacheKey];
+    const stale = isSessionStale(target.rootId, target.sessionKey);
+    if (cached && hasSessionExchanges(cached) && !stale) {
+      if (currentRootIdRef.current !== target.rootId) {
+        setCurrentRootId(target.rootId);
+      }
+      setSelectedDir(target.rootId);
+      setSelectedDirKey(
+        buildDirectorySelectionKey(target.rootId, target.rootId, true),
+      );
+      setMainViewPreferenceForRoot(target.rootId, "session");
+      selectedSessionByRootRef.current[target.rootId] = target.sessionKey;
+      replaceURLState({
+        root: target.rootId,
+        file: "",
+        session: target.sessionKey,
+        cursor: 0,
+        pluginQuery: {},
+      });
+      setSelectedSessionLoading(false);
+      setSelectedSession(
+        toSessionItem(target.rootId, {
+          ...(cached as any),
+          key: target.sessionKey,
+          session_key: target.sessionKey,
+          root_id: target.rootId,
+          pending: resolvePendingForSession(
+            target.rootId,
+            target.sessionKey,
+            !!(cached as any)?.pending,
+          ),
+        }),
+      );
+      interactionModeRef.current = "main";
+      setInteractionMode("main");
+      setDrawerOpenForRoot(target.rootId, false);
+      if (isMobile) setIsRightOpen(false);
+      return;
+    }
+
+    void handleSelectSession(
+      {
+        ...(cached || {}),
+        key: target.sessionKey,
+        session_key: target.sessionKey,
+        root_id: target.rootId,
+        name: target.sessionName || cached?.name,
+        task_id: target.taskId,
+      },
+      {
+        preserveTaskSelection:
+          !!target.taskId && target.taskId === selectedKanbanTaskId,
+      },
+    );
+  }, [
+    handleSelectSession,
+    isMobile,
+    isSessionStale,
+    replaceURLState,
+    resolvePendingForSession,
+    rootSessionKey,
+    selectedKanbanTaskId,
+    setDrawerOpenForRoot,
+    setMainViewPreferenceForRoot,
+  ]);
 
   const handleRemoveSessionRelatedFile = useCallback(
     async (
@@ -12534,6 +12678,8 @@ export function App({ onGoHome }: AppProps) {
           independent,
         )
       }
+      viewportControllerRef={mainSessionViewportRef}
+      pendingViewportRestore={pendingMainSessionRestore}
     />
   );
 
@@ -12728,6 +12874,14 @@ export function App({ onGoHome }: AppProps) {
         })}
       </div>
     ) : null;
+
+  const activeReturnTarget =
+    !selectedSession &&
+    !isDrawerOpen &&
+    sessionReturnTarget &&
+    (!currentRootId || sessionReturnTarget.rootId === currentRootId)
+      ? sessionReturnTarget
+      : null;
 
   let workspaceView: React.ReactNode;
   const gitStatusAvailable = gitStatus?.available === true;
@@ -14572,6 +14726,8 @@ export function App({ onGoHome }: AppProps) {
         onSessionClick={(sessionKey) =>
           handleSessionChipClick(sessionKey, currentRootIdRef.current)
         }
+        onBackToSession={activeReturnTarget ? handleReturnToSession : undefined}
+        backToSessionName={activeReturnTarget?.sessionName}
         onSelectionChange={handleViewerSelectionChange}
       />
     );
@@ -14590,7 +14746,7 @@ export function App({ onGoHome }: AppProps) {
             style={{
               height: "36px",
               borderBottom: "1px solid var(--border-color)",
-              padding: "0 12px",
+              padding: activeReturnTarget ? "0 12px 0 8px" : "0 12px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -14599,7 +14755,14 @@ export function App({ onGoHome }: AppProps) {
               color: "var(--text-secondary)",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, overflow: "hidden" }}>
+              {activeReturnTarget ? (
+                <BackToSessionButton
+                  onClick={handleReturnToSession}
+                  sessionName={activeReturnTarget.sessionName}
+                  compact={isMobile}
+                />
+              ) : null}
               <ModeIcon type="plugin" size={16} />
               <span>{pluginRender.plugin.name}</span>
               {pluginLoading ? (
@@ -14764,6 +14927,8 @@ export function App({ onGoHome }: AppProps) {
             }
             onPathClick={handleFileViewerPathClick}
             onFileClick={handleFileViewerFileClick}
+            onBackToSession={activeReturnTarget ? handleReturnToSession : undefined}
+            backToSessionName={activeReturnTarget?.sessionName}
           />
         </div>
       );
@@ -14773,6 +14938,8 @@ export function App({ onGoHome }: AppProps) {
       <DefaultListView
         root={currentRootId || undefined}
         rootPath={managedRootByIdRef.current[currentRootId || ""]?.root_path}
+        onBackToSession={activeReturnTarget ? handleReturnToSession : undefined}
+        backToSessionName={activeReturnTarget?.sessionName}
         onFileOperationComplete={async () => {
           if (!currentRootId) return;
           const parent = (selectedDir || "").split("/").slice(0, -1).join("/") || ".";
@@ -15723,6 +15890,7 @@ export function App({ onGoHome }: AppProps) {
                 lastMainSessionSnapshotRef.current = null;
                 setSelectedSession(null);
                 setSelectedSessionLoading(false);
+                setSessionReturnTarget(null);
                 // 新建会话 = 回到空白首页：文件预览/diff 也一并退出，否则预览态无法快速返回
                 setFile(null);
                 setGitDiff(null);
@@ -15844,6 +16012,8 @@ export function App({ onGoHome }: AppProps) {
                 }
                 interactionMode="drawer"
                 onFileClick={handleDrawerSessionFileClick}
+                viewportControllerRef={drawerSessionViewportRef}
+                pendingViewportRestore={pendingDrawerSessionRestore}
                 onRootClick={(root) => {
                   void actionHandlers.open_dir({
                     path: root,

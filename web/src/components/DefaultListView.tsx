@@ -1,6 +1,7 @@
 import React from "react";
 import { FileOperationItems, MoreMenuButton, moreMenuPopoverStyle, menuOverlayStyle, MoveFilePopover } from "./FileOperations";
 import { rootBadgeStyle } from "./rootBadgeStyle";
+import { BackToSessionButton } from "./BackToSessionButton";
 import { SymlinkBadge } from "./SymlinkBadge";
 import {
   DIRECTORY_SORT_OPTIONS,
@@ -57,6 +58,8 @@ type DefaultListViewProps = {
   sortControlValue: DirectorySortControlValue;
   onItemClick?: (entry: FileEntry) => void;
   onPathClick?: (path: string) => void;
+  onBackToSession?: () => void;
+  backToSessionName?: string;
   onSortModeChange?: (mode: DirectorySortControlValue) => void;
   onCreateBlankFile?: () => void | Promise<void>;
   onUploadFiles?: (files: File[]) => void | Promise<void>;
@@ -428,6 +431,8 @@ export function DefaultListView({
   sortControlValue,
   onItemClick,
   onPathClick,
+  onBackToSession,
+  backToSessionName,
   onSortModeChange,
   onUploadFiles,
   onCreateBlankFile,
@@ -557,7 +562,7 @@ export function DefaultListView({
       <header
         style={{
           height: "36px",
-          padding: "0 3px 0 16px",
+          padding: onBackToSession ? "0 3px 0 8px" : "0 3px 0 16px",
           borderBottom: "1px solid var(--border-color)",
           display: "flex",
           alignItems: "center",
@@ -573,8 +578,15 @@ export function DefaultListView({
             alignItems: "center",
             overflow: "hidden",
             flex: 1,
+            minWidth: 0,
           }}
         >
+          {onBackToSession ? (
+            <BackToSessionButton
+              onClick={onBackToSession}
+              sessionName={backToSessionName}
+            />
+          ) : null}
           <Breadcrumbs
             root={root}
             path={path || ""}
