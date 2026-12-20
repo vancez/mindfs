@@ -1759,6 +1759,7 @@ export function App({ onGoHome }: AppProps) {
   );
   const [agentsVersion, setAgentsVersion] = useState(0);
   const [codexRateLimitsRefreshToken, setCodexRateLimitsRefreshToken] = useState(0);
+  const [antigravityQuotaRefreshToken, setAntigravityQuotaRefreshToken] = useState(0);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const { isMobile, isTablet } = useResponsive();
   const [mobileEnterKeySends, setMobileEnterKeySends] = useState(loadMobileEnterKeySends);
@@ -10179,6 +10180,7 @@ export function App({ onGoHome }: AppProps) {
           );
           tokenStationRefreshRef.current?.();
           setCodexRateLimitsRefreshToken((value) => value + 1);
+          setAntigravityQuotaRefreshToken((value) => value + 1);
           break;
         case "error":
           reportError(
@@ -15553,8 +15555,11 @@ export function App({ onGoHome }: AppProps) {
             projectTreeTabRequest={projectTreeTabRequest}
             agentConfigSwitchRequest={agentConfigSwitchRequest}
             onAgentConfigSwitched={(agentName) => {
-              if (agentName.trim().toLowerCase() === "codex") {
+              const normalized = agentName.trim().toLowerCase();
+              if (normalized === "codex") {
                 setCodexRateLimitsRefreshToken((value) => value + 1);
+              } else if (normalized === "antigravity") {
+                setAntigravityQuotaRefreshToken((value) => value + 1);
               }
             }}
             onProjectTreeTabChange={setProjectTreeTab}
@@ -15737,6 +15742,7 @@ export function App({ onGoHome }: AppProps) {
               status={status}
               agentsVersion={agentsVersion}
               codexRateLimitsRefreshToken={codexRateLimitsRefreshToken}
+              antigravityQuotaRefreshToken={antigravityQuotaRefreshToken}
               currentRootId={currentRootId}
               currentRootIsGitRepo={managedRootByIdRef.current[currentRootId || ""]?.is_git_repo === true}
               currentSession={actionBarSession ? { ...actionBarSession, name: actionBarSession.name || "", type: normalizeMode(actionBarSession.type), agent: actionBarSession.agent || "" } : null}

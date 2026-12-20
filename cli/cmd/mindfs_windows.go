@@ -40,7 +40,10 @@ func stopProcess(_ *os.Process, pid int) error {
 		return os.ErrProcessDone
 	}
 	cmd := exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windowsCreateNoWindow,
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		text := strings.ToLower(string(output))
@@ -63,7 +66,10 @@ func findListeningMindfsPID(addr string) (int, error) {
 		port = strings.TrimSpace(addr[idx+1:])
 	}
 	cmd := exec.Command("netstat", "-ano", "-p", "tcp")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windowsCreateNoWindow,
+	}
 	output, err := cmd.Output()
 	if err != nil {
 		return 0, nil

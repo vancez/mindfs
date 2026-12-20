@@ -305,6 +305,45 @@ func (r *Runtime) getOrCreateProcess(opts OpenOptions) (*Process, error) {
 	return proc, nil
 }
 
+// RunUsageCommand queries "/usage" over the shared ACP process so Antigravity
+// quota checks reuse the already-running server instead of spawning a new CLI
+// process (and its MCP servers) on every refresh.
+func (r *Runtime) RunUsageCommand(ctx context.Context, opts OpenOptions) (string, bool, error) {
+	if r == nil {
+		return "", false, errors.New("acp runtime not initialized")
+	}
+	if strings.TrimSpace(opts.AgentName) == "" {
+		return "", false, errors.New("agent name required")
+	}
+	proc, err := r.getOrCreateProcess(opts)
+	if err != nil {
+		return "", false, err
+	}
+	if proc.isExited() {
+		r.evictProcess(opts.AgentName, proc)
+		proc, err = r.getOrCreateProcess(opts)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	out, supported, err := proc.RunInternalUsageCommand(ctx, opts.Cwd)
+	if err != nil && proc.isExited() {
+		r.evictProcess(opts.AgentName, proc)
+	}
+	return out, supported, err
+}
+
+func (r *Runtime) evictProcess(agentName string, target *Process) {
+	if r == nil || target == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.processes[agentName] == target {
+		delete(r.processes, agentName)
+	}
+	r.mu.Unlock()
+}
+
 type session struct {
 	proc          *Process
 	sessionKey    string

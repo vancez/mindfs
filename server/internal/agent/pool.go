@@ -24,10 +24,11 @@ type Pool struct {
 	sessions        map[string]*sessionEntry
 	runtimeEnv      map[string]map[string]string
 	closed          bool
-	acp             *acp.Runtime
-	claude          *claude.Runtime
-	codex           *codex.Runtime
-	runtimeLocksMu  sync.Mutex
+	acp              *acp.Runtime
+	claude           *claude.Runtime
+	codex            *codex.Runtime
+	antigravityQuota *antigravityQuotaStore
+	runtimeLocksMu   sync.Mutex
 	runtimeLocks    map[runtimeGroup]*sync.Mutex
 	memoryMu        sync.RWMutex
 	memoryCollectMu sync.Mutex
@@ -54,10 +55,11 @@ func NewPool(cfg Config) *Pool {
 		cancel:       cancel,
 		sessions:     make(map[string]*sessionEntry),
 		runtimeEnv:   make(map[string]map[string]string),
-		acp:          acp.NewRuntime(processCtx),
-		claude:       claude.NewRuntime(),
-		codex:        codex.NewRuntime(),
-		runtimeLocks: make(map[runtimeGroup]*sync.Mutex),
+		acp:              acp.NewRuntime(processCtx),
+		claude:           claude.NewRuntime(),
+		codex:            codex.NewRuntime(),
+		antigravityQuota: newAntigravityQuotaStore(),
+		runtimeLocks:     make(map[runtimeGroup]*sync.Mutex),
 	}
 }
 
@@ -438,6 +440,7 @@ func (p *Pool) KillAgentProcess(agentName string, wait time.Duration) (string, b
 	case ProtocolACP:
 		p.closeSessionsForAgent(agentName, ProtocolACP)
 		_ = p.acp.Close(agentName)
+		p.antigravityQuota.invalidate(agentName)
 		if hint, ok := p.acp.RecentCloseHint(agentName); ok {
 			log.Printf("[agent/pool] kill_agent_process.hint agent=%s hint=%q", agentName, hint)
 			return hint, true
@@ -568,6 +571,7 @@ func (p *Pool) UpdateConfig(cfg Config) Config {
 	defer p.mu.Unlock()
 	cfg = p.applyRuntimeEnvOverridesLocked(cfg)
 	p.cfg = cfg
+	p.antigravityQuota.invalidate("")
 	return p.cfg
 }
 
@@ -583,6 +587,7 @@ func (p *Pool) SetAgentEnv(agentName string, env map[string]string) error {
 		}
 		p.runtimeEnv[agentName] = cloneEnv(env)
 		p.cfg.Agents[i].Env = cloneEnv(env)
+		p.antigravityQuota.invalidate(agentName)
 		return nil
 	}
 	return errors.New("agent not configured: " + agentName)

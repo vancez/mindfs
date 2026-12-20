@@ -49,6 +49,7 @@ type Process struct {
 	commands        []acp.AvailableCommand
 	stderrHint      stderrHintState
 	activePrompt    activePromptState
+	internalQuota   internalQuotaState
 }
 
 // processTree owns platform resources for one ACP process and its descendants.
@@ -356,6 +357,9 @@ func (c *mindfsClient) SessionUpdate(ctx context.Context, params acp.SessionNoti
 	sessionID := string(params.SessionId)
 	session := c.proc.getSessionByID(sessionID)
 	if session == nil {
+		if c.proc.handleInternalQuotaUpdate(sessionID, params.Update) {
+			return nil
+		}
 		// ACP may publish commands before the session/new response reaches us.
 		// Keep the snapshot so the session sees it as soon as it is registered.
 		if params.Update.AvailableCommandsUpdate != nil {

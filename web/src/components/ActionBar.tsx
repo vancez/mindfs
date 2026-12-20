@@ -21,6 +21,7 @@ import { fetchGitBranches, type GitBranchesPayload } from "../services/git";
 import { WorktreeBranchSelector } from "./WorktreeBranchSelector";
 import { NoWorktreeIcon } from "./NoWorktreeIcon";
 import { CodexRateLimitIndicator } from "./CodexRateLimitIndicator";
+import { AntigravityQuotaIndicator } from "./AntigravityQuotaIndicator";
 import { AgentMemoryIndicator } from "./AgentMemoryIndicator";
 import { deletePrompt, savePrompt } from "../services/prompts";
 import { matchesSendShortcut, type SendShortcut } from "../services/sendShortcut";
@@ -93,6 +94,7 @@ type ActionBarProps = {
   status?: WSStatus;
   agentsVersion?: number;
   codexRateLimitsRefreshToken?: number;
+  antigravityQuotaRefreshToken?: number;
   currentRootId?: string | null;
   currentRootIsGitRepo?: boolean;
   currentSession?: SessionInfo | null;
@@ -412,6 +414,7 @@ export function ActionBar({
   status = "disconnected",
   agentsVersion = 0,
   codexRateLimitsRefreshToken = 0,
+  antigravityQuotaRefreshToken = 0,
   currentRootId,
   currentRootIsGitRepo = false,
   currentSession,
@@ -1447,6 +1450,7 @@ export function ActionBar({
               {sessionStatusBadge}
               <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
               <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
+              <AntigravityQuotaIndicator agent={agent} model={model} refreshToken={antigravityQuotaRefreshToken} />
             </div>
         </div>
         {queuedMessages.length > 0 ? (

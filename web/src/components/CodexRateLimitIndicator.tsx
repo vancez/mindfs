@@ -8,6 +8,8 @@ import {
 } from "../services/codexRateLimits";
 
 const FOCUS_REFRESH_MAX_AGE_MS = 30 * 60 * 1000;
+const RESET_REFRESH_GRACE_MS = 5_000;
+const MAX_TIMEOUT_DELAY_MS = 2_147_000_000;
 
 type Props = {
   agent: string;
@@ -55,6 +57,8 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
   const activeRequestsRef = useRef(0);
   const lastSuccessfulFetchAtRef = useRef(0);
   const idempotencyKeyRef = useRef("");
+  const lastTriggeredResetAtRef = useRef(0);
+  const pendingExpiryResetAtRef = useRef(0);
 
   const refresh = async () => {
     if (agent !== "codex") return;
@@ -83,6 +87,8 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
     if (agent !== "codex") {
       requestRef.current += 1;
       lastSuccessfulFetchAtRef.current = 0;
+      lastTriggeredResetAtRef.current = 0;
+      pendingExpiryResetAtRef.current = 0;
       setStatus(null);
       setError("");
       setConfirmOpen(false);
@@ -122,6 +128,59 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, [status?.weekly?.resets_at]);
+
+  useEffect(() => {
+    const resetAt = status?.weekly?.resets_at || 0;
+    if (agent !== "codex" || !resetAt) return;
+    if (resetAt <= lastTriggeredResetAtRef.current) return;
+    const fetchedAtMs = lastSuccessfulFetchAtRef.current;
+    if (fetchedAtMs > 0 && resetAt * 1000 <= fetchedAtMs) return;
+
+    let timer: number | undefined;
+    const triggerRefresh = () => {
+      if (activeRequestsRef.current > 0) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        pendingExpiryResetAtRef.current = resetAt;
+        return;
+      }
+      lastTriggeredResetAtRef.current = resetAt;
+      pendingExpiryResetAtRef.current = 0;
+      void refresh();
+    };
+
+    const schedule = () => {
+      const remainingMs = resetAt * 1000 + RESET_REFRESH_GRACE_MS - Date.now();
+      if (remainingMs <= 0) {
+        triggerRefresh();
+        return;
+      }
+      const delayMs = Math.min(remainingMs, MAX_TIMEOUT_DELAY_MS);
+      timer = window.setTimeout(() => {
+        if (Date.now() >= resetAt * 1000) {
+          triggerRefresh();
+        } else {
+          schedule();
+        }
+      }, delayMs);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const pending = pendingExpiryResetAtRef.current;
+      if (pending > lastTriggeredResetAtRef.current && Date.now() >= pending * 1000) {
+        triggerRefresh();
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+    // Re-arm when the weekly reset timestamp changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent, status?.weekly?.resets_at]);
 
   const remaining = remainingPercent(status);
   const resetCount = Math.max(0, status?.reset_credits?.available_count ?? 0);
