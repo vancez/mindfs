@@ -13,7 +13,12 @@ import React, {
 import { resolveInputSession } from "./services/inputSession";
 import { useProjectSessionView } from "./hooks/useProjectSessionView";
 import { FileEditStore, fileEditKey } from "./services/fileEditing";
-import { normalizePathForRoot, shouldRedirectToRelayNodes } from "./services/fileNavigation";
+import {
+  isAbsoluteFilePath,
+  normalizePathForRoot,
+  parseFileLocation,
+  shouldRedirectToRelayNodes,
+} from "./services/fileNavigation";
 import { getViewModeSystemPrompt } from "./renderer/viewCatalog";
 import { Renderer } from "./renderer/Renderer";
 import {
@@ -1227,49 +1232,6 @@ function joinDisplayPath(base: string, path: string): string {
   if (!normalizedBase) return normalizedPath;
   if (!normalizedPath) return normalizedBase;
   return `${normalizedBase}/${normalizedPath}`;
-}
-
-function parseFileLocation(path: string): {
-  path: string;
-  targetLine?: number;
-  targetColumn?: number;
-} {
-  const raw = String(path || "");
-  const [base, fragment = ""] = raw.split("#", 2);
-  if (fragment) {
-    const match = /^L(\d+)(?:C(\d+))?$/i.exec(fragment.trim());
-    if (match) {
-      const targetLine = Number.parseInt(match[1], 10);
-      const targetColumn = match[2] ? Number.parseInt(match[2], 10) : undefined;
-      return {
-        path: base,
-        targetLine:
-          Number.isFinite(targetLine) && targetLine > 0 ? targetLine : undefined,
-        targetColumn:
-          targetColumn && Number.isFinite(targetColumn) && targetColumn > 0
-            ? targetColumn
-            : undefined,
-      };
-    }
-  }
-
-  const colonMatch = /^(.*):(\d+)(?::(\d+))?$/.exec(base.trim());
-  if (!colonMatch) {
-    return { path: base };
-  }
-  const targetLine = Number.parseInt(colonMatch[2], 10);
-  const targetColumn = colonMatch[3]
-    ? Number.parseInt(colonMatch[3], 10)
-    : undefined;
-  return {
-    path: colonMatch[1],
-    targetLine:
-      Number.isFinite(targetLine) && targetLine > 0 ? targetLine : undefined,
-    targetColumn:
-      targetColumn && Number.isFinite(targetColumn) && targetColumn > 0
-        ? targetColumn
-        : undefined,
-  };
 }
 
 function parentDirsOfFile(path: string): string[] {
@@ -7800,7 +7762,17 @@ export function App({ onGoHome }: AppProps) {
           parsedLocation.path,
           rootInfo?.root_path,
         );
-        if (!path || !root) return;
+        if (!root) return;
+        if (!path) {
+          if (parsedLocation.path.trim()) {
+            void actionHandlersRef.current.open_dir({
+              path: String(root),
+              root: String(root),
+              isRoot: true,
+            });
+          }
+          return;
+        }
         setMainViewPreferenceForRoot(String(root), "file");
         rememberCurrentFileScroll();
         setGitDiff(null);
@@ -7973,13 +7945,34 @@ export function App({ onGoHome }: AppProps) {
           setDrawerOpenForRoot(root, false);
           if (isMobile) setIsLeftOpen(false);
         } catch (err) {
-          const status = extractHTTPStatusFromErrorMessage(
-            (err as Error)?.message || "",
-          );
+          const errorMessage = (err as Error)?.message || "";
+          const status = extractHTTPStatusFromErrorMessage(errorMessage);
           if (status && (await handleRelayNavigationFailure(status, ""))) {
             return;
           }
+          if (
+            !isStale() &&
+            /path is a directory/i.test(errorMessage) &&
+            !isAbsoluteFilePath(String(path))
+          ) {
+            void actionHandlersRef.current.open_dir({
+              path: String(path),
+              root: String(root),
+            });
+            return;
+          }
           console.error("[file.open] failed", { root, path, cursor, err });
+          if (!isStale()) {
+            reportError(
+              status === 404 ? "file.not_found" : "file.read_failed",
+              undefined,
+              {
+                severity: "warning",
+                recoverable: true,
+                details: { root, path, cursor, error: errorMessage },
+              },
+            );
+          }
         }
       },
       open_dir: async (params: any) => {

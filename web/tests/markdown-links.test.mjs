@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { after, before, test } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+let server;
+let MarkdownViewer;
+let I18nProvider;
+let normalizeLocalHrefForSanitize;
+let resolveMarkdownHref;
+
+before(async () => {
+  server = await createServer({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "error",
+  });
+  ({ MarkdownViewer } = await server.ssrLoadModule("/src/components/MarkdownViewer.tsx"));
+  ({ I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx"));
+  ({ normalizeLocalHrefForSanitize, resolveMarkdownHref } = await server.ssrLoadModule(
+    "/src/components/markdownLinks.ts",
+  ));
+});
+
+after(async () => {
+  await server?.close();
+});
+
+function renderMarkdownWithFileClick(content, currentPath = "") {
+  return renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(MarkdownViewer, {
+        content,
+        currentPath,
+        onFileClick: () => {},
+      }),
+    ),
+  );
+}
+
+test("resolves Windows file://, POSIX file://, drive paths, and relative paths", () => {
+  assert.equal(
+    resolveMarkdownHref(
+      "",
+      "file:///D:/mindfs/server/internal/kanban/orchestration_execution.go#L51-L113",
+    ),
+    "D:/mindfs/server/internal/kanban/orchestration_execution.go#L51-L113",
+  );
+  assert.equal(
+    resolveMarkdownHref("", "file:///D:/my%20docs/plan.md#L10"),
+    "D:/my docs/plan.md#L10",
+  );
+  assert.equal(
+    resolveMarkdownHref("", "file://localhost/D:/mindfs/README.md"),
+    "D:/mindfs/README.md",
+  );
+  assert.equal(
+    resolveMarkdownHref("", "file:///Users/alice/project/README.md#L5-L9"),
+    "/Users/alice/project/README.md#L5-L9",
+  );
+  assert.equal(
+    resolveMarkdownHref("", "D:\\mindfs\\web\\src\\App.tsx:42"),
+    "D:/mindfs/web/src/App.tsx:42",
+  );
+  assert.equal(
+    resolveMarkdownHref("", "./README.md:10"),
+    "README.md:10",
+  );
+  assert.equal(
+    resolveMarkdownHref("docs/guide.md", "../README.md#L3"),
+    "README.md#L3",
+  );
+  // Malformed percent encoding should not throw.
+  assert.equal(
+    resolveMarkdownHref("", "docs/100%done.md"),
+    "docs/100%done.md",
+  );
+});
+
+test("renders local file links as clickable anchors instead of stripping href to empty", () => {
+  const cases = [
+    "[exec](file:///D:/mindfs/server/internal/kanban/orchestration_execution.go#L51-L113)",
+    "[pkg](file:///D:/mindfs/web/package.json#L37)",
+    "[posix](file:///Users/alice/project/README.md#L10-L20)",
+    "[winSlash](D:/mindfs/web/src/App.tsx)",
+    "[winBackslash](C:\\project\\README.md)",
+    "[winBackslash2](D:\\mindfs\\web\\src\\App.tsx)",
+    "[topLine](README.md:10)",
+    "[makefileLine](Makefile:25)",
+    "[winRelLine](web\\src\\App.tsx:10)",
+    "[rel](web/src/App.tsx)",
+  ];
+
+  for (const markdown of cases) {
+    const html = renderMarkdownWithFileClick(markdown);
+    assert.match(
+      html,
+      /<a href="#"[^>]*style="[^"]*cursor:pointer/,
+      `expected clickable local file link for: ${markdown}\ngot: ${html}`,
+    );
+    assert.doesNotMatch(html, /\bnode="/);
+  }
+});
+
+test("still strips dangerous URL schemes like javascript:, vbscript:, and data:", () => {
+  assert.equal(normalizeLocalHrefForSanitize("javascript:alert(1)"), "javascript:alert(1)");
+  assert.equal(normalizeLocalHrefForSanitize("javascript:1"), "javascript:1");
+  assert.equal(normalizeLocalHrefForSanitize("vbscript:msgbox(1)"), "vbscript:msgbox(1)");
+  assert.equal(normalizeLocalHrefForSanitize("data:text/html,<script>alert(1)</script>"), "data:text/html,<script>alert(1)</script>");
+
+  for (const markdown of [
+    "[xss1](javascript:alert(1))",
+    "[xss2](JAVASCRIPT:1)",
+    "[xss3](vbscript:msgbox(1))",
+    "[xss4](data:text/html;base64,PHNjcmlwdD4=)",
+    '<a href="javascript:alert(1)">xss5</a>',
+  ]) {
+    const html = renderMarkdownWithFileClick(markdown);
+    assert.doesNotMatch(html, /cursor:pointer/, `unsafe link must not be clickable: ${markdown}\ngot: ${html}`);
+    assert.doesNotMatch(html, /javascript:|vbscript:|data:/i, `unsafe scheme leaked: ${markdown}\ngot: ${html}`);
+  }
+});
+
+test("keeps external links intact", () => {
+  const html = renderMarkdownWithFileClick("[site](https://example.com/docs)");
+  assert.match(html, /<a href="https:\/\/example\.com\/docs"[^>]*cursor:pointer/);
+});

@@ -12,6 +12,12 @@ import { useI18n } from "../i18n";
 import { buildDiffCodeRows, type DiffCodeRow } from "./gitDiffModel";
 import { extractMarkdownOutline } from "./markdownOutline";
 import { remarkTrimQuotedAutolinks } from "./markdownAutolinks";
+import {
+  isExternalHref,
+  rehypeNormalizeLocalLinks,
+  resolveMarkdownHref,
+  transformMarkdownUrl,
+} from "./markdownLinks";
 
 const EMPTY_OUTLINE: ReturnType<typeof extractMarkdownOutline> = [];
 import { DiagramPreview } from "./DiagramPreview";
@@ -424,51 +430,17 @@ function MarkdownCodeBlock({
   );
 }
 
-function normalizePosixPath(input: string): string {
-  const absolute = input.startsWith("/");
-  const parts = input.split("/").filter((part) => part && part !== ".");
-  const normalized: string[] = [];
-  for (const part of parts) {
-    if (part === "..") {
-      normalized.pop();
-      continue;
-    }
-    normalized.push(part);
-  }
-  return absolute ? `/${normalized.join("/")}` : normalized.join("/");
-}
-
-function dirnamePosix(input: string): string {
-  const normalized = normalizePosixPath(input.replace(/\\/g, "/"));
-  if (!normalized || !normalized.includes("/")) return ".";
-  const parts = normalized.split("/");
-  parts.pop();
-  return parts.join("/") || ".";
-}
-
-function resolveMarkdownHref(currentPath: string, href: string): string {
-  const trimmed = href.trim();
-  if (!trimmed) return "";
-  if (trimmed.startsWith("file://")) {
-    return decodeURIComponent(trimmed.slice("file://".length));
-  }
-  if (trimmed.startsWith("/")) {
-    return decodeURIComponent(trimmed);
-  }
-  const baseDir = currentPath ? dirnamePosix(currentPath) : ".";
-  return decodeURIComponent(normalizePosixPath(`${baseDir}/${trimmed}`));
-}
-
-function isExternalHref(href: string): boolean {
-  return /^(https?:|mailto:|tel:)/i.test(href);
-}
-
 function isDirectImageSrc(src: string): boolean {
   return /^(https?:|data:|blob:)/i.test(src);
 }
 
 const markdownSanitizeSchema = {
   ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    href: [...(defaultSchema.protocols?.href || []), "file"],
+    src: [...(defaultSchema.protocols?.src || []), "file"],
+  },
   attributes: {
     ...defaultSchema.attributes,
     p: [...(defaultSchema.attributes?.p || []), "align"],
@@ -542,7 +514,7 @@ function MarkdownImage({
       }
 
       if (!root) {
-        setResolvedSrc(trimmedSrc);
+        setResolvedSrc(/^file:/i.test(trimmedSrc) ? "" : trimmedSrc);
         return;
       }
 
@@ -795,7 +767,7 @@ function MarkdownViewerInner({
               root={root}
             />
           ),
-          a: ({ href = "", children, ...props }) => {
+          a: ({ node: _node, href = "", children, ...props }: any) => {
             if (!href || href.startsWith("#") || isExternalHref(href) || !hasFileClick) {
               const shouldOpenExternally = isExternalHref(href);
               return (
@@ -962,7 +934,8 @@ function MarkdownViewerInner({
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
         remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkTrimQuotedAutolinks]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
-        rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex]}
+        rehypePlugins={[rehypeRaw, rehypeNormalizeLocalLinks, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex]}
+        urlTransform={transformMarkdownUrl}
         components={markdownComponents}
       >
         {normalizedContent}
@@ -1057,6 +1030,7 @@ export const MarkdownViewer = memo(MarkdownViewerInner, (prev, next) => (
   prev.content === next.content &&
   prev.currentPath === next.currentPath &&
   prev.root === next.root &&
+  Boolean(prev.onFileClick) === Boolean(next.onFileClick) &&
   prev.targetLine === next.targetLine &&
   prev.isVisible === next.isVisible &&
   prev.compactOutline === next.compactOutline &&

@@ -25,6 +25,7 @@ type ToolCallCardProps = {
   onExpand?: () => void;
   onCollapse?: () => void;
   onLayoutAdjust?: () => void;
+  onFileClick?: (path: string) => void;
 };
 
 export type ToolCallViewCache = {
@@ -501,6 +502,7 @@ export const ToolCallCard = memo(function ToolCallCard({
   onExpand,
   onCollapse,
   onLayoutAdjust,
+  onFileClick,
 }: ToolCallCardProps) {
   const { t } = useI18n();
   const expansionKey = viewCacheKey || _callId;
@@ -1018,7 +1020,7 @@ export const ToolCallCard = memo(function ToolCallCard({
           ) : detailLoadFailed && !hasContent && !hasLocations && !hasResult && !hasCollabDetails ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
           ) : isCollabTool ? (
-            <CollabToolDetails meta={effectiveMeta} rootId={rootId} />
+            <CollabToolDetails meta={effectiveMeta} rootId={rootId} onFileClick={onFileClick} />
           ) : hasStructuredDetails ? (
             <div style={{ display: "flex", flexDirection: "column", gap: "14px", marginTop: "10px" }}>
               {detailSections.map((section, index) => (
@@ -1036,10 +1038,10 @@ export const ToolCallCard = memo(function ToolCallCard({
                       >
                         {section.path}
                       </div>
-                      <MarkdownViewer content={section.markdown} root={rootId || undefined} />
+                      <MarkdownViewer content={section.markdown} root={rootId || undefined} onFileClick={onFileClick} />
                     </>
                   ) : (
-                    <MarkdownViewer content={section.markdown} root={rootId || undefined} />
+                    <MarkdownViewer content={section.markdown} root={rootId || undefined} onFileClick={onFileClick} />
                   )}
                 </div>
               ))}
@@ -1072,7 +1074,7 @@ export const ToolCallCard = memo(function ToolCallCard({
           ) : null}
           {!isUserShell && !isExecute && !loadingDetails && !isCollabTool && !hasStructuredDetails && hasResultText && (
             <div style={{ marginTop: "10px" }}>
-              <MarkdownViewer content={result || ""} root={rootId || undefined} />
+              <MarkdownViewer content={result || ""} root={rootId || undefined} onFileClick={onFileClick} />
             </div>
           )}
         </div>
@@ -1132,11 +1134,19 @@ export const ToolCallCard = memo(function ToolCallCard({
   );
 });
 
-function CollabToolDetails({ meta, rootId }: { meta?: Record<string, unknown>; rootId?: string | null }) {
+function CollabToolDetails({
+  meta,
+  rootId,
+  onFileClick,
+}: {
+  meta?: Record<string, unknown>;
+  rootId?: string | null;
+  onFileClick?: (path: string) => void;
+}) {
   const prompt = typeof meta?.prompt === "string" ? meta.prompt.trim() : "";
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "10px", minWidth: 0 }}>
-      {prompt ? <MarkdownViewer content={prompt} root={rootId || undefined} /> : null}
+      {prompt ? <MarkdownViewer content={prompt} root={rootId || undefined} onFileClick={onFileClick} /> : null}
     </div>
   );
 }

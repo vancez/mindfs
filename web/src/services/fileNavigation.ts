@@ -1,9 +1,71 @@
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:\/|$)/;
+const LEADING_SLASH_WINDOWS_DRIVE_RE = /^\/([A-Za-z]:(?:\/|$))/;
+
+export function isAbsoluteFilePath(value: string): boolean {
+  const normalized = String(value || "").replace(/\\/g, "/");
+  return normalized.startsWith("/") || WINDOWS_DRIVE_RE.test(normalized);
+}
+
 export function normalizePathForRoot(value: string, rootPath?: string): string {
-  const path = String(value || "").replace(/\\/g, "/").replace(/\/+$/g, "");
+  let path = String(value || "").replace(/\\/g, "/").replace(/\/+$/g, "");
+  if (LEADING_SLASH_WINDOWS_DRIVE_RE.test(path)) {
+    path = path.slice(1);
+  }
   const root = String(rootPath || "").replace(/\\/g, "/").replace(/\/+$/g, "");
-  if (root && path === root) return "";
-  if (root && path.startsWith(`${root}/`)) return path.slice(root.length + 1);
+  if (!root) return path;
+  if (WINDOWS_DRIVE_RE.test(path) && WINDOWS_DRIVE_RE.test(root)) {
+    const pathLower = path.toLowerCase();
+    const rootLower = root.toLowerCase();
+    if (pathLower === rootLower) return "";
+    if (pathLower.startsWith(`${rootLower}/`)) return path.slice(root.length + 1);
+    return path;
+  }
+  if (path === root) return "";
+  if (path.startsWith(`${root}/`)) return path.slice(root.length + 1);
   return path;
+}
+
+export function parseFileLocation(path: string): {
+  path: string;
+  targetLine?: number;
+  targetColumn?: number;
+} {
+  const raw = String(path || "");
+  const [base, fragment = ""] = raw.split("#", 2);
+  if (fragment) {
+    const match = /^L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?$/i.exec(fragment.trim());
+    if (match) {
+      const targetLine = Number.parseInt(match[1], 10);
+      const targetColumn = match[2] ? Number.parseInt(match[2], 10) : undefined;
+      return {
+        path: base,
+        targetLine:
+          Number.isFinite(targetLine) && targetLine > 0 ? targetLine : undefined,
+        targetColumn:
+          targetColumn && Number.isFinite(targetColumn) && targetColumn > 0
+            ? targetColumn
+            : undefined,
+      };
+    }
+  }
+
+  const colonMatch = /^(.*?):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?$/.exec(base.trim());
+  if (!colonMatch || !colonMatch[1] || /^[A-Za-z]$/.test(colonMatch[1])) {
+    return { path: base };
+  }
+  const targetLine = Number.parseInt(colonMatch[2], 10);
+  const targetColumn = colonMatch[3]
+    ? Number.parseInt(colonMatch[3], 10)
+    : undefined;
+  return {
+    path: colonMatch[1],
+    targetLine:
+      Number.isFinite(targetLine) && targetLine > 0 ? targetLine : undefined,
+    targetColumn:
+      targetColumn && Number.isFinite(targetColumn) && targetColumn > 0
+        ? targetColumn
+        : undefined,
+  };
 }
 
 export async function shouldRedirectToRelayNodes(

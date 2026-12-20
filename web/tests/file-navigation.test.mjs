@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { normalizePathForRoot, shouldRedirectToRelayNodes } from "../src/services/fileNavigation.ts";
+import {
+  isAbsoluteFilePath,
+  normalizePathForRoot,
+  parseFileLocation,
+  shouldRedirectToRelayNodes,
+} from "../src/services/fileNavigation.ts";
 
 const root = "/Volumes/Extention/Users/csdc/project/mindfs";
 const external = "/Volumes/Extention/Users/csdc/.codex/backups/astra-skills-20260912-212006/REPORT.md";
@@ -10,6 +15,62 @@ assert.equal(normalizePathForRoot("docs/README.md", root), "docs/README.md");
 assert.equal(normalizePathForRoot(root + "-other/README.md", root), root + "-other/README.md");
 assert.equal(normalizePathForRoot("C:\\other\\REPORT.md", "C:\\project"), "C:/other/REPORT.md");
 assert.equal(normalizePathForRoot("C:\\project\\README.md", "C:\\project"), "README.md");
+assert.equal(normalizePathForRoot("/D:/mindfs/server/internal/kanban/plan.go", "D:\\mindfs"), "server/internal/kanban/plan.go");
+assert.equal(normalizePathForRoot("d:/mindfs/web/package.json", "D:\\mindfs"), "web/package.json");
+assert.equal(normalizePathForRoot("D:/mindfs/", "D:\\mindfs"), "");
+assert.equal(normalizePathForRoot("D:/other/report.md", "D:\\mindfs"), "D:/other/report.md");
+
+assert.equal(isAbsoluteFilePath("/etc/hosts"), true);
+assert.equal(isAbsoluteFilePath("D:/mindfs/README.md"), true);
+assert.equal(isAbsoluteFilePath("C:\\project\\README.md"), true);
+assert.equal(isAbsoluteFilePath("web/src/App.tsx"), false);
+
+assert.deepEqual(
+  parseFileLocation("D:/mindfs/server/internal/kanban/orchestration_execution.go#L51-L113"),
+  {
+    path: "D:/mindfs/server/internal/kanban/orchestration_execution.go",
+    targetLine: 51,
+    targetColumn: undefined,
+  },
+);
+assert.deepEqual(
+  parseFileLocation("D:/mindfs/web/package.json#L37"),
+  {
+    path: "D:/mindfs/web/package.json",
+    targetLine: 37,
+    targetColumn: undefined,
+  },
+);
+assert.deepEqual(
+  parseFileLocation("web/src/App.tsx#L12C4-L20C8"),
+  {
+    path: "web/src/App.tsx",
+    targetLine: 12,
+    targetColumn: 4,
+  },
+);
+assert.deepEqual(
+  parseFileLocation("README.md:10:2"),
+  {
+    path: "README.md",
+    targetLine: 10,
+    targetColumn: 2,
+  },
+);
+assert.deepEqual(
+  parseFileLocation("README.md:10-20"),
+  {
+    path: "README.md",
+    targetLine: 10,
+    targetColumn: undefined,
+  },
+);
+assert.deepEqual(
+  parseFileLocation("D:/mindfs/README.md"),
+  {
+    path: "D:/mindfs/README.md",
+  },
+);
 for (const status of [403, 404, 502, 503]) {
   assert.equal(await shouldRedirectToRelayNodes(status, "", async () => 200), false);
   assert.equal(await shouldRedirectToRelayNodes(status, "", async () => 503), false);

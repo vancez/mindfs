@@ -621,13 +621,18 @@ export async function fetchFile(params: FetchFileParams): Promise<FilePayload | 
     }
 
     if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as { error?: string };
+      const detail = String(payload.error || "").trim();
       if (response.status === 401 && e2eeService.isRequired()) {
-        const payload = (await response.json().catch(() => ({}))) as { error?: string };
-        if (e2eeService.handleServerError(String(payload.error || ""))) {
+        if (e2eeService.handleServerError(detail)) {
           return fetchFile(params);
         }
       }
-      throw new Error(`open file failed: status=${response.status}`);
+      throw new Error(
+        detail
+          ? `open file failed: status=${response.status} ${detail}`
+          : `open file failed: status=${response.status}`,
+      );
     }
 
     const payload = await e2eeService.parseProtectedJSONResponse<FileResponse>(

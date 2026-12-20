@@ -492,7 +492,15 @@ function isAuxiliaryTimelineItem(item: TimelineItem | null): boolean {
   );
 }
 
-function PlanUpdateCard({ content, rootId }: { content: string; rootId?: string | null }) {
+function PlanUpdateCard({
+  content,
+  rootId,
+  onFileClick,
+}: {
+  content: string;
+  rootId?: string | null;
+  onFileClick?: (path: string) => void;
+}) {
   return (
     <div
       style={{
@@ -516,7 +524,7 @@ function PlanUpdateCard({ content, rootId }: { content: string; rootId?: string 
         Plan
       </div>
       <div style={{ padding: "10px" }}>
-        <MarkdownViewer content={content || ""} root={rootId || undefined} />
+        <MarkdownViewer content={content || ""} root={rootId || undefined} onFileClick={onFileClick} />
       </div>
     </div>
   );
@@ -4117,6 +4125,7 @@ function SessionViewerInner({
               onExpand={pauseSessionFollowing}
               onCollapse={prepareCollapseAnchor}
               onLayoutAdjust={reconcileReadingAnchor}
+              onFileClick={handleMarkdownFileClick}
             />
           )}
         </div>
@@ -4139,7 +4148,11 @@ function SessionViewerInner({
     if (item.type === "plan") {
       return (
         <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
-          <PlanUpdateCard content={item.planUpdate?.content || ""} rootId={rootId} />
+          <PlanUpdateCard
+            content={item.planUpdate?.content || ""}
+            rootId={rootId}
+            onFileClick={handleMarkdownFileClick}
+          />
         </div>
       );
     }
@@ -4918,7 +4931,7 @@ function SessionViewerInner({
             <MarkdownViewer
               content={content}
               root={rootId || undefined}
-              onFileClick={(path) => onFileClickRef.current?.({ path })}
+              onFileClick={handleMarkdownFileClick}
             />
           </div>
         ) : null}
