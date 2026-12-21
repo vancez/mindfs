@@ -20,6 +20,8 @@ import {
 } from "../services/appearance";
 import { useI18n, type I18nContextValue, type Locale, type MessageKey } from "../i18n";
 import { useRefreshSpin } from "../hooks";
+import { fetchCandidates } from "../services/candidates";
+import { fuzzyMatch, splitFuzzyHighlightSegments } from "../services/fuzzyMatch";
 import { AgentMenuList } from "./AgentMenuList";
 import { AgentIcon } from "./AgentIcon";
 import { AgentSelector } from "./AgentSelector";
@@ -1509,6 +1511,102 @@ export function FileTree({
   }, [t]);
   const expandedSet = new Set(expanded);
   const [isMenuOpen, setIsMenuOpen] = React.useState(false);
+  const [projectSearchOpen, setProjectSearchOpen] = React.useState(false);
+  const [projectSearchQuery, setProjectSearchQuery] = React.useState("");
+  const [projectSearchFiles, setProjectSearchFiles] = React.useState<string[]>([]);
+  const [projectSearchLoading, setProjectSearchLoading] = React.useState(false);
+  const [projectSearchActiveIndex, setProjectSearchActiveIndex] = React.useState(0);
+  const projectSearchInputRef = React.useRef<HTMLInputElement | null>(null);
+  const projectSearchAbortRef = React.useRef<AbortController | null>(null);
+  React.useEffect(() => {
+    if (!projectSearchOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      projectSearchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [projectSearchOpen]);
+  const trimmedProjectSearch = projectSearchQuery.trim();
+  React.useEffect(() => {
+    projectSearchAbortRef.current?.abort();
+    if (!projectSearchOpen || !rootId || !trimmedProjectSearch) {
+      setProjectSearchFiles([]);
+      setProjectSearchLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    projectSearchAbortRef.current = controller;
+    setProjectSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      fetchCandidates({
+        rootId,
+        type: "file",
+        query: trimmedProjectSearch,
+        limit: 50,
+        signal: controller.signal,
+      })
+        .then((items) => {
+          if (controller.signal.aborted) return;
+          setProjectSearchFiles(
+            items
+              .filter((item) => item.type === "file" && typeof item.name === "string" && item.name.trim())
+              .map((item) => item.name),
+          );
+          setProjectSearchActiveIndex(0);
+          setProjectSearchLoading(false);
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setProjectSearchFiles([]);
+          setProjectSearchLoading(false);
+        });
+    }, 120);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [projectSearchOpen, rootId, trimmedProjectSearch]);
+  const matchedProjectFiles = React.useMemo(() => {
+    if (!projectSearchOpen || !trimmedProjectSearch) {
+      return [];
+    }
+    return projectSearchFiles.map((filePath) => {
+      const match = fuzzyMatch(filePath, trimmedProjectSearch);
+      const slashIdx = filePath.lastIndexOf("/");
+      const fileName = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+      const dirPath = slashIdx >= 0 ? filePath.slice(0, slashIdx) : "";
+      const allIndices = match ? match.indices : [];
+      const nameIndices =
+        slashIdx >= 0
+          ? allIndices
+              .filter((idx) => idx > slashIdx)
+              .map((idx) => idx - (slashIdx + 1))
+          : allIndices;
+      const dirIndices =
+        slashIdx >= 0 ? allIndices.filter((idx) => idx < slashIdx) : [];
+      return {
+        filePath,
+        fileName,
+        dirPath,
+        nameIndices,
+        dirIndices,
+      };
+    });
+  }, [projectSearchFiles, projectSearchOpen, trimmedProjectSearch]);
+  const closeProjectSearch = React.useCallback(() => {
+    projectSearchAbortRef.current?.abort();
+    setProjectSearchOpen(false);
+    setProjectSearchQuery("");
+    setProjectSearchFiles([]);
+    setProjectSearchLoading(false);
+    setProjectSearchActiveIndex(0);
+  }, []);
+  const openSearchedProjectFile = React.useCallback(
+    (filePath: string, fileName: string) => {
+      if (!rootId) return;
+      onSelectFile?.({ name: fileName, path: filePath, is_dir: false }, rootId);
+    },
+    [onSelectFile, rootId],
+  );
   const [projectTreeTab, setProjectTreeTab] = React.useState<ProjectTreeTab>(() => {
     if (typeof window === "undefined") {
       return "files";
@@ -3102,7 +3200,7 @@ export function FileTree({
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
       <div style={{ position: "relative", height: "36px", padding: "0 3px", borderBottom: "1px solid var(--border-color)", display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", flexShrink: 0, gap: 0, overflow: "visible" }}>
-        <div style={{ display: "flex", alignItems: "center", minWidth: 0, flex: "1 1 auto", maxWidth: "calc(100% - 56px)", marginRight: "6px" }}>
+        <div style={{ display: "flex", alignItems: "center", minWidth: 0, flex: "1 1 auto", maxWidth: "calc(100% - 78px)", marginRight: "4px" }}>
           <div
             role="tablist"
             data-onboarding="project-tabs"
@@ -3174,6 +3272,40 @@ export function FileTree({
             })}
           </div>
         </div>
+        <button
+          type="button"
+          data-project-search-toggle
+          onClick={() => {
+            setProjectSearchOpen((open) => {
+              if (open) {
+                setProjectSearchQuery("");
+                setProjectSearchActiveIndex(0);
+              }
+              return !open;
+            });
+          }}
+          aria-label={projectSearchOpen ? t("fileTree.closeSearchProjects") : t("fileTree.searchProjects")}
+          title={projectSearchOpen ? t("fileTree.closeSearchProjects") : t("fileTree.searchProjects")}
+          style={{
+            width: "22px",
+            height: "28px",
+            borderRadius: "8px",
+            border: "none",
+            background: projectSearchOpen ? "rgba(59, 130, 246, 0.12)" : "transparent",
+            color: projectSearchOpen ? "var(--accent-color)" : "var(--text-secondary)",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            cursor: "pointer",
+            outline: "none",
+            flexShrink: 0,
+            padding: 0,
+          }}
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5A6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5S14 7.01 14 9.5S11.99 14 9.5 14" />
+          </svg>
+        </button>
         <button
           type="button"
           data-onboarding="sidebar-refresh"
@@ -4524,8 +4656,261 @@ export function FileTree({
           </div>
         ) : null}
       </div>
+      {projectSearchOpen ? (
+        <div
+          style={{
+            padding: "8px 8px 6px",
+            borderBottom: "1px solid var(--border-color)",
+            flexShrink: 0,
+            background: "var(--mindfs-topbar-bg, transparent)",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              border: "1px solid rgba(148,163,184,0.28)",
+              borderRadius: "8px",
+              padding: "0 8px",
+              height: "30px",
+              background: "transparent",
+            }}
+          >
+            {projectSearchLoading ? (
+              <span
+                aria-label={t("fileTree.searchingFiles")}
+                style={{
+                  width: "13px",
+                  height: "13px",
+                  borderRadius: "50%",
+                  border: "1.5px solid rgba(100,116,139,0.45)",
+                  borderTopColor: "var(--accent-color)",
+                  display: "inline-block",
+                  flexShrink: 0,
+                  animation: "mindfs-update-spin 0.8s linear infinite",
+                }}
+              />
+            ) : (
+              <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" style={{ color: "var(--text-secondary)", flexShrink: 0 }}>
+                <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5A6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5S14 7.01 14 9.5S11.99 14 9.5 14" />
+              </svg>
+            )}
+            <input
+              ref={projectSearchInputRef}
+              type="text"
+              value={projectSearchQuery}
+              placeholder={t("fileTree.searchProjectsPlaceholder")}
+              onChange={(event) => setProjectSearchQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  if (projectSearchQuery) {
+                    setProjectSearchQuery("");
+                  } else {
+                    closeProjectSearch();
+                  }
+                  return;
+                }
+                if (matchedProjectFiles.length === 0) return;
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setProjectSearchActiveIndex((prev) => (prev + 1) % matchedProjectFiles.length);
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setProjectSearchActiveIndex((prev) => (prev - 1 + matchedProjectFiles.length) % matchedProjectFiles.length);
+                } else if (event.key === "Enter") {
+                  event.preventDefault();
+                  const target = matchedProjectFiles[projectSearchActiveIndex] || matchedProjectFiles[0];
+                  if (target) {
+                    openSearchedProjectFile(target.filePath, target.fileName);
+                  }
+                }
+              }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                border: "none",
+                outline: "none",
+                background: "transparent",
+                color: "var(--text-primary)",
+                fontSize: "12px",
+              }}
+            />
+            {projectSearchQuery ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setProjectSearchQuery("");
+                  projectSearchInputRef.current?.focus();
+                }}
+                onMouseDown={(event) => event.preventDefault()}
+                aria-label={t("fileTree.clearProjectSearch")}
+                style={{
+                  width: "16px",
+                  height: "16px",
+                  border: "none",
+                  borderRadius: "999px",
+                  padding: 0,
+                  background: "rgba(148,163,184,0.18)",
+                  color: "var(--text-secondary)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: "pointer",
+                  flexShrink: 0,
+                }}
+              >
+                <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
       <div style={{ padding: "8px", flex: 1, minHeight: 0, overflow: "auto", display: "flex", flexDirection: "column" }}>
-        {entries.length === 0 && creatingRootName === null ? (
+        {projectSearchOpen && trimmedProjectSearch ? (
+          !rootId ? (
+            <div
+              style={{
+                padding: "16px 8px",
+                textAlign: "center",
+                color: "var(--text-secondary)",
+                fontSize: "12px",
+              }}
+            >
+              {t("fileTree.selectProjectToSearch")}
+            </div>
+          ) : projectSearchLoading && matchedProjectFiles.length === 0 ? (
+            <div
+              style={{
+                padding: "16px 8px",
+                textAlign: "center",
+                color: "var(--text-secondary)",
+                fontSize: "12px",
+              }}
+            >
+              {t("fileTree.searchingFiles")}
+            </div>
+          ) : matchedProjectFiles.length === 0 ? (
+            <div
+              style={{
+                padding: "16px 8px",
+                textAlign: "center",
+                color: "var(--text-secondary)",
+                fontSize: "12px",
+              }}
+            >
+              {t("fileTree.noMatchingProjects")}
+            </div>
+          ) : (
+            <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
+              {matchedProjectFiles.map(({ filePath, fileName, dirPath, nameIndices, dirIndices }, index) => {
+                const isActive = index === projectSearchActiveIndex;
+                const isCurrentFile = selectedPath === filePath;
+                const nameSegments = splitFuzzyHighlightSegments(fileName, nameIndices);
+                const dirSegments = dirPath ? splitFuzzyHighlightSegments(dirPath, dirIndices) : [];
+                return (
+                  <li key={filePath}>
+                    <button
+                      type="button"
+                      title={filePath}
+                      onClick={() => openSearchedProjectFile(filePath, fileName)}
+                      onMouseEnter={() => setProjectSearchActiveIndex(index)}
+                      style={{
+                        border: "none",
+                        background: isActive || isCurrentFile ? "var(--selection-bg)" : "transparent",
+                        cursor: "pointer",
+                        padding: "5px 8px",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        width: "100%",
+                        textAlign: "left",
+                        color: isActive || isCurrentFile ? "var(--accent-color)" : "var(--text-primary)",
+                        fontSize: "12px",
+                        borderRadius: "6px",
+                        outline: "none",
+                      }}
+                    >
+                      <DirectoryIconSlot
+                        entry={{ name: fileName, path: filePath, is_dir: false }}
+                        isOpen={false}
+                      />
+                      <span
+                        style={{
+                          minWidth: 0,
+                          flex: 1,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "1px",
+                        }}
+                      >
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            fontWeight: isActive || isCurrentFile ? 600 : 500,
+                          }}
+                        >
+                          {nameSegments.map((seg, segIdx) =>
+                            seg.matched ? (
+                              <mark
+                                key={segIdx}
+                                style={{
+                                  background: "transparent",
+                                  color: "var(--accent-color)",
+                                  fontWeight: 700,
+                                  textDecoration: "underline",
+                                  textUnderlineOffset: "2px",
+                                }}
+                              >
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <React.Fragment key={segIdx}>{seg.text}</React.Fragment>
+                            ),
+                          )}
+                        </span>
+                        {dirPath ? (
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              fontSize: "11px",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {dirSegments.map((seg, segIdx) =>
+                              seg.matched ? (
+                                <mark
+                                  key={segIdx}
+                                  style={{
+                                    background: "transparent",
+                                    color: "var(--accent-color)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {seg.text}
+                                </mark>
+                              ) : (
+                                <React.Fragment key={segIdx}>{seg.text}</React.Fragment>
+                              ),
+                            )}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )
+        ) : entries.length === 0 && creatingRootName === null ? (
           <div
             style={{
               flex: 1,

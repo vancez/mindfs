@@ -38,17 +38,25 @@ type SearchCandidatesInput struct {
 	Type   CandidateType
 	Query  string
 	Agent  string
+	Limit  int
 }
 
 type SearchCandidatesOutput struct {
 	Items []CandidateItem
 }
 
-const maxCandidateItems = 10
+const (
+	maxCandidateItems       = 10
+	maxSearchCandidateLimit = 100
+)
 
 type CandidateProvider interface {
 	Type() CandidateType
 	Search(ctx context.Context, root rootfs.RootInfo, agent, query string) ([]CandidateItem, error)
+}
+
+type LimitedCandidateProvider interface {
+	SearchWithLimit(ctx context.Context, root rootfs.RootInfo, agent, query string, limit int) ([]CandidateItem, error)
 }
 
 type CandidateRegistry struct {
@@ -67,12 +75,24 @@ func (r *CandidateRegistry) Register(provider CandidateProvider) {
 }
 
 func (r *CandidateRegistry) Search(ctx context.Context, candidateType CandidateType, root rootfs.RootInfo, agent, query string) ([]CandidateItem, error) {
+	return r.SearchWithLimit(ctx, candidateType, root, agent, query, 0)
+}
+
+func (r *CandidateRegistry) SearchWithLimit(ctx context.Context, candidateType CandidateType, root rootfs.RootInfo, agent, query string, limit int) ([]CandidateItem, error) {
 	if r == nil {
 		return nil, errors.New("candidate registry not configured")
 	}
 	provider := r.providers[candidateType]
 	if provider == nil {
 		return nil, errors.New("candidate provider not found")
+	}
+	if limit > 0 {
+		if limit > maxSearchCandidateLimit {
+			limit = maxSearchCandidateLimit
+		}
+		if limited, ok := provider.(LimitedCandidateProvider); ok {
+			return limited.SearchWithLimit(ctx, root, agent, query, limit)
+		}
 	}
 	return provider.Search(ctx, root, agent, query)
 }
@@ -104,7 +124,7 @@ func (s *Service) SearchCandidates(ctx context.Context, in SearchCandidatesInput
 		}
 		return SearchCandidatesOutput{Items: mergeCandidateItemsPreferSlash(slashItems, skillItems, in.Query)}, nil
 	}
-	items, err := registry.Search(ctx, in.Type, root, in.Agent, in.Query)
+	items, err := registry.SearchWithLimit(ctx, in.Type, root, in.Agent, in.Query, in.Limit)
 	if err != nil {
 		return SearchCandidatesOutput{}, err
 	}
@@ -143,13 +163,26 @@ func (p *FileCandidateProvider) Type() CandidateType {
 	return CandidateTypeFile
 }
 
-func (p *FileCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo, _ string, query string) ([]CandidateItem, error) {
+func (p *FileCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo, agent string, query string) ([]CandidateItem, error) {
+	return p.SearchWithLimit(ctx, root, agent, query, maxCandidateItems)
+}
+
+func (p *FileCandidateProvider) SearchWithLimit(ctx context.Context, root rootfs.RootInfo, _ string, query string, limit int) ([]CandidateItem, error) {
+	if limit <= 0 {
+		limit = maxCandidateItems
+	} else if limit > maxSearchCandidateLimit {
+		limit = maxSearchCandidateLimit
+	}
 	rootDir, err := root.RootDir()
 	if err != nil {
 		return nil, err
 	}
-	query = strings.TrimSpace(strings.ToLower(query))
-	items := make([]CandidateItem, 0, 32)
+	query = strings.TrimSpace(query)
+	type scoredFileCandidate struct {
+		item  CandidateItem
+		score int
+	}
+	scored := make([]scoredFileCandidate, 0, 32)
 	err = filepath.WalkDir(rootDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -178,20 +211,47 @@ func (p *FileCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo
 		if entry.IsDir() {
 			return nil
 		}
-		if !matchesCandidateName(relPath, query) {
+		score, ok := fuzzyMatchPath(relPath, query)
+		if !ok {
 			return nil
 		}
-		items = append(items, CandidateItem{
-			Type: CandidateTypeFile,
-			Name: relPath,
+		scored = append(scored, scoredFileCandidate{
+			item: CandidateItem{
+				Type: CandidateTypeFile,
+				Name: relPath,
+			},
+			score: score,
 		})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	sortCandidateItems(items, query)
-	return limitCandidateItems(items), nil
+	lowerQuery := strings.ToLower(query)
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		left := strings.ToLower(scored[i].item.Name)
+		right := strings.ToLower(scored[j].item.Name)
+		leftPrefix := lowerQuery != "" && strings.HasPrefix(left, lowerQuery)
+		rightPrefix := lowerQuery != "" && strings.HasPrefix(right, lowerQuery)
+		if leftPrefix != rightPrefix {
+			return leftPrefix
+		}
+		if len(scored[i].item.Name) != len(scored[j].item.Name) {
+			return len(scored[i].item.Name) < len(scored[j].item.Name)
+		}
+		return scored[i].item.Name < scored[j].item.Name
+	})
+	items := make([]CandidateItem, 0, len(scored))
+	for _, entry := range scored {
+		items = append(items, entry.item)
+		if len(items) >= limit {
+			break
+		}
+	}
+	return items, nil
 }
 
 type SkillCandidateProvider struct{}

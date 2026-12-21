@@ -4,6 +4,8 @@ import { ModeSelector } from "./ModeSelector";
 import { AgentSelector } from "./AgentSelector";
 import { fetchAgents, fetchShells, restartAgent, type AgentStatus, type ShellStatus } from "../services/agents";
 import { fetchCandidates, type CandidateItem } from "../services/candidates";
+import { fuzzyMatch, splitFuzzyHighlightSegments } from "../services/fuzzyMatch";
+import { formatLineRanges } from "../services/codeLineSelection";
 import { reportError } from "../services/error";
 import { isUploadAbortError, uploadFiles, type UploadProgress } from "../services/upload";
 import {
@@ -1778,7 +1780,38 @@ export function ActionBar({
                           textOverflow: candidate.type === "command" || candidate.type === "prompt" ? "ellipsis" : "clip",
                           whiteSpace: candidate.type === "command" || candidate.type === "prompt" ? "nowrap" : "normal",
                         }}>
-                          {candidate.type === "file" ? (mode === "command" ? candidate.name : `@${candidate.name}`) : candidate.type === "prompt" ? `#${candidate.name}` : candidate.type === "command" ? candidate.name : `/${candidate.name}`}
+                          {candidate.type === "file" ? (() => {
+                            const prefix = mode === "command" ? "" : "@";
+                            const match = activeToken?.type === "file" && activeToken.query
+                              ? fuzzyMatch(candidate.name, activeToken.query)
+                              : null;
+                            if (!match || match.indices.length === 0) {
+                              return `${prefix}${candidate.name}`;
+                            }
+                            return (
+                              <>
+                                {prefix}
+                                {splitFuzzyHighlightSegments(candidate.name, match.indices).map((seg, segIdx) =>
+                                  seg.matched ? (
+                                    <mark
+                                      key={segIdx}
+                                      style={{
+                                        background: "transparent",
+                                        color: "var(--accent-color)",
+                                        fontWeight: 700,
+                                        textDecoration: "underline",
+                                        textUnderlineOffset: "2px",
+                                      }}
+                                    >
+                                      {seg.text}
+                                    </mark>
+                                  ) : (
+                                    <React.Fragment key={segIdx}>{seg.text}</React.Fragment>
+                                  ),
+                                )}
+                              </>
+                            );
+                          })() : candidate.type === "prompt" ? `#${candidate.name}` : candidate.type === "command" ? candidate.name : `/${candidate.name}`}
                         </span>
                         {candidate.type === "prompt" ? (
                           <button

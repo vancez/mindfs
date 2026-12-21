@@ -15,6 +15,7 @@ export async function fetchCandidates(params: {
   type: CandidateType;
   query: string;
   agent?: string;
+  limit?: number;
   signal?: AbortSignal;
 }): Promise<CandidateItem[]> {
   const search = new URLSearchParams();
@@ -25,6 +26,9 @@ export async function fetchCandidates(params: {
   }
   if (params.type === "skill" && params.agent) {
     search.set("agent", params.agent);
+  }
+  if (typeof params.limit === "number" && params.limit > 0) {
+    search.set("limit", String(Math.trunc(params.limit)));
   }
   const data = await protectedJSON<any[]>(appURL("/api/candidates", search), {
     signal: params.signal,

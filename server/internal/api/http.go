@@ -698,12 +698,19 @@ func (h *HTTPHandler) handleCandidates(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
 	candidateType := usecase.CandidateType(strings.TrimSpace(r.URL.Query().Get("type")))
 	agent := strings.TrimSpace(r.URL.Query().Get("agent"))
+	limit := 0
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
 	uc := h.service()
 	out, err := uc.SearchCandidates(r.Context(), usecase.SearchCandidatesInput{
 		RootID: rootID,
 		Type:   candidateType,
 		Query:  r.URL.Query().Get("q"),
 		Agent:  agent,
+		Limit:  limit,
 	})
 	if err != nil {
 		status := http.StatusBadRequest

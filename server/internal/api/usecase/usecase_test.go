@@ -1920,6 +1920,98 @@ func TestFileCandidateProviderSearch(t *testing.T) {
 	}
 }
 
+func TestFileCandidateProviderFuzzySearch(t *testing.T) {
+	rootDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(rootDir, "acb.txt"), "a")
+	mustWriteFile(t, filepath.Join(rootDir, "ab.txt"), "a")
+	mustWriteFile(t, filepath.Join(rootDir, "web", "src", "components", "ActionBar.tsx"), "a")
+	mustWriteFile(t, filepath.Join(rootDir, "server", "internal", "alpha_misc", "zbeta.go"), "a")
+	mustWriteFile(t, filepath.Join(rootDir, "docs", "readme.md"), "a")
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+
+	provider := NewFileCandidateProvider()
+	items, err := provider.Search(context.Background(), root, "", "ab")
+	if err != nil {
+		t.Fatalf("Search(ab) returned error: %v", err)
+	}
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		names = append(names, item.Name)
+	}
+	if len(names) != 4 {
+		t.Fatalf("expected 4 fuzzy matches for ab, got %v", names)
+	}
+	if names[0] != "ab.txt" {
+		t.Fatalf("expected exact prefix ab.txt first, got %v", names)
+	}
+	// ActionBar.tsx has basename + CamelCase boundary match, so it must outrank scattered zbeta.go.
+	actionBarIdx, zbetaIdx, acbIdx := -1, -1, -1
+	for i, name := range names {
+		switch name {
+		case "web/src/components/ActionBar.tsx":
+			actionBarIdx = i
+		case "server/internal/alpha_misc/zbeta.go":
+			zbetaIdx = i
+		case "acb.txt":
+			acbIdx = i
+		}
+	}
+	if acbIdx < 0 || actionBarIdx < 0 || zbetaIdx < 0 {
+		t.Fatalf("expected acb.txt, ActionBar.tsx, and zbeta.go in results, got %v", names)
+	}
+	if actionBarIdx > zbetaIdx {
+		t.Fatalf("expected ActionBar.tsx to rank ahead of scattered zbeta.go, got %v", names)
+	}
+
+	// Space-separated multi-term fzf query.
+	multiItems, err := provider.Search(context.Background(), root, "", "web ab")
+	if err != nil {
+		t.Fatalf("Search(web ab) returned error: %v", err)
+	}
+	if len(multiItems) != 1 || multiItems[0].Name != "web/src/components/ActionBar.tsx" {
+		t.Fatalf("expected only ActionBar.tsx for 'web ab', got %#v", multiItems)
+	}
+
+	// Order matters: "ba" must not match "acb.txt".
+	baItems, err := provider.Search(context.Background(), root, "", "ba")
+	if err != nil {
+		t.Fatalf("Search(ba) returned error: %v", err)
+	}
+	for _, item := range baItems {
+		if item.Name == "acb.txt" {
+			t.Fatalf("expected 'ba' not to match acb.txt, got %#v", baItems)
+		}
+	}
+
+	// SearchWithLimit honors higher limit for project file search.
+	for i := 0; i < 15; i++ {
+		mustWriteFile(t, filepath.Join(rootDir, "batch", "qitem_"+string(rune('a'+i))+".txt"), "x")
+	}
+	limitedItems, err := provider.SearchWithLimit(context.Background(), root, "", "qitem", 50)
+	if err != nil {
+		t.Fatalf("SearchWithLimit returned error: %v", err)
+	}
+	if len(limitedItems) != 15 {
+		t.Fatalf("expected 15 items with limit=50, got %d", len(limitedItems))
+	}
+
+	// buildUserPrompt formats multiple non-contiguous line ranges cleanly.
+	prompt := buildUserPrompt("check these", ClientContext{
+		CurrentRoot: "mindfs",
+		Selection: &Selection{
+			FilePath: "web/src/App.tsx",
+			LineRanges: []SelectionLineRange{
+				{StartLine: 3, EndLine: 5},
+				{StartLine: 12, EndLine: 12},
+			},
+			Text: "[L3-5]\nfoo\n\n[L12]\nbar",
+		},
+	})
+	if !strings.Contains(prompt, "line ranges: 3-5, 12") {
+		t.Fatalf("expected formatted line ranges in prompt, got:\n%s", prompt)
+	}
+}
+
 func TestRenameManagedDirRenamesDirectoryAndRegistry(t *testing.T) {
 	parent := t.TempDir()
 	oldPath := filepath.Join(parent, "old-root")
