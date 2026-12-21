@@ -186,6 +186,10 @@ export function AgentMemoryIndicator({ refreshToken = 0, compact = false }: Prop
     document.body,
   ) : null;
 
+  const badgePrefix = compact ? "" : `${t("agentMemory.badge")} `;
+  const badgeText = `${badgePrefix}${loading && !snapshot ? "··" : snapshot ? formatBytes(snapshot.total_memory_bytes) : "—"}`;
+  const loadingSizingText = loading && !snapshot ? `${badgePrefix}8.8 GB` : "";
+
   return (
     <>
       <button
@@ -197,6 +201,7 @@ export function AgentMemoryIndicator({ refreshToken = 0, compact = false }: Prop
         style={{
           display: "inline-flex",
           alignItems: "center",
+          justifyContent: "center",
           height: "20px",
           padding: "0 8px",
           borderRadius: "999px",
@@ -204,11 +209,26 @@ export function AgentMemoryIndicator({ refreshToken = 0, compact = false }: Prop
           fontWeight: 700,
           lineHeight: 1,
           whiteSpace: "nowrap",
+          fontVariantNumeric: "tabular-nums",
           cursor: "pointer",
         }}
       >
-        {compact ? null : `${t("agentMemory.badge")} `}
-        {loading && !snapshot ? "··" : snapshot ? formatBytes(snapshot.total_memory_bytes) : "—"}
+        <span style={{ display: "inline-grid", alignItems: "center", justifyItems: "center" }}>
+          <span style={{ gridArea: "1 / 1" }}>{badgeText}</span>
+          {loadingSizingText ? (
+            <span
+              aria-hidden="true"
+              style={{
+                gridArea: "1 / 1",
+                visibility: "hidden",
+                pointerEvents: "none",
+                userSelect: "none",
+              }}
+            >
+              {loadingSizingText}
+            </span>
+          ) : null}
+        </span>
       </button>
       {modal}
     </>

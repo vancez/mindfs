@@ -13,6 +13,7 @@ import {
 const FOCUS_REFRESH_MAX_AGE_MS = 30 * 60 * 1000;
 const RESET_REFRESH_GRACE_MS = 5_000;
 const MAX_TIMEOUT_DELAY_MS = 2_147_000_000;
+const THIRD_PARTY_MODEL_PATTERN = /(claude|gpt|openai|anthropic|\bo1\b|\bo3\b|\bo4\b)/i;
 
 type Props = {
   agent: string;
@@ -24,6 +25,23 @@ type Props = {
 
 function isAntigravityAgentName(agent: string): boolean {
   return agent.trim().toLowerCase() === "antigravity";
+}
+
+function isThirdPartyAntigravityModel(model?: string): boolean {
+  return THIRD_PARTY_MODEL_PATTERN.test((model || "").trim());
+}
+
+export function buildAntigravityQuotaLoadingSizer({
+  model,
+  fiveHourShort,
+  weeklyShort,
+}: {
+  model?: string;
+  fiveHourShort: string;
+  weeklyShort: string;
+}): string {
+  const prefix = isThirdPartyAntigravityModel(model) ? "Claude/GPT " : "";
+  return `${prefix}${fiveHourShort} 99% · ${weeklyShort} 99%`;
 }
 
 function bucketPercent(bucket: AntigravityQuotaBucket | undefined): number | null {
@@ -60,7 +78,7 @@ export function selectPrimaryAntigravityGroup(
   if (!groups?.length) return null;
   const normalizedModel = (model || "").trim().toLowerCase();
   if (normalizedModel) {
-    const wantsThirdParty = /(claude|gpt|openai|anthropic|\bo1\b|\bo3\b|\bo4\b)/i.test(normalizedModel);
+    const wantsThirdParty = isThirdPartyAntigravityModel(normalizedModel);
     const wantsGemini = /(gemini|orchestrator|neon|carbon|hydrogen|helium)/i.test(normalizedModel);
     if (wantsThirdParty) {
       const match = groups.find((group) => {
@@ -146,6 +164,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const { t } = useI18n();
   const [status, setStatus] = useState<AntigravityQuotaStatus | null>(null);
   const [loading, setLoading] = useState(false);
+  const [settledAgent, setSettledAgent] = useState("");
   const [open, setOpen] = useState(false);
   const [error, setError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -157,6 +176,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const lastTriggeredResetAtRef = useRef(0);
   const pendingExpiryResetAtRef = useRef(0);
 
+  const normalizedAgent = agent.trim().toLowerCase();
   const active = isAntigravityAgentName(agent);
 
   const refresh = async (forceRefresh = false) => {
@@ -180,7 +200,10 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
       }
     } finally {
       activeRequestsRef.current = Math.max(0, activeRequestsRef.current - 1);
-      if (request === requestRef.current) setLoading(false);
+      if (request === requestRef.current) {
+        setLoading(false);
+        setSettledAgent(normalizedAgent);
+      }
     }
   };
 
@@ -198,6 +221,8 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
       lastSuccessfulFetchAtRef.current = 0;
       lastTriggeredResetAtRef.current = 0;
       pendingExpiryResetAtRef.current = 0;
+      setLoading(false);
+      setSettledAgent("");
       setStatus(null);
       setError("");
       setOpen(false);
@@ -317,8 +342,11 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const fiveHourBucket = useMemo(() => findBucketByWindow(primaryGroup?.buckets, "5h"), [primaryGroup]);
   const weeklyBucket = useMemo(() => findBucketByWindow(primaryGroup?.buckets, "weekly"), [primaryGroup]);
 
+  const pendingInitialLoad = active && apiReady && !status && !error && settledAgent !== normalizedAgent;
+  const showLoadingPlaceholder = loading || pendingInitialLoad;
+
   if (!active || !apiReady) return null;
-  if (!loading && (!status?.available || !primaryGroup)) return null;
+  if (!showLoadingPlaceholder && (!status?.available || !primaryGroup)) return null;
 
   const fiveHourPercent = bucketPercent(fiveHourBucket);
   const weeklyPercent = bucketPercent(weeklyBucket);
@@ -331,13 +359,13 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const minPercent = visiblePercents.length > 0 ? Math.min(...visiblePercents) : null;
   const tone = toneForPercent(minPercent);
   const groupPrefix = shortGroupPrefix(primaryGroup, groups.length);
+  const weeklyLabel = compact ? t("antigravityQuota.weeklyCompact") : t("antigravityQuota.weeklyShort");
 
   const pillParts: string[] = [];
   if (fiveHourPercent !== null) {
     pillParts.push(`${t("antigravityQuota.fiveHourShort")} ${fiveHourPercent}%`);
   }
   if (weeklyPercent !== null) {
-    const weeklyLabel = compact ? t("antigravityQuota.weeklyCompact") : t("antigravityQuota.weeklyShort");
     pillParts.push(`${weeklyLabel} ${weeklyPercent}%`);
   }
   if (pillParts.length === 0 && fallbackPercent !== null) {
@@ -347,6 +375,13 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const pillText = pillParts.length > 0
     ? `${groupPrefix ? `${groupPrefix} ` : ""}${pillParts.join(" · ")}`
     : `${t("antigravityQuota.badge")} ··`;
+  const loadingSizingText = pillParts.length === 0
+    ? buildAntigravityQuotaLoadingSizer({
+        model,
+        fiveHourShort: t("antigravityQuota.fiveHourShort"),
+        weeklyShort: weeklyLabel,
+      })
+    : "";
 
   const tooltipLines: string[] = [];
   if (primaryGroup) {
@@ -550,6 +585,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
     <>
       <button
         type="button"
+        data-mindfs-antigravity-quota="1"
         onClick={() => setOpen(true)}
         disabled={!status?.available}
         title={tooltipLines.join("\n")}
@@ -558,6 +594,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
           display: "inline-flex",
           flex: "0 0 auto",
           alignItems: "center",
+          justifyContent: "center",
           height: "20px",
           padding: compact ? "0 7px" : "0 8px",
           borderRadius: "999px",
@@ -575,7 +612,22 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
           opacity: loading && status?.available ? 0.78 : 1,
         }}
       >
-        {pillText}
+        <span style={{ display: "inline-grid", alignItems: "center", justifyItems: "center" }}>
+          <span style={{ gridArea: "1 / 1" }}>{pillText}</span>
+          {loadingSizingText ? (
+            <span
+              aria-hidden="true"
+              style={{
+                gridArea: "1 / 1",
+                visibility: "hidden",
+                pointerEvents: "none",
+                userSelect: "none",
+              }}
+            >
+              {loadingSizingText}
+            </span>
+          ) : null}
+        </span>
       </button>
       {modal}
     </>

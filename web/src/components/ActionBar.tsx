@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type SessionMode } from "./ModeSelector";
 import { ModeSelector } from "./ModeSelector";
 import { AgentSelector } from "./AgentSelector";
@@ -455,7 +455,7 @@ export function ActionBar({
   const overlayBarRef = useRef<HTMLDivElement | null>(null);
   const lastOverlayHeightRef = useRef(-1);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!onOverlayHeightChange) return;
     const node = overlayBarRef.current;
     if (!node) return;
