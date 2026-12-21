@@ -191,6 +191,91 @@ func TestCommitAllowsMultilineMessage(t *testing.T) {
 	}
 }
 
+func TestListCommitFilesAndDiffForMergeAndRootCommits(t *testing.T) {
+	root := initTestRepo(t)
+	writeTestFile(t, root, "shared.txt", "base\n")
+	writeTestFile(t, root, "removed.txt", "to be removed\n")
+	runTestGit(t, root, "add", ".")
+	runTestGit(t, root, "commit", "-m", "initial")
+	rootCommit := strings.TrimSpace(runTestGit(t, root, "rev-parse", "HEAD"))
+	mainBranch := strings.TrimSpace(runTestGit(t, root, "branch", "--show-current"))
+
+	// Root commit should still list all added files and return diffs.
+	rootFiles, err := ListCommitFiles(context.Background(), root, rootCommit)
+	if err != nil {
+		t.Fatalf("ListCommitFiles(root): %v", err)
+	}
+	if len(rootFiles.Items) != 2 {
+		t.Fatalf("root files = %+v, want 2 files", rootFiles.Items)
+	}
+	rootDiff, err := ReadCommitDiff(context.Background(), root, rootCommit, "shared.txt")
+	if err != nil {
+		t.Fatalf("ReadCommitDiff(root): %v", err)
+	}
+	if !strings.Contains(rootDiff.Content, "+base") {
+		t.Fatalf("root diff missing content:\n%s", rootDiff.Content)
+	}
+
+	// Create a side branch with added, modified, and deleted files.
+	runTestGit(t, root, "checkout", "-b", "feature")
+	writeTestFile(t, root, "shared.txt", "base\nfrom feature\n")
+	writeTestFile(t, root, "added.txt", "new file\nsecond line\n")
+	if err := os.Remove(filepath.Join(root, "removed.txt")); err != nil {
+		t.Fatalf("remove removed.txt: %v", err)
+	}
+	runTestGit(t, root, "add", "-A")
+	runTestGit(t, root, "commit", "-m", "feature changes")
+
+	// Advance main independently so the merge creates a true two-parent merge commit.
+	runTestGit(t, root, "checkout", mainBranch)
+	writeTestFile(t, root, "main-only.txt", "main work\n")
+	runTestGit(t, root, "add", "main-only.txt")
+	runTestGit(t, root, "commit", "-m", "main work")
+
+	runTestGit(t, root, "merge", "--no-ff", "feature", "-m", "merge feature")
+	mergeCommit := strings.TrimSpace(runTestGit(t, root, "rev-parse", "HEAD"))
+
+	files, err := ListCommitFiles(context.Background(), root, mergeCommit)
+	if err != nil {
+		t.Fatalf("ListCommitFiles(merge): %v", err)
+	}
+	byPath := make(map[string]StatusItem, len(files.Items))
+	for _, item := range files.Items {
+		byPath[item.Path] = item
+	}
+	// Only changes relative to parent 1 (main) should be shown; main-only.txt was already on main.
+	if _, exists := byPath["main-only.txt"]; exists {
+		t.Fatalf("merge files should not include parent-1-only file: %+v", files.Items)
+	}
+	if got, ok := byPath["added.txt"]; !ok || got.Status != "A" || got.Additions != 2 || got.Deletions != 0 {
+		t.Fatalf("added.txt = %+v, want A +2/-0", got)
+	}
+	if got, ok := byPath["shared.txt"]; !ok || got.Status != "M" || got.Additions != 1 || got.Deletions != 0 {
+		t.Fatalf("shared.txt = %+v, want M +1/-0", got)
+	}
+	if got, ok := byPath["removed.txt"]; !ok || got.Status != "D" || got.Additions != 0 || got.Deletions != 1 {
+		t.Fatalf("removed.txt = %+v, want D +0/-1", got)
+	}
+	if len(files.Items) != 3 {
+		t.Fatalf("merge files count = %d (%+v), want 3", len(files.Items), files.Items)
+	}
+
+	diff, err := ReadCommitDiff(context.Background(), root, mergeCommit, "shared.txt")
+	if err != nil {
+		t.Fatalf("ReadCommitDiff(merge, shared.txt): %v", err)
+	}
+	if !strings.Contains(diff.Content, "+from feature") {
+		t.Fatalf("merge diff for shared.txt missing content:\n%s", diff.Content)
+	}
+	addedDiff, err := ReadCommitDiff(context.Background(), root, mergeCommit, "added.txt")
+	if err != nil {
+		t.Fatalf("ReadCommitDiff(merge, added.txt): %v", err)
+	}
+	if !strings.Contains(addedDiff.Content, "+new file") {
+		t.Fatalf("merge diff for added.txt missing content:\n%s", addedDiff.Content)
+	}
+}
+
 func initTestRepo(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {

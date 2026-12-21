@@ -694,7 +694,7 @@ func ReadCommitDiff(ctx context.Context, rootPath, commit, relPath string) (Diff
 	if matched == nil {
 		return DiffResult{}, errors.New("git commit diff not found for path")
 	}
-	contentBytes, err := runGitBytes(ctx, repo.repoRoot, "show", "--format=", "--no-ext-diff", "--find-renames", commit, "--", repoPath)
+	contentBytes, err := runGitBytes(ctx, repo.repoRoot, "show", "--first-parent", "-m", "--format=", "--no-ext-diff", "--find-renames", commit, "--", repoPath)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -1088,7 +1088,7 @@ func (r repoContext) remoteHistoryHead(ctx context.Context) string {
 }
 
 func (r repoContext) commitNameStatus(ctx context.Context, commit string) ([]porcelainItem, error) {
-	output, err := runGit(ctx, r.repoRoot, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "-M", commit)
+	output, err := runGit(ctx, r.repoRoot, "show", "--first-parent", "-m", "--format=", "--name-status", "-z", "-M", commit)
 	if err != nil {
 		return nil, err
 	}
@@ -1150,7 +1150,7 @@ func parseNameStatusZ(output string) []porcelainItem {
 }
 
 func (r repoContext) commitNumstat(ctx context.Context, commit string) (map[string][2]int, error) {
-	output, err := runGit(ctx, r.repoRoot, "diff-tree", "--root", "--no-commit-id", "--numstat", "-r", "-M", commit)
+	output, err := runGit(ctx, r.repoRoot, "show", "--first-parent", "-m", "--format=", "--numstat", "-M", commit)
 	if err != nil {
 		return nil, err
 	}
