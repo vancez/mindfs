@@ -13,6 +13,8 @@ export type GitStatusItem = {
   additions: number;
   deletions: number;
   is_dir?: boolean;
+  /** Worktree mtime in Unix milliseconds; server-side freshness marker. */
+  mtime?: number;
 };
 
 export type GitStatusPayload = {
@@ -116,8 +118,8 @@ export async function fetchGitStatusByPath(path: string): Promise<GitStatusPaylo
 
 const DEFAULT_HISTORY_LIMIT = 10;
 const HISTORY_LIST_STORAGE_PREFIX = "mindfs.git.history.list:";
-const COMMIT_FILES_STORAGE_PREFIX = "mindfs.git.history.files:";
-const COMMIT_DIFF_STORAGE_PREFIX = "mindfs.git.history.diff.v2:";
+const COMMIT_FILES_STORAGE_PREFIX = "mindfs.git.history.files.v2:";
+const COMMIT_DIFF_STORAGE_PREFIX = "mindfs.git.history.diff.v3:";
 
 type GitHistoryCacheEntry = {
   items: GitHistoryItem[];
@@ -384,7 +386,7 @@ export async function fetchGitCommitFiles(rootId: string, commit: string): Promi
     return cached;
   }
   const persisted = readStorageJSON<GitCommitFilesPayload>(commitFilesStorageKey(rootId, commit));
-  if (persisted && Array.isArray(persisted.items)) {
+  if (persisted && Array.isArray(persisted.items) && persisted.items.length > 0) {
     gitCommitFilesCache.set(key, persisted);
     return persisted;
   }
@@ -400,7 +402,9 @@ export async function fetchGitCommitFiles(rootId: string, commit: string): Promi
       items: Array.isArray(payload?.items) ? payload.items as GitStatusItem[] : [],
     };
     gitCommitFilesCache.set(key, normalized);
-    writeStorageJSON(commitFilesStorageKey(rootId, commit), normalized);
+    if (normalized.items.length > 0) {
+      writeStorageJSON(commitFilesStorageKey(rootId, commit), normalized);
+    }
     return normalized;
   }).finally(() => {
     gitCommitFilesInflight.delete(key);
@@ -535,11 +539,15 @@ export function buildGitDiffCacheSignature(item?: Partial<GitStatusItem> | null)
   if (!item) {
     return "";
   }
+  // Line stats alone are not unique: editing the file again often keeps the
+  // same +N/-M, which used to reuse the diff of the previous file content.
   return [
     item.status || "",
     item.old_path || "",
+    item.staged === true ? "1" : "0",
     Number(item.additions) || 0,
     Number(item.deletions) || 0,
+    Number(item.mtime) || 0,
   ].join(":");
 }
 
@@ -591,7 +599,8 @@ export async function fetchGitCommitDiff(
     return cached;
   }
   const persisted = readStorageJSON<GitDiffPayload>(commitDiffStorageKey(rootId, commit, item.old_path || "", path));
-  if (persisted && typeof persisted.content === "string") {
+  const expectsContent = (Number(item.additions) || 0) > 0 || (Number(item.deletions) || 0) > 0;
+  if (persisted && typeof persisted.content === "string" && (!expectsContent || persisted.content.length > 0)) {
     gitCommitDiffCache.set(key, persisted);
     return persisted;
   }
@@ -615,7 +624,9 @@ export async function fetchGitCommitDiff(
       source: "commit" as const,
     };
     gitCommitDiffCache.set(key, diff);
-    writeStorageJSON(commitDiffStorageKey(rootId, commit, item.old_path || "", path), diff);
+    if (!expectsContent || diff.content.length > 0) {
+      writeStorageJSON(commitDiffStorageKey(rootId, commit, item.old_path || "", path), diff);
+    }
     return diff;
   }).finally(() => {
     gitCommitDiffInflight.delete(key);

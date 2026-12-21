@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
@@ -132,6 +133,44 @@ func TestReadRelatedFileDiffRejectsHeadOutsideCurrentHistory(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "记录的提交不存在或不在当前分支历史中") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestInspectStatusReportsWorktreeMTime(t *testing.T) {
+	root := initTestRepo(t)
+	writeTestFile(t, root, "login.ts", "before\n")
+	runTestGit(t, root, "add", "login.ts")
+	runTestGit(t, root, "commit", "-m", "initial")
+	writeTestFile(t, root, "login.ts", "after\n")
+
+	status, err := InspectStatus(context.Background(), root)
+	if err != nil {
+		t.Fatalf("InspectStatus: %v", err)
+	}
+	if len(status.Items) != 1 {
+		t.Fatalf("items = %+v", status.Items)
+	}
+	first := status.Items[0]
+	if first.MTime <= 0 {
+		t.Fatalf("MTime = %d, want a positive worktree mtime", first.MTime)
+	}
+
+	// Re-editing a file usually keeps the same +1/-0 stats; the mtime must
+	// still advance so clients do not reuse the previous content's diff.
+	later := time.Now().Add(2 * time.Second)
+	target := filepath.Join(root, "login.ts")
+	if err := os.Chtimes(target, later, later); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	status, err = InspectStatus(context.Background(), root)
+	if err != nil {
+		t.Fatalf("InspectStatus after touch: %v", err)
+	}
+	if status.Items[0].MTime <= first.MTime {
+		t.Fatalf("MTime did not advance: %d -> %d", first.MTime, status.Items[0].MTime)
+	}
+	if status.Items[0].Additions != first.Additions || status.Items[0].Deletions != first.Deletions {
+		t.Fatalf("stats changed unexpectedly: %+v vs %+v", first, status.Items[0])
 	}
 }
 
