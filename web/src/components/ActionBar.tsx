@@ -58,6 +58,7 @@ type AttachedFileContext = {
   fileName: string;
   startLine?: number;
   endLine?: number;
+  lineRanges?: Array<{ startLine: number; endLine: number }>;
   text?: string;
 };
 
@@ -2118,9 +2119,24 @@ export function ActionBar({
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: isMobile ? "96px" : "140px" }}>
                 {attachedFileContext.fileName}
               </span>
-              {typeof attachedFileContext.startLine === "number" && typeof attachedFileContext.endLine === "number" ? (
+              {attachedFileContext.lineRanges && attachedFileContext.lineRanges.length > 0 ? (
+                <span
+                  style={{
+                    color: "var(--text-secondary)",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    maxWidth: isMobile ? "140px" : "240px",
+                  }}
+                  title={formatLineRanges(attachedFileContext.lineRanges)}
+                >
+                  {formatLineRanges(attachedFileContext.lineRanges)}
+                </span>
+              ) : typeof attachedFileContext.startLine === "number" && typeof attachedFileContext.endLine === "number" ? (
                 <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
-                  {attachedFileContext.startLine}-{attachedFileContext.endLine}
+                  {attachedFileContext.startLine === attachedFileContext.endLine
+                    ? `L${attachedFileContext.startLine}`
+                    : `L${attachedFileContext.startLine}-${attachedFileContext.endLine}`}
                 </span>
               ) : attachedFileContext.text ? (
                 <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>

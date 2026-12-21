@@ -30,11 +30,17 @@ type ClientContext struct {
 	Selection     *Selection `json:"selection,omitempty"`
 }
 
+type SelectionLineRange struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+}
+
 type Selection struct {
-	FilePath  string `json:"file_path"`
-	StartLine int    `json:"start_line,omitempty"`
-	EndLine   int    `json:"end_line,omitempty"`
-	Text      string `json:"text,omitempty"`
+	FilePath   string               `json:"file_path"`
+	StartLine  int                  `json:"start_line,omitempty"`
+	EndLine    int                  `json:"end_line,omitempty"`
+	LineRanges []SelectionLineRange `json:"line_ranges,omitempty"`
+	Text       string               `json:"text,omitempty"`
 }
 
 type ListSessionsInput struct {
@@ -1767,7 +1773,22 @@ func buildUserPrompt(message string, clientCtx ClientContext) string {
 		if clientCtx.Selection.FilePath != "" {
 			lines = append(lines, "file: "+clientCtx.Selection.FilePath)
 		}
-		if clientCtx.Selection.StartLine > 0 || clientCtx.Selection.EndLine > 0 {
+		if len(clientCtx.Selection.LineRanges) > 0 {
+			formatted := make([]string, 0, len(clientCtx.Selection.LineRanges))
+			for _, r := range clientCtx.Selection.LineRanges {
+				if r.StartLine <= 0 && r.EndLine <= 0 {
+					continue
+				}
+				if r.StartLine == r.EndLine || r.EndLine <= 0 {
+					formatted = append(formatted, strconv.Itoa(r.StartLine))
+				} else {
+					formatted = append(formatted, strconv.Itoa(r.StartLine)+"-"+strconv.Itoa(r.EndLine))
+				}
+			}
+			if len(formatted) > 0 {
+				lines = append(lines, "line ranges: "+strings.Join(formatted, ", "))
+			}
+		} else if clientCtx.Selection.StartLine > 0 || clientCtx.Selection.EndLine > 0 {
 			lines = append(lines, "line range: "+strconv.Itoa(clientCtx.Selection.StartLine)+"-"+strconv.Itoa(clientCtx.Selection.EndLine))
 		}
 		if strings.TrimSpace(clientCtx.Selection.Text) != "" {

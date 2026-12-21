@@ -5,6 +5,7 @@ export type ClientContext = {
     file_path: string;
     start_line?: number;
     end_line?: number;
+    line_ranges?: Array<{ start_line: number; end_line: number }>;
     text?: string;
   };
 };
@@ -16,6 +17,7 @@ type ContextInput = {
     filePath: string;
     startLine?: number;
     endLine?: number;
+    lineRanges?: Array<{ startLine: number; endLine: number }>;
     text?: string;
   } | null;
 };
@@ -32,6 +34,13 @@ export function buildClientContext(input: ContextInput): ClientContext {
       file_path: input.selection.filePath,
       start_line: input.selection.startLine,
       end_line: input.selection.endLine,
+      line_ranges:
+        input.selection.lineRanges && input.selection.lineRanges.length > 1
+          ? input.selection.lineRanges.map((r) => ({
+              start_line: r.startLine,
+              end_line: r.endLine,
+            }))
+          : undefined,
       text: input.selection.text,
     };
   }

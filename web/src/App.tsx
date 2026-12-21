@@ -677,9 +677,12 @@ type ViewerSelection = {
 type AttachedFileContext = {
   filePath: string;
   fileName: string;
+  rootId?: string;
   startLine?: number;
   endLine?: number;
+  lineRanges?: Array<{ startLine: number; endLine: number }>;
   text?: string;
+  pinned?: boolean;
 };
 type RelatedFileClickTarget = {
   path: string;
@@ -2689,6 +2692,8 @@ export function App({ onGoHome }: AppProps) {
     useState<ViewerSelection | null>(null);
   const [attachedFileContext, setAttachedFileContext] =
     useState<AttachedFileContext | null>(null);
+  const attachedFileContextRef = useRef<AttachedFileContext | null>(null);
+  attachedFileContextRef.current = attachedFileContext;
   const [pluginVersion, setPluginVersion] = useState(0);
   const [pluginLoading, setPluginLoading] = useState(false);
   const [pendingPluginTrust, setPendingPluginTrust] = useState<{
@@ -7311,6 +7316,7 @@ export function App({ onGoHome }: AppProps) {
               filePath: attachedFileContext.filePath,
               startLine: attachedFileContext.startLine,
               endLine: attachedFileContext.endLine,
+              lineRanges: attachedFileContext.lineRanges,
               text: attachedFileContext.text,
             };
       const context = buildClientContext({
@@ -7670,6 +7676,9 @@ export function App({ onGoHome }: AppProps) {
   );
 
   const handleRequestFileContext = useCallback(() => {
+    if (attachedFileContextRef.current?.pinned) {
+      return;
+    }
     const currentSource = currentSelectionSource;
     if (
       dismissedSelectionFileRef.current &&
@@ -7692,8 +7701,43 @@ export function App({ onGoHome }: AppProps) {
   const handleClearFileContext = useCallback(() => {
     dismissedSelectionFileRef.current = currentSelectionSource?.path || null;
     lastViewerSelectionRef.current = null;
+    attachedFileContextRef.current = null;
     setAttachedFileContext(null);
   }, [currentSelectionSource]);
+
+  const handleLineSelectionChange = useCallback(
+    (
+      next: {
+        filePath: string;
+        fileName: string;
+        rootId?: string;
+        startLine: number;
+        endLine: number;
+        lineRanges: Array<{ startLine: number; endLine: number }>;
+        text: string;
+      } | null,
+    ) => {
+      if (!next || next.lineRanges.length === 0) {
+        attachedFileContextRef.current = null;
+        setAttachedFileContext(null);
+        return;
+      }
+      dismissedSelectionFileRef.current = null;
+      const pinnedContext: AttachedFileContext = {
+        filePath: next.filePath,
+        fileName: next.fileName,
+        rootId: next.rootId,
+        startLine: next.startLine,
+        endLine: next.endLine,
+        lineRanges: next.lineRanges,
+        text: next.text,
+        pinned: true,
+      };
+      attachedFileContextRef.current = pinnedContext;
+      setAttachedFileContext(pinnedContext);
+    },
+    [],
+  );
 
   const handleViewerSelectionChange = useCallback(
     (next: ViewerSelection | null) => {
@@ -7712,7 +7756,7 @@ export function App({ onGoHome }: AppProps) {
       dismissedSelectionFileRef.current = null;
       lastViewerSelectionRef.current = null;
       setViewerSelection(null);
-      setAttachedFileContext(null);
+      setAttachedFileContext((prev) => (prev?.pinned ? prev : null));
       return;
     }
     if (
@@ -7731,6 +7775,9 @@ export function App({ onGoHome }: AppProps) {
       if (!prev) {
         return prev;
       }
+      if (prev.pinned) {
+        return prev;
+      }
       if (prev.filePath !== currentPath) {
         return null;
       }
@@ -7741,7 +7788,7 @@ export function App({ onGoHome }: AppProps) {
   useEffect(() => {
     const currentPath = currentSelectionSource?.path;
     setAttachedFileContext((prev) => {
-      if (!prev || prev.filePath !== currentPath) {
+      if (!prev || prev.pinned || prev.filePath !== currentPath) {
         return prev;
       }
       if (!viewerSelection || viewerSelection.filePath !== currentPath) {
@@ -11892,6 +11939,7 @@ export function App({ onGoHome }: AppProps) {
     // both that case and regular session-to-session switches. Draft promotion
     // (pending -> real key) keeps the context that was just sent.
     if (key.startsWith("pending-") || previous.startsWith("pending-")) return;
+    if (attachedFileContextRef.current?.pinned) return;
     handleClearFileContext();
   }, [actionBarSessionKey, handleClearFileContext]);
 
@@ -14968,6 +15016,25 @@ export function App({ onGoHome }: AppProps) {
             }}
             isVisible={!selectedSession}
             onSelectionChange={handleViewerSelectionChange}
+            selectedLineRanges={
+              attachedFileContext?.pinned &&
+              file &&
+              attachedFileContext.filePath === file.path &&
+              (!attachedFileContext.rootId || !file.root || attachedFileContext.rootId === file.root)
+                ? attachedFileContext.lineRanges && attachedFileContext.lineRanges.length > 0
+                  ? attachedFileContext.lineRanges
+                  : typeof attachedFileContext.startLine === "number" &&
+                      typeof attachedFileContext.endLine === "number"
+                    ? [
+                        {
+                          startLine: attachedFileContext.startLine,
+                          endLine: attachedFileContext.endLine,
+                        },
+                      ]
+                    : undefined
+                : undefined
+            }
+            onLineSelectionChange={handleLineSelectionChange}
             initialScrollTop={
               fileScrollPositionsRef.current[currentFileScrollKey] || 0
             }

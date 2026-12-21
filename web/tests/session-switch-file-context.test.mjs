@@ -28,4 +28,14 @@ assert.match(
   /const handleClearFileContext = useCallback\(\(\) => \{[\s\S]*?setAttachedFileContext\(null\);/,
   "clearing the file context should drop the chip state",
 );
+assert.match(
+  app,
+  /if \(attachedFileContextRef\.current\?\.pinned\) return;[\s\S]*?handleClearFileContext\(\);/,
+  "pinned gutter line selection must survive session switches",
+);
+assert.match(
+  app,
+  /const handleLineSelectionChange = useCallback\([\s\S]*?pinned: true,[\s\S]*?setAttachedFileContext\(pinnedContext\);/,
+  "gutter line selection should populate attachedFileContext immediately without focusing the input",
+);
 console.log("session switch file context passed");

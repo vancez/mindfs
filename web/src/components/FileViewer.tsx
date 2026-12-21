@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MarkdownViewer } from "./MarkdownViewer";
-import { CodeViewer, supportsLineSelection } from "./CodeViewer";
+import { CodeViewer, supportsLineSelection, type CodeLineRange } from "./CodeViewer";
+import { extractLineRangesText, mergeLineRanges } from "../services/codeLineSelection";
 import { ImageViewer } from "./ImageViewer";
 import { BinaryViewer } from "./BinaryViewer";
 import { DocumentViewer } from "./DocumentViewer";
@@ -69,6 +70,16 @@ type FileViewerProps = {
     text?: string;
     startLine?: number;
     endLine?: number;
+  } | null) => void;
+  selectedLineRanges?: CodeLineRange[];
+  onLineSelectionChange?: (selection: {
+    filePath: string;
+    fileName: string;
+    rootId?: string;
+    startLine: number;
+    endLine: number;
+    lineRanges: CodeLineRange[];
+    text: string;
   } | null) => void;
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -254,7 +265,7 @@ function VideoViewer({ root, path }: { root: string; path: string }) {
   </div>;
 }
 
-export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFileUpdated, onFileSaved, file, onSessionClick, onPathClick, onFileClick, onBackToSession, backToSessionName, onSelectionChange, initialScrollTop = 0, onScrollTopChange, isVisible = true }: FileViewerProps) {
+export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFileUpdated, onFileSaved, file, onSessionClick, onPathClick, onFileClick, onBackToSession, backToSessionName, onSelectionChange, selectedLineRanges, onLineSelectionChange, initialScrollTop = 0, onScrollTopChange, isVisible = true }: FileViewerProps) {
   const { t } = useI18n();
   const showOutline = useSyncExternalStore(subscribeMarkdownOutline, isMarkdownOutlineEnabled, () => true);
   const editKey = fileEditKey(file?.root || "", file?.path || "");
@@ -439,6 +450,33 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
       onSelectionChange(null);
     };
   }, [file, onSelectionChange, updateSelection, editSession]);
+
+  const handleCodeLineRangesChange = useCallback(
+    (ranges: CodeLineRange[]) => {
+      if (!onLineSelectionChange) return;
+      if (!file || ranges.length === 0) {
+        onLineSelectionChange(null);
+        return;
+      }
+      const lineCount = file.content.split("\n").length;
+      const merged = mergeLineRanges(ranges, lineCount);
+      if (merged.length === 0) {
+        onLineSelectionChange(null);
+        return;
+      }
+      const text = extractLineRangesText(file.content, merged);
+      onLineSelectionChange({
+        filePath: file.path,
+        fileName: file.name || file.path.split("/").pop() || file.path,
+        rootId: file.root,
+        startLine: merged[0].startLine,
+        endLine: merged[merged.length - 1].endLine,
+        lineRanges: merged,
+        text,
+      });
+    },
+    [file, onLineSelectionChange],
+  );
 
   const [downloadToast, setDownloadToast] = useState<{ msg: string; ok: boolean } | null>(null);
 
@@ -665,6 +703,11 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
               ext={ext}
               targetLine={file.targetLine}
               targetColumn={file.targetColumn}
+              targetLineNonce={file.targetLineNonce}
+              selectedLineRanges={selectedLineRanges}
+              onLineRangesChange={onLineSelectionChange ? handleCodeLineRangesChange : undefined}
+              isVisible={isVisible}
+              scrollContainerRef={scrollRef}
               contentRef={codeContentRef}
             />
           )}
