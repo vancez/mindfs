@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MarkdownViewer } from "./MarkdownViewer";
 import { CodeViewer, supportsLineSelection, type CodeLineRange } from "./CodeViewer";
-import { extractLineRangesText, mergeLineRanges } from "../services/codeLineSelection";
+import { extractLineRangesFromLines, mergeLineRanges } from "../services/codeLineSelection";
 import { ImageViewer } from "./ImageViewer";
 import { BinaryViewer } from "./BinaryViewer";
 import { DocumentViewer } from "./DocumentViewer";
@@ -434,8 +434,20 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
         onSelectionChange(null);
         return;
       }
-      const startLine = countLineAtOffset(file.content, offsets.start);
-      const endLine = countLineAtOffset(file.content, Math.max(offsets.start, offsets.end - 1));
+      const rootEl = root instanceof HTMLElement ? root : null;
+      const windowStartLine = Number.parseInt(
+        rootEl?.dataset.codeWindowStartLine || "",
+        10,
+      );
+      const lineBase =
+        Number.isFinite(windowStartLine) && windowStartLine > 1
+          ? windowStartLine - 1
+          : 0;
+      const sourceText = lineBase > 0 ? rootEl?.textContent || "" : file.content;
+      const startLine = lineBase + countLineAtOffset(sourceText, offsets.start);
+      const endLine =
+        lineBase +
+        countLineAtOffset(sourceText, Math.max(offsets.start, offsets.end - 1));
       onSelectionChange({
         filePath: file.path,
         text,
@@ -468,6 +480,11 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
     };
   }, [file, onSelectionChange, updateSelection, editSession]);
 
+  const contentLines = useMemo(
+    () => (file && file.encoding !== "binary" && file.content ? file.content.split("\n") : []),
+    [file?.content, file?.encoding],
+  );
+
   const handleCodeLineRangesChange = useCallback(
     (ranges: CodeLineRange[]) => {
       if (!onLineSelectionChange) return;
@@ -475,13 +492,12 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
         onLineSelectionChange(null);
         return;
       }
-      const lineCount = file.content.split("\n").length;
-      const merged = mergeLineRanges(ranges, lineCount);
+      const merged = mergeLineRanges(ranges, contentLines.length);
       if (merged.length === 0) {
         onLineSelectionChange(null);
         return;
       }
-      const text = extractLineRangesText(file.content, merged);
+      const text = extractLineRangesFromLines(contentLines, merged);
       onLineSelectionChange({
         filePath: file.path,
         fileName: file.name || file.path.split("/").pop() || file.path,
@@ -492,7 +508,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
         text,
       });
     },
-    [file, onLineSelectionChange],
+    [contentLines, file, onLineSelectionChange],
   );
 
   const [downloadToast, setDownloadToast] = useState<{ msg: string; ok: boolean } | null>(null);

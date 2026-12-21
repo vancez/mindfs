@@ -4,9 +4,11 @@ import { test } from "node:test";
 import { fuzzyMatch, splitFuzzyHighlightSegments } from "../src/services/fuzzyMatch.ts";
 import {
   applyLineRangeOperation,
+  computeCodeVisibleWindow,
   extractLineRangesText,
   formatLineRanges,
   isLineSelected,
+  lineNumberFromGutterClientY,
   mergeLineRanges,
 } from "../src/services/codeLineSelection.ts";
 
@@ -125,9 +127,39 @@ test("codeLineSelection supports non-contiguous multi-range add, remove, split, 
     ]),
     "[L2-3]\nb\nc\n\n[L6]\nf",
   );
+  assert.equal(lineNumberFromGutterClientY(100, 100, 24, 20, 1000), 1);
+  assert.equal(lineNumberFromGutterClientY(124, 100, 24, 20, 1000), 1);
+  assert.equal(lineNumberFromGutterClientY(143.9, 100, 24, 20, 1000), 1);
+  assert.equal(lineNumberFromGutterClientY(144, 100, 24, 20, 1000), 2);
+  assert.equal(lineNumberFromGutterClientY(999999, 100, 24, 20, 1000), 1000);
+
+  assert.deepEqual(
+    computeCodeVisibleWindow({
+      scrollTop: 0,
+      viewportHeight: 800,
+      paddingTop: 24,
+      lineHeight: 20,
+      lineCount: 17469,
+      overscanLines: 80,
+      chunkLines: 40,
+    }),
+    { startLine: 1, endLine: 160 },
+  );
+  assert.deepEqual(
+    computeCodeVisibleWindow({
+      scrollTop: 160000,
+      viewportHeight: 800,
+      paddingTop: 24,
+      lineHeight: 20,
+      lineCount: 17469,
+      overscanLines: 80,
+      chunkLines: 40,
+    }),
+    { startLine: 7881, endLine: 8120 },
+  );
 });
 
-test("FileTree searches current project files via fzf and CodeViewer supports toggle/drag line selection", () => {
+test("FileTree searches current project files via fzf and CodeViewer virtualizes large files with O(1) gutter delegation", () => {
   const fileTree = readFileSync(new URL("../src/components/FileTree.tsx", import.meta.url), "utf8");
   const codeViewer = readFileSync(new URL("../src/components/CodeViewer.tsx", import.meta.url), "utf8");
 
@@ -135,7 +167,10 @@ test("FileTree searches current project files via fzf and CodeViewer supports to
   assert.match(fileTree, /fetchCandidates\(\{[\s\S]*?rootId,[\s\S]*?type:\s*"file",[\s\S]*?query:\s*trimmedProjectSearch,[\s\S]*?limit:\s*50/);
   assert.match(fileTree, /fuzzyMatch\(filePath, trimmedProjectSearch\)/);
   assert.match(codeViewer, /const mode: "add" \| "remove" = alreadySelected \? "remove" : "add";/);
+  assert.match(codeViewer, /onMouseDown=\{handleGutterMouseDown\}/);
   assert.match(codeViewer, /onContextMenu=\{handleGutterContextMenu\}/);
-  assert.match(codeViewer, /onMouseDown=\{\(event\) => handleLineMouseDown\(event, lineNumber\)\}/);
-  assert.match(codeViewer, /onMouseEnter=\{\(\) => handleLineMouseEnter\(lineNumber\)\}/);
+  assert.match(codeViewer, /const GutterLineNumbers = memo\(/);
+  assert.match(codeViewer, /const HighlightedCodeBlock = memo\(/);
+  assert.match(codeViewer, /computeCodeVisibleWindow\(/);
+  assert.match(codeViewer, /window\.addEventListener\("mousemove", handleWindowMouseMove\)/);
 });
