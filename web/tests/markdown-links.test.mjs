@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import React from "react";
@@ -129,4 +130,37 @@ test("still strips dangerous URL schemes like javascript:, vbscript:, and data:"
 test("keeps external links intact", () => {
   const html = renderMarkdownWithFileClick("[site](https://example.com/docs)");
   assert.match(html, /<a href="https:\/\/example\.com\/docs"[^>]*cursor:pointer/);
+});
+
+test("session markdown file links open directly without switching sidebar to related files", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const sessionViewer = readFileSync(
+    new URL("../src/components/SessionViewer.tsx", import.meta.url),
+    "utf8",
+  );
+
+  const linkHandlerStart = app.indexOf("const handleSelectedSessionFileLinkClick =");
+  const linkHandlerEnd = app.indexOf("const drawerSessionSnapshot =", linkHandlerStart);
+  assert.ok(
+    linkHandlerStart >= 0 && linkHandlerEnd > linkHandlerStart,
+    "main session file link handler should exist",
+  );
+  const linkHandler = app.slice(linkHandlerStart, linkHandlerEnd);
+  assert.doesNotMatch(
+    linkHandler,
+    /setProjectTreeTabRequest/,
+    "markdown file links must not force-switch the sidebar to the related files tab",
+  );
+  assert.match(
+    linkHandler,
+    /actionHandlersRef\.current\.open\(\{\s*path:\s*trimmed,\s*root\s*\}\)/,
+    "markdown file links should open the target file directly",
+  );
+  assert.match(app, /onFileLinkClick=\{handleSelectedSessionFileLinkClick\}/);
+  assert.match(app, /onFileLinkClick=\{handleDrawerSessionFileLinkClick\}/);
+  assert.match(
+    sessionViewer,
+    /const handleMarkdownFileClick = useCallback\(\(path: string\) => \{\s*if \(onFileLinkClickRef\.current\) \{\s*onFileLinkClickRef\.current\(path\);/,
+    "SessionViewer markdown file clicks should route to onFileLinkClick",
+  );
 });

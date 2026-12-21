@@ -12191,6 +12191,32 @@ export function App({ onGoHome }: AppProps) {
     [openRelatedFileDiff],
   );
 
+  const handleSelectedSessionFileLinkClick = useCallback((path: string) => {
+    const trimmed = String(path || "").trim();
+    if (!trimmed) return;
+    const activeSession = selectedSessionRef.current;
+    const root =
+      (activeSession?.root_id as string | undefined) ||
+      currentRootIdRef.current;
+    if (!root) return;
+    const activeSessionKey = String(
+      activeSession?.key || activeSession?.session_key || "",
+    ).trim();
+    if (activeSessionKey) {
+      const viewport = mainSessionViewportRef.current?.capture() ?? null;
+      setSessionReturnTarget({
+        rootId: root,
+        sessionKey: activeSessionKey,
+        sessionName: String(activeSession?.name || "").trim() || undefined,
+        mode: "main",
+        taskId: activeSession?.task_id,
+        viewport,
+        nonce: ++sessionReturnNonceRef.current,
+      });
+    }
+    void actionHandlersRef.current.open({ path: trimmed, root });
+  }, []);
+
   const drawerSessionSnapshot = useMemo(
     () =>
       currentSession ? getSessionSnapshot(currentRootId, currentSession) : null,
@@ -12264,6 +12290,31 @@ export function App({ onGoHome }: AppProps) {
     },
     [openRelatedFileDiff],
   );
+
+  const handleDrawerSessionFileLinkClick = useCallback((path: string) => {
+    const trimmed = String(path || "").trim();
+    if (!trimmed) return;
+    const root = currentRootIdRef.current;
+    if (!root) return;
+    const activeDrawerSession =
+      drawerSessionByRootRef.current[root] || currentSessionRef.current;
+    const activeDrawerKey = String(
+      activeDrawerSession?.key || activeDrawerSession?.session_key || "",
+    ).trim();
+    if (activeDrawerKey && drawerOpenByRootRef.current[root]) {
+      const viewport = drawerSessionViewportRef.current?.capture() ?? null;
+      setSessionReturnTarget({
+        rootId: root,
+        sessionKey: activeDrawerKey,
+        sessionName: String(activeDrawerSession?.name || "").trim() || undefined,
+        mode: "drawer",
+        taskId: activeDrawerSession?.task_id,
+        viewport,
+        nonce: ++sessionReturnNonceRef.current,
+      });
+    }
+    void actionHandlersRef.current.open({ path: trimmed, root });
+  }, []);
 
   const handleReturnToSession = useCallback(() => {
     const target = sessionReturnTargetRef.current;
@@ -12654,6 +12705,7 @@ export function App({ onGoHome }: AppProps) {
         ]?.root_path || null
       }
       onFileClick={handleSelectedSessionFileClick}
+      onFileLinkClick={handleSelectedSessionFileLinkClick}
       onRootClick={(root) => {
         void actionHandlers.open_dir({
           path: root,
@@ -16017,6 +16069,7 @@ export function App({ onGoHome }: AppProps) {
                 }
                 interactionMode="drawer"
                 onFileClick={handleDrawerSessionFileClick}
+                onFileLinkClick={handleDrawerSessionFileLinkClick}
                 viewportControllerRef={drawerSessionViewportRef}
                 pendingViewportRestore={pendingDrawerSessionRestore}
                 onRootClick={(root) => {

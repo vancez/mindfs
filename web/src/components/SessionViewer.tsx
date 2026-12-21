@@ -93,6 +93,7 @@ type SessionViewerProps = SessionHeaderActions & {
   interactionMode?: "main" | "drawer";
   targetSeq?: number;
   onFileClick?: (file: RelatedFile & { name?: string }) => void;
+  onFileLinkClick?: (path: string) => void;
   onRootClick?: (rootId: string) => void;
   onRemoveRelatedFile?: (path: string, head?: string, repoPath?: string, repoKind?: string) => void;
   onAskUserAnswer?: (input: {
@@ -1660,6 +1661,7 @@ function SessionViewerInner({
   targetSeq = 0,
   targetSeqRequestKey = "",
   onFileClick,
+  onFileLinkClick,
   onRootClick,
   onRemoveRelatedFile,
   onAskUserAnswer,
@@ -1702,7 +1704,12 @@ function SessionViewerInner({
   const tailPaddingBottomRef = useRef(sessionTailPaddingBottom);
   tailPaddingBottomRef.current = sessionTailPaddingBottom;
   const onFileClickRef = useRef(onFileClick);
+  const onFileLinkClickRef = useRef(onFileLinkClick);
   const handleMarkdownFileClick = useCallback((path: string) => {
+    if (onFileLinkClickRef.current) {
+      onFileLinkClickRef.current(path);
+      return;
+    }
     onFileClickRef.current?.({ path });
   }, []);
   const copyResetTimersRef = useRef<Record<string, number>>({});
@@ -3001,7 +3008,8 @@ function SessionViewerInner({
 
   useEffect(() => {
     onFileClickRef.current = onFileClick;
-  }, [onFileClick]);
+    onFileLinkClickRef.current = onFileLinkClick;
+  }, [onFileClick, onFileLinkClick]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -4495,9 +4503,7 @@ function SessionViewerInner({
                       <button
                         key={attachment.path}
                         type="button"
-                        onClick={() =>
-                          onFileClickRef.current?.({ path: attachment.path })
-                        }
+                        onClick={() => handleMarkdownFileClick(attachment.path)}
                         style={{
                           border: "none",
                           padding: 0,
