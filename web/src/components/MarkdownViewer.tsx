@@ -18,6 +18,7 @@ import {
   resolveMarkdownHref,
   transformMarkdownUrl,
 } from "./markdownLinks";
+import { scrollElementIntoCenter } from "../services/fileNavigation";
 
 const EMPTY_OUTLINE: ReturnType<typeof extractMarkdownOutline> = [];
 import { DiagramPreview } from "./DiagramPreview";
@@ -568,6 +569,7 @@ function MarkdownViewerInner({
   root,
   onFileClick,
   targetLine,
+  targetLineNonce,
   contentRef,
   scrollContainerRef,
   isVisible = true,
@@ -579,6 +581,7 @@ function MarkdownViewerInner({
   root?: string;
   onFileClick?: (path: string) => void;
   targetLine?: number;
+  targetLineNonce?: number;
   contentRef?: React.RefObject<HTMLDivElement | null>;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   isVisible?: boolean;
@@ -588,6 +591,7 @@ function MarkdownViewerInner({
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onFileClickRef = useRef(onFileClick);
+  const lastScrolledKeyRef = useRef("");
   const sourceLineSelector = useMemo(() => {
     if (!targetLine || targetLine < 1) return "";
     return "[data-source-line]";
@@ -629,23 +633,46 @@ function MarkdownViewerInner({
   }, [contentRef, content]);
 
   useEffect(() => {
-    if (!targetLine || targetLine < 1 || !containerRef.current || !sourceLineSelector) {
+    if (!isVisible || !targetLine || targetLine < 1 || !containerRef.current || !sourceLineSelector) {
       return;
     }
-    const elements = Array.from(containerRef.current.querySelectorAll<HTMLElement>(sourceLineSelector));
-    if (elements.length === 0) return;
-    let target: HTMLElement | null = null;
-    for (const el of elements) {
-      const line = Number.parseInt(el.dataset.sourceLine || "", 10);
-      if (!Number.isFinite(line)) continue;
-      if (line <= targetLine) {
-        target = el;
-        continue;
+    const scrollKey = `${targetLine}:${targetLineNonce ?? ""}`;
+    if (lastScrolledKeyRef.current === scrollKey) return;
+    let cancelled = false;
+    let frame1 = 0;
+    let frame2 = 0;
+    const scrollToTarget = (): boolean => {
+      if (cancelled || !containerRef.current) return false;
+      const elements = Array.from(containerRef.current.querySelectorAll<HTMLElement>(sourceLineSelector));
+      if (elements.length === 0) return false;
+      let target: HTMLElement | null = null;
+      for (const el of elements) {
+        const line = Number.parseInt(el.dataset.sourceLine || "", 10);
+        if (!Number.isFinite(line)) continue;
+        if (line <= targetLine) {
+          target = el;
+          continue;
+        }
+        break;
       }
-      break;
-    }
-    (target || elements[0]).scrollIntoView({ block: "center", behavior: "auto" });
-  }, [content, sourceLineSelector, targetLine]);
+      return scrollElementIntoCenter(target || elements[0], scrollContainerRef?.current);
+    };
+    const didSyncScroll = scrollToTarget();
+    frame1 = window.requestAnimationFrame(() => {
+      const didFrame1Scroll = scrollToTarget();
+      frame2 = window.requestAnimationFrame(() => {
+        const didFrame2Scroll = scrollToTarget();
+        if (!cancelled && (didSyncScroll || didFrame1Scroll || didFrame2Scroll)) {
+          lastScrolledKeyRef.current = scrollKey;
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame1);
+      window.cancelAnimationFrame(frame2);
+    };
+  }, [content, isVisible, scrollContainerRef, sourceLineSelector, targetLine, targetLineNonce]);
 
   useEffect(() => {
     if (!isVisible || !showOutline || outline.length === 0 || !containerRef.current) {
@@ -1032,6 +1059,7 @@ export const MarkdownViewer = memo(MarkdownViewerInner, (prev, next) => (
   prev.root === next.root &&
   Boolean(prev.onFileClick) === Boolean(next.onFileClick) &&
   prev.targetLine === next.targetLine &&
+  prev.targetLineNonce === next.targetLineNonce &&
   prev.isVisible === next.isVisible &&
   prev.compactOutline === next.compactOutline &&
   prev.showOutline === next.showOutline

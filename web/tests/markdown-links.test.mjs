@@ -164,3 +164,18 @@ test("session markdown file links open directly without switching sidebar to rel
     "SessionViewer markdown file clicks should route to onFileLinkClick",
   );
 });
+
+test("CodeViewer and MarkdownViewer wait for visibility and honor targetLineNonce when scrolling to target lines", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const fileViewer = readFileSync(new URL("../src/components/FileViewer.tsx", import.meta.url), "utf8");
+  const codeViewer = readFileSync(new URL("../src/components/CodeViewer.tsx", import.meta.url), "utf8");
+  const markdownViewer = readFileSync(new URL("../src/components/MarkdownViewer.tsx", import.meta.url), "utf8");
+
+  assert.match(app, /const targetLineNonce = parsedLocation\.targetLine\s*\?\s*requestId\s*:\s*undefined;/);
+  assert.match(fileViewer, /<CodeViewer[\s\S]*?targetLineNonce=\{file\.targetLineNonce\}[\s\S]*?isVisible=\{isVisible\}[\s\S]*?scrollContainerRef=\{scrollRef\}/);
+  assert.match(fileViewer, /<MarkdownViewer[\s\S]*?targetLineNonce=\{file\.targetLineNonce\}[\s\S]*?scrollContainerRef=\{scrollRef\}[\s\S]*?isVisible=\{isVisible\}/);
+  assert.match(codeViewer, /if \(!isVisible \|\| !targetLine \|\| targetLine < 1\) return;/);
+  assert.match(codeViewer, /scrollElementIntoCenter\(target, scrollContainerRef\?\.current\)/);
+  assert.match(markdownViewer, /if \(!isVisible \|\| !targetLine \|\| targetLine < 1/);
+  assert.match(markdownViewer, /prev\.targetLineNonce === next\.targetLineNonce/);
+});

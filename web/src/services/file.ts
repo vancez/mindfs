@@ -27,6 +27,7 @@ export type FilePayload = {
   file_meta?: any[];
   targetLine?: number;
   targetColumn?: number;
+  targetLineNonce?: number;
 };
 
 type FetchFileParams = {

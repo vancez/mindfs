@@ -3,6 +3,7 @@ import {
   isAbsoluteFilePath,
   normalizePathForRoot,
   parseFileLocation,
+  scrollElementIntoCenter,
   shouldRedirectToRelayNodes,
 } from "../src/services/fileNavigation.ts";
 
@@ -91,3 +92,46 @@ for (const code of ["node_not_found", "forbidden"]) {
   assert.equal(await shouldRedirectToRelayNodes(404, code, async () => { assert.fail("unnecessary probe"); }), true);
 }
 assert.equal(await shouldRedirectToRelayNodes(400, "", async () => { assert.fail("unnecessary probe"); }), false);
+
+// scrollElementIntoCenter must return false while hidden (e.g. display: none -> height 0),
+// and center the target element inside the scroll container once visible.
+{
+  const hiddenContainer = {
+    scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 0, height: 0 }),
+  };
+  const hiddenTarget = {
+    getBoundingClientRect: () => ({ top: 0, height: 0 }),
+    scrollIntoView: () => { assert.fail("must not call scrollIntoView when container is hidden"); },
+  };
+  assert.equal(scrollElementIntoCenter(hiddenTarget, hiddenContainer), false);
+  assert.equal(hiddenContainer.scrollTop, 0);
+
+  let currentScrollTop = 100;
+  const visibleContainer = {
+    get scrollTop() { return currentScrollTop; },
+    set scrollTop(value) { currentScrollTop = value; },
+    getBoundingClientRect: () => ({ top: 80, height: 600 }),
+  };
+  // Target sits at absolute content offset 5020 relative to container viewport top when scrollTop=0:
+  // visual top = 80 + 5020 - scrollTop.
+  const visibleTarget = {
+    getBoundingClientRect: () => ({ top: 80 + 5020 - currentScrollTop, height: 20 }),
+    scrollIntoView: () => { assert.fail("should scroll container directly when available"); },
+  };
+  assert.equal(scrollElementIntoCenter(visibleTarget, visibleContainer), true);
+  // Centered: container midpoint (80 + 300 = 380) should match target midpoint (top + 10) => scrollTop = 5020 - 290 = 4730.
+  assert.equal(currentScrollTop, 4730);
+  // Calling again must be idempotent.
+  assert.equal(scrollElementIntoCenter(visibleTarget, visibleContainer), true);
+  assert.equal(currentScrollTop, 4730);
+
+  // Near-top target clamps scrollTop to 0.
+  currentScrollTop = 50;
+  const topTarget = {
+    getBoundingClientRect: () => ({ top: 80 + 24 - currentScrollTop, height: 20 }),
+    scrollIntoView: () => {},
+  };
+  assert.equal(scrollElementIntoCenter(topTarget, visibleContainer), true);
+  assert.equal(currentScrollTop, 0);
+}

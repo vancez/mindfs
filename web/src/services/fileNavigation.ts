@@ -86,3 +86,24 @@ export async function shouldRedirectToRelayNodes(
     return false;
   }
 }
+
+export function scrollElementIntoCenter(
+  target: HTMLElement,
+  container?: HTMLElement | null,
+): boolean {
+  if (container) {
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (containerRect.height <= 0 || targetRect.height <= 0) {
+      return false;
+    }
+    const nextScrollTop =
+      container.scrollTop +
+      (targetRect.top - containerRect.top) -
+      (containerRect.height - targetRect.height) / 2;
+    container.scrollTop = Math.max(0, nextScrollTop);
+    return true;
+  }
+  target.scrollIntoView({ block: "center", behavior: "auto" });
+  return true;
+}

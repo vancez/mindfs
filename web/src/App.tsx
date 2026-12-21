@@ -4965,6 +4965,7 @@ export function App({ onGoHome }: AppProps) {
           ...next,
           targetLine: latestFile.targetLine,
           targetColumn: latestFile.targetColumn,
+          targetLineNonce: latestFile.targetLineNonce,
         });
       } catch (err) {
         console.error("[file.refresh.changed] failed", {
@@ -7967,6 +7968,9 @@ export function App({ onGoHome }: AppProps) {
               }
             }
           }
+          const targetLineNonce = parsedLocation.targetLine
+            ? requestId
+            : undefined;
           const cached = await getCachedFile({
             rootId: String(root),
             path: String(path),
@@ -7978,6 +7982,7 @@ export function App({ onGoHome }: AppProps) {
               ...cached,
               targetLine: parsedLocation.targetLine,
               targetColumn: parsedLocation.targetColumn,
+              targetLineNonce,
             });
           }
 
@@ -8003,6 +8008,7 @@ export function App({ onGoHome }: AppProps) {
               ...next,
               targetLine: parsedLocation.targetLine,
               targetColumn: parsedLocation.targetColumn,
+              targetLineNonce,
             });
           }
           fileCursorRef.current = cursor;

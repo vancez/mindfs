@@ -304,15 +304,32 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
     }
   }, [fullLoadKey]);
 
+  const shouldAutoLoadForTargetLine = useMemo(() => {
+    if (!file?.truncated || file.encoding === "binary" || !file.targetLine || file.targetLine < 1) {
+      return false;
+    }
+    if (file.size > MAX_FULL_PREVIEW_BYTES) {
+      return false;
+    }
+    let loadedLines = 1;
+    for (let i = 0; i < file.content.length; i += 1) {
+      if (file.content.charCodeAt(i) === 10) {
+        loadedLines += 1;
+        if (loadedLines >= file.targetLine) return false;
+      }
+    }
+    return loadedLines < file.targetLine;
+  }, [file?.truncated, file?.encoding, file?.targetLine, file?.size, file?.content]);
+
   useEffect(() => {
-    if (!isVisible || editSession || !file?.root || !shouldAutoLoadMarkdown(file)) return;
+    if (!isVisible || editSession || !file?.root || (!shouldAutoLoadMarkdown(file) && !shouldAutoLoadForTargetLine)) return;
     if (autoLoadAttemptRef.current === fullLoadKey) return;
     autoLoadAttemptRef.current = fullLoadKey;
     void loadFullContent();
     return () => {
       if (autoLoadAttemptRef.current === fullLoadKey) autoLoadAttemptRef.current = "";
     };
-  }, [file, editSession, isVisible, fullLoadKey, loadFullContent]);
+  }, [file, editSession, isVisible, fullLoadKey, loadFullContent, shouldAutoLoadForTargetLine]);
 
   useEffect(() => () => { fullRequestRef.current += 1; }, []);
   const canEdit = !!file?.root && file.encoding === "utf-8" && file.size <= MAX_EDITABLE_FILE_BYTES
@@ -690,6 +707,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
                 root={file.root}
                 onFileClick={onFileClick}
                 targetLine={file.targetLine}
+                targetLineNonce={file.targetLineNonce}
                 contentRef={contentRootRef}
                 scrollContainerRef={scrollRef}
                 isVisible={isVisible}
