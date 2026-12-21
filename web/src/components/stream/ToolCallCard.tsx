@@ -399,7 +399,6 @@ function AnsiOutput({ text, onRendered }: { text: string; onRendered?: () => voi
         overflowY: "hidden",
         width: "100%",
         boxSizing: "border-box",
-        WebkitOverflowScrolling: "touch",
       }}
     >
       <pre
@@ -598,8 +597,8 @@ export const ToolCallCard = memo(function ToolCallCard({
   // successful load sets hasContent and the card stops refreshing, while the
   // old reset-on-every-update code blanked it back to the loading row instead.
   const sourceText = useMemo(
-    () => (content || []).map((item) => ("text" in item ? item.text || "" : "")).join(""),
-    [content],
+    () => (expanded ? (content || []).map((item) => ("text" in item ? item.text || "" : "")).join("") : ""),
+    [expanded, content],
   );
   // `sourceFallbackResult` is the fallback text the card can render on its own
   // and is only computed while expanded, which is when remote details matter.
@@ -997,12 +996,21 @@ export const ToolCallCard = memo(function ToolCallCard({
           style={{
             borderTop: "1px solid var(--border-color)",
             overflowY: "auto",
-            WebkitOverflowScrolling: "touch",
             overscrollBehavior: isUserShell ? "auto" : undefined,
           }}
         >
           {isUserShell ? (
-            <AnsiOutput text={userShellText} onRendered={scrollUserShellDetailsToBottom} />
+            hasUserShellOutput ? (
+              <AnsiOutput text={userShellText} onRendered={scrollUserShellDetailsToBottom} />
+            ) : loadingDetails ? (
+              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
+            ) : detailLoadFailed ? (
+              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
+            ) : isRunning ? (
+              <AnsiOutput text={userShellText} onRendered={scrollUserShellDetailsToBottom} />
+            ) : (
+              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.noOutput")}</div>
+            )
           ) : isExecute ? (
             <>
               <ExecuteToolDetails
@@ -1079,13 +1087,6 @@ export const ToolCallCard = memo(function ToolCallCard({
           )}
         </div>
       )}
-
-      <style>{`
-        @keyframes pulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.5; }
-        }
-      `}</style>
     </div>
       {showProgress ? (
         <div

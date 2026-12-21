@@ -1703,16 +1703,37 @@ func (m *Manager) appendExchange(key string, exchange Exchange) error {
 	return nil
 }
 
+const maxInlineUserShellAuxCount = 3
+
+func recentUserShellEntryIndexes(entries []ExchangeAux, limit int) map[int]struct{} {
+	if limit <= 0 {
+		return nil
+	}
+	keep := make(map[int]struct{}, limit)
+	for i := len(entries) - 1; i >= 0 && len(keep) < limit; i-- {
+		if entries[i].ToolCall != nil && PreserveCommandExecutionContent(*entries[i].ToolCall) {
+			keep[i] = struct{}{}
+		}
+	}
+	return keep
+}
+
 func (m *Manager) loadExchangeAux(key string, afterSeq int) (map[int][]ExchangeAux, error) {
 	entries, err := m.loadExchangeAuxEntries(key, afterSeq)
 	if err != nil {
 		return nil, err
 	}
+	inlineUserShellIndexes := recentUserShellEntryIndexes(entries, maxInlineUserShellAuxCount)
 	items := make(map[int][]ExchangeAux)
-	for _, entry := range entries {
+	for index, entry := range entries {
 		compacted, ok := CompactExchangeAux(entry)
 		if !ok {
 			continue
+		}
+		if compacted.ToolCall != nil && PreserveCommandExecutionContent(*compacted.ToolCall) {
+			if _, keepInline := inlineUserShellIndexes[index]; !keepInline {
+				compacted.ToolCall.Content = nil
+			}
 		}
 		items[compacted.Seq] = append(items[compacted.Seq], compacted)
 	}

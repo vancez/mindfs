@@ -57,3 +57,75 @@ func TestLoadExchangeAuxReturnsPersistedThoughts(t *testing.T) {
 		t.Fatalf("thought aux did not round-trip: %+v", items[0])
 	}
 }
+
+func TestLoadExchangeAuxOnlyInlinesRecentUserShellOutputs(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(rootfs.NewRootInfo("cmd", "cmd", t.TempDir()))
+	key := "command-session"
+
+	for i := 1; i <= 5; i++ {
+		seq := i * 2
+		callID := "cmd-" + string(rune('0'+i))
+		output := "output-" + string(rune('0'+i))
+		if err := manager.AddExchangeAux(ctx, key, ExchangeAux{
+			Seq:  seq,
+			Line: 0,
+			ToolCall: &agenttypes.ToolCall{
+				CallID:  callID,
+				Title:   "echo " + output,
+				Status:  "success",
+				Kind:    agenttypes.ToolKindExecute,
+				RawType: "commandExecution",
+				Content: []agenttypes.ToolCallContentItem{{Type: "text", Text: output}},
+				Meta: map[string]any{
+					"source":  "userShell",
+					"phase":   "final",
+					"command": "echo " + output,
+					"shell":   "/bin/bash",
+				},
+			},
+		}); err != nil {
+			t.Fatalf("add aux %d: %v", i, err)
+		}
+	}
+
+	aux, err := manager.GetExchangeAux(ctx, key, 0)
+	if err != nil {
+		t.Fatalf("GetExchangeAux: %v", err)
+	}
+
+	// Older userShell entries strip inline content but remain fetchable on demand.
+	for i := 1; i <= 2; i++ {
+		seq := i * 2
+		callID := "cmd-" + string(rune('0'+i))
+		output := "output-" + string(rune('0'+i))
+		if len(aux[seq]) != 1 || aux[seq][0].ToolCall == nil {
+			t.Fatalf("seq %d missing toolcall: %+v", seq, aux[seq])
+		}
+		if len(aux[seq][0].ToolCall.Content) != 0 {
+			t.Fatalf("older seq %d should strip inline content, got %+v", seq, aux[seq][0].ToolCall.Content)
+		}
+		if aux[seq][0].ToolCall.Meta["source"] != "userShell" {
+			t.Fatalf("older seq %d lost userShell meta: %+v", seq, aux[seq][0].ToolCall.Meta)
+		}
+		full, err := manager.GetFullToolCall(ctx, key, callID)
+		if err != nil {
+			t.Fatalf("GetFullToolCall(%s): %v", callID, err)
+		}
+		if len(full.Content) != 1 || full.Content[0].Text != output {
+			t.Fatalf("GetFullToolCall(%s) content = %+v, want %q", callID, full.Content, output)
+		}
+	}
+
+	// The most recent maxInlineUserShellAuxCount (3) userShell entries keep inline content.
+	for i := 3; i <= 5; i++ {
+		seq := i * 2
+		output := "output-" + string(rune('0'+i))
+		if len(aux[seq]) != 1 || aux[seq][0].ToolCall == nil {
+			t.Fatalf("seq %d missing toolcall: %+v", seq, aux[seq])
+		}
+		if len(aux[seq][0].ToolCall.Content) != 1 || aux[seq][0].ToolCall.Content[0].Text != output {
+			t.Fatalf("recent seq %d content = %+v, want %q", seq, aux[seq][0].ToolCall.Content, output)
+		}
+	}
+}

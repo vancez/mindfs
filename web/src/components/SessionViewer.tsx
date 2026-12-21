@@ -1576,6 +1576,7 @@ const SESSION_EDGE_LOAD_SETTLE_MS = 180;
 const SESSION_EDGE_LOAD_MIN_PX = 720;
 const SESSION_EDGE_LOAD_COOLDOWN_MS = 200;
 const SESSION_TAIL_KEEP_MAX_ITEMS = 480;
+const MAX_DEFAULT_EXPANDED_USER_SHELL_CARDS = 3;
 
 // Coordinate helpers for the flex-direction: column-reverse transcript:
 //   scrollTop = 0                              -> bottom (newest messages)
@@ -1750,6 +1751,29 @@ function SessionViewerInner({
       isAwaiting,
     );
   const timeline = useMemo(() => sanitizeAskUserTimeline(rawTimeline), [rawTimeline]);
+  const defaultExpandedUserShellIndices = useMemo(() => {
+    const expanded = new Set<number>();
+    let recentCount = 0;
+    for (let i = timeline.length - 1; i >= 0; i -= 1) {
+      const item = timeline[i];
+      if (item.type !== "tool") continue;
+      const tc = item.toolCall || {};
+      const isUserShell =
+        `${tc.kind || ""}`.toLowerCase() === "execute" &&
+        tc.meta?.source === "userShell";
+      if (!isUserShell) continue;
+      const status = (tc.status || "").toLowerCase();
+      const isRunning =
+        status === "running" || status === "in_progress" || status === "pending";
+      if (isRunning || recentCount < MAX_DEFAULT_EXPANDED_USER_SHELL_CARDS) {
+        expanded.add(i);
+        if (!isRunning) {
+          recentCount += 1;
+        }
+      }
+    }
+    return expanded;
+  }, [timeline]);
   const turnModel = useMemo(() => buildTurnTimeline(timeline), [timeline]);
   const turnModelRef = useRef(turnModel);
   turnModelRef.current = turnModel;
@@ -4273,6 +4297,8 @@ function SessionViewerInner({
       const isUserShell =
         `${tc.kind || ""}`.toLowerCase() === "execute" &&
         tc.meta?.source === "userShell";
+      const shouldDefaultExpandTool =
+        isUserShell && defaultExpandedUserShellIndices.has(idx);
       const toolUseId =
         tc.callId ||
         (typeof tc.meta?.toolUseId === "string" ? tc.meta.toolUseId : "");
@@ -4317,7 +4343,7 @@ function SessionViewerInner({
               rootPath={rootPath || undefined}
               rootId={rootId}
               sessionKey={sessionKey}
-              defaultExpanded={isUserShell}
+              defaultExpanded={shouldDefaultExpandTool}
               onExpand={pauseSessionFollowing}
               onCollapse={prepareCollapseAnchor}
               onLayoutAdjust={reconcileReadingAnchor}
