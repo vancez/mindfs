@@ -98,6 +98,64 @@ func TestManagerRecordRelatedWorktreeDoesNotOverwriteExisting(t *testing.T) {
 	}
 }
 
+func TestManagerSearchIncludesRelatedWorktree(t *testing.T) {
+	rootDir := t.TempDir()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+	manager := NewManager(root)
+
+	created, err := manager.Create(context.Background(), CreateInput{
+		Type:   TypeChat,
+		Source: "worktree",
+		TaskID: "task-9",
+		Name:   "Search worktree badge",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	wtPath := filepath.Join(rootDir, ".worktree", "session-1221-01")
+	if _, err := manager.RecordRelatedWorktree(context.Background(), created.Key, root.ID, wtPath, "feat/worktree-badge", "abc12345"); err != nil {
+		t.Fatalf("record related worktree: %v", err)
+	}
+
+	hits, err := manager.Search(context.Background(), SearchOptions{Query: "worktree badge", Limit: 10})
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("hits len = %d, want 1", len(hits))
+	}
+	if hits[0].Source != "worktree" || hits[0].TaskID != "task-9" {
+		t.Fatalf("hit metadata = (source=%q, task_id=%q), want (worktree, task-9)", hits[0].Source, hits[0].TaskID)
+	}
+	if hits[0].RelatedWorktree == nil {
+		t.Fatal("hit.RelatedWorktree is nil")
+	}
+	if hits[0].RelatedWorktree.Path != filepath.Clean(wtPath) || hits[0].RelatedWorktree.Branch != "feat/worktree-badge" {
+		t.Fatalf("hit.RelatedWorktree = %+v, want path=%q branch=feat/worktree-badge", hits[0].RelatedWorktree, filepath.Clean(wtPath))
+	}
+	if hits[0].RelatedWorktree.Current == nil || *hits[0].RelatedWorktree.Current {
+		t.Fatalf("hit.RelatedWorktree.Current = %v, want false for linked worktree", hits[0].RelatedWorktree.Current)
+	}
+
+	mainSession, err := manager.Create(context.Background(), CreateInput{
+		Type: TypeChat,
+		Name: "Main root session",
+	})
+	if err != nil {
+		t.Fatalf("create main session: %v", err)
+	}
+	if _, err := manager.RecordRelatedWorktree(context.Background(), mainSession.Key, root.ID, rootDir, "main", "def45678"); err != nil {
+		t.Fatalf("record main related worktree: %v", err)
+	}
+	gotMain, err := manager.Get(context.Background(), mainSession.Key, 0)
+	if err != nil {
+		t.Fatalf("get main session: %v", err)
+	}
+	if gotMain.RelatedWorktree == nil || gotMain.RelatedWorktree.Current == nil || !*gotMain.RelatedWorktree.Current {
+		t.Fatalf("main RelatedWorktree.Current = %#v, want true", gotMain.RelatedWorktree)
+	}
+}
+
 func TestManagerRelatedFilesAreScopedByRepoHeadAndPath(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)

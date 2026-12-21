@@ -258,6 +258,36 @@ func ensureTaskWorktreeExcluded(rootPath string) error {
 	return err
 }
 
+func (s *AppContext) recordSessionWorktree(ctx context.Context, rootID, sessionKey, runtimeRootPath, fallbackBranch string) (*session.Session, bool) {
+	runtimeRootPath = strings.TrimSpace(runtimeRootPath)
+	if runtimeRootPath == "" || strings.TrimSpace(rootID) == "" || strings.TrimSpace(sessionKey) == "" {
+		return nil, false
+	}
+	manager, err := s.GetSessionManager(rootID)
+	if err != nil {
+		return nil, false
+	}
+	branch := strings.TrimSpace(fallbackBranch)
+	head := ""
+	if root, rootErr := s.GetRoot(rootID); rootErr == nil {
+		if match, ok := resolveRelatedWorktree(ctx, root, runtimeRootPath); ok {
+			if strings.TrimSpace(match.Branch) != "" {
+				branch = strings.TrimSpace(match.Branch)
+			}
+			head = strings.TrimSpace(match.Head)
+		}
+	}
+	added, err := manager.RecordRelatedWorktree(ctx, sessionKey, rootID, runtimeRootPath, branch, head)
+	if err != nil || !added {
+		return nil, false
+	}
+	updated, getErr := manager.Get(ctx, sessionKey, 0)
+	if getErr != nil {
+		return nil, false
+	}
+	return updated, updated != nil
+}
+
 func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentStageExecution) (string, error) {
 	if strings.TrimSpace(exec.RootID) == "" {
 		return "", errors.New("root_id required")
@@ -270,17 +300,24 @@ func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentSt
 		existing, err := uc.GetSession(ctx, usecase.GetSessionInput{RootID: exec.RootID, Key: key})
 		return err == nil && existing != nil
 	}
+	reuseExisting := func(key string) string {
+		trimmed := strings.TrimSpace(key)
+		if updated, added := s.recordSessionWorktree(ctx, exec.RootID, trimmed, exec.RuntimeRootPath, exec.Task.WorktreeBranch); added {
+			s.BroadcastSessionMetaUpdated(exec.RootID, updated)
+		}
+		return trimmed
+	}
 	if reusable(exec.Run.SessionKey) && exec.Stage.SessionReusePolicy != kanban.SessionReuseAlwaysNew {
-		return strings.TrimSpace(exec.Run.SessionKey), nil
+		return reuseExisting(exec.Run.SessionKey), nil
 	}
 	switch strings.TrimSpace(exec.Stage.SessionReusePolicy) {
 	case kanban.SessionReuseTaskMain, "":
 		if reusable(exec.Task.MainSessionKey) {
-			return strings.TrimSpace(exec.Task.MainSessionKey), nil
+			return reuseExisting(exec.Task.MainSessionKey), nil
 		}
 	case kanban.SessionReuseSameStage:
 		if reusable(exec.Run.SessionKey) {
-			return strings.TrimSpace(exec.Run.SessionKey), nil
+			return reuseExisting(exec.Run.SessionKey), nil
 		}
 	}
 	name := strings.TrimSpace(exec.Task.TaskTemplateName)
@@ -308,6 +345,9 @@ func (s *AppContext) EnsureAgentSession(ctx context.Context, exec kanban.AgentSt
 	})
 	if err != nil {
 		return "", err
+	}
+	if updated, added := s.recordSessionWorktree(ctx, exec.RootID, created.Key, exec.RuntimeRootPath, exec.Task.WorktreeBranch); added {
+		created = updated
 	}
 	s.BroadcastSessionMetaUpdated(exec.RootID, created)
 	return created.Key, nil

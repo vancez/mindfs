@@ -5,6 +5,8 @@ import { reportError } from "../services/error";
 import { sessionService } from "../services/session";
 import { rootBadgeButtonStyle } from "./rootBadgeStyle";
 import { MoreMenuButton } from "./FileOperations";
+import { WorktreeBadge } from "./WorktreeBadge";
+import type { WorktreeBadgeInfo } from "../services/sessionWorktree";
 
 export type SessionHeaderActions = {
   onRenameSession?: (name: string) => boolean | Promise<boolean>;
@@ -18,14 +20,16 @@ type Props = SessionHeaderActions & {
   title: string;
   sessionKey: string;
   rootId?: string | null;
+  worktree?: WorktreeBadgeInfo | null;
   pending?: boolean;
   chat?: boolean;
   onRootClick?: (root: string) => void;
+  onWorktreeClick?: (worktreePath: string) => void;
 };
 
 const itemStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "7px 9px", borderRadius: 7, border: 0, background: "transparent", color: "var(--text-primary)", cursor: "pointer", fontSize: 13, textAlign: "left", whiteSpace: "nowrap" };
 
-export function SessionHeader({ title, sessionKey, rootId, pending, chat = true, onRootClick, onRenameSession, onDeleteSession, onDetachSession, onHandoffPack, onScheduledTask }: Props) {
+export function SessionHeader({ title, sessionKey, rootId, worktree, pending, chat = true, onRootClick, onWorktreeClick, onRenameSession, onDeleteSession, onDetachSession, onHandoffPack, onScheduledTask }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -90,6 +94,7 @@ export function SessionHeader({ title, sessionKey, rootId, pending, chat = true,
   return <header style={{ height: 36, padding: "0 3px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: 8, background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
     <h1 style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, margin: 0, minWidth: 0, flex: "1 1 auto" }}>
       {rootId ? <button type="button" onClick={() => onRootClick?.(rootId)} style={{ ...rootBadgeButtonStyle, flexShrink: 0, cursor: onRootClick ? "pointer" : "default" }}>{rootId}</button> : null}
+      {worktree ? <WorktreeBadge badge={worktree} variant="header" onClick={onWorktreeClick ? () => onWorktreeClick(worktree.path) : undefined} /> : null}
       {renaming ? <input ref={input} aria-label={t("sessionList.rename")} value={draft} disabled={saving} onChange={(event) => setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
         onKeyDown={(event) => {
           if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;

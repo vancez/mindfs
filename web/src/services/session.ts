@@ -160,10 +160,12 @@ export type SessionSearchHit = {
   parent_session_key?: string;
   parent_tool_call_id?: string;
   source?: string;
+  task_id?: string;
   agent?: string;
   model?: string;
   shell?: string;
   name: string;
+  related_worktree?: RelatedWorktree | null;
   created_at: string;
   updated_at: string;
   closed_at?: string;

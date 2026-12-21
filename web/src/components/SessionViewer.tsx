@@ -21,7 +21,7 @@ import { AgentIcon } from "./AgentIcon";
 import { InlineTokenText } from "./InlineTokenText";
 import { MarkdownViewer } from "./MarkdownViewer";
 import { fetchProofProtectedBlob } from "../services/file";
-import type { ExchangeAux, RelatedFile, TokenUsage, ToolCall } from "../services/session";
+import type { ExchangeAux, RelatedFile, RelatedWorktree, TokenUsage, ToolCall } from "../services/session";
 import { savePrompt } from "../services/prompts";
 import { reportError } from "../services/error";
 import { copyText } from "../services/clipboard";
@@ -32,6 +32,7 @@ import { DEFAULT_REPLY_INFO_PREFERENCES, useReplyInfoPreferences } from "../serv
 import { ReplyInfoMenu } from "./ReplyInfoMenu";
 import { ForkSessionButton } from "./ForkSessionButton";
 import { SessionHeader, type SessionHeaderActions } from "./SessionHeader";
+import { resolveSessionWorktreeBadge, type WorktreeLookupItem } from "../services/sessionWorktree";
 
 type SessionItem = {
   key?: string;
@@ -66,6 +67,7 @@ type SessionItem = {
   source?: string;
   parent_session_key?: string;
   related_files?: RelatedFile[];
+  related_worktree?: RelatedWorktree | null;
   exchange_aux?: Record<string, ExchangeAux[]>;
 };
 
@@ -90,11 +92,13 @@ type SessionViewerProps = SessionHeaderActions & {
   } | null;
   rootId?: string | null;
   rootPath?: string | null;
+  worktreeItems?: ReadonlyArray<WorktreeLookupItem>;
   interactionMode?: "main" | "drawer";
   targetSeq?: number;
   onFileClick?: (file: RelatedFile & { name?: string }) => void;
   onFileLinkClick?: (path: string) => void;
   onRootClick?: (rootId: string) => void;
+  onWorktreeClick?: (worktreePath: string) => void;
   onRemoveRelatedFile?: (path: string, head?: string, repoPath?: string, repoKind?: string) => void;
   onAskUserAnswer?: (input: {
     rootId: string;
@@ -1657,12 +1661,14 @@ function SessionViewerInner({
   slashCommandResult = null,
   rootId,
   rootPath,
+  worktreeItems,
   interactionMode = "main",
   targetSeq = 0,
   targetSeqRequestKey = "",
   onFileClick,
   onFileLinkClick,
   onRootClick,
+  onWorktreeClick,
   onRemoveRelatedFile,
   onAskUserAnswer,
   onEditUserMessage,
@@ -5184,9 +5190,14 @@ function SessionViewerInner({
           title={displayName}
           sessionKey={sessionKey || ""}
           rootId={rootId}
+          worktree={resolveSessionWorktreeBadge(session.related_worktree, {
+            rootPath,
+            worktreeItems,
+          })}
           pending={isAwaiting}
           chat={!session.type || session.type === "chat"}
           onRootClick={onRootClick}
+          onWorktreeClick={onWorktreeClick}
           onRenameSession={onRenameSession}
           onDeleteSession={onDeleteSession}
           onDetachSession={session.parent_session_key ? onDetachSession : undefined}

@@ -6,8 +6,10 @@ import { rootBadgeButtonStyle, rootBadgeStyle } from "./rootBadgeStyle";
 import { useI18n, type Locale } from "../i18n";
 import { copyText } from "../services/clipboard";
 import { reportError } from "../services/error";
-import { sessionService } from "../services/session";
+import { sessionService, type RelatedWorktree } from "../services/session";
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
+import { WorktreeBadge } from "./WorktreeBadge";
+import { resolveSessionWorktreeBadge, type WorktreeBadgeInfo, type WorktreeLookupItem } from "../services/sessionWorktree";
 
 export type SessionType = "chat" | "plugin" | "command";
 
@@ -29,6 +31,7 @@ export type SessionItem = {
   closed_at?: string;
   pending?: boolean;
   related_files?: Array<{ path: string }>;
+  related_worktree?: RelatedWorktree | null;
   search_seq?: number;
   search_snippet?: string;
   search_match_type?: "name" | "user" | "reply";
@@ -37,6 +40,9 @@ export type SessionItem = {
 type SessionListProps = {
   sessions: SessionItem[];
   selectedKey?: string;
+  rootPath?: string | null;
+  rootPathsById?: Record<string, string>;
+  worktreeItemsByRoot?: Record<string, ReadonlyArray<WorktreeLookupItem>>;
   headerAction?: React.ReactNode;
   searchOpen?: boolean;
   searchResultsMode?: boolean;
@@ -95,6 +101,8 @@ type ProjectSessionListProps = {
   viewMode?: ProjectSessionView;
   selectedKey?: string;
   selectedRootId?: string;
+  rootPathsById?: Record<string, string>;
+  worktreeItemsByRoot?: Record<string, ReadonlyArray<WorktreeLookupItem>>;
   headerAction?: React.ReactNode;
   loading?: boolean;
   emptyText?: React.ReactNode;
@@ -292,6 +300,9 @@ function isSessionSyncing(
 export function SessionList({
   sessions,
   selectedKey = "",
+  rootPath,
+  rootPathsById,
+  worktreeItemsByRoot,
   headerAction,
   searchOpen = false,
   searchResultsMode = false,
@@ -678,11 +689,19 @@ export function SessionList({
                 );
               }
               const session = row.session;
+              const sessionRootId = session.root_id || "";
+              const sessionRootPath =
+                (sessionRootId ? rootPathsById?.[sessionRootId] : undefined) ?? rootPath;
+              const worktreeBadge = resolveSessionWorktreeBadge(session.related_worktree, {
+                rootPath: sessionRootPath,
+                worktreeItems: sessionRootId ? worktreeItemsByRoot?.[sessionRootId] : undefined,
+              });
               return (
                 <SessionCard
                   key={session.key}
                   session={session}
                   sessionByKey={sessionByKey}
+                  worktreeBadge={worktreeBadge}
                   selected={session.key === selectedKey}
                   parentHighlighted={!!selectedParentKey && session.key === selectedParentKey}
                   highlightQuery={searchResultsMode ? searchQuery : ""}
@@ -740,6 +759,8 @@ export function MultiProjectSessionList({
   viewMode = "grouped",
   selectedKey = "",
   selectedRootId = "",
+  rootPathsById,
+  worktreeItemsByRoot,
   headerAction,
   loading = false,
   emptyText = "",
@@ -1052,11 +1073,18 @@ export function MultiProjectSessionList({
           </div>
         ) : viewMode === "flat" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-            {flatSessions.map(({ session }) => (
+            {flatSessions.map(({ session }) => {
+              const sessionRoot = session.root_id || "";
+              const worktreeBadge = resolveSessionWorktreeBadge(session.related_worktree, {
+                rootPath: sessionRoot ? rootPathsById?.[sessionRoot] : undefined,
+                worktreeItems: sessionRoot ? worktreeItemsByRoot?.[sessionRoot] : undefined,
+              });
+              return (
               <div key={`${session.root_id}:${session.key}`} data-session-root={session.root_id} data-session-key={session.key}>
                 <SessionCard
                   session={session}
                   sessionByKey={sessionByKey}
+                  worktreeBadge={worktreeBadge}
                   selected={session.key === selectedKey && session.root_id === selectedRootId}
                   syncing={isSessionSyncing(session, syncingSessionKeys)}
                   onSelect={onSelect}
@@ -1069,7 +1097,8 @@ export function MultiProjectSessionList({
                   onHandoffPack={onHandoffPack}
                 />
               </div>
-            ))}
+              );
+            })}
             {remainingGroups.length > 0 && onLoadMoreProject ? (
               <ToggleRowButton
                 label={t(loadingFlat ? "sessionList.loading" : "sessionList.loadMore")}
@@ -1219,11 +1248,16 @@ export function MultiProjectSessionList({
                       }
                       const session = row.session;
                       const sessionRoot = session.root_id || group.rootId;
+                      const worktreeBadge = resolveSessionWorktreeBadge(session.related_worktree, {
+                        rootPath: rootPathsById?.[sessionRoot],
+                        worktreeItems: worktreeItemsByRoot?.[sessionRoot],
+                      });
                       return (
                         <SessionCard
                           key={`${sessionRoot}:${session.key}`}
                           session={{ ...session, root_id: sessionRoot }}
                           sessionByKey={sessionByKey}
+                          worktreeBadge={worktreeBadge}
                           selected={session.key === selectedKey && sessionRoot === selectedRootId}
                           parentHighlighted={false}
                           highlightQuery=""
@@ -1283,6 +1317,7 @@ export function MultiProjectSessionList({
 function SessionCard({
   session,
   sessionByKey,
+  worktreeBadge = null,
   selected,
   parentHighlighted,
   highlightQuery,
@@ -1299,6 +1334,7 @@ function SessionCard({
 }: {
   session: SessionItem;
   sessionByKey: Map<string, SessionItem>;
+  worktreeBadge?: WorktreeBadgeInfo | null;
   selected: boolean;
   parentHighlighted?: boolean;
   highlightQuery?: string;
@@ -1443,7 +1479,11 @@ function SessionCard({
       <div
         style={{
           textAlign: "left" as const,
-          padding: editing ? "7px 0 7px 2px" : "7px 4px 7px 2px",
+          padding: editing
+            ? "7px 0 7px 2px"
+            : worktreeBadge
+              ? "4px 4px 4px 2px"
+              : "7px 4px 7px 2px",
           borderRadius: "8px",
           border: "1px solid transparent",
           background: rowBackground,
@@ -1645,6 +1685,7 @@ function SessionCard({
               style={{
                 display: "block",
                 fontSize: "13px",
+                lineHeight: worktreeBadge ? 1.25 : undefined,
                 fontWeight: selected ? 600 : 500,
                 whiteSpace: "nowrap",
                 overflow: "hidden",
@@ -1655,6 +1696,18 @@ function SessionCard({
                 color: selected ? "var(--accent-color)" : "var(--text-primary)",
               })}
             </span>
+            {worktreeBadge ? (
+              <span
+                style={{
+                  marginTop: "1px",
+                  display: "flex",
+                  alignItems: "center",
+                  minWidth: 0,
+                }}
+              >
+                <WorktreeBadge badge={worktreeBadge} variant="list" />
+              </span>
+            ) : null}
             {snippet ? (
               <span
                 style={{

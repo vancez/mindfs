@@ -619,12 +619,11 @@ function toSessionItem(
     related_files: Array.isArray(session?.related_files)
       ? session.related_files
       : undefined,
-    related_worktree:
-      session?.related_worktree === null
-        ? null
-        : session?.related_worktree && typeof session.related_worktree === "object"
-          ? session.related_worktree
-          : undefined,
+    ...(session?.related_worktree === null
+      ? { related_worktree: null }
+      : session?.related_worktree && typeof session.related_worktree === "object"
+        ? { related_worktree: session.related_worktree }
+        : {}),
     pending: typeof session?.pending === "boolean" ? session.pending : undefined,
   };
 }
@@ -2333,6 +2332,9 @@ export function App({ onGoHome }: AppProps) {
     }
   }
 
+  const refreshTaskWorktreeRef = useRef(refreshTaskWorktree);
+  refreshTaskWorktreeRef.current = refreshTaskWorktree;
+
   const saveTaskInlineEdit = useCallback(async () => {
     const edit = taskInlineEdit;
     const rootId = currentRootIdRef.current;
@@ -2498,6 +2500,24 @@ export function App({ onGoHome }: AppProps) {
     const meta = managedRootByIdRef.current[rootID];
     return meta?.is_svn_repo === true && meta?.is_git_repo !== true;
   }, [currentRootId, managedRootIds, rootEntries]);
+  const rootPathsById = useMemo(() => {
+    const next: Record<string, string> = {};
+    for (const id of managedRootIds) {
+      const rootPath = String(managedRootByIdRef.current[id]?.root_path || "").trim();
+      if (rootPath) {
+        next[id] = rootPath;
+      }
+    }
+    for (const [id, meta] of Object.entries(managedRootByIdRef.current)) {
+      if (!next[id]) {
+        const rootPath = String(meta?.root_path || "").trim();
+        if (rootPath) {
+          next[id] = rootPath;
+        }
+      }
+    }
+    return next;
+  }, [managedRootIds, rootEntries]);
   const [creatingRootName, setCreatingRootName] = useState<string | null>(null);
   const [creatingRootParentPath, setCreatingRootParentPath] = useState<string | null>(null);
   const [creatingRootKind, setCreatingRootKind] = useState<"root" | "worktree">("root");
@@ -3526,11 +3546,16 @@ export function App({ onGoHome }: AppProps) {
             : typeof (cached as any)?.pending === "boolean"
               ? !!(cached as any).pending
               : undefined;
+      const relatedWorktree =
+        (drawerSession?.key === key ? (drawerSession as any)?.related_worktree : undefined) ??
+        (cached as any)?.related_worktree ??
+        (session as any)?.related_worktree;
       return {
         ...(session as any),
         ...(cached as any),
         ...(drawerSession?.key === key ? (drawerSession as any) : null),
         key,
+        ...(relatedWorktree !== undefined ? { related_worktree: relatedWorktree } : {}),
         search_seq: (session as any).search_seq,
         search_target_id: (session as any).search_target_id,
         search_snippet: (session as any).search_snippet,
@@ -3881,6 +3906,46 @@ export function App({ onGoHome }: AppProps) {
           related_worktree: relatedWorktree,
         } as Session);
       }
+
+      if (currentRootIdRef.current === rootID) {
+        setSessions((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            if ((item.key || item.session_key) !== sessionKey) return item;
+            changed = true;
+            return { ...item, related_worktree: relatedWorktree };
+          });
+          return changed ? next : prev;
+        });
+      }
+
+      setMultiProjectSessionGroups((prev) => {
+        let changed = false;
+        const next = prev.map((group) => {
+          if (group.rootId !== rootID) return group;
+          let groupChanged = false;
+          const nextSessions = group.sessions.map((item) => {
+            if ((item.key || item.session_key) !== sessionKey) return item;
+            groupChanged = true;
+            changed = true;
+            return { ...item, related_worktree: relatedWorktree };
+          });
+          return groupChanged ? { ...group, sessions: nextSessions } : group;
+        });
+        return changed ? next : prev;
+      });
+
+      setSessionSearchResults((prev) => {
+        if (prev.length === 0) return prev;
+        let changed = false;
+        const next = prev.map((item) => {
+          const itemRoot = item.root_id || currentRootIdRef.current;
+          if (itemRoot !== rootID || (item.key || item.session_key) !== sessionKey) return item;
+          changed = true;
+          return { ...item, related_worktree: relatedWorktree };
+        });
+        return changed ? next : prev;
+      });
       bumpCacheVersion();
     },
     [rootSessionKey, setDrawerSessionForRoot, bumpCacheVersion],
@@ -12735,9 +12800,81 @@ export function App({ onGoHome }: AppProps) {
   // multiple rows on narrow viewports, so floating session controls track its
   // measured height to avoid overlapping.
   const sessionViewerComposerOverlayInset = Math.max(20, actionBarOverlayHeight);
+  const taskWorktreeByTaskId = useMemo(() => {
+    const map: Record<string, RelatedWorktree> = {};
+    for (const task of kanbanTasks) {
+      const worktreePath = String(task.worktree_path || "").trim();
+      if (!task.id || !worktreePath) continue;
+      map[task.id] = {
+        root_id: task.worktree_root_id || task.root_id || currentRootId || "",
+        path: worktreePath,
+        branch: task.worktree_branch || undefined,
+      };
+    }
+    return map;
+  }, [currentRootId, kanbanTasks]);
+  const enrichedSessions = useMemo(() => {
+    if (Object.keys(taskWorktreeByTaskId).length === 0) {
+      return sessions;
+    }
+    let changed = false;
+    const next = sessions.map((item) => {
+      if (item.related_worktree?.path || !item.task_id) return item;
+      const fallback = taskWorktreeByTaskId[item.task_id];
+      if (!fallback) return item;
+      changed = true;
+      return { ...item, related_worktree: fallback };
+    });
+    return changed ? next : sessions;
+  }, [sessions, taskWorktreeByTaskId]);
+  const selectedSessionRootId = selectedSession?.root_id || currentRootId || "";
+  const selectedSessionForViewer = useMemo(() => {
+    if (!selectedSessionSnapshot) return null;
+    if (selectedSessionSnapshot.related_worktree?.path) {
+      return selectedSessionSnapshot;
+    }
+    const taskID = String(selectedSessionSnapshot.task_id || "").trim();
+    if (!taskID) return selectedSessionSnapshot;
+    const matchedTask =
+      (selectedKanbanTask && selectedKanbanTask.id === taskID ? selectedKanbanTask : null) ||
+      kanbanTasks.find((task) => task.id === taskID) ||
+      null;
+    const worktreePath = String(matchedTask?.worktree_path || "").trim();
+    if (!worktreePath) return selectedSessionSnapshot;
+    return {
+      ...selectedSessionSnapshot,
+      related_worktree: {
+        root_id: matchedTask?.worktree_root_id || matchedTask?.root_id || selectedSessionRootId,
+        path: worktreePath,
+        branch: matchedTask?.worktree_branch || undefined,
+      },
+    };
+  }, [kanbanTasks, selectedKanbanTask, selectedSessionRootId, selectedSessionSnapshot]);
+  const handleSessionWorktreeClick = useCallback(
+    (worktreePath: string) => {
+      const targetRoot = selectedSession?.root_id || currentRootIdRef.current || "";
+      const trimmedPath = String(worktreePath || "").trim();
+      if (!targetRoot || !trimmedPath) return;
+      if (targetRoot !== currentRootIdRef.current) {
+        setCurrentRootId(targetRoot);
+      }
+      setExpanded((prev) => Array.from(new Set([...prev, targetRoot])));
+      setProjectTreeTabRequest((prev) => ({
+        tab: "worktrees",
+        nonce: (prev?.nonce || 0) + 1,
+      }));
+      setExpandedWorktreeByRoot((prev) => ({
+        ...prev,
+        [targetRoot]: trimmedPath,
+      }));
+      setIsLeftOpen(true);
+      void refreshTaskWorktreeRef.current(targetRoot, trimmedPath, true);
+    },
+    [selectedSession?.root_id],
+  );
   const sessionView = (
     <SessionViewer
-      session={selectedSessionSnapshot}
+      session={selectedSessionForViewer}
       onRenameSession={selectedSessionSnapshot ? (name) => handleRenameSession(selectedSessionSnapshot, name) : undefined}
       onDeleteSession={selectedSessionSnapshot ? () => void handleDeleteSession(selectedSessionSnapshot) : undefined}
       onDetachSession={selectedSessionSnapshot?.parent_session_key ? () => void handleDetachSession(selectedSessionSnapshot) : undefined}
@@ -12758,6 +12895,7 @@ export function App({ onGoHome }: AppProps) {
           selectedSession?.root_id || currentRootId || ""
         ]?.root_path || null
       }
+      worktreeItems={worktreeItemsByRoot[selectedSessionRootId]}
       onFileClick={handleSelectedSessionFileClick}
       onFileLinkClick={handleSelectedSessionFileLinkClick}
       onRootClick={(root) => {
@@ -12769,6 +12907,7 @@ export function App({ onGoHome }: AppProps) {
           suppressTreeExpand: true,
         });
       }}
+      onWorktreeClick={handleSessionWorktreeClick}
       onRemoveRelatedFile={(path, head, repoPath, repoKind) =>
         void handleRemoveSessionRelatedFile(
           selectedSession?.root_id || currentRootId,
@@ -15522,6 +15661,8 @@ export function App({ onGoHome }: AppProps) {
         groups={multiProjectSessionGroups}
         selectedKey={selectedSession?.key}
         selectedRootId={(selectedSession?.root_id as string | undefined) || currentRootId || ""}
+        rootPathsById={rootPathsById}
+        worktreeItemsByRoot={worktreeItemsByRoot}
         headerAction={sessionImportMenu}
         loading={multiProjectSessionsLoading}
         emptyText={t("externalImport.empty")}
@@ -15562,9 +15703,12 @@ export function App({ onGoHome }: AppProps) {
         sessions={
           sessionSearchOpen && sessionSearchResultsMode
             ? sessionSearchResults
-            : sessions
+            : enrichedSessions
         }
         selectedKey={selectedSession?.key}
+        rootPath={currentRootId ? rootPathsById[currentRootId] : undefined}
+        rootPathsById={rootPathsById}
+        worktreeItemsByRoot={worktreeItemsByRoot}
         headerAction={sessionImportMenu}
         searchOpen={sessionSearchOpen}
         searchResultsMode={sessionSearchResultsMode}
@@ -16045,7 +16189,11 @@ export function App({ onGoHome }: AppProps) {
               }}
               onSelectSession={(session) => { void handleSelectSession(session); }}
               currentDirPath={selectedDir}
-              roots={managedRootIds.map((id) => ({ id, name: managedRootByIdRef.current[id]?.display_name || id }))}
+              roots={managedRootIds.map((id) => ({
+                id,
+                name: managedRootByIdRef.current[id]?.display_name || id,
+                rootPath: managedRootByIdRef.current[id]?.root_path || "",
+              }))}
               onOpenRecentDirectory={(target) => {
                 if (!managedRootIdsRef.current.has(target.rootId)) return;
                 // 轮切目标不回写最近列表：该列表只收“手动点击”的目录，

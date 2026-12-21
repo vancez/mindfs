@@ -241,6 +241,7 @@ type RelatedWorktree struct {
 	Path      string    `json:"path"`
 	Branch    string    `json:"branch,omitempty"`
 	Head      string    `json:"head,omitempty"`
+	Current   *bool     `json:"current,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -250,21 +251,24 @@ type SearchOptions struct {
 }
 
 type SearchHit struct {
-	Key              string     `json:"key"`
-	Type             string     `json:"type"`
-	ParentSessionKey string     `json:"parent_session_key,omitempty"`
-	ParentToolCallID string     `json:"parent_tool_call_id,omitempty"`
-	Agent            string     `json:"agent,omitempty"`
-	Model            string     `json:"model,omitempty"`
-	Shell            string     `json:"shell,omitempty"`
-	Name             string     `json:"name"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	ClosedAt         *time.Time `json:"closed_at,omitempty"`
-	MatchType        string     `json:"match_type"`
-	MatchScore       int        `json:"match_score"`
-	Seq              int        `json:"seq"`
-	Snippet          string     `json:"snippet,omitempty"`
+	Key              string           `json:"key"`
+	Type             string           `json:"type"`
+	ParentSessionKey string           `json:"parent_session_key,omitempty"`
+	ParentToolCallID string           `json:"parent_tool_call_id,omitempty"`
+	Source           string           `json:"source,omitempty"`
+	TaskID           string           `json:"task_id,omitempty"`
+	Agent            string           `json:"agent,omitempty"`
+	Model            string           `json:"model,omitempty"`
+	Shell            string           `json:"shell,omitempty"`
+	Name             string           `json:"name"`
+	RelatedWorktree  *RelatedWorktree `json:"related_worktree,omitempty"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
+	ClosedAt         *time.Time       `json:"closed_at,omitempty"`
+	MatchType        string           `json:"match_type"`
+	MatchScore       int              `json:"match_score"`
+	Seq              int              `json:"seq"`
+	Snippet          string           `json:"snippet,omitempty"`
 }
 
 // InferAgentFromSession derives the display agent from session data.

@@ -877,6 +877,7 @@ func (m *Manager) RecordRelatedWorktree(_ context.Context, key, rootID, path, br
 		Head:      strings.TrimSpace(head),
 		UpdatedAt: m.now().UTC(),
 	}
+	annotateRelatedWorktreeCurrent(session.RelatedWorktree, m.root.RootPath)
 	if err := m.upsertSessionMetaUnsafe(session); err != nil {
 		return false, err
 	}
@@ -1407,6 +1408,7 @@ WHERE key = ?`, key)
 	if err != nil {
 		return nil, err
 	}
+	annotateRelatedWorktreeCurrent(session.RelatedWorktree, m.root.RootPath)
 	return session, nil
 }
 
@@ -1426,6 +1428,7 @@ ORDER BY updated_at DESC`)
 		if err != nil {
 			return nil, err
 		}
+		annotateRelatedWorktreeCurrent(item.RelatedWorktree, m.root.RootPath)
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -2238,6 +2241,42 @@ func normalizeSessionMeta(s *Session) {
 	s.Source = strings.TrimSpace(s.Source)
 }
 
+func annotateRelatedWorktreeCurrent(wt *RelatedWorktree, rootPath string) {
+	if wt == nil || strings.TrimSpace(wt.Path) == "" || strings.TrimSpace(rootPath) == "" {
+		return
+	}
+	current := sameWorktreePath(wt.Path, rootPath)
+	wt.Current = &current
+}
+
+func normalizeWorktreePathForCompare(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	for strings.Contains(slashed, "//") {
+		slashed = strings.ReplaceAll(slashed, "//", "/")
+	}
+	isWindowsDrive := len(slashed) >= 2 && ((slashed[0] >= 'a' && slashed[0] <= 'z') || (slashed[0] >= 'A' && slashed[0] <= 'Z')) && slashed[1] == ':' && (len(slashed) == 2 || slashed[2] == '/')
+	if isWindowsDrive {
+		if len(slashed) <= 3 {
+			return strings.ToLower(slashed[:2]) + "/"
+		}
+		return strings.ToLower(strings.TrimRight(slashed, "/"))
+	}
+	if slashed == "/" {
+		return "/"
+	}
+	return strings.TrimRight(slashed, "/")
+}
+
+func sameWorktreePath(a, b string) bool {
+	na := normalizeWorktreePathForCompare(a)
+	nb := normalizeWorktreePathForCompare(b)
+	return na != "" && na == nb
+}
+
 func relatedFileIdentity(file RelatedFile) string {
 	return strings.Join([]string{
 		strings.TrimSpace(file.RepoKind),
@@ -2287,15 +2326,27 @@ func scoreSessionName(name, qLower string) int {
 }
 
 func buildSearchHit(s *Session, matchType string, score, seq int, snippet string) SearchHit {
+	var relatedWorktree *RelatedWorktree
+	if s.RelatedWorktree != nil {
+		copyWT := *s.RelatedWorktree
+		if s.RelatedWorktree.Current != nil {
+			current := *s.RelatedWorktree.Current
+			copyWT.Current = &current
+		}
+		relatedWorktree = &copyWT
+	}
 	return SearchHit{
 		Key:              s.Key,
 		Type:             s.Type,
 		ParentSessionKey: s.ParentSessionKey,
 		ParentToolCallID: s.ParentToolCallID,
+		Source:           s.Source,
+		TaskID:           s.TaskID,
 		Agent:            InferAgentFromSession(s),
 		Model:            s.Model,
 		Shell:            s.Shell,
 		Name:             s.Name,
+		RelatedWorktree:  relatedWorktree,
 		CreatedAt:        s.CreatedAt,
 		UpdatedAt:        s.UpdatedAt,
 		ClosedAt:         s.ClosedAt,

@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { sessionService, type Session } from "../services/session";
+import { WorktreeBadge } from "./WorktreeBadge";
+import { resolveSessionWorktreeBadge } from "../services/sessionWorktree";
 import { getAppearanceMode, setAppearanceMode } from "../services/appearance";
 import { isMarkdownOutlineEnabled, setMarkdownOutlineEnabled } from "./markdownOutline";
 import { nextRecentDir, type RecentDirEntry } from "../services/recentDirs";
@@ -25,7 +27,7 @@ export type SessionQuickActionsProps = {
   currentDirPath?: string | null;
   gestureConfig?: BlueRingGestureConfig;
   /** Added project directories for the dirSwitch cycler. */
-  roots?: Array<{ id: string; name: string }>;
+  roots?: Array<{ id: string; name: string; rootPath?: string }>;
   onNewSession: () => void;
   onSelectProject: (rootId: string) => void;
   onSelectSession: (session: Session) => void;
@@ -303,7 +305,34 @@ export function SessionQuickActions({
     {open && createPortal(<div ref={panelRef} role="dialog" aria-label={t("action.quickSwitch")} tabIndex={-1} style={{ position: "fixed", ...position, boxSizing: "border-box", zIndex: 1200, overflowY: "auto", padding: "6px 4px", background: "var(--menu-bg)", border: "1px solid var(--menu-border)", borderTop: 0, borderRadius: 12, boxShadow: "0 8px 32px rgba(0,0,0,0.18)" }}>
       {loading ? <div role="status" style={{ padding: "8px 6px" }}>{t("common.loading")}</div> : groups.length === 0 ? <div style={{ padding: "8px 6px", color: "var(--text-secondary)" }}>{t("action.quickSwitchEmpty")}</div> : groups.map((group, index) => <div key={group.rootId} style={{ padding: "2px 0", borderTop: index === 0 ? 0 : "1px solid var(--menu-border)" }}>
         <button className="quick-switch-row" type="button" title={group.rootName || group.rootId} style={{ ...rowStyle, fontWeight: 600, color: group.rootId === currentRootId ? "var(--accent-color)" : "var(--text-primary)" }} onClick={() => { setOpen(false); onSelectProject(group.rootId); }}>{group.rootName || group.rootId}</button>
-        {group.items.map((session) => <button className="quick-switch-row" type="button" key={session.key || session.session_key} title={session.name || session.key || session.session_key} aria-current={group.rootId === currentRootId && (session.key || session.session_key) === currentSessionKey ? "true" : undefined} style={{ ...rowStyle, paddingLeft: 18, color: "var(--text-secondary)" }} onClick={() => { setOpen(false); onSelectSession({ ...session, root_id: group.rootId }); }}>{session.name || session.key || session.session_key}</button>)}
+        {group.items.map((session) => {
+          const rootPath = roots?.find((item) => item.id === group.rootId)?.rootPath;
+          const worktreeBadge = resolveSessionWorktreeBadge(session.related_worktree, { rootPath });
+          const sessionTitle = session.name || session.key || session.session_key || "";
+          return (
+            <button
+              className="quick-switch-row"
+              type="button"
+              key={session.key || session.session_key}
+              title={worktreeBadge ? `${sessionTitle} (${worktreeBadge.title})` : sessionTitle}
+              aria-current={group.rootId === currentRootId && (session.key || session.session_key) === currentSessionKey ? "true" : undefined}
+              style={{
+                ...rowStyle,
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                paddingLeft: 18,
+                color: "var(--text-secondary)",
+              }}
+              onClick={() => { setOpen(false); onSelectSession({ ...session, root_id: group.rootId }); }}
+            >
+              <span style={{ flex: "1 1 auto", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {sessionTitle}
+              </span>
+              {worktreeBadge ? <WorktreeBadge badge={worktreeBadge} variant="compact" /> : null}
+            </button>
+          );
+        })}
       </div>)}
       <style>{`.quick-switch-row:hover, .quick-switch-row:focus-visible, .quick-switch-row[aria-current="true"] { background: rgba(59,130,246,0.1) !important; }`}</style>
     </div>, document.body)}

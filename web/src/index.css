@@ -52,6 +52,9 @@
   --root-badge-bg: rgba(99, 102, 241, 0.14);
   --root-badge-border: rgba(99, 102, 241, 0.24);
   --root-badge-text: #4f46e5;
+  --worktree-badge-bg: rgba(16, 185, 129, 0.12);
+  --worktree-badge-border: rgba(16, 185, 129, 0.28);
+  --worktree-badge-text: #047857;
 }
 
 /* Region font preferences preserve the existing type hierarchy while scaling text only. */
@@ -321,6 +324,9 @@ html {
     --root-badge-bg: rgba(129, 140, 248, 0.22);
     --root-badge-border: rgba(165, 180, 252, 0.34);
     --root-badge-text: #c7d2fe;
+    --worktree-badge-bg: rgba(52, 211, 153, 0.16);
+    --worktree-badge-border: rgba(52, 211, 153, 0.32);
+    --worktree-badge-text: #6ee7b7;
   }
 
   /* 仅修正语法高亮代码块，避免全局 pre/code 叠出双层边框 */
@@ -383,6 +389,9 @@ html {
   --root-badge-bg: rgba(129, 140, 248, 0.22);
   --root-badge-border: rgba(165, 180, 252, 0.34);
   --root-badge-text: #c7d2fe;
+  --worktree-badge-bg: rgba(52, 211, 153, 0.16);
+  --worktree-badge-border: rgba(52, 211, 153, 0.32);
+  --worktree-badge-text: #6ee7b7;
 }
 
 :root[data-theme="dark"] pre[class*="language-"],
@@ -464,6 +473,9 @@ html {
   --root-badge-bg: rgba(198, 151, 56, 0.22);
   --root-badge-border: rgba(198, 151, 56, 0.32);
   --root-badge-text: #7a561b;
+  --worktree-badge-bg: rgba(45, 106, 62, 0.14);
+  --worktree-badge-border: rgba(45, 106, 62, 0.28);
+  --worktree-badge-text: #235c32;
 }
 
 :root[data-theme="meadow"] #root {
@@ -566,6 +578,9 @@ html {
   --root-badge-bg: rgba(116, 133, 91, 0.18);
   --root-badge-border: rgba(116, 133, 91, 0.30);
   --root-badge-text: #44512f;
+  --worktree-badge-bg: rgba(65, 107, 79, 0.16);
+  --worktree-badge-border: rgba(65, 107, 79, 0.30);
+  --worktree-badge-text: #2d5239;
 }
 
 :root[data-theme="moss"] #root {

@@ -96,22 +96,25 @@ type SearchSessionsOutput struct {
 }
 
 type SessionSearchHit struct {
-	RootID           string     `json:"root_id,omitempty"`
-	Key              string     `json:"key"`
-	Type             string     `json:"type"`
-	ParentSessionKey string     `json:"parent_session_key,omitempty"`
-	ParentToolCallID string     `json:"parent_tool_call_id,omitempty"`
-	Agent            string     `json:"agent,omitempty"`
-	Model            string     `json:"model,omitempty"`
-	Shell            string     `json:"shell,omitempty"`
-	Name             string     `json:"name"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	ClosedAt         *time.Time `json:"closed_at,omitempty"`
-	MatchType        string     `json:"match_type"`
-	MatchScore       int        `json:"match_score"`
-	Seq              int        `json:"seq"`
-	Snippet          string     `json:"snippet,omitempty"`
+	RootID           string                   `json:"root_id,omitempty"`
+	Key              string                   `json:"key"`
+	Type             string                   `json:"type"`
+	ParentSessionKey string                   `json:"parent_session_key,omitempty"`
+	ParentToolCallID string                   `json:"parent_tool_call_id,omitempty"`
+	Source           string                   `json:"source,omitempty"`
+	TaskID           string                   `json:"task_id,omitempty"`
+	Agent            string                   `json:"agent,omitempty"`
+	Model            string                   `json:"model,omitempty"`
+	Shell            string                   `json:"shell,omitempty"`
+	Name             string                   `json:"name"`
+	RelatedWorktree  *session.RelatedWorktree `json:"related_worktree,omitempty"`
+	CreatedAt        time.Time                `json:"created_at"`
+	UpdatedAt        time.Time                `json:"updated_at"`
+	ClosedAt         *time.Time               `json:"closed_at,omitempty"`
+	MatchType        string                   `json:"match_type"`
+	MatchScore       int                      `json:"match_score"`
+	Seq              int                      `json:"seq"`
+	Snippet          string                   `json:"snippet,omitempty"`
 }
 
 func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListSessionsOutput, error) {
@@ -339,10 +342,13 @@ func mapSessionSearchHits(rootID string, hits []session.SearchHit) []SessionSear
 			Type:             hit.Type,
 			ParentSessionKey: hit.ParentSessionKey,
 			ParentToolCallID: hit.ParentToolCallID,
+			Source:           hit.Source,
+			TaskID:           hit.TaskID,
 			Agent:            hit.Agent,
 			Model:            hit.Model,
 			Shell:            hit.Shell,
 			Name:             hit.Name,
+			RelatedWorktree:  hit.RelatedWorktree,
 			CreatedAt:        hit.CreatedAt,
 			UpdatedAt:        hit.UpdatedAt,
 			ClosedAt:         hit.ClosedAt,

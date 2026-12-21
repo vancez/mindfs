@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,5 +163,54 @@ func TestValidateTaskAgentStage(t *testing.T) {
 				t.Fatalf("err = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestEnsureAgentSessionRecordsTaskWorktree(t *testing.T) {
+	parent := t.TempDir()
+	registry := fs.NewRegistry(filepath.Join(parent, "registry.json"))
+	projectPath := filepath.Join(parent, "project")
+	worktreePath := filepath.Join(projectPath, ".worktree", "task-7")
+	if err := os.MkdirAll(worktreePath, 0o755); err != nil {
+		t.Fatalf("MkdirAll worktreePath: %v", err)
+	}
+	dir, err := registry.Upsert(projectPath)
+	if err != nil {
+		t.Fatalf("Upsert project: %v", err)
+	}
+
+	app := &AppContext{Dirs: registry}
+	key, err := app.EnsureAgentSession(context.Background(), kanban.AgentStageExecution{
+		RootID:          dir.ID,
+		RuntimeRootPath: worktreePath,
+		Task: kanban.Task{
+			ID:               "task-7",
+			TaskNumber:       7,
+			TaskTemplateName: "Feature",
+			WorktreeBranch:   "feat/task-7",
+		},
+		Stage: kanban.StageTemplate{
+			Agent: "codex",
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureAgentSession: %v", err)
+	}
+	manager, err := app.GetSessionManager(dir.ID)
+	if err != nil {
+		t.Fatalf("GetSessionManager: %v", err)
+	}
+	sess, err := manager.Get(context.Background(), key, 0)
+	if err != nil {
+		t.Fatalf("manager.Get: %v", err)
+	}
+	if sess.RelatedWorktree == nil {
+		t.Fatal("RelatedWorktree is nil, want recorded task worktree")
+	}
+	if sess.RelatedWorktree.Path != filepath.Clean(worktreePath) {
+		t.Fatalf("RelatedWorktree.Path = %q, want %q", sess.RelatedWorktree.Path, filepath.Clean(worktreePath))
+	}
+	if sess.RelatedWorktree.Branch != "feat/task-7" {
+		t.Fatalf("RelatedWorktree.Branch = %q, want %q", sess.RelatedWorktree.Branch, "feat/task-7")
 	}
 }
