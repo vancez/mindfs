@@ -127,6 +127,8 @@ export type Session = {
   related_files?: RelatedFile[];
   related_worktree?: RelatedWorktree | null;
   pinned_at?: string | null;
+  pending?: boolean;
+  background_tasks?: BackgroundTask[];
   exchange_aux?: Record<string, ExchangeAux[]>;
   exchanges?: Array<{
     seq?: number;
@@ -151,6 +153,13 @@ export type Session = {
     compactNotice?: CompactNotice;
     pending_ack?: boolean;
   }>;
+};
+
+export type BackgroundTask = {
+  taskId: string;
+  toolUseId?: string;
+  taskType?: string;
+  description?: string;
 };
 
 export type SessionSearchHit = {
@@ -2344,6 +2353,8 @@ function cloneSession(session: Session): Session {
 function toPersistentSession(session: Session): Session {
   return {
     ...session,
+    pending: undefined,
+    background_tasks: undefined,
     exchanges: Array.isArray(session.exchanges)
       ? session.exchanges.filter((exchange) => {
           const seq = Number((exchange as any)?.seq || 0);

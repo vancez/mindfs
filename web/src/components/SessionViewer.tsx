@@ -1755,6 +1755,14 @@ function SessionViewerInner({
 
   const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : EMPTY_EXCHANGES;
   const isAwaiting = !!(session as any)?.pending;
+  const backgroundTasks = Array.isArray((session as any)?.background_tasks)
+    ? ((session as any).background_tasks as Array<{
+        taskId: string;
+        toolUseId?: string;
+        taskType?: string;
+        description?: string;
+      }>)
+    : [];
   const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } =
     useSessionStream(
       sessionKey,
@@ -5195,6 +5203,7 @@ function SessionViewerInner({
             worktreeItems,
           })}
           pending={isAwaiting}
+          backgroundTasks={backgroundTasks}
           chat={!session.type || session.type === "chat"}
           onRootClick={onRootClick}
           onWorktreeClick={onWorktreeClick}
@@ -5368,6 +5377,66 @@ function SessionViewerInner({
                   : t("session.sentWaiting")}
               </div>
             )}
+            {!(isAwaiting || isStreaming) && backgroundTasks.length > 0 && (() => {
+              const descriptions = backgroundTasks
+                .map((item) => (item?.description || "").trim())
+                .filter(Boolean);
+              const detail = descriptions.join(" · ");
+              const label =
+                backgroundTasks.length > 1
+                  ? detail
+                    ? t("session.backgroundRunningCountDetail", {
+                        count: backgroundTasks.length,
+                        detail,
+                      })
+                    : t("session.backgroundRunningCount", {
+                        count: backgroundTasks.length,
+                      })
+                  : detail
+                    ? t("session.backgroundRunningDetail", { detail })
+                    : t("session.backgroundRunning");
+              return (
+                <div
+                  data-mindfs-background-running="1"
+                  style={{
+                    marginTop: "14px",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "7px",
+                    padding: "5px 10px",
+                    borderRadius: "8px",
+                    fontSize: "12px",
+                    color: "#b45309",
+                    background: "rgba(245, 158, 11, 0.10)",
+                    border: "1px solid rgba(217, 119, 6, 0.25)",
+                    maxWidth: "100%",
+                  }}
+                >
+                  <span
+                    style={{
+                      width: "8px",
+                      height: "8px",
+                      borderRadius: "50%",
+                      border: "1.5px solid #d97706",
+                      background: "rgba(245, 158, 11, 0.4)",
+                      animation: "pulse 1.6s infinite",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span
+                    style={{
+                      minWidth: 0,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={label}
+                  >
+                    {label}
+                  </span>
+                </div>
+              );
+            })()}
 
             {relatedFiles.length > 0 && (
               <div

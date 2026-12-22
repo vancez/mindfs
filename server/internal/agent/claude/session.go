@@ -239,6 +239,10 @@ type session struct {
 
 	sawDelta       bool
 	sawMessageText bool
+	// outOfTurnActive tracks whether the stream consumer emitted content
+	// outside a user turn so an unexpected stream EOF can close the
+	// continuation cleanly instead of leaving an observer hanging.
+	outOfTurnActive bool
 	// sawSubagentText tracks which subagent refs already streamed text deltas,
 	// keyed by parent tool use id (or task id). The session-wide sawDelta flag
 	// reflects only the parent turn, so finalized subagent text needs its own
@@ -284,10 +288,19 @@ type session struct {
 	pendingText          strings.Builder
 	pendingThinking      strings.Builder
 
+	// backgroundTasks tracks non-agent background tasks (such as local_bash)
+	// that intentionally outlive a turn without holding it open. While any are
+	// active, the pool protects this session from idle eviction and the UI
+	// distinguishes it from a truly finished session.
+	backgroundTaskMu    sync.Mutex
+	backgroundTasks     map[string]types.BackgroundTask
+	backgroundTaskOrder []string
+
 	pendingToolMu    sync.Mutex
 	pendingToolCalls map[string]types.ToolCall
 	pendingToolOrder []string
 	taskInfos        map[string]claudeTaskInfo
+	toolUseToTaskID  map[string]string
 
 	// Session task list (Claude TaskCreate/TaskUpdate/TaskList/TaskGet).
 	// taskOrder preserves creation order for stable snapshots.
@@ -322,6 +335,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	defer s.turn.End(turnID)
 	s.sawMessageText = false
 	s.pendingTextSeparator = false
+	s.outOfTurnActive = false
 	// Background agents from a canceled or failed turn are no longer part of
 	// this turn; never let a stale task hold a new result open.
 	s.clearRunningAgentTasks()
@@ -680,7 +694,7 @@ func (s *session) consumeMessages() {
 		case claudeagent.PartialAssistantMessage:
 			// Incremental text / thinking tokens. Buffer and coalesce them into
 			// larger readable chunks before emitting UI updates.
-			s.handlePartialAssistantMessage(m.Event, subagentMetaFromPartial(m))
+			s.handlePartialAssistantMessage(m.Event, s.enrichSubagentMeta(subagentMetaFromPartial(m)))
 		case claudeagent.StreamEvent:
 			s.handleStreamEvent(m)
 		case claudeagent.AssistantMessage:
@@ -708,7 +722,7 @@ func (s *session) consumeMessages() {
 				continue
 			}
 			s.flushAllDeltas()
-			s.emitToolUpdate(m.ToolUseID, m.ToolName, subagentMetaFromToolProgress(m))
+			s.emitToolUpdate(m.ToolUseID, m.ToolName, s.enrichSubagentMeta(subagentMetaFromToolProgress(m)))
 		case claudeagent.CompactBoundaryMessage:
 			s.flushAllDeltas()
 			s.handleCompactBoundaryMessage(m)
@@ -741,6 +755,16 @@ func (s *session) consumeMessages() {
 		}
 	}
 
+	if s.outOfTurnActive && !s.hasPendingTurn() {
+		s.flushAllDeltas()
+		contextWindow, _ := s.ContextWindow(context.Background())
+		s.emit(types.Event{
+			Type:      types.EventTypeMessageDone,
+			SessionID: s.SessionID(),
+			Data:      types.MessageDone{ContextWindow: contextWindow},
+		})
+		s.outOfTurnActive = false
+	}
 	s.failPendingTurns(errors.New("response stream ended unexpectedly"))
 }
 
@@ -756,7 +780,10 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	s.logRawMessage(raw)
 	// On resume, Claude can finish processing an older task notification while
 	// a user prompt is already queued. The notification has its own result.
-	if m.Origin != nil && m.Origin.Kind == claudeagent.MessageOriginKindTaskNotification {
+	// When no user turn is queued, however, a task-notification result closes
+	// an autonomous background continuation turn and must emit MessageDone so
+	// MindFS can finalize and persist the continuation.
+	if m.Origin != nil && m.Origin.Kind == claudeagent.MessageOriginKindTaskNotification && s.hasPendingTurn() {
 		return
 	}
 
@@ -798,6 +825,7 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	s.sawSubagentText = nil
 	s.sawMessageText = false
 	s.pendingTextSeparator = false
+	s.outOfTurnActive = false
 	s.clearRunningAgentTasks()
 }
 
@@ -1218,7 +1246,7 @@ func (s *session) emitThoughtChunkWithMeta(content string, meta subagentMeta) {
 }
 
 func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDelta bool) {
-	meta := subagentMetaFromAssistant(msg)
+	meta := s.enrichSubagentMeta(subagentMetaFromAssistant(msg))
 	sawFinalizedText := false
 	for _, block := range msg.Message.Content {
 		switch block.Type {
@@ -1242,6 +1270,21 @@ func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDe
 			// arrives later as UserMessage + ToolUseResult.
 			s.logRawToolCallBlock(block)
 			toolCall := newRunningToolCall(block.ID, block.Name, block.Type, block.Input)
+			if !meta.hasSubagentRef() {
+				if targetTaskID := extractSubagentReuseTarget(block.Name, block.Input); targetTaskID != "" {
+					s.bindToolUseToTaskID(block.ID, targetTaskID)
+					toolCall.Meta = mergeToolCallMeta(toolCall.Meta, map[string]any{
+						"taskId": targetTaskID,
+					})
+				}
+				if normalizeToolName(block.Name) == "sendmessage" {
+					if msgPrompt := extractSendMessagePrompt(block.Input); msgPrompt != "" {
+						toolCall.Meta = mergeToolCallMeta(toolCall.Meta, map[string]any{
+							"prompt": msgPrompt,
+						})
+					}
+				}
+			}
 			toolCall.Meta = mergeToolCallMeta(toolCall.Meta, meta.toMap())
 			if isTaskListToolName(block.Name) {
 				toolCall.Meta = mergeToolCallMeta(toolCall.Meta, map[string]any{
@@ -1386,6 +1429,13 @@ func (s *session) handleTaskStartedMessage(msg claudeagent.TaskStartedMessage) {
 	})
 	if isClaudeAgentTaskType(msg.TaskType) {
 		s.markRunningAgentTask(msg.TaskID)
+	} else if isClaudeBackgroundTaskType(msg.TaskType) {
+		s.markBackgroundTaskStarted(types.BackgroundTask{
+			TaskID:      msg.TaskID,
+			ToolUseID:   msg.ToolUseID,
+			TaskType:    msg.TaskType,
+			Description: msg.Description,
+		})
 	}
 	if isIgnoredClaudeTaskType(msg.TaskType) {
 		return
@@ -1453,6 +1503,9 @@ func (s *session) handleTaskProgressMessage(msg claudeagent.TaskProgressMessage)
 
 func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 	info := s.taskInfo(msg.TaskID)
+	if isClaudeTerminalTaskStatus(msg.Patch.Status) {
+		s.markBackgroundTaskSettled(msg.TaskID)
+	}
 	if isIgnoredClaudeTaskType(info.TaskType) {
 		return
 	}
@@ -1486,6 +1539,7 @@ func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 
 func (s *session) handleTaskNotificationMessage(msg claudeagent.TaskNotificationMessage) {
 	s.markAgentTaskSettled(msg.TaskID)
+	s.markBackgroundTaskSettled(msg.TaskID)
 	info := s.taskInfo(msg.TaskID)
 	if isIgnoredClaudeTaskType(info.TaskType) {
 		return
@@ -2317,6 +2371,136 @@ func isClaudeAgentTaskType(taskType string) bool {
 	return strings.EqualFold(strings.TrimSpace(taskType), "local_agent")
 }
 
+// isClaudeBackgroundTaskType reports whether a non-agent task represents
+// independent background work (such as Bash run_in_background) that should
+// surface as a background-running session indicator and protect the process
+// from idle eviction until it finishes.
+func isClaudeBackgroundTaskType(taskType string) bool {
+	switch strings.ToLower(strings.TrimSpace(taskType)) {
+	case "local_bash", "remote_bash", "monitor", "local_monitor":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) HasBackgroundTasks() bool {
+	if s == nil {
+		return false
+	}
+	s.backgroundTaskMu.Lock()
+	defer s.backgroundTaskMu.Unlock()
+	return len(s.backgroundTasks) > 0
+}
+
+func (s *session) BackgroundTasks() []types.BackgroundTask {
+	if s == nil {
+		return nil
+	}
+	s.backgroundTaskMu.Lock()
+	defer s.backgroundTaskMu.Unlock()
+	return s.backgroundTasksSnapshotLocked()
+}
+
+func (s *session) backgroundTasksSnapshotLocked() []types.BackgroundTask {
+	if len(s.backgroundTaskOrder) == 0 {
+		return nil
+	}
+	tasks := make([]types.BackgroundTask, 0, len(s.backgroundTaskOrder))
+	for _, id := range s.backgroundTaskOrder {
+		if task, ok := s.backgroundTasks[id]; ok {
+			tasks = append(tasks, task)
+		}
+	}
+	return tasks
+}
+
+func (s *session) markBackgroundTaskStarted(task types.BackgroundTask) {
+	task.TaskID = strings.TrimSpace(task.TaskID)
+	if task.TaskID == "" {
+		return
+	}
+	task.ToolUseID = strings.TrimSpace(task.ToolUseID)
+	task.TaskType = strings.TrimSpace(task.TaskType)
+	task.Description = strings.TrimSpace(task.Description)
+
+	s.backgroundTaskMu.Lock()
+	if s.backgroundTasks == nil {
+		s.backgroundTasks = make(map[string]types.BackgroundTask)
+	}
+	existing, exists := s.backgroundTasks[task.TaskID]
+	next := existing
+	next.TaskID = task.TaskID
+	if task.ToolUseID != "" {
+		next.ToolUseID = task.ToolUseID
+	}
+	if task.TaskType != "" {
+		next.TaskType = task.TaskType
+	}
+	if task.Description != "" {
+		next.Description = task.Description
+	}
+	changed := !exists || next != existing
+	if !exists {
+		s.backgroundTaskOrder = append(s.backgroundTaskOrder, task.TaskID)
+	}
+	s.backgroundTasks[task.TaskID] = next
+	snapshot := s.backgroundTasksSnapshotLocked()
+	s.backgroundTaskMu.Unlock()
+
+	if changed {
+		s.emitBackgroundTasks(snapshot)
+	}
+}
+
+func (s *session) markBackgroundTaskSettled(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	s.backgroundTaskMu.Lock()
+	if _, exists := s.backgroundTasks[taskID]; !exists {
+		s.backgroundTaskMu.Unlock()
+		return
+	}
+	delete(s.backgroundTasks, taskID)
+	nextOrder := s.backgroundTaskOrder[:0]
+	for _, id := range s.backgroundTaskOrder {
+		if id != taskID {
+			nextOrder = append(nextOrder, id)
+		}
+	}
+	s.backgroundTaskOrder = nextOrder
+	snapshot := s.backgroundTasksSnapshotLocked()
+	s.backgroundTaskMu.Unlock()
+
+	s.emitBackgroundTasks(snapshot)
+}
+
+func (s *session) clearBackgroundTasks() {
+	s.backgroundTaskMu.Lock()
+	if len(s.backgroundTasks) == 0 {
+		s.backgroundTaskMu.Unlock()
+		return
+	}
+	s.backgroundTasks = nil
+	s.backgroundTaskOrder = nil
+	s.backgroundTaskMu.Unlock()
+
+	s.emitBackgroundTasks(nil)
+}
+
+func (s *session) emitBackgroundTasks(tasks []types.BackgroundTask) {
+	if tasks == nil {
+		tasks = []types.BackgroundTask{}
+	}
+	s.emit(types.Event{
+		Type:      types.EventTypeBackgroundTasks,
+		SessionID: s.SessionID(),
+		Data:      types.BackgroundTasksUpdate{Tasks: tasks},
+	})
+}
+
 func isClaudeTerminalTaskStatus(status claudeagent.TaskRunStatus) bool {
 	switch status {
 	case claudeagent.TaskRunStatusCompleted, claudeagent.TaskRunStatusFailed, claudeagent.TaskRunStatusKilled:
@@ -2460,6 +2644,10 @@ func (s *session) trackTaskInfo(taskID string, update claudeTaskInfo) {
 	info := s.taskInfos[taskID]
 	if value := strings.TrimSpace(update.ToolUseID); value != "" {
 		info.ToolUseID = value
+		if s.toolUseToTaskID == nil {
+			s.toolUseToTaskID = make(map[string]string)
+		}
+		s.toolUseToTaskID[value] = taskID
 	}
 	if value := strings.TrimSpace(update.TaskType); value != "" {
 		info.TaskType = value
@@ -2474,6 +2662,89 @@ func (s *session) trackTaskInfo(taskID string, update claudeTaskInfo) {
 		info.TaskDescription = value
 	}
 	s.taskInfos[taskID] = info
+}
+
+func (s *session) bindToolUseToTaskID(toolUseID, taskID string) {
+	toolUseID = strings.TrimSpace(toolUseID)
+	taskID = strings.TrimSpace(taskID)
+	if toolUseID == "" || taskID == "" {
+		return
+	}
+	s.pendingToolMu.Lock()
+	defer s.pendingToolMu.Unlock()
+	if s.toolUseToTaskID == nil {
+		s.toolUseToTaskID = make(map[string]string)
+	}
+	s.toolUseToTaskID[toolUseID] = taskID
+}
+
+func (s *session) taskIDForToolUse(toolUseID string) string {
+	toolUseID = strings.TrimSpace(toolUseID)
+	if toolUseID == "" {
+		return ""
+	}
+	s.pendingToolMu.Lock()
+	defer s.pendingToolMu.Unlock()
+	return strings.TrimSpace(s.toolUseToTaskID[toolUseID])
+}
+
+func (s *session) enrichSubagentMeta(meta subagentMeta) subagentMeta {
+	if strings.TrimSpace(meta.TaskID) == "" && strings.TrimSpace(meta.ParentToolUseID) != "" {
+		meta.TaskID = s.taskIDForToolUse(meta.ParentToolUseID)
+	}
+	if taskID := strings.TrimSpace(meta.TaskID); taskID != "" {
+		info := s.taskInfo(taskID)
+		if strings.TrimSpace(meta.SubagentType) == "" {
+			meta.SubagentType = strings.TrimSpace(info.SubagentType)
+		}
+		if strings.TrimSpace(meta.TaskDescription) == "" {
+			meta.TaskDescription = firstNonEmpty(info.TaskDescription, info.Description)
+		}
+	}
+	return meta
+}
+
+func extractSubagentReuseTarget(toolName string, input json.RawMessage) string {
+	if len(input) == 0 {
+		return ""
+	}
+	switch normalizeToolName(toolName) {
+	case "agent", "task":
+		var payload struct {
+			Resume   string `json:"resume"`
+			AgentID  string `json:"agentId"`
+			AgentID2 string `json:"agent_id"`
+		}
+		if json.Unmarshal(input, &payload) == nil {
+			return firstNonEmpty(payload.Resume, payload.AgentID, payload.AgentID2)
+		}
+	case "sendmessage":
+		var payload struct {
+			To        string `json:"to"`
+			Recipient string `json:"recipient"`
+			AgentID   string `json:"agentId"`
+			AgentID2  string `json:"agent_id"`
+		}
+		if json.Unmarshal(input, &payload) == nil {
+			return firstNonEmpty(payload.To, payload.Recipient, payload.AgentID, payload.AgentID2)
+		}
+	}
+	return ""
+}
+
+func extractSendMessagePrompt(input json.RawMessage) string {
+	if len(input) == 0 {
+		return ""
+	}
+	var payload struct {
+		Message string `json:"message"`
+		Content string `json:"content"`
+		Prompt  string `json:"prompt"`
+	}
+	if json.Unmarshal(input, &payload) == nil {
+		return firstNonEmpty(payload.Message, payload.Content, payload.Prompt)
+	}
+	return ""
 }
 
 func (s *session) taskInfo(taskID string) claudeTaskInfo {
@@ -2606,7 +2877,27 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 			update.Content = []types.ToolCallContentItem{{Type: "text", Text: result}}
 		}
 	}
+	if bgTaskID := extractBackgroundTaskID(msg.ToolUseResult); bgTaskID != "" {
+		update.Meta = mergeToolCallMeta(update.Meta, map[string]any{
+			"backgroundTaskId": bgTaskID,
+			"backgrounded":     true,
+		})
+		s.markBackgroundTaskStarted(types.BackgroundTask{
+			TaskID:      bgTaskID,
+			ToolUseID:   update.CallID,
+			TaskType:    "local_bash",
+			Description: firstNonEmpty(stringMeta(update.Meta, "description"), update.Title),
+		})
+	}
 	return update, true
+}
+
+func extractBackgroundTaskID(raw any) string {
+	payload, ok := toolResultPayload(raw)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(stringField(payload, "backgroundTaskId"))
 }
 
 // subagentToolResultUpdate completes a tool call whose result message carries
@@ -2662,6 +2953,9 @@ func (s *session) handleAgentTaskToolResult(raw any) (types.ToolCall, bool, bool
 		return types.ToolCall{}, false, false
 	}
 	base, popped := s.popPendingAgentTaskCall(agentID, stringField(payload, "description"))
+	if popped && strings.TrimSpace(base.CallID) != "" {
+		s.bindToolUseToTaskID(base.CallID, agentID)
+	}
 	if status != "async_launched" && !isAsync {
 		return types.ToolCall{}, false, true
 	}
@@ -4216,7 +4510,26 @@ func (s *session) emit(event types.Event) {
 	// turn-scoped state, so callbacks must never overlap.
 	s.emitMu.Lock()
 	defer s.emitMu.Unlock()
+	if !s.hasPendingTurn() && isOutOfTurnContentEvent(event.Type) {
+		s.outOfTurnActive = true
+	}
 	handler(event)
+}
+
+func isOutOfTurnContentEvent(eventType types.EventType) bool {
+	switch eventType {
+	case types.EventTypeMessageChunk,
+		types.EventTypeThoughtChunk,
+		types.EventTypeToolCall,
+		types.EventTypeToolUpdate,
+		types.EventTypeTodoUpdate,
+		types.EventTypeTaskUpdate,
+		types.EventTypePlanUpdate,
+		types.EventTypeCompact:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *session) logRawMessage(raw []byte) {
@@ -4388,7 +4701,14 @@ func (s *session) completeTurn(err error) {
 	waiter <- err
 }
 
+func (s *session) hasPendingTurn() bool {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	return len(s.turns) > 0
+}
+
 func (s *session) failPendingTurns(err error) {
+	s.clearBackgroundTasks()
 	s.settleAbandonedToolCalls(abandonedToolCallStreamEndedReason)
 	s.turnMu.Lock()
 	pending := s.turns

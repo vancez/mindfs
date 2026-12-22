@@ -158,6 +158,13 @@ type ThreadEventSubscriber interface {
 	SubscribeThreadEvents(ctx context.Context) error
 }
 
+// BackgroundTaskTracker optionally reports background tasks (such as Claude
+// local_bash commands) that continue running after a turn finishes.
+type BackgroundTaskTracker interface {
+	HasBackgroundTasks() bool
+	BackgroundTasks() []BackgroundTask
+}
+
 type ExternalSessionSummary struct {
 	Agent          string    `json:"agent"`
 	AgentSessionID string    `json:"agent_session_id"`
@@ -300,9 +307,10 @@ const (
 	EventTypePlanUpdate    EventType = "plan_update"
 	EventTypeCompact       EventType = "compact_notice"
 	EventTypeLogin         EventType = "login_notice"
-	EventTypeMessageDone   EventType = "message_done"
-	EventTypeContextUpdate EventType = "context_update"
-	EventTypeRecovery      EventType = "recovery"
+	EventTypeMessageDone     EventType = "message_done"
+	EventTypeContextUpdate   EventType = "context_update"
+	EventTypeRecovery        EventType = "recovery"
+	EventTypeBackgroundTasks EventType = "background_tasks"
 )
 
 // Event is a normalized session update emitted by any agent backend.
@@ -352,6 +360,22 @@ type ContextUpdate struct {
 
 type RecoveryStatus struct {
 	Message string `json:"message"`
+}
+
+// BackgroundTask represents a non-blocking background task (such as a Claude
+// local_bash command) that may outlive the turn that launched it and later
+// trigger an autonomous follow-up reply.
+type BackgroundTask struct {
+	TaskID      string `json:"taskId"`
+	ToolUseID   string `json:"toolUseId,omitempty"`
+	TaskType    string `json:"taskType,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// BackgroundTasksUpdate carries the full snapshot of currently running
+// background tasks for a session.
+type BackgroundTasksUpdate struct {
+	Tasks []BackgroundTask `json:"tasks"`
 }
 
 type TodoItem struct {

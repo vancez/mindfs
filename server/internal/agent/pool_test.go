@@ -687,3 +687,70 @@ func TestLoadConfigWithExtraMergesSingleExtraConfigAfterDefaultConfig(t *testing
 		t.Fatalf("token station url = %q", cfg.TokenStationURL)
 	}
 }
+
+type backgroundTrackedPoolSession struct {
+	id         string
+	hasBgTasks bool
+	closed     bool
+}
+
+func (s *backgroundTrackedPoolSession) SendMessage(context.Context, string) error { return nil }
+func (s *backgroundTrackedPoolSession) AnswerQuestion(context.Context, agenttypes.AskUserAnswer) error {
+	return nil
+}
+func (s *backgroundTrackedPoolSession) CurrentModel() string                   { return "" }
+func (s *backgroundTrackedPoolSession) SetModel(context.Context, string) error { return nil }
+func (s *backgroundTrackedPoolSession) ListModels(context.Context) (agenttypes.ModelList, error) {
+	return agenttypes.ModelList{}, nil
+}
+func (s *backgroundTrackedPoolSession) SetMode(context.Context, string) error   { return nil }
+func (s *backgroundTrackedPoolSession) SetPlanMode(context.Context, bool) error { return nil }
+func (s *backgroundTrackedPoolSession) ListModes(context.Context) (agenttypes.ModeList, error) {
+	return agenttypes.ModeList{}, nil
+}
+func (s *backgroundTrackedPoolSession) ListCommands(context.Context) (agenttypes.CommandList, error) {
+	return agenttypes.CommandList{}, nil
+}
+func (s *backgroundTrackedPoolSession) CancelCurrentTurn() error    { return nil }
+func (s *backgroundTrackedPoolSession) OnUpdate(func(agenttypes.Event)) {}
+func (s *backgroundTrackedPoolSession) SessionID() string           { return s.id }
+func (s *backgroundTrackedPoolSession) ContextWindow(context.Context) (agenttypes.ContextWindow, error) {
+	return agenttypes.ContextWindow{}, nil
+}
+func (s *backgroundTrackedPoolSession) Close() error {
+	s.closed = true
+	return nil
+}
+func (s *backgroundTrackedPoolSession) HasBackgroundTasks() bool { return s.hasBgTasks }
+func (s *backgroundTrackedPoolSession) BackgroundTasks() []agenttypes.BackgroundTask {
+	if !s.hasBgTasks {
+		return nil
+	}
+	return []agenttypes.BackgroundTask{{TaskID: "bg-1", TaskType: "local_bash"}}
+}
+
+func TestPoolIdleReleaseSkipsSessionWithActiveBackgroundTasks(t *testing.T) {
+	pool := NewPool(Config{Agents: []Definition{{Name: "claude", Protocol: ProtocolClaudeSDK}}})
+	defer pool.CloseAll()
+
+	sess := &backgroundTrackedPoolSession{id: "s-bg", hasBgTasks: true}
+	now := time.Now()
+	pool.mu.Lock()
+	pool.sessions["claude-s-bg"] = &sessionEntry{
+		sessionKey: "claude-s-bg",
+		agentName:  "claude",
+		protocol:   ProtocolClaudeSDK,
+		session:    sess,
+		lastUsedAt: now.Add(-2 * time.Hour),
+	}
+	pool.mu.Unlock()
+
+	if released := pool.ReleaseIdleSessions(10*time.Minute, now); released != 0 || sess.closed {
+		t.Fatalf("expected active background tasks to prevent idle release, released=%d closed=%v", released, sess.closed)
+	}
+
+	sess.hasBgTasks = false
+	if released := pool.ReleaseIdleSessions(10*time.Minute, now); released != 1 || !sess.closed {
+		t.Fatalf("expected idle release once background tasks settled, released=%d closed=%v", released, sess.closed)
+	}
+}

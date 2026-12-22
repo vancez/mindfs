@@ -238,3 +238,30 @@ func TestSanitizeClaudeProjectPathTruncatesAndHashesLongPaths(t *testing.T) {
 		})
 	}
 }
+
+
+func TestClaudeRelationsParserPreservesOriginalParentToolCallOnResume(t *testing.T) {
+	p := newClaudeRelationsParser()
+	lines := []string{
+		`{"message":{"content":[{"type":"tool_use","id":"call_00","name":"Agent","input":{"description":"Initial research","subagent_type":"Explore","model":"sonnet"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"call_00"}]},"toolUseResult":{"agentId":"a63264b651f528ea9","agentType":"Explore"}}`,
+		`{"message":{"content":[{"type":"tool_use","id":"call_02","name":"Agent","input":{"resume":"a63264b651f528ea9","description":"Follow-up"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"call_02"}]},"toolUseResult":{"agentId":"a63264b651f528ea9","agentType":"Explore"}}`,
+	}
+	for _, line := range lines {
+		if err := p.Feed(line); err != nil {
+			t.Fatalf("Feed err: %v", err)
+		}
+	}
+	rels := p.Snapshot()
+	rel, ok := rels["a63264b651f528ea9"]
+	if !ok {
+		t.Fatalf("missing relation for a63264b651f528ea9: %#v", rels)
+	}
+	if rel.ParentToolCallID != "call_00" {
+		t.Fatalf("ParentToolCallID = %q, want call_00 (must preserve original spawn call)", rel.ParentToolCallID)
+	}
+	if rel.Title != "Initial research" {
+		t.Fatalf("Title = %q, want Initial research", rel.Title)
+	}
+}

@@ -999,6 +999,7 @@ func (s *Service) DeleteSession(ctx context.Context, in DeleteSessionInput) ([]s
 		keys = []string{strings.TrimSpace(in.Key)}
 	}
 	for _, key := range keys {
+		deactivateOutOfTurnObserver(ctx, key)
 		cancelActiveSessionTurn(in.RootID, key)
 	}
 	if cleaner, ok := s.Registry.(interface {
@@ -1244,11 +1245,18 @@ type SendMessageInput struct {
 	Content                string
 	UserTimestamp          time.Time
 	ClientCtx              ClientContext
-	OnStart                func(MessageStart)
-	OnUpdate               func(agenttypes.Event)
-	OnSubSessionCreated    func(*session.Session)
-	OnSubSessionUpdate     func(sessionKey string, update agenttypes.Event)
-	OnAgentDefaultsChanged func(agentName string)
+	OnStart                     func(MessageStart)
+	OnUpdate                    func(agenttypes.Event)
+	OnBackgroundTasks           func([]agenttypes.BackgroundTask)
+	OnOutOfTurnStart            func(OutOfTurnStart)
+	OnOutOfTurnUpdate           func(agenttypes.Event)
+	OnOutOfTurnDone             func(error)
+	OnOutOfTurnSubSessionCreate func(*session.Session)
+	OnOutOfTurnSubSessionUpdate func(sessionKey string, update agenttypes.Event)
+	DeferOutOfTurnStart         bool
+	OnSubSessionCreated         func(*session.Session)
+	OnSubSessionUpdate          func(sessionKey string, update agenttypes.Event)
+	OnAgentDefaultsChanged      func(agentName string)
 }
 
 type MessageStart struct {
@@ -2305,6 +2313,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	sendLock := getSessionSendLock(in.Key)
 	sendLock.Lock()
 	defer sendLock.Unlock()
+	deactivateOutOfTurnObserver(ctx, in.Key)
 	turnCtx, turnCancel := context.WithCancel(ctx)
 	registerActiveTurn(in.RootID, in.Key, turnCancel)
 	defer unregisterActiveTurn(in.RootID, in.Key)
@@ -2424,6 +2433,12 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	})
 	attachSessionUpdates := func(runtime agenttypes.Session) {
 		runtime.OnUpdate(func(update agenttypes.Event) {
+			if update.Type == agenttypes.EventTypeBackgroundTasks {
+				if bg, ok := update.Data.(agenttypes.BackgroundTasksUpdate); ok && in.OnBackgroundTasks != nil {
+					in.OnBackgroundTasks(bg.Tasks)
+				}
+				return
+			}
 			update = normalizeAgentUpdatePaths(root, update)
 			if claudeSubagents.Handle(context.Background(), update) {
 				return
@@ -2607,6 +2622,45 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	resolvedModel := resolveRuntimeModel(current, sess, in.Model)
 	resolvedEffort := resolveRuntimeEffort(in.Agent, current, in.Effort)
 	resolvedFastService = resolveRuntimeFastService(in.Agent, current, in.FastService)
+
+	var outOfTurnObs *outOfTurnObserver
+	// Only attach an out-of-turn observer to runtimes that track background
+	// tasks and emit explicit out-of-turn MessageDone boundaries (such as
+	// Claude SDK). ACP sessions only emit MessageDone when a Prompt RPC
+	// returns, so a late session/update notification would otherwise open an
+	// out-of-turn run that never completes.
+	if supportsOutOfTurnObserver(sess) && (in.OnOutOfTurnUpdate != nil || in.OnBackgroundTasks != nil) {
+		subCreate := in.OnOutOfTurnSubSessionCreate
+		if subCreate == nil {
+			subCreate = in.OnSubSessionCreated
+		}
+		subUpdate := in.OnOutOfTurnSubSessionUpdate
+		if subUpdate == nil {
+			subUpdate = in.OnSubSessionUpdate
+		}
+		outOfTurnObs = s.attachOutOfTurnObserver(outOfTurnConfig{
+			RootID:              in.RootID,
+			SessionKey:          current.Key,
+			Agent:               in.Agent,
+			Model:               resolvedModel,
+			Mode:                resolvedMode,
+			Effort:              resolvedEffort,
+			FastService:         resolvedFastService,
+			RootAbs:             rootAbs,
+			ManagedRootAbs:      managedRootAbs,
+			Root:                root,
+			Manager:             manager,
+			Pool:                agentPool,
+			Watcher:             watcher,
+			Runtime:             sess,
+			OnBackgroundTasks:   in.OnBackgroundTasks,
+			OnStart:             in.OnOutOfTurnStart,
+			OnUpdate:            in.OnOutOfTurnUpdate,
+			OnDone:              in.OnOutOfTurnDone,
+			OnSubSessionCreated: subCreate,
+			OnSubSessionUpdate:  subUpdate,
+		})
+	}
 	if prefs := s.Registry.GetPreferences(); prefs != nil {
 		if changed, err := prefs.UpdateAgentDefaultsIfChanged(in.Agent, resolvedModel, resolvedEffort, resolvedFastService); err != nil {
 			log.Printf("[preferences] agent_defaults.update.error agent=%s err=%v", strings.TrimSpace(in.Agent), err)
@@ -2642,6 +2696,9 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	}
 	if err := manager.UpdateAgentState(ctx, current, in.Agent, contextLineCount(current.Exchanges), sess.SessionID()); err != nil {
 		return err
+	}
+	if outOfTurnObs != nil && !in.DeferOutOfTurnStart {
+		outOfTurnObs.Start()
 	}
 
 	prober := s.Registry.GetProber()
@@ -2767,21 +2824,29 @@ type claudeSubagentRouter struct {
 	byRef    map[string]*claudeSyntheticSubagent
 	children []*claudeSyntheticSubagent
 	// pendingContext holds subagent usage that arrived before the child was
-	// materialized by a text/tool stream. It is keyed by parent tool use id
-	// and flushed when ensure() creates or loads the child.
+	// materialized by a text/tool stream. It is keyed by parent tool use id or
+	// durable task id and flushed when ensure() creates or loads the child.
 	pendingContext map[string]agenttypes.Event
-	// taskPrompts keeps the parent Agent/Task tool-call prompt per call id so
+	// taskPrompts keeps the parent Agent/Task/SendMessage prompt per call id so
 	// the live child session can be seeded with the same user message the
 	// on-disk subagent log uses.
 	taskPrompts map[string]string
+	// taskByToolUse maps a parent invocation tool_use_id to the subagent's
+	// durable taskId/agentId so resumed invocations route to the same child.
+	taskByToolUse map[string]string
+	// seededPrompts records parent tool_use_ids whose user prompt has already
+	// been appended to the child session, preventing duplicate user bubbles.
+	seededPrompts map[string]bool
 }
 
 type claudeSyntheticSubagent struct {
-	key     string
-	child   *session.Session
-	runtime *syntheticAgentSession
-	done    func()
-	closed  bool
+	key             string
+	child           *session.Session
+	runtime         *syntheticAgentSession
+	done            func()
+	closed          bool
+	activeToolUseID string
+	durableID       string
 }
 
 func newClaudeSubagentRouter(in subagentSessionInput) *claudeSubagentRouter {
@@ -2795,15 +2860,18 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 	if r == nil || r.in.Parent == nil || r.in.Manager == nil {
 		return false
 	}
-	r.rememberParentTaskPrompt(update)
+	r.rememberParentTaskPrompt(ctx, update)
 	if r.handleSubagentTerminalSummary(ctx, update) {
 		return false
 	}
-	ref := claudeSubagentRefFromUpdate(update)
+	ref := r.enrichRef(claudeSubagentRefFromUpdate(update))
 	if !ref.hasRef() {
 		return false
 	}
 	if isClaudeParentTaskLifecycle(update) {
+		return false
+	}
+	if isParentSendMessageCall(update) {
 		return false
 	}
 	if strings.TrimSpace(ref.ParentToolUseID) == "" && r.find(ref) == nil {
@@ -2832,9 +2900,20 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 		return false
 	}
 	if r.isClosed(child) {
-		// A closed child still owns its ref; consume the update instead of
-		// letting it leak into the parent session.
-		return true
+		// If the same subagent is reused by a NEW parent tool invocation (e.g.
+		// SendMessage or Agent(resume)) within the same parent turn, reopen it
+		// on the same child session instead of dropping its second turn.
+		newToolUseID := strings.TrimSpace(ref.ParentToolUseID)
+		if update.Type != agenttypes.EventTypeMessageDone && newToolUseID != "" && newToolUseID != r.activeToolUseID(child) {
+			if err := r.reopen(ctx, child, ref); err != nil {
+				log.Printf("[subagent/claude] session.reopen.error root=%s parent=%s child=%s err=%v", r.in.RootID, r.in.Parent.Key, child.key, err)
+				return true
+			}
+		} else {
+			// A closed child still owns its ref; consume stray trailing events
+			// instead of letting them leak into the parent session.
+			return true
+		}
 	}
 	if update.Type == agenttypes.EventTypeMessageDone {
 		if !r.markClosed(child) {
@@ -2843,6 +2922,28 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 	}
 	child.runtime.emit(update)
 	return true
+}
+
+func (r *claudeSubagentRouter) enrichRef(ref claudeSubagentRef) claudeSubagentRef {
+	if strings.TrimSpace(ref.TaskID) != "" || strings.TrimSpace(ref.ParentToolUseID) == "" {
+		return ref
+	}
+	r.mu.Lock()
+	taskID := r.taskByToolUse[strings.TrimSpace(ref.ParentToolUseID)]
+	r.mu.Unlock()
+	if taskID != "" {
+		ref.TaskID = taskID
+	}
+	return ref
+}
+
+func (r *claudeSubagentRouter) activeToolUseID(child *claudeSyntheticSubagent) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if child == nil {
+		return ""
+	}
+	return child.activeToolUseID
 }
 
 func (r *claudeSubagentRouter) routeContextUpdate(ref claudeSubagentRef, update agenttypes.Event) {
@@ -2859,21 +2960,37 @@ func (r *claudeSubagentRouter) routeContextUpdate(ref claudeSubagentRef, update 
 		r.pendingContext = make(map[string]agenttypes.Event)
 	}
 	r.pendingContext[key] = update
+	if tid := strings.TrimSpace(ref.TaskID); tid != "" {
+		r.pendingContext[tid] = update
+	}
 	r.mu.Unlock()
 }
 
-func (r *claudeSubagentRouter) flushPendingContext(child *claudeSyntheticSubagent, key string) {
-	if child == nil || key == "" {
+func (r *claudeSubagentRouter) flushPendingContext(child *claudeSyntheticSubagent, keys ...string) {
+	if child == nil || len(keys) == 0 {
 		return
 	}
+	var flushed []agenttypes.Event
 	r.mu.Lock()
-	update, ok := r.pendingContext[key]
-	if ok {
-		delete(r.pendingContext, key)
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if update, ok := r.pendingContext[key]; ok {
+			delete(r.pendingContext, key)
+			flushed = append(flushed, update)
+		}
 	}
 	r.mu.Unlock()
-	if ok {
-		child.runtime.emit(update)
+	if len(flushed) > 0 {
+		// Emit only the latest buffered context snapshot.
+		child.runtime.emit(flushed[len(flushed)-1])
 	}
 }
 
@@ -2893,22 +3010,54 @@ func (r *claudeSubagentRouter) markClosed(child *claudeSyntheticSubagent) bool {
 	return true
 }
 
-// rememberParentTaskPrompt records the prompt of an Agent/Task tool call so the
-// synthetic child can start with the same user message as the imported log.
-// The first non-empty prompt per call id wins.
-func (r *claudeSubagentRouter) rememberParentTaskPrompt(update agenttypes.Event) {
+// rememberParentTaskPrompt records the prompt and durable taskId of an
+// Agent/Task/SendMessage tool call so both initial and resumed child turns
+// route to the same child session and seed their user prompt.
+func (r *claudeSubagentRouter) rememberParentTaskPrompt(ctx context.Context, update agenttypes.Event) {
 	if update.Type != agenttypes.EventTypeToolCall && update.Type != agenttypes.EventTypeToolUpdate {
 		return
 	}
 	toolCall, ok := update.Data.(agenttypes.ToolCall)
-	if !ok || toolCall.Kind != agenttypes.ToolKindTask {
+	if !ok {
 		return
 	}
-	callID := firstNonEmptyString(toolCall.CallID, stringMeta(toolCall.Meta, "parentToolUseId"))
+	isParentTask := toolCall.Kind == agenttypes.ToolKindTask
+	isSendMsg := isParentSendMessageCall(update)
+	if !isParentTask && !isSendMsg {
+		return
+	}
+	// Ignore child-owned tool calls (where parentToolUseId != callId).
+	parentToolUseID := stringMeta(toolCall.Meta, "parentToolUseId")
+	if !isParentTask && parentToolUseID != "" && parentToolUseID != strings.TrimSpace(toolCall.CallID) {
+		return
+	}
+	callID := firstNonEmptyString(toolCall.CallID, parentToolUseID)
 	if callID == "" {
 		return
 	}
-	if _, exists := r.taskPrompts[callID]; exists {
+	taskID := stringMeta(toolCall.Meta, "taskId")
+	if taskID != "" {
+		var upgradeChild *claudeSyntheticSubagent
+		r.mu.Lock()
+		if r.taskByToolUse == nil {
+			r.taskByToolUse = make(map[string]string)
+		}
+		r.taskByToolUse[callID] = taskID
+		if child := r.byRef["tool:"+callID]; child != nil {
+			r.byRef["task:"+taskID] = child
+			if child.durableID != taskID {
+				upgradeChild = child
+			}
+		}
+		r.mu.Unlock()
+		if upgradeChild != nil {
+			r.upgradeChildBinding(ctx, upgradeChild, taskID)
+		}
+	}
+	r.mu.Lock()
+	_, promptExists := r.taskPrompts[callID]
+	r.mu.Unlock()
+	if promptExists {
 		return
 	}
 	prompt := stringMeta(toolCall.Meta, "prompt")
@@ -2924,10 +3073,92 @@ func (r *claudeSubagentRouter) rememberParentTaskPrompt(update agenttypes.Event)
 	if prompt == "" {
 		return
 	}
+	r.mu.Lock()
 	if r.taskPrompts == nil {
 		r.taskPrompts = make(map[string]string)
 	}
 	r.taskPrompts[callID] = prompt
+	r.mu.Unlock()
+}
+
+func (r *claudeSubagentRouter) upgradeChildBinding(ctx context.Context, child *claudeSyntheticSubagent, taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if child == nil || taskID == "" {
+		return
+	}
+	bindingID := "claude-subagent:" + taskID
+	r.mu.Lock()
+	if child.durableID == taskID {
+		r.mu.Unlock()
+		return
+	}
+	child.durableID = taskID
+	if child.runtime != nil {
+		child.runtime.id = bindingID
+	}
+	childKey := child.key
+	r.mu.Unlock()
+	if err := r.in.Manager.UpsertAgentBinding(ctx, session.AgentBinding{
+		SessionKey:     childKey,
+		Agent:          r.in.Agent,
+		AgentSessionID: bindingID,
+	}); err != nil {
+		log.Printf("[subagent/claude] binding.upgrade.error root=%s parent=%s child=%s task=%s err=%v", r.in.RootID, r.in.Parent.Key, childKey, taskID, err)
+	}
+}
+
+func (r *claudeSubagentRouter) seedPromptOnce(ctx context.Context, child *session.Session, callID string) *session.Session {
+	callID = strings.TrimSpace(callID)
+	if child == nil || callID == "" {
+		return child
+	}
+	r.mu.Lock()
+	prompt := r.taskPrompts[callID]
+	alreadySeeded := r.seededPrompts[callID]
+	if prompt != "" && !alreadySeeded {
+		if r.seededPrompts == nil {
+			r.seededPrompts = make(map[string]bool)
+		}
+		r.seededPrompts[callID] = true
+	}
+	r.mu.Unlock()
+	if prompt == "" || alreadySeeded {
+		return child
+	}
+	if err := r.in.Manager.AddExchangeForAgent(ctx, child, "user", prompt, r.in.Agent, r.in.Mode, r.in.Effort, r.in.FastService); err != nil {
+		log.Printf("[subagent/claude] prompt.seed.error root=%s parent=%s child=%s err=%v", r.in.RootID, r.in.Parent.Key, child.Key, err)
+		return child
+	}
+	if reloaded, err := r.in.Manager.Get(ctx, child.Key, 0); err == nil && reloaded != nil {
+		return reloaded
+	}
+	return child
+}
+
+func (r *claudeSubagentRouter) reopen(ctx context.Context, child *claudeSyntheticSubagent, ref claudeSubagentRef) error {
+	loaded, err := r.in.Manager.Get(ctx, child.key, 0)
+	if err != nil {
+		return err
+	}
+	loaded = r.seedPromptOnce(ctx, loaded, ref.ParentToolUseID)
+	durable := firstNonEmptyString(ref.TaskID, child.durableID, ref.ParentToolUseID, loaded.Key)
+	runtime := &syntheticAgentSession{id: "claude-subagent:" + durable}
+	done := attachBackgroundSessionUpdates(context.Background(), r.in, loaded, runtime)
+	r.mu.Lock()
+	child.child = loaded
+	child.runtime = runtime
+	child.done = done
+	child.closed = false
+	child.activeToolUseID = strings.TrimSpace(ref.ParentToolUseID)
+	child.durableID = durable
+	for _, key := range ref.keys() {
+		if key != "" {
+			r.byRef[key] = child
+		}
+	}
+	r.mu.Unlock()
+	r.flushPendingContext(child, ref.ParentToolUseID, ref.TaskID)
+	return nil
 }
 
 func (r *claudeSubagentRouter) FinishAll() {
@@ -2966,7 +3197,7 @@ func (r *claudeSubagentRouter) handleSubagentTerminalSummary(ctx context.Context
 	} else {
 		return false
 	}
-	child := r.find(claudeSubagentRefFromUpdate(update))
+	child := r.find(r.enrichRef(claudeSubagentRefFromUpdate(update)))
 	if child == nil && toolCall.RawType == "subagent_result" {
 		child = r.onlyOpenChild()
 	}
@@ -3001,26 +3232,62 @@ func (r *claudeSubagentRouter) onlyOpenChild() *claudeSyntheticSubagent {
 	return found
 }
 
+func (r *claudeSubagentRouter) lookupExistingBinding(ctx context.Context, ref claudeSubagentRef) (*session.AgentBinding, error) {
+	candidates := make([]string, 0, 2)
+	if tid := strings.TrimSpace(ref.TaskID); tid != "" {
+		candidates = append(candidates, "claude-subagent:"+tid)
+	}
+	if ptid := strings.TrimSpace(ref.ParentToolUseID); ptid != "" && ptid != strings.TrimSpace(ref.TaskID) {
+		candidates = append(candidates, "claude-subagent:"+ptid)
+	}
+	for _, agentSessionID := range candidates {
+		existing, err := r.in.Manager.FindAgentBindingByAgentSession(ctx, r.in.Agent, agentSessionID)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			return existing, nil
+		}
+	}
+	return nil, nil
+}
+
 func (r *claudeSubagentRouter) ensure(ctx context.Context, ref claudeSubagentRef, source *agenttypes.ToolCall) (*claudeSyntheticSubagent, error) {
 	keys := ref.keys()
 	if child := r.find(ref); child != nil {
 		r.bindKeys(child, keys)
+		if tid := strings.TrimSpace(ref.TaskID); tid != "" && child.durableID != tid {
+			r.upgradeChildBinding(ctx, child, tid)
+		}
 		return child, nil
 	}
-	primary := ref.key()
-	if primary == "" {
+	durable := ref.durableKey()
+	if durable == "" {
 		return nil, nil
 	}
-	if existing, err := r.in.Manager.FindAgentBindingByAgentSession(ctx, r.in.Agent, "claude-subagent:"+primary); err != nil {
+	if existing, err := r.lookupExistingBinding(ctx, ref); err != nil {
 		return nil, err
 	} else if existing != nil {
 		loaded, err := r.in.Manager.Get(ctx, existing.SessionKey, 0)
 		if err != nil {
 			return nil, err
 		}
+		// When reusing an existing child session for a new SendMessage /
+		// Agent(resume) turn, append the new prompt as a user exchange before
+		// streaming the child's next reply.
+		if len(loaded.Exchanges) > 0 && strings.TrimSpace(ref.ParentToolUseID) != "" {
+			loaded = r.seedPromptOnce(ctx, loaded, ref.ParentToolUseID)
+		}
+		if tid := strings.TrimSpace(ref.TaskID); tid != "" && existing.AgentSessionID != "claude-subagent:"+tid {
+			_ = r.in.Manager.UpsertAgentBinding(ctx, session.AgentBinding{
+				SessionKey:     loaded.Key,
+				Agent:          r.in.Agent,
+				AgentSessionID: "claude-subagent:" + tid,
+			})
+		}
 		child := r.attach(loaded, ref)
 		r.bindKeys(child, keys)
-		r.flushPendingContext(child, primary)
+		r.flushPendingContext(child, ref.ParentToolUseID, ref.TaskID)
 		return child, nil
 	}
 	parentToolCallID := firstNonEmptyString(ref.ParentToolUseID, sourceCallID(source), ref.TaskID)
@@ -3039,23 +3306,19 @@ func (r *claudeSubagentRouter) ensure(ctx context.Context, ref claudeSubagentRef
 	if err := r.in.Manager.UpsertAgentBinding(ctx, session.AgentBinding{
 		SessionKey:     child.Key,
 		Agent:          r.in.Agent,
-		AgentSessionID: "claude-subagent:" + primary,
+		AgentSessionID: "claude-subagent:" + durable,
 	}); err != nil {
 		return nil, err
 	}
 	// Mirror the imported subagent log: the child starts with the task prompt
 	// as its user message instead of an agent-only transcript.
-	if prompt := r.taskPrompts[parentToolCallID]; prompt != "" {
-		if err := r.in.Manager.AddExchangeForAgent(ctx, child, "user", prompt, r.in.Agent, r.in.Mode, r.in.Effort, r.in.FastService); err != nil {
-			log.Printf("[subagent/claude] prompt.seed.error root=%s parent=%s child=%s err=%v", r.in.RootID, r.in.Parent.Key, child.Key, err)
-		}
-	}
+	child = r.seedPromptOnce(ctx, child, parentToolCallID)
 	attached := r.attach(child, ref)
 	r.bindKeys(attached, keys)
 	if r.in.OnCreated != nil {
 		r.in.OnCreated(child)
 	}
-	r.flushPendingContext(attached, primary)
+	r.flushPendingContext(attached, ref.ParentToolUseID, ref.TaskID)
 	return attached, nil
 }
 
@@ -3071,17 +3334,20 @@ func (r *claudeSubagentRouter) find(ref claudeSubagentRef) *claudeSyntheticSubag
 }
 
 func (r *claudeSubagentRouter) attach(child *session.Session, ref claudeSubagentRef) *claudeSyntheticSubagent {
-	// Keep the runtime id in the same namespace as the binding created in
-	// ensure(): finish() persists it through UpdateAgentState, and a raw tool id
-	// would overwrite the external "claude-subagent:<id>" identity.
-	runtime := &syntheticAgentSession{id: "claude-subagent:" + firstNonEmptyString(ref.ParentToolUseID, ref.TaskID, child.Key)}
+	// Prefer the durable TaskID (agentId) over ephemeral ParentToolUseID so
+	// finish() preserves the durable "claude-subagent:<agentId>" identity
+	// across resumed invocations and matches external session imports.
+	durable := firstNonEmptyString(ref.TaskID, ref.ParentToolUseID, child.Key)
+	runtime := &syntheticAgentSession{id: "claude-subagent:" + durable}
 	in := r.in
 	done := attachBackgroundSessionUpdates(context.Background(), in, child, runtime)
 	attached := &claudeSyntheticSubagent{
-		key:     child.Key,
-		child:   child,
-		runtime: runtime,
-		done:    done,
+		key:             child.Key,
+		child:           child,
+		runtime:         runtime,
+		done:            done,
+		activeToolUseID: strings.TrimSpace(ref.ParentToolUseID),
+		durableID:       durable,
 	}
 	r.mu.Lock()
 	r.children = append(r.children, attached)
@@ -3114,13 +3380,17 @@ func (r claudeSubagentRef) key() string {
 	return firstNonEmptyString(r.ParentToolUseID, r.TaskID)
 }
 
+func (r claudeSubagentRef) durableKey() string {
+	return firstNonEmptyString(r.TaskID, r.ParentToolUseID)
+}
+
 func (r claudeSubagentRef) keys() []string {
 	keys := make([]string, 0, 2)
-	if value := strings.TrimSpace(r.ParentToolUseID); value != "" {
-		keys = append(keys, "tool:"+value)
-	}
 	if value := strings.TrimSpace(r.TaskID); value != "" {
 		keys = append(keys, "task:"+value)
+	}
+	if value := strings.TrimSpace(r.ParentToolUseID); value != "" {
+		keys = append(keys, "tool:"+value)
 	}
 	return keys
 }
@@ -3173,6 +3443,24 @@ func isClaudeParentTaskLifecycle(update agenttypes.Event) bool {
 	}
 	toolCall, ok := update.Data.(agenttypes.ToolCall)
 	return ok && toolCall.Kind == agenttypes.ToolKindTask && toolCall.RawType == "claude_task"
+}
+
+func isParentSendMessageCall(update agenttypes.Event) bool {
+	if update.Type != agenttypes.EventTypeToolCall && update.Type != agenttypes.EventTypeToolUpdate {
+		return false
+	}
+	toolCall, ok := update.Data.(agenttypes.ToolCall)
+	if !ok {
+		return false
+	}
+	// A parent SendMessage / send_message call carries taskId (target agent)
+	// without belonging to another parentToolUseId.
+	if parentID := stringMeta(toolCall.Meta, "parentToolUseId"); parentID != "" && parentID != strings.TrimSpace(toolCall.CallID) {
+		return false
+	}
+	title := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(toolCall.Title), "_", ""))
+	rawType := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(toolCall.RawType), "_", ""))
+	return title == "sendmessage" || rawType == "sendmessage"
 }
 
 func toolCallFromUpdate(update agenttypes.Event) *agenttypes.ToolCall {
@@ -3352,7 +3640,8 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	var thoughtBuffer strings.Builder
 	lastResponseUpdateType := ""
 	var doneMu sync.Mutex
-	doneSent := false
+	turnDirty := false
+	persistedTurns := 0
 	// Usage arrives from the child runtime's stream while finish() may run on
 	// the subscription/caller goroutine, so the latest values are guarded.
 	var usageMu sync.Mutex
@@ -3400,21 +3689,42 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	}
 	finish := func(emit bool) {
 		doneMu.Lock()
-		if doneSent {
+		hasContent := turnDirty || responseText != "" || len(auxBuffer) > 0 || thoughtBuffer.Len() > 0
+		if !hasContent && persistedTurns > 0 {
 			doneMu.Unlock()
 			return
 		}
-		doneSent = true
-		doneMu.Unlock()
-		defer in.Manager.ClearPendingExchangeAux(context.Background(), child.Key)
+		if emit && !hasContent {
+			// Cleanup call on an already-settled turn: nothing new to persist.
+			cw, tu := takeUsage()
+			if cw.TotalTokens == 0 && tu == nil {
+				doneMu.Unlock()
+				return
+			}
+		}
 		flushThought()
+		textToPersist := responseText
+		auxToPersist := append([]session.ExchangeAux(nil), auxBuffer...)
+		responseText = ""
+		auxBuffer = auxBuffer[:0]
+		lastResponseUpdateType = ""
+		currentThoughtID = ""
+		seenToolCalls = make(map[string]bool)
+		turnDirty = false
+		persistedTurns++
+		doneMu.Unlock()
+
+		defer in.Manager.ClearPendingExchangeAux(context.Background(), child.Key)
+		if latest, err := in.Manager.Get(ctx, child.Key, 0); err == nil && latest != nil {
+			child = latest
+		}
 		contextWindow, tokenUsage := takeUsage()
 		exchangeCtx := session.WithExchangeTokenUsage(ctx, tokenUsage)
-		if err := in.Manager.AddExchangeForAgent(exchangeCtx, child, "agent", responseText, in.Agent, in.Mode, in.Effort, in.FastService); err != nil {
+		if err := in.Manager.AddExchangeForAgent(exchangeCtx, child, "agent", textToPersist, in.Agent, in.Mode, in.Effort, in.FastService); err != nil {
 			log.Printf("[subagent] persist.agent.error root=%s session=%s err=%v", in.RootID, child.Key, err)
 			return
 		}
-		for _, aux := range dedupeExchangeAuxBuffer(auxBuffer) {
+		for _, aux := range dedupeExchangeAuxBuffer(auxToPersist) {
 			aux = hydratePendingToolCallAux(ctx, in.Manager, child.Key, aux)
 			if err := in.Manager.AddExchangeAux(ctx, child.Key, aux); err != nil {
 				log.Printf("[subagent] persist.aux.error root=%s session=%s err=%v", in.RootID, child.Key, err)
@@ -3429,6 +3739,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		if err := in.Manager.UpdateAgentState(ctx, child, in.Agent, contextLineCount(child.Exchanges), runtime.SessionID()); err != nil {
 			log.Printf("[subagent] persist.agent_state.error root=%s session=%s err=%v", in.RootID, child.Key, err)
 		}
+		doneMu.Lock()
+		plannedAssistantSeq = len(child.Exchanges) + 1
+		doneMu.Unlock()
 		if emit && in.OnUpdate != nil {
 			in.OnUpdate(child.Key, agenttypes.Event{
 				Type: agenttypes.EventTypeMessageDone,
@@ -3440,6 +3753,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		switch update.Type {
 		case agenttypes.EventTypeThoughtChunk:
 			if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				if currentThoughtID == "" {
 					currentThoughtID = "thought-" + randomHex(8)
 				}
@@ -3472,6 +3788,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		clientUpdate := compactAgentUpdate(update)
 		if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
 			if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				if shouldPersistToolCallAux(toolCall) {
 					toolCallCopy := toolCall
 					auxBuffer = append(auxBuffer, session.ExchangeAux{
@@ -3485,6 +3804,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypePlanUpdate {
 			if plan, ok := update.Data.(agenttypes.PlanUpdate); ok && strings.TrimSpace(plan.Content) != "" {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				planCopy := plan
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:  plannedAssistantSeq,
@@ -3495,6 +3817,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeTodoUpdate {
 			if todo, ok := update.Data.(agenttypes.TodoUpdate); ok && len(todo.Items) > 0 {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				todoCopy := todo
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:  plannedAssistantSeq,
@@ -3505,6 +3830,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeTaskUpdate {
 			if tasks, ok := update.Data.(agenttypes.TaskListUpdate); ok {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				tasksCopy := agenttypes.TaskListUpdate{Items: append([]agenttypes.TaskItem(nil), tasks.Items...)}
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:   plannedAssistantSeq,
@@ -3515,6 +3843,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeCompact {
 			if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				compactCopy := compact
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:     plannedAssistantSeq,
@@ -3525,6 +3856,9 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeMessageChunk {
 			if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
+				doneMu.Lock()
+				turnDirty = true
+				doneMu.Unlock()
 				responseText = appendResponseChunk(responseText, lastResponseUpdateType, chunk.Content)
 				lastResponseUpdateType = string(update.Type)
 			}

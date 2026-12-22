@@ -6,7 +6,7 @@ import { rootBadgeButtonStyle, rootBadgeStyle } from "./rootBadgeStyle";
 import { useI18n, type Locale } from "../i18n";
 import { copyText } from "../services/clipboard";
 import { reportError } from "../services/error";
-import { sessionService, type RelatedWorktree } from "../services/session";
+import { sessionService, type BackgroundTask, type RelatedWorktree } from "../services/session";
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
 import { WorktreeBadge } from "./WorktreeBadge";
 import { resolveSessionWorktreeBadge, type WorktreeBadgeInfo, type WorktreeLookupItem } from "../services/sessionWorktree";
@@ -30,6 +30,7 @@ export type SessionItem = {
   pinned_at?: string | null;
   closed_at?: string;
   pending?: boolean;
+  background_tasks?: BackgroundTask[];
   related_files?: Array<{ path: string }>;
   related_worktree?: RelatedWorktree | null;
   search_seq?: number;
@@ -1847,6 +1848,39 @@ function SessionCard({
                 boxShadow: "0 0 0 1.5px rgba(37,99,235,0.14)",
               }}
             />
+          ) : Array.isArray(session.background_tasks) && session.background_tasks.length > 0 ? (
+            (() => {
+              const bgTasks = session.background_tasks;
+              const descriptions = bgTasks
+                .map((item) => (item?.description || "").trim())
+                .filter(Boolean);
+              const baseLabel =
+                bgTasks.length > 1
+                  ? t("sessionList.backgroundRunningCount", { count: bgTasks.length })
+                  : t("sessionList.backgroundRunning");
+              const titleText =
+                descriptions.length > 0
+                  ? `${baseLabel}: ${descriptions.join(" / ")}`
+                  : baseLabel;
+              return (
+                <span
+                  data-mindfs-session-background="1"
+                  aria-label={baseLabel}
+                  title={titleText}
+                  style={{
+                    width: "8px",
+                    height: "8px",
+                    borderRadius: "999px",
+                    flexShrink: 0,
+                    boxSizing: "border-box",
+                    border: "1.5px solid #d97706",
+                    background: "rgba(245, 158, 11, 0.35)",
+                    animation: "mindfs-bound-pulse 2.2s ease-in-out infinite",
+                    boxShadow: "0 0 0 1.5px rgba(217,119,6,0.18)",
+                  }}
+                />
+              );
+            })()
           ) : (
             <span
               style={{

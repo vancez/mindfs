@@ -34,6 +34,7 @@ type StreamHub struct {
 	focusedClients  map[string]bool
 	sessionClients  map[string]map[string]struct{}
 	pendingSessions map[string]*SessionPendingState
+	backgroundTasks map[string]*sessionBackgroundState
 	replayStates    map[string]*ClientReplayState
 	completed       map[string]*CompletedSessionState
 	edits           map[string]bool
@@ -97,6 +98,19 @@ type ReplyingSessionState struct {
 	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
+type sessionBackgroundState struct {
+	RootID    string
+	Tasks     []agenttypes.BackgroundTask
+	UpdatedAt time.Time
+}
+
+type BackgroundTaskSessionState struct {
+	RootID          string                      `json:"rootId"`
+	SessionKey      string                      `json:"sessionKey"`
+	BackgroundTasks []agenttypes.BackgroundTask `json:"backgroundTasks"`
+	UpdatedAt       time.Time                   `json:"updatedAt"`
+}
+
 type PendingSessionSnapshot struct {
 	RootID       string
 	SessionTitle string
@@ -122,6 +136,7 @@ func NewStreamHub(e2eeManager *e2ee.Manager) *StreamHub {
 		focusedClients:  make(map[string]bool),
 		sessionClients:  make(map[string]map[string]struct{}),
 		pendingSessions: make(map[string]*SessionPendingState),
+		backgroundTasks: make(map[string]*sessionBackgroundState),
 		replayStates:    make(map[string]*ClientReplayState),
 		completed:       make(map[string]*CompletedSessionState),
 	}
@@ -674,6 +689,10 @@ func (h *StreamHub) PromoteQueuedSessionMessage(sessionKey, queueID string) ([]Q
 }
 
 func (h *StreamHub) SetPendingReply(rootID, sessionKey, sessionTitle string) {
+	h.SetPendingReplyAt(rootID, sessionKey, sessionTitle, 0)
+}
+
+func (h *StreamHub) SetPendingReplyAt(rootID, sessionKey, sessionTitle string, baseExchangeSeq int) {
 	if blank(sessionKey) {
 		return
 	}
@@ -684,6 +703,9 @@ func (h *StreamHub) SetPendingReply(rootID, sessionKey, sessionTitle string) {
 	state.RootID = rootID
 	state.SessionTitle = strings.TrimSpace(sessionTitle)
 	state.Active = true
+	if baseExchangeSeq > 0 {
+		state.BaseExchangeSeq = baseExchangeSeq
+	}
 	if state.UpdatedAt.IsZero() {
 		state.UpdatedAt = time.Now().UTC()
 	}
@@ -1003,6 +1025,125 @@ func (h *StreamHub) BroadcastSessionUserMessageAt(
 		}
 		h.SendToClient(clientID, resp)
 	}
+}
+
+func cloneBackgroundTasks(tasks []agenttypes.BackgroundTask) []agenttypes.BackgroundTask {
+	if len(tasks) == 0 {
+		return nil
+	}
+	out := make([]agenttypes.BackgroundTask, len(tasks))
+	copy(out, tasks)
+	return out
+}
+
+func backgroundTasksEqual(left, right []agenttypes.BackgroundTask) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// SetSessionBackgroundTasks replaces the live background task snapshot for a
+// session and reports whether the snapshot changed.
+func (h *StreamHub) SetSessionBackgroundTasks(rootID, sessionKey string, tasks []agenttypes.BackgroundTask) bool {
+	if h == nil || blank(sessionKey) {
+		return false
+	}
+	cleaned := cloneBackgroundTasks(tasks)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.backgroundTasks == nil {
+		h.backgroundTasks = make(map[string]*sessionBackgroundState)
+	}
+	existing := h.backgroundTasks[sessionKey]
+	if len(cleaned) == 0 {
+		if existing == nil {
+			return false
+		}
+		delete(h.backgroundTasks, sessionKey)
+		return true
+	}
+	if existing != nil && existing.RootID == rootID && backgroundTasksEqual(existing.Tasks, cleaned) {
+		return false
+	}
+	h.backgroundTasks[sessionKey] = &sessionBackgroundState{
+		RootID:    rootID,
+		Tasks:     cleaned,
+		UpdatedAt: time.Now().UTC(),
+	}
+	return true
+}
+
+func (h *StreamHub) ClearSessionBackgroundTasks(sessionKey string) {
+	if h == nil || blank(sessionKey) {
+		return
+	}
+	h.mu.Lock()
+	delete(h.backgroundTasks, sessionKey)
+	h.mu.Unlock()
+}
+
+func (h *StreamHub) SessionBackgroundTasks(sessionKey string) []agenttypes.BackgroundTask {
+	if h == nil || blank(sessionKey) {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	state := h.backgroundTasks[sessionKey]
+	if state == nil || len(state.Tasks) == 0 {
+		return nil
+	}
+	return cloneBackgroundTasks(state.Tasks)
+}
+
+func (h *StreamHub) ListBackgroundTaskSessions() []BackgroundTaskSessionState {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	items := make([]BackgroundTaskSessionState, 0, len(h.backgroundTasks))
+	for sessionKey, state := range h.backgroundTasks {
+		if state == nil || len(state.Tasks) == 0 || blank(sessionKey) || blank(state.RootID) {
+			continue
+		}
+		items = append(items, BackgroundTaskSessionState{
+			RootID:          state.RootID,
+			SessionKey:      sessionKey,
+			BackgroundTasks: cloneBackgroundTasks(state.Tasks),
+			UpdatedAt:       state.UpdatedAt,
+		})
+	}
+	return items
+}
+
+// BroadcastSessionBackgroundTasks updates and broadcasts a session's active
+// background tasks (e.g. Claude local_bash) so all connected clients can
+// distinguish background-running sessions from truly finished ones.
+func (h *StreamHub) BroadcastSessionBackgroundTasks(rootID, sessionKey string, tasks []agenttypes.BackgroundTask) {
+	if h == nil || blank(rootID) || blank(sessionKey) {
+		return
+	}
+	if !h.SetSessionBackgroundTasks(rootID, sessionKey, tasks) {
+		return
+	}
+	payloadTasks := cloneBackgroundTasks(tasks)
+	if payloadTasks == nil {
+		payloadTasks = []agenttypes.BackgroundTask{}
+	}
+	h.BroadcastAll(WSResponse{
+		Type: "session.background_tasks.updated",
+		Payload: map[string]any{
+			"root_id":          rootID,
+			"session_key":      sessionKey,
+			"background_tasks": payloadTasks,
+		},
+	})
 }
 
 // BroadcastSessionPending notifies every connected client when a session

@@ -260,8 +260,8 @@ func TestClaudeTaskNotificationResultDoesNotCompletePendingPrompt(t *testing.T) 
 	}
 }
 
-func TestClaudeLocalBashTaskLifecycleIsIgnored(t *testing.T) {
-	events := make([]types.Event, 0, 3)
+func TestClaudeLocalBashTaskLifecycleTracksBackgroundStateWithoutToolCards(t *testing.T) {
+	events := make([]types.Event, 0, 4)
 	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
 		events = append(events, event)
 	}}
@@ -272,6 +272,9 @@ func TestClaudeLocalBashTaskLifecycleIsIgnored(t *testing.T) {
 		TaskType:    "local_bash",
 		Description: "Run shell command",
 	})
+	if !s.HasBackgroundTasks() {
+		t.Fatal("local_bash task should be tracked as an active background task")
+	}
 	s.handleTaskProgressMessage(claudeagent.TaskProgressMessage{
 		TaskID:       "task-1",
 		ToolUseID:    "tool-1",
@@ -282,9 +285,85 @@ func TestClaudeLocalBashTaskLifecycleIsIgnored(t *testing.T) {
 		TaskID: "task-1",
 		Patch:  claudeagent.TaskUpdatePatch{Status: claudeagent.TaskRunStatusCompleted},
 	})
+	if s.HasBackgroundTasks() {
+		t.Fatal("completed local_bash task should clear active background tasks")
+	}
 
-	if len(events) != 0 {
-		t.Fatalf("events = %#v, want none", events)
+	if len(events) != 2 {
+		t.Fatalf("events = %#v, want start and clear background_tasks events only", events)
+	}
+	for _, ev := range events {
+		if ev.Type != types.EventTypeBackgroundTasks {
+			t.Fatalf("unexpected non-background event %#v for local_bash", ev)
+		}
+	}
+	started := events[0].Data.(types.BackgroundTasksUpdate)
+	if len(started.Tasks) != 1 || started.Tasks[0].TaskID != "task-1" || started.Tasks[0].Description != "Run shell command" {
+		t.Fatalf("started tasks = %#v", started.Tasks)
+	}
+	cleared := events[1].Data.(types.BackgroundTasksUpdate)
+	if len(cleared.Tasks) != 0 {
+		t.Fatalf("cleared tasks = %#v, want empty", cleared.Tasks)
+	}
+}
+
+func TestClaudeBackgroundBashToolResultAndOutOfTurnNotification(t *testing.T) {
+	var events []types.Event
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "call-bash-1",
+		Title:  "Wait for song",
+		Status: "running",
+		Kind:   types.ToolKindExecute,
+		Meta:   map[string]any{"description": "Wait for song"},
+	})
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"stdout":           "",
+			"stderr":           "",
+			"backgroundTaskId": "bg-1",
+		},
+	})
+	if !ok {
+		t.Fatal("expected toolResultUpdate to return updated tool call")
+	}
+	if update.Meta["backgroundTaskId"] != "bg-1" || update.Meta["backgrounded"] != true {
+		t.Fatalf("unexpected tool update meta: %#v", update.Meta)
+	}
+	if !s.HasBackgroundTasks() {
+		t.Fatal("expected backgroundTaskId tool result to track background task")
+	}
+
+	// Task finishes after the initial turn ended (no pending user turns).
+	s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
+		Subtype:   "task_notification",
+		TaskID:    "bg-1",
+		ToolUseID: "call-bash-1",
+		Status:    claudeagent.TaskNotificationStatusCompleted,
+		Summary:   "Background command completed",
+	})
+	if s.HasBackgroundTasks() {
+		t.Fatal("task notification should settle background task")
+	}
+
+	// Autonomous follow-up turn triggered by the task notification emits a
+	// result with origin.kind = task-notification while no user prompt is pending.
+	events = events[:0]
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Subtype: "success",
+		Origin:  &claudeagent.MessageOrigin{Kind: claudeagent.MessageOriginKindTaskNotification},
+		Result:  "Migration finished.",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 20, OutputTokens: 5},
+	}, nil)
+
+	if len(events) != 2 || events[0].Type != types.EventTypeMessageChunk || events[1].Type != types.EventTypeMessageDone {
+		t.Fatalf("out-of-turn notification events = %#v, want chunk + message_done", events)
+	}
+	if chunk := events[0].Data.(types.MessageChunk); chunk.Content != "Migration finished." {
+		t.Fatalf("unexpected continuation chunk: %q", chunk.Content)
 	}
 }
 
@@ -1993,5 +2072,72 @@ func TestWaitForAssistantAskUserSeesPendingToolCall(t *testing.T) {
 	sess.trackPendingToolCall(types.ToolCall{CallID: "call-1"})
 	if !sess.waitForAssistantAskUser(context.Background(), "call-1") {
 		t.Fatal("expected the assistant tool card to suppress the synthetic card")
+	}
+}
+
+
+func TestClaudeSubagentReuseEnrichesTaskIDFromSendMessageAndResume(t *testing.T) {
+	var events []types.Event
+	s := &session{
+		sessionID: "claude-parent",
+		onUpdate:  func(ev types.Event) { events = append(events, ev) },
+	}
+
+	// Turn 1: Agent tool_use followed by task_started binds call_00 -> agent-123.
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:       "agent-123",
+		ToolUseID:    "call_00",
+		TaskType:     "local_agent",
+		Description:  "Check MCP lifecycle",
+		SubagentType: "claude-code-guide",
+	})
+
+	// Turn 2: Parent invokes SendMessage to reuse agent-123 under a brand-new tool_use_id call_02.
+	sendInput := json.RawMessage(`{"to":"agent-123","summary":"Ask about server mode","message":"Does Claude have server mode?"}`)
+	var sendMsg claudeagent.AssistantMessage
+	sendMsg.Message.Content = []claudeagent.ContentBlock{
+		{Type: "tool_use", ID: "call_02", Name: "SendMessage", Input: sendInput},
+	}
+	s.handleAssistantMessage(sendMsg, false)
+
+	// Child replies under ParentToolUseID=call_02 (SDK omits TaskID on AssistantMessage).
+	parentID := "call_02"
+	childMsg := claudeagent.AssistantMessage{ParentToolUseID: &parentID}
+	childMsg.Message.Content = []claudeagent.ContentBlock{
+		{Type: "text", Text: "No shared daemon mode."},
+	}
+	s.handleAssistantMessage(childMsg, false)
+
+	var foundSendCall bool
+	var foundChildChunk bool
+	for _, ev := range events {
+		if ev.Type == types.EventTypeToolCall {
+			if tc, ok := ev.Data.(types.ToolCall); ok && tc.CallID == "call_02" {
+				foundSendCall = true
+				if got := stringMeta(tc.Meta, "taskId"); got != "agent-123" {
+					t.Fatalf("SendMessage meta taskId = %q, want agent-123", got)
+				}
+				if got := stringMeta(tc.Meta, "prompt"); got != "Does Claude have server mode?" {
+					t.Fatalf("SendMessage meta prompt = %q", got)
+				}
+			}
+		}
+		if ev.Type == types.EventTypeMessageChunk {
+			if chunk, ok := ev.Data.(types.MessageChunk); ok && chunk.ParentToolUseID == "call_02" {
+				foundChildChunk = true
+				if chunk.TaskID != "agent-123" {
+					t.Fatalf("child chunk TaskID = %q, want agent-123", chunk.TaskID)
+				}
+				if chunk.SubagentType != "claude-code-guide" {
+					t.Fatalf("child chunk SubagentType = %q, want claude-code-guide", chunk.SubagentType)
+				}
+			}
+		}
+	}
+	if !foundSendCall {
+		t.Fatal("expected SendMessage tool call event")
+	}
+	if !foundChildChunk {
+		t.Fatal("expected child MessageChunk with enriched TaskID")
 	}
 }

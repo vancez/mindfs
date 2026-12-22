@@ -41,6 +41,7 @@ import {
   truncateSessionHistory,
   type MultiRootSessionGroup,
   type SyncSessionResult,
+  type BackgroundTask,
   type RelatedFile,
   type RelatedWorktree,
   type Session,
@@ -441,6 +442,7 @@ export type SessionItem = {
     token_usage?: TokenUsage;
   }>;
   pending?: boolean;
+  background_tasks?: BackgroundTask[];
 };
 
 type MultiProjectSessionGroup = {
@@ -625,9 +627,32 @@ function toSessionItem(
         ? { related_worktree: session.related_worktree }
         : {}),
     pending: typeof session?.pending === "boolean" ? session.pending : undefined,
+    background_tasks: normalizeBackgroundTasks(session?.background_tasks),
   };
 }
+
+function normalizeBackgroundTasks(raw: unknown): BackgroundTask[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const tasks: BackgroundTask[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+    if (!taskId) continue;
+    tasks.push({
+      taskId,
+      toolUseId: typeof rec.toolUseId === "string" ? rec.toolUseId.trim() : undefined,
+      taskType: typeof rec.taskType === "string" ? rec.taskType.trim() : undefined,
+      description: typeof rec.description === "string" ? rec.description.trim() : undefined,
+    });
+  }
+  return tasks;
+}
 type Exchange = {
+  seq?: number;
+  persisted?: boolean;
   role: string;
   agent?: string;
   model?: string;
@@ -1622,6 +1647,7 @@ export function App({ onGoHome }: AppProps) {
   const [multiProjectSessionsLoading, setMultiProjectSessionsLoading] = useState(false);
   const [multiProjectPendingByKey, setMultiProjectPendingByKey] = useState<Record<string, boolean>>({});
   const multiProjectPendingRef = useRef<Record<string, boolean>>({});
+  const multiProjectBackgroundTasksRef = useRef<Record<string, BackgroundTask[]>>({});
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const [sessionSearchResultsMode, setSessionSearchResultsMode] = useState(false);
   const [sessionSearchQuery, setSessionSearchQuery] = useState("");
@@ -3457,6 +3483,7 @@ export function App({ onGoHome }: AppProps) {
         sessions: group.sessions.map((session) => {
           const key = rootSessionKey(group.rootId, session.key || session.session_key);
           const override = pendingByKey[key];
+          const bgOverride = multiProjectBackgroundTasksRef.current[key];
           return {
             ...(session as any),
             // Server-reported pending covers sessions whose stream events only
@@ -3466,6 +3493,10 @@ export function App({ onGoHome }: AppProps) {
             // response, otherwise finished replies keep blinking.
             pending:
               typeof override === "boolean" ? override : !!(session as any).pending,
+            background_tasks:
+              bgOverride !== undefined
+                ? bgOverride
+                : (session as any).background_tasks,
           } as SessionItem;
         }),
       })),
@@ -4379,7 +4410,12 @@ export function App({ onGoHome }: AppProps) {
       const updateList = (prevList: Exchange[]) => {
         const list = [...(prevList || [])];
         const last = list.length > 0 ? list[list.length - 1] : null;
-        if (last && (last.role === "agent" || last.role === "assistant")) {
+        if (
+          last &&
+          (last.role === "agent" || last.role === "assistant") &&
+          last.persisted !== true &&
+          !(typeof (last as any).seq === "number" && (last as any).seq > 0)
+        ) {
           list[list.length - 1] = {
             ...last,
             agent: runtimeMeta.agent || last.agent,
@@ -5623,6 +5659,9 @@ export function App({ onGoHome }: AppProps) {
     try {
       const payload = await apiProtectedJSON<any>(appPath("/api/replying-sessions"));
       const items = Array.isArray(payload?.sessions) ? payload.sessions : [];
+      const bgItems = Array.isArray(payload?.background_sessions)
+        ? payload.background_sessions
+        : [];
       // The endpoint is a complete snapshot: anything it omits is not
       // replying, so explicitly clear previously known pending keys. Otherwise
       // a pending flag baked into an older session list keeps blinking.
@@ -5637,6 +5676,21 @@ export function App({ onGoHome }: AppProps) {
           next[rootSessionKey(rootID, sessionKey)] = true;
         }
       }
+      const nextBg: Record<string, BackgroundTask[]> = {};
+      for (const key of Object.keys(multiProjectBackgroundTasksRef.current)) {
+        nextBg[key] = [];
+      }
+      for (const item of bgItems) {
+        const rootID = String(item?.rootId || item?.root_id || "");
+        const sessionKey = String(item?.sessionKey || item?.session_key || "");
+        const tasks = normalizeBackgroundTasks(
+          item?.backgroundTasks ?? item?.background_tasks,
+        );
+        if (rootID && sessionKey && tasks && tasks.length > 0) {
+          nextBg[rootSessionKey(rootID, sessionKey)] = tasks;
+        }
+      }
+      multiProjectBackgroundTasksRef.current = nextBg;
       multiProjectPendingRef.current = next;
       setMultiProjectPendingByKey(next);
       setMultiProjectSessionGroups((groups) => applyPendingToMultiProjectGroups(groups, next));
@@ -7655,6 +7709,67 @@ export function App({ onGoHome }: AppProps) {
       setMultiProjectSessionPending(rootID, sessionKey, true);
     },
     [bumpCacheVersion, rootSessionKey, setDrawerSessionForRoot, setMultiProjectSessionPending, setSelectedPendingByKey],
+  );
+
+  const updateSessionBackgroundTasks = useCallback(
+    (rootID: string, sessionKey: string, tasks: BackgroundTask[]) => {
+      if (!rootID || !sessionKey) return;
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      if (cached) {
+        sessionCacheRef.current[cacheKey] = {
+          ...(cached as any),
+          background_tasks: tasks,
+        } as Session;
+        bumpCacheVersion();
+      }
+      setSelectedSession((prev) => {
+        const prevKey = prev?.key || prev?.session_key;
+        const prevRoot =
+          (prev?.root_id as string | undefined) || currentRootIdRef.current;
+        if (!prev || prevKey !== sessionKey || prevRoot !== rootID) {
+          return prev;
+        }
+        return {
+          ...(prev as any),
+          background_tasks: tasks,
+        } as SessionItem;
+      });
+      const drawer = drawerSessionByRootRef.current[rootID];
+      if (drawer && (drawer.key || (drawer as any).session_key) === sessionKey) {
+        setDrawerSessionForRoot(rootID, {
+          ...(drawer as any),
+          background_tasks: tasks,
+        } as Session);
+      }
+      if (currentRootIdRef.current === rootID) {
+        setSessions((prev) =>
+          prev.map((item) => {
+            const itemKey = item.key || item.session_key;
+            if (itemKey !== sessionKey) {
+              return item;
+            }
+            return {
+              ...(item as any),
+              background_tasks: tasks,
+            } as SessionItem;
+          }),
+        );
+      }
+      multiProjectBackgroundTasksRef.current = {
+        ...multiProjectBackgroundTasksRef.current,
+        [cacheKey]: tasks,
+      };
+      setMultiProjectSessionGroups((groups) =>
+        applyPendingToMultiProjectGroups(groups, multiProjectPendingRef.current),
+      );
+    },
+    [
+      applyPendingToMultiProjectGroups,
+      bumpCacheVersion,
+      rootSessionKey,
+      setDrawerSessionForRoot,
+    ],
   );
 
   const handleRemoveQueuedMessage = useCallback(
@@ -11111,6 +11226,18 @@ export function App({ onGoHome }: AppProps) {
           }
           break;
         }
+        case "session.background_tasks.updated": {
+          const rootID =
+            typeof payload?.root_id === "string" ? payload.root_id : "";
+          const sessionKey =
+            typeof payload?.session_key === "string" ? payload.session_key : "";
+          if (!rootID || !sessionKey) {
+            break;
+          }
+          const tasks = normalizeBackgroundTasks(payload?.background_tasks) || [];
+          updateSessionBackgroundTasks(rootID, sessionKey, tasks);
+          break;
+        }
         case "session.deleted": {
           const rootID =
             typeof payload?.root_id === "string" ? payload.root_id : "";
@@ -11355,6 +11482,13 @@ export function App({ onGoHome }: AppProps) {
               } else {
                 handleSessionStreamDone(rootID, sessionKey);
               }
+            }
+            if (Array.isArray(payload.session.background_tasks)) {
+              updateSessionBackgroundTasks(
+                rootID,
+                sessionKey,
+                normalizeBackgroundTasks(payload.session.background_tasks) || [],
+              );
             }
             const cacheKey = rootSessionKey(rootID, sessionKey);
             const cached =
@@ -11626,6 +11760,7 @@ export function App({ onGoHome }: AppProps) {
     applyLiveContextWindow,
     clearSessionStale,
     markSessionPending,
+    updateSessionBackgroundTasks,
     markSessionStale,
     resolvePendingForSession,
     setSelectedPendingByKey,

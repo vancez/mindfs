@@ -3416,3 +3416,229 @@ func TestSvnRelatedFileDiffRejectsRepoPathOutsideRoot(t *testing.T) {
 		t.Fatalf("GetSvnRelatedFileDiff error = %v, want outside-root rejection", err)
 	}
 }
+
+
+func TestClaudeSubagentRouterReusesSameChildAcrossParentTurns(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	var created []*session.Session
+	newRouter := func() *claudeSubagentRouter {
+		return newClaudeSubagentRouter(subagentSessionInput{
+			RootID:  root.ID,
+			Parent:  parent,
+			Agent:   "claude",
+			Model:   "sonnet",
+			Mode:    "default",
+			Effort:  "medium",
+			Manager: manager,
+			OnCreated: func(child *session.Session) {
+				created = append(created, child)
+			},
+		})
+	}
+
+	// Parent Turn 1: spawn subagent a63264b651f528ea9 via call_00.
+	r1 := newRouter()
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_00",
+			Title:   "Check MCP lifecycle",
+			Status:  "running",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "tool_use",
+			Meta:    map[string]any{"prompt": "First question"},
+		},
+	})
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_00",
+			Title:   "Check MCP lifecycle",
+			Status:  "running",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta: map[string]any{
+				"parentToolUseId": "call_00",
+				"taskId":          "a63264b651f528ea9",
+				"taskDescription": "Check MCP lifecycle",
+			},
+		},
+	})
+	// Chunk arrives without TaskID; router resolves taskId via call_00 mapping.
+	if !r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "First answer", ParentToolUseID: "call_00"},
+	}) {
+		t.Fatal("turn 1 subagent chunk not consumed")
+	}
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_00", TaskID: "a63264b651f528ea9"},
+	})
+	r1.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created after turn 1 = %d, want 1", len(created))
+	}
+
+	// Parent Turn 2: fresh router, SendMessage reuses a63264b651f528ea9 via call_02.
+	r2 := newRouter()
+	if consumed := r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_02",
+			Title:   "SendMessage",
+			Status:  "running",
+			Kind:    agenttypes.ToolKindOther,
+			RawType: "tool_use",
+			Meta: map[string]any{
+				"taskId": "a63264b651f528ea9",
+				"prompt": "Follow-up question",
+			},
+		},
+	}); consumed {
+		t.Fatal("parent SendMessage tool call should stay on parent")
+	}
+	if !r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Second answer", ParentToolUseID: "call_02"},
+	}) {
+		t.Fatal("turn 2 resumed subagent chunk not consumed")
+	}
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_02"},
+	})
+	r2.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created after turn 2 reuse = %d, want 1 (must reuse same child session)", len(created))
+	}
+	loaded, err := manager.Get(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 4 {
+		t.Fatalf("child exchanges len = %d (%#v), want 4 (user1, agent1, user2, agent2)", len(loaded.Exchanges), loaded.Exchanges)
+	}
+	if loaded.Exchanges[0].Role != "user" || loaded.Exchanges[0].Content != "First question" ||
+		loaded.Exchanges[1].Role != "agent" || loaded.Exchanges[1].Content != "First answer" ||
+		loaded.Exchanges[2].Role != "user" || loaded.Exchanges[2].Content != "Follow-up question" ||
+		loaded.Exchanges[3].Role != "agent" || loaded.Exchanges[3].Content != "Second answer" {
+		t.Fatalf("unexpected child exchanges: %#v", loaded.Exchanges)
+	}
+}
+
+func TestClaudeSubagentRouterReopensSameChildWithinSameTurn(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	var created []*session.Session
+	r := newClaudeSubagentRouter(subagentSessionInput{
+		RootID:    root.ID,
+		Parent:    parent,
+		Agent:     "claude",
+		Manager:   manager,
+		OnCreated: func(child *session.Session) { created = append(created, child) },
+	})
+
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_1",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "tool_use",
+			Meta:    map[string]any{"prompt": "Prompt 1", "taskId": "agent-same"},
+		},
+	})
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Reply 1", ParentToolUseID: "call_1", TaskID: "agent-same"},
+	})
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_1", TaskID: "agent-same"},
+	})
+
+	// Second invocation in the same parent turn reuses agent-same under call_2.
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_2",
+			Title:   "SendMessage",
+			Kind:    agenttypes.ToolKindOther,
+			RawType: "tool_use",
+			Meta:    map[string]any{"prompt": "Prompt 2", "taskId": "agent-same"},
+		},
+	})
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Reply 2", ParentToolUseID: "call_2", TaskID: "agent-same"},
+	})
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_2", TaskID: "agent-same"},
+	})
+	r.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created = %d, want 1", len(created))
+	}
+	loaded, err := manager.Get(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 4 {
+		t.Fatalf("child exchanges = %#v, want 4", loaded.Exchanges)
+	}
+	if loaded.Exchanges[2].Content != "Prompt 2" || loaded.Exchanges[3].Content != "Reply 2" {
+		t.Fatalf("unexpected reopened turn exchanges: %#v", loaded.Exchanges)
+	}
+}
+
+func TestAttachBackgroundSessionUpdatesPersistsMultipleTurns(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	child, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "codex", Name: "sub"})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+
+	rt := &syntheticAgentSession{id: "codex-thread-1"}
+	markDone := attachBackgroundSessionUpdates(ctx, subagentSessionInput{
+		RootID:  root.ID,
+		Agent:   "codex",
+		Manager: manager,
+	}, child, rt)
+
+	rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "Turn 1 reply"}})
+	rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+
+	rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "Turn 2 reply"}})
+	rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+	markDone()
+
+	loaded, err := manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 2 {
+		t.Fatalf("len(Exchanges) = %d (%#v), want 2", len(loaded.Exchanges), loaded.Exchanges)
+	}
+	if loaded.Exchanges[0].Content != "Turn 1 reply" || loaded.Exchanges[1].Content != "Turn 2 reply" {
+		t.Fatalf("unexpected exchanges: %#v", loaded.Exchanges)
+	}
+}

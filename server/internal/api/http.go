@@ -668,7 +668,20 @@ func (h *HTTPHandler) handleReplyingSessions(w http.ResponseWriter, r *http.Requ
 			"updatedAt":    item.UpdatedAt,
 		})
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"sessions": payload})
+	bgItems := h.AppContext.GetSessionStreamHub().ListBackgroundTaskSessions()
+	bgPayload := make([]map[string]any, 0, len(bgItems))
+	for _, item := range bgItems {
+		bgPayload = append(bgPayload, map[string]any{
+			"rootId":          item.RootID,
+			"sessionKey":      item.SessionKey,
+			"backgroundTasks": backgroundTasksOrEmpty(item.BackgroundTasks),
+			"updatedAt":       item.UpdatedAt,
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"sessions":            payload,
+		"background_sessions": bgPayload,
+	})
 }
 
 func (h *HTTPHandler) handleSessionSearch(w http.ResponseWriter, r *http.Request) {
@@ -1303,6 +1316,8 @@ func (h *HTTPHandler) sessionResponse(
 	return map[string]any{
 		"key":                 s.Key,
 		"type":                s.Type,
+		"pending":             h.sessionPending(s),
+		"background_tasks":    backgroundTasksOrEmpty(h.sessionBackgroundTasks(s)),
 		"parent_session_key":  s.ParentSessionKey,
 		"parent_tool_call_id": s.ParentToolCallID,
 		"source":              s.Source,
@@ -1336,6 +1351,7 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"key":                 s.Key,
 		"type":                s.Type,
 		"pending":             h.sessionPending(s),
+		"background_tasks":    backgroundTasksOrEmpty(h.sessionBackgroundTasks(s)),
 		"parent_session_key":  s.ParentSessionKey,
 		"parent_tool_call_id": s.ParentToolCallID,
 		"source":              s.Source,
@@ -1361,6 +1377,13 @@ func (h *HTTPHandler) sessionPending(s *session.Session) bool {
 		return false
 	}
 	return h.AppContext.GetSessionStreamHub().SessionPending(s.Key)
+}
+
+func (h *HTTPHandler) sessionBackgroundTasks(s *session.Session) []agenttypes.BackgroundTask {
+	if h == nil || h.AppContext == nil || s == nil {
+		return nil
+	}
+	return h.AppContext.GetSessionStreamHub().SessionBackgroundTasks(s.Key)
 }
 
 func (h *HTTPHandler) configuredShells() []commandexec.ShellSpec {

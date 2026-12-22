@@ -389,6 +389,25 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 			defer updateTracker.End()
 			s.BroadcastSessionUpdate(exec.RootID, sessionKey, update)
 		},
+		OnBackgroundTasks: func(tasks []agenttypes.BackgroundTask) {
+			s.BroadcastSessionBackgroundTasks(exec.RootID, sessionKey, tasks)
+		},
+		OnOutOfTurnStart: func(start usecase.OutOfTurnStart) {
+			s.ClearTaskAuxFlagsForSession(exec.RootID, sessionKey)
+			hub := s.GetSessionStreamHub()
+			hub.SetPendingReplyAt(exec.RootID, sessionKey, start.SessionTitle, start.BaseExchangeSeq)
+			hub.BroadcastSessionPending(exec.RootID, sessionKey, true)
+		},
+		OnOutOfTurnUpdate: func(update agenttypes.Event) {
+			s.BroadcastSessionUpdate(exec.RootID, sessionKey, update)
+		},
+		OnOutOfTurnDone: func(err error) {
+			if err != nil {
+				s.BroadcastSessionError(exec.RootID, sessionKey, err.Error())
+			}
+			s.BroadcastSessionDone(exec.RootID, sessionKey, "")
+		},
+		DeferOutOfTurnStart: true,
 		OnAgentDefaultsChanged: func(agentName string) {
 			s.BroadcastAgentStatusChanged(agentName)
 		},
@@ -414,6 +433,7 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 		log.Printf("[kanban] session.done.wait_timeout root=%s session=%s task=%s", exec.RootID, sessionKey, exec.Task.ID)
 	}
 	s.BroadcastSessionDone(exec.RootID, sessionKey, "")
+	usecase.StartOutOfTurnObserver(sessionKey)
 	return err
 }
 
@@ -869,6 +889,7 @@ func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Se
 				"plan_mode":           sess.PlanMode,
 				"related_worktree":    sess.RelatedWorktree,
 				"pending":             s.GetSessionStreamHub().SessionPending(sess.Key),
+				"background_tasks":    backgroundTasksOrEmpty(s.GetSessionStreamHub().SessionBackgroundTasks(sess.Key)),
 				"updated_at":          sess.UpdatedAt,
 			},
 		},
@@ -917,6 +938,20 @@ func (s *AppContext) BroadcastAgentStatusChanged(agentName string) {
 			"commands_error":                   status.CommandsError,
 		},
 	})
+}
+
+func (s *AppContext) BroadcastSessionBackgroundTasks(rootID, sessionKey string, tasks []agenttypes.BackgroundTask) {
+	if s == nil || s.GetSessionStreamHub() == nil {
+		return
+	}
+	s.GetSessionStreamHub().BroadcastSessionBackgroundTasks(rootID, sessionKey, tasks)
+}
+
+func backgroundTasksOrEmpty(tasks []agenttypes.BackgroundTask) []agenttypes.BackgroundTask {
+	if len(tasks) == 0 {
+		return []agenttypes.BackgroundTask{}
+	}
+	return tasks
 }
 
 func (s *AppContext) SetSessionPendingReply(rootID, sessionKey, sessionTitle string) {

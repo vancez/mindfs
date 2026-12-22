@@ -387,8 +387,11 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 		return
 	}
 	pending := false
+	var backgroundTasks []agenttypes.BackgroundTask
 	if h.AppContext != nil {
-		pending = h.AppContext.GetSessionStreamHub().SessionPending(sess.Key)
+		hub := h.AppContext.GetSessionStreamHub()
+		pending = hub.SessionPending(sess.Key)
+		backgroundTasks = hub.SessionBackgroundTasks(sess.Key)
 	}
 	resp := WSResponse{
 		Type: "session.meta.updated",
@@ -410,6 +413,7 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 				"related_worktree":    sess.RelatedWorktree,
 				"pinned_at":           sess.PinnedAt,
 				"pending":             pending,
+				"background_tasks":    backgroundTasksOrEmpty(backgroundTasks),
 				"updated_at":          sess.UpdatedAt,
 			},
 		},
@@ -1035,6 +1039,43 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 			}
 			h.AppContext.BroadcastSessionUpdate(rootID, key, update)
 		},
+		OnBackgroundTasks: func(tasks []agenttypes.BackgroundTask) {
+			h.AppContext.BroadcastSessionBackgroundTasks(rootID, key, tasks)
+		},
+		OnOutOfTurnStart: func(start usecase.OutOfTurnStart) {
+			h.AppContext.ClearTaskAuxFlagsForSession(rootID, key)
+			streamHub.SetPendingReplyAt(rootID, key, start.SessionTitle, start.BaseExchangeSeq)
+			streamHub.BroadcastSessionPending(rootID, key, true)
+		},
+		OnOutOfTurnUpdate: func(update agenttypes.Event) {
+			if updateToEvent(update) == nil {
+				return
+			}
+			h.AppContext.BroadcastSessionUpdate(rootID, key, update)
+		},
+		OnOutOfTurnDone: func(err error) {
+			if err != nil {
+				h.AppContext.BroadcastSessionError(rootID, key, err.Error())
+			}
+			h.AppContext.BroadcastSessionDone(rootID, key, "")
+			h.startNextQueuedSessionMessage(rootID, key)
+		},
+		OnOutOfTurnSubSessionCreate: func(created *session.Session) {
+			if created != nil {
+				streamHub.SetPendingReply(rootID, created.Key, created.Name)
+			}
+			h.broadcastSessionMetaUpdated(rootID, created)
+		},
+		OnOutOfTurnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
+			if updateToEvent(update) == nil {
+				return
+			}
+			h.AppContext.BroadcastSessionUpdate(rootID, sessionKey, update)
+			if update.Type == agenttypes.EventTypeMessageDone {
+				h.AppContext.BroadcastSubSessionDone(rootID, sessionKey)
+			}
+		},
+		DeferOutOfTurnStart: true,
 		OnAgentDefaultsChanged: func(agentName string) {
 			h.AppContext.BroadcastAgentStatusChanged(agentName)
 		},
@@ -1076,6 +1117,7 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 	}
 	log.Printf("[ws] session.done root=%s session=%s request=%s", rootID, key, requestID)
 	h.AppContext.BroadcastSessionDone(rootID, key, requestID)
+	usecase.StartOutOfTurnObserver(key)
 	h.startNextQueuedSessionMessage(rootID, key)
 }
 

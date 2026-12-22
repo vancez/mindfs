@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { copyText } from "../services/clipboard";
 import { reportError } from "../services/error";
-import { sessionService } from "../services/session";
+import { sessionService, type BackgroundTask } from "../services/session";
 import { rootBadgeButtonStyle } from "./rootBadgeStyle";
 import { MoreMenuButton } from "./FileOperations";
 import { WorktreeBadge } from "./WorktreeBadge";
@@ -22,6 +22,7 @@ type Props = SessionHeaderActions & {
   rootId?: string | null;
   worktree?: WorktreeBadgeInfo | null;
   pending?: boolean;
+  backgroundTasks?: BackgroundTask[];
   chat?: boolean;
   onRootClick?: (root: string) => void;
   onWorktreeClick?: (worktreePath: string) => void;
@@ -29,7 +30,7 @@ type Props = SessionHeaderActions & {
 
 const itemStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "7px 9px", borderRadius: 7, border: 0, background: "transparent", color: "var(--text-primary)", cursor: "pointer", fontSize: 13, textAlign: "left", whiteSpace: "nowrap" };
 
-export function SessionHeader({ title, sessionKey, rootId, worktree, pending, chat = true, onRootClick, onWorktreeClick, onRenameSession, onDeleteSession, onDetachSession, onHandoffPack, onScheduledTask }: Props) {
+export function SessionHeader({ title, sessionKey, rootId, worktree, pending, backgroundTasks, chat = true, onRootClick, onWorktreeClick, onRenameSession, onDeleteSession, onDetachSession, onHandoffPack, onScheduledTask }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -103,6 +104,46 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ch
         }} onBlur={() => { void submitRename(); }}
         style={{ minWidth: 0, width: "100%", font: "inherit", padding: "2px 6px", border: "1px solid var(--accent-color, #3b82f6)", borderRadius: 4, background: "var(--content-bg)", color: "var(--text-primary)" }} />
         : <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</span>}
+      {!pending && Array.isArray(backgroundTasks) && backgroundTasks.length > 0 ? (() => {
+        const descriptions = backgroundTasks.map((item) => (item?.description || "").trim()).filter(Boolean);
+        const label = backgroundTasks.length > 1
+          ? t("sessionList.backgroundRunningCount", { count: backgroundTasks.length })
+          : t("sessionList.backgroundRunning");
+        const tooltip = descriptions.length > 0 ? `${label}: ${descriptions.join(" / ")}` : label;
+        return (
+          <span
+            data-mindfs-header-background="1"
+            title={tooltip}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              flexShrink: 0,
+              padding: "1px 7px",
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 500,
+              lineHeight: "18px",
+              color: "#b45309",
+              background: "rgba(245, 158, 11, 0.14)",
+              border: "1px solid rgba(217, 119, 6, 0.3)",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <span
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: "50%",
+                background: "#d97706",
+                animation: "pulse 1.6s infinite",
+                flexShrink: 0,
+              }}
+            />
+            {label}
+          </span>
+        );
+      })() : null}
     </h1>
     <div ref={menu} style={{ position: "relative", flexShrink: 0, display: "flex", alignItems: "center" }}>
       <MoreMenuButton open={open} label={t("sessionList.menu")} onClick={() => setOpen(!open)} />

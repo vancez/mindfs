@@ -377,6 +377,17 @@ func newClaudeRelationsParser() historycache.Parser[map[string]claudeSubagentRel
 		if relation.Model == "" {
 			relation.Model = strings.TrimSpace(asString(result["resolvedModel"]))
 		}
+		if prev, exists := relations[agentID]; exists {
+			if prev.ParentToolCallID != "" {
+				relation.ParentToolCallID = prev.ParentToolCallID
+			}
+			if prev.Title != "" {
+				relation.Title = prev.Title
+			}
+			if prev.Model != "" {
+				relation.Model = prev.Model
+			}
+		}
 		relations[agentID] = relation
 		return nil
 	}

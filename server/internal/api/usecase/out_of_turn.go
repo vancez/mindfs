@@ -1,0 +1,494 @@
+package usecase
+
+import (
+	"context"
+	"log"
+	"strings"
+	"sync"
+
+	"mindfs/server/internal/agent"
+	agenttypes "mindfs/server/internal/agent/types"
+	"mindfs/server/internal/fs"
+	"mindfs/server/internal/session"
+)
+
+// OutOfTurnStart describes an autonomous assistant turn triggered outside a
+// user SendMessage call (for example, when a Claude local_bash background task
+// finishes and injects a task-notification continuation).
+type OutOfTurnStart struct {
+	SessionTitle    string
+	BaseExchangeSeq int
+}
+
+type outOfTurnConfig struct {
+	RootID              string
+	SessionKey          string
+	Agent               string
+	Model               string
+	Mode                string
+	Effort              string
+	FastService         string
+	RootAbs             string
+	ManagedRootAbs      string
+	Root                fs.RootInfo
+	Manager             *session.Manager
+	Pool                *agent.Pool
+	Watcher             *fs.SharedFileWatcher
+	Runtime             agenttypes.Session
+	OnBackgroundTasks   func([]agenttypes.BackgroundTask)
+	OnStart             func(OutOfTurnStart)
+	OnUpdate            func(agenttypes.Event)
+	OnDone              func(error)
+	OnSubSessionCreated func(*session.Session)
+	OnSubSessionUpdate  func(sessionKey string, update agenttypes.Event)
+}
+
+var (
+	outOfTurnObserversMu sync.Mutex
+	outOfTurnObservers   = make(map[string]*outOfTurnObserver)
+)
+
+type outOfTurnRun struct {
+	session             *session.Session
+	plannedAssistantSeq int
+	responseText        string
+	auxBuffer           []session.ExchangeAux
+	thoughtBuffer       strings.Builder
+	currentThoughtID    string
+	seenToolCalls       map[string]bool
+	lastUpdateType      string
+	lastContextWindow   agenttypes.ContextWindow
+	turnTokenUsage      *agenttypes.TokenUsage
+	claudeSubagents     *claudeSubagentRouter
+	finishUse           func()
+}
+
+type outOfTurnObserver struct {
+	service     *Service
+	cfg         outOfTurnConfig
+	mu          sync.Mutex
+	paused      bool
+	deactivated bool
+	buffered    []agenttypes.Event
+	run         *outOfTurnRun
+	runDone     chan struct{}
+}
+
+// supportsOutOfTurnObserver reports whether a runtime session emits explicit
+// MessageDone boundaries for autonomous turns outside SendMessage.
+func supportsOutOfTurnObserver(sess agenttypes.Session) bool {
+	if sess == nil {
+		return false
+	}
+	_, ok := sess.(agenttypes.BackgroundTaskTracker)
+	return ok
+}
+
+func (s *Service) attachOutOfTurnObserver(cfg outOfTurnConfig) *outOfTurnObserver {
+	obs := &outOfTurnObserver{
+		service: s,
+		cfg:     cfg,
+		paused:  true,
+	}
+	outOfTurnObserversMu.Lock()
+	if prev := outOfTurnObservers[cfg.SessionKey]; prev != nil {
+		prev.markDeactivatedLocked()
+	}
+	outOfTurnObservers[cfg.SessionKey] = obs
+	outOfTurnObserversMu.Unlock()
+
+	cfg.Runtime.OnUpdate(obs.Handle)
+	return obs
+}
+
+// StartOutOfTurnObserver unpauses the observer installed after a turn finished
+// and processes any asynchronous events buffered while the turn was finalizing.
+func StartOutOfTurnObserver(sessionKey string) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		return
+	}
+	outOfTurnObserversMu.Lock()
+	obs := outOfTurnObservers[sessionKey]
+	outOfTurnObserversMu.Unlock()
+	if obs != nil {
+		obs.Start()
+	}
+}
+
+// deactivateOutOfTurnObserver detaches any idle observer for sessionKey. If an
+// out-of-turn continuation is already mid-flight, it waits for that run to
+// persist and complete before returning so the next user turn never interleaves
+// with it.
+func deactivateOutOfTurnObserver(ctx context.Context, sessionKey string) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		return
+	}
+	outOfTurnObserversMu.Lock()
+	obs := outOfTurnObservers[sessionKey]
+	delete(outOfTurnObservers, sessionKey)
+	outOfTurnObserversMu.Unlock()
+	if obs == nil {
+		return
+	}
+	done := obs.deactivate()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (o *outOfTurnObserver) markDeactivatedLocked() {
+	o.mu.Lock()
+	o.deactivated = true
+	o.buffered = nil
+	o.mu.Unlock()
+}
+
+func (o *outOfTurnObserver) deactivate() <-chan struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.deactivated = true
+	o.buffered = nil
+	if o.run != nil && o.runDone != nil {
+		return o.runDone
+	}
+	return nil
+}
+
+func (o *outOfTurnObserver) Start() {
+	o.mu.Lock()
+	if o.deactivated || !o.paused {
+		o.mu.Unlock()
+		return
+	}
+	o.paused = false
+	pending := o.buffered
+	o.buffered = nil
+	o.mu.Unlock()
+
+	for _, event := range pending {
+		o.Handle(event)
+	}
+}
+
+func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
+	o.mu.Lock()
+	if o.deactivated && o.run == nil {
+		o.mu.Unlock()
+		return
+	}
+	if o.paused {
+		o.buffered = append(o.buffered, update)
+		o.mu.Unlock()
+		return
+	}
+	o.mu.Unlock()
+
+	if update.Type == agenttypes.EventTypeBackgroundTasks {
+		if bg, ok := update.Data.(agenttypes.BackgroundTasksUpdate); ok && o.cfg.OnBackgroundTasks != nil {
+			o.cfg.OnBackgroundTasks(bg.Tasks)
+		}
+		return
+	}
+
+	update = normalizeAgentUpdatePaths(o.cfg.Root, update)
+
+	o.mu.Lock()
+	run := o.run
+	if run == nil {
+		if o.deactivated || !isOutOfTurnStartEvent(update) {
+			o.mu.Unlock()
+			return
+		}
+		run = o.beginRunLocked()
+		if run == nil {
+			o.mu.Unlock()
+			return
+		}
+	}
+	o.mu.Unlock()
+
+	o.processRunEvent(run, update)
+}
+
+func isOutOfTurnStartEvent(update agenttypes.Event) bool {
+	switch update.Type {
+	case agenttypes.EventTypeMessageChunk,
+		agenttypes.EventTypeThoughtChunk,
+		agenttypes.EventTypeToolCall,
+		agenttypes.EventTypeToolUpdate,
+		agenttypes.EventTypeTodoUpdate,
+		agenttypes.EventTypeTaskUpdate,
+		agenttypes.EventTypePlanUpdate,
+		agenttypes.EventTypeCompact:
+		return true
+	default:
+		return false
+	}
+}
+
+func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
+	current, err := o.cfg.Manager.Get(context.Background(), o.cfg.SessionKey, 0)
+	if err != nil || current == nil {
+		log.Printf("[session/out_of_turn] load.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+		return nil
+	}
+	baseSeq := len(current.Exchanges)
+	_, turnCancel := context.WithCancel(context.Background())
+	registerActiveTurn(o.cfg.RootID, o.cfg.SessionKey, turnCancel)
+	setActiveTurnSession(o.cfg.RootID, o.cfg.SessionKey, o.cfg.Runtime)
+
+	finishUse := func() {}
+	if o.cfg.Pool != nil {
+		finishUse = o.cfg.Pool.BeginSessionUse(agentPoolSessionKey(o.cfg.SessionKey, o.cfg.Agent))
+	}
+
+	run := &outOfTurnRun{
+		session:             current,
+		plannedAssistantSeq: baseSeq + 1,
+		auxBuffer:           make([]session.ExchangeAux, 0, 8),
+		seenToolCalls:       make(map[string]bool),
+		finishUse:           finishUse,
+		claudeSubagents: newClaudeSubagentRouter(subagentSessionInput{
+			RootID:      o.cfg.RootID,
+			Parent:      current,
+			Agent:       o.cfg.Agent,
+			Model:       o.cfg.Model,
+			Mode:        o.cfg.Mode,
+			Effort:      o.cfg.Effort,
+			FastService: o.cfg.FastService,
+			RootAbs:     o.cfg.RootAbs,
+			Manager:     o.cfg.Manager,
+			OnCreated:   o.cfg.OnSubSessionCreated,
+			OnUpdate:    o.cfg.OnSubSessionUpdate,
+		}),
+	}
+	o.run = run
+	o.runDone = make(chan struct{})
+
+	if o.cfg.OnStart != nil {
+		o.cfg.OnStart(OutOfTurnStart{
+			SessionTitle:    current.Name,
+			BaseExchangeSeq: baseSeq,
+		})
+	}
+	log.Printf("[session/out_of_turn] start root=%s session=%s agent=%s base_seq=%d", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, baseSeq)
+	return run
+}
+
+func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes.Event) {
+	if run.claudeSubagents != nil && run.claudeSubagents.Handle(context.Background(), update) {
+		return
+	}
+	flushThought := func() {
+		thought := run.thoughtBuffer.String()
+		if strings.TrimSpace(thought) == "" {
+			run.thoughtBuffer.Reset()
+			run.currentThoughtID = ""
+			return
+		}
+		thoughtID := run.currentThoughtID
+		run.thoughtBuffer.Reset()
+		run.currentThoughtID = ""
+		run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+			Seq:       run.plannedAssistantSeq,
+			Line:      currentAssistantLine(run.responseText),
+			Thought:   thought,
+			ThoughtID: thoughtID,
+		})
+	}
+
+	switch update.Type {
+	case agenttypes.EventTypeThoughtChunk:
+		if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
+			if run.currentThoughtID == "" {
+				run.currentThoughtID = "thought-" + randomHex(8)
+			}
+			chunk.ID = run.currentThoughtID
+			update.Data = chunk
+			run.thoughtBuffer.WriteString(chunk.Content)
+		}
+	default:
+		if isThoughtBoundary(update, run.seenToolCalls) {
+			flushThought()
+		}
+	}
+
+	clientUpdate := compactAgentUpdate(update)
+	if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
+		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok && toolCall.IsWriteOperation() {
+			for _, path := range toolCall.GetAffectedPaths() {
+				if o.cfg.Watcher == nil {
+					continue
+				}
+				recordPath := relatedFileRecordPath(o.cfg.ManagedRootAbs, o.cfg.RootAbs, path)
+				if update.Type == agenttypes.EventTypeToolCall && toolCall.Status == "running" {
+					o.cfg.Watcher.RecordPendingWrite(o.cfg.SessionKey, recordPath)
+				}
+				if update.Type == agenttypes.EventTypeToolUpdate || toolCall.Status == "complete" {
+					o.cfg.Watcher.RecordSessionFile(o.cfg.SessionKey, recordPath)
+				}
+			}
+		}
+		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+			o.service.ensureSubagentSessions(context.Background(), subagentSessionInput{
+				RootID:      o.cfg.RootID,
+				Parent:      run.session,
+				Agent:       o.cfg.Agent,
+				Model:       o.cfg.Model,
+				Mode:        o.cfg.Mode,
+				Effort:      o.cfg.Effort,
+				FastService: o.cfg.FastService,
+				RootAbs:     o.cfg.RootAbs,
+				Pool:        o.cfg.Pool,
+				Manager:     o.cfg.Manager,
+				ToolCall:    toolCall,
+				OnCreated:   o.cfg.OnSubSessionCreated,
+				OnUpdate:    o.cfg.OnSubSessionUpdate,
+			})
+			if shouldPersistToolCallAux(toolCall) {
+				toolCallCopy := toolCall
+				run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+					Seq:      run.plannedAssistantSeq,
+					Line:     currentAssistantLine(run.responseText),
+					ToolCall: &toolCallCopy,
+				})
+				_ = o.cfg.Manager.UpsertPendingExchangeAux(context.Background(), o.cfg.SessionKey, session.ExchangeAux{ToolCall: &toolCallCopy})
+			}
+		}
+	}
+	if update.Type == agenttypes.EventTypePlanUpdate {
+		if plan, ok := update.Data.(agenttypes.PlanUpdate); ok && strings.TrimSpace(plan.Content) != "" {
+			planCopy := plan
+			run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+				Seq:  run.plannedAssistantSeq,
+				Line: currentAssistantLine(run.responseText),
+				Plan: &planCopy,
+			})
+		}
+	}
+	if update.Type == agenttypes.EventTypeTodoUpdate {
+		if todo, ok := update.Data.(agenttypes.TodoUpdate); ok && len(todo.Items) > 0 {
+			todoCopy := todo
+			run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+				Seq:  run.plannedAssistantSeq,
+				Line: currentAssistantLine(run.responseText),
+				Todo: &todoCopy,
+			})
+		}
+	}
+	if update.Type == agenttypes.EventTypeTaskUpdate {
+		if tasks, ok := update.Data.(agenttypes.TaskListUpdate); ok {
+			tasksCopy := agenttypes.TaskListUpdate{Items: append([]agenttypes.TaskItem(nil), tasks.Items...)}
+			run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+				Seq:   run.plannedAssistantSeq,
+				Line:  currentAssistantLine(run.responseText),
+				Tasks: &tasksCopy,
+			})
+		}
+	}
+	if update.Type == agenttypes.EventTypeCompact {
+		if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
+			compactCopy := compact
+			run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+				Seq:     run.plannedAssistantSeq,
+				Line:    currentAssistantLine(run.responseText),
+				Compact: &compactCopy,
+			})
+		}
+	}
+	if update.Type == agenttypes.EventTypeMessageChunk {
+		if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
+			run.responseText = appendResponseChunk(run.responseText, run.lastUpdateType, chunk.Content)
+			run.lastUpdateType = string(update.Type)
+		}
+	} else if update.Type == agenttypes.EventTypeMessageDone {
+		if done, ok := update.Data.(agenttypes.MessageDone); ok {
+			run.lastContextWindow = done.ContextWindow
+			run.turnTokenUsage = done.TokenUsage
+		}
+	} else if update.Type == agenttypes.EventTypeThoughtChunk ||
+		update.Type == agenttypes.EventTypeToolCall ||
+		update.Type == agenttypes.EventTypeToolUpdate ||
+		update.Type == agenttypes.EventTypeTodoUpdate ||
+		update.Type == agenttypes.EventTypeTaskUpdate ||
+		update.Type == agenttypes.EventTypePlanUpdate ||
+		update.Type == agenttypes.EventTypeCompact {
+		run.lastUpdateType = string(update.Type)
+	}
+	if o.cfg.Watcher != nil {
+		o.cfg.Watcher.MarkSessionActive(o.cfg.SessionKey)
+	}
+	if o.cfg.OnUpdate != nil {
+		o.cfg.OnUpdate(clientUpdate)
+	}
+	if update.Type == agenttypes.EventTypeMessageDone {
+		flushThought()
+		o.finishRun(run)
+	}
+}
+
+func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
+	ctx := context.Background()
+	if run.claudeSubagents != nil {
+		run.claudeSubagents.FinishAll()
+	}
+
+	resolvedModel := resolveRuntimeModel(run.session, o.cfg.Runtime, o.cfg.Model)
+	resolvedEffort := resolveRuntimeEffort(o.cfg.Agent, run.session, o.cfg.Effort)
+	resolvedFastService := resolveRuntimeFastService(o.cfg.Agent, run.session, o.cfg.FastService)
+	modelDisplayName := o.service.resolveExchangeModelDisplayName(o.cfg.Agent, resolvedModel)
+	exchangeCtx := session.WithExchangeModelDisplayName(ctx, modelDisplayName)
+	agentExchangeCtx := session.WithExchangeTokenUsage(exchangeCtx, run.turnTokenUsage)
+
+	var persistErr error
+	if err := o.cfg.Manager.AddExchangeForAgent(agentExchangeCtx, run.session, "agent", run.responseText, o.cfg.Agent, o.cfg.Mode, resolvedEffort, resolvedFastService); err != nil {
+		log.Printf("[session/out_of_turn] persist.agent.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+		persistErr = err
+	}
+	if persistErr == nil && run.lastContextWindow.TotalTokens > 0 {
+		if err := o.cfg.Manager.UpdateLastContextWindow(ctx, run.session, run.lastContextWindow); err != nil {
+			log.Printf("[session/out_of_turn] persist.context_window.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+		}
+	}
+	if persistErr == nil {
+		for _, aux := range dedupeExchangeAuxBuffer(run.auxBuffer) {
+			aux = hydratePendingToolCallAux(ctx, o.cfg.Manager, o.cfg.SessionKey, aux)
+			if err := o.cfg.Manager.AddExchangeAux(ctx, o.cfg.SessionKey, aux); err != nil {
+				log.Printf("[session/out_of_turn] persist.aux.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+				persistErr = err
+				break
+			}
+		}
+	}
+	if persistErr == nil {
+		if err := o.cfg.Manager.UpdateAgentState(ctx, run.session, o.cfg.Agent, contextLineCount(run.session.Exchanges), o.cfg.Runtime.SessionID()); err != nil {
+			log.Printf("[session/out_of_turn] persist.agent_state.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+		}
+	}
+	log.Printf("[session/out_of_turn] done root=%s session=%s agent=%s text_len=%d aux=%d err=%v", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, len(run.responseText), len(run.auxBuffer), persistErr)
+
+	o.cfg.Manager.ClearPendingExchangeAux(ctx, o.cfg.SessionKey)
+	if run.finishUse != nil {
+		run.finishUse()
+	}
+	unregisterActiveTurn(o.cfg.RootID, o.cfg.SessionKey)
+
+	o.mu.Lock()
+	done := o.runDone
+	o.run = nil
+	o.runDone = nil
+	o.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
+
+	if o.cfg.OnDone != nil {
+		o.cfg.OnDone(persistErr)
+	}
+}

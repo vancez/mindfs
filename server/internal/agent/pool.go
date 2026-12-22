@@ -210,12 +210,23 @@ func (p *Pool) ReleaseIdleSessions(idleFor time.Duration, now time.Time) int {
 	return p.ReleaseIdleSessionsDetailed(idleFor, now).ReleasedSessions
 }
 
+func sessionHasBackgroundTasks(entry *sessionEntry) bool {
+	if entry == nil || entry.session == nil {
+		return false
+	}
+	tracker, ok := entry.session.(agenttypes.BackgroundTaskTracker)
+	return ok && tracker.HasBackgroundTasks()
+}
+
 func (p *Pool) ReleaseIdleSessionsDetailed(idleFor time.Duration, now time.Time) IdleReleaseResult {
 	if idleFor <= 0 {
 		return IdleReleaseResult{}
 	}
 	cutoff := now.Add(-idleFor)
 	return p.releaseSessionsDetailed(now, "idle_for="+idleFor.String(), func(entry *sessionEntry) bool {
+		if sessionHasBackgroundTasks(entry) {
+			return false
+		}
 		return !entry.lastUsedAt.After(cutoff)
 	})
 }
