@@ -104,8 +104,36 @@ export function SessionQuickActions({
     const place = () => {
       const rect = buttonRef.current?.closest('[data-onboarding="message-input"]')?.getBoundingClientRect();
       if (!rect) return;
-      const width = Math.min(272, window.innerWidth - 16);
-      setPosition({ left: Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)), bottom: window.innerHeight - rect.top, width, maxHeight: Math.max(0, Math.min(440, rect.top - 16)) });
+      const viewport = window.visualViewport;
+      const viewportLeft = viewport?.offsetLeft ?? 0;
+      const viewportTop = viewport?.offsetTop ?? 0;
+      const viewportWidth = viewport?.width ?? window.innerWidth;
+      const width = Math.min(272, viewportWidth - 16);
+      setPosition({
+        left: Math.max(viewportLeft + 8, Math.min(rect.right - width, viewportLeft + viewportWidth - width - 8)),
+        bottom: window.innerHeight - rect.top,
+        width,
+        maxHeight: Math.max(0, Math.min(440, rect.top - viewportTop - 16)),
+      });
+    };
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
+      place();
+    };
+    let frameId: number | null = null;
+    let settleTimers: number[] = [];
+    const queuePlace = () => {
+      place();
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        place();
+      });
+    };
+    const scheduleSettle = () => {
+      queuePlace();
+      for (const timer of settleTimers) window.clearTimeout(timer);
+      settleTimers = [120, 320, 500].map((delay) => window.setTimeout(place, delay));
     };
     const outside = (event: PointerEvent) => {
       if (!panelRef.current?.contains(event.target as Node) && !buttonRef.current?.contains(event.target as Node)) setOpen(false);
@@ -113,18 +141,47 @@ export function SessionQuickActions({
     const escape = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); buttonRef.current?.focus(); }
     };
-    place();
+    scheduleSettle();
     panelRef.current?.focus();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
+    window.addEventListener("resize", queuePlace);
+    window.addEventListener("orientationchange", scheduleSettle);
+    window.addEventListener("scroll", handleScroll, true);
+    window.addEventListener("focusin", scheduleSettle);
+    window.addEventListener("focusout", scheduleSettle);
+    window.addEventListener("mindfs:safe-area-updated", queuePlace as EventListener);
+    window.visualViewport?.addEventListener("resize", queuePlace);
+    window.visualViewport?.addEventListener("scroll", queuePlace);
     document.addEventListener("pointerdown", outside);
     window.addEventListener("keydown", escape, true);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(queuePlace);
+      const rootEl = document.getElementById("root");
+      if (rootEl) resizeObserver.observe(rootEl);
+      const inputEl = buttonRef.current?.closest('[data-onboarding="message-input"]');
+      if (inputEl) resizeObserver.observe(inputEl);
+    }
+    let mutationObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined") {
+      mutationObserver = new MutationObserver(queuePlace);
+      mutationObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+    }
     return () => {
       active = false;
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      for (const timer of settleTimers) window.clearTimeout(timer);
+      window.removeEventListener("resize", queuePlace);
+      window.removeEventListener("orientationchange", scheduleSettle);
+      window.removeEventListener("scroll", handleScroll, true);
+      window.removeEventListener("focusin", scheduleSettle);
+      window.removeEventListener("focusout", scheduleSettle);
+      window.removeEventListener("mindfs:safe-area-updated", queuePlace as EventListener);
+      window.visualViewport?.removeEventListener("resize", queuePlace);
+      window.visualViewport?.removeEventListener("scroll", queuePlace);
       document.removeEventListener("pointerdown", outside);
       window.removeEventListener("keydown", escape, true);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
     };
   }, [open]);
 

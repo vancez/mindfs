@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { type SessionMode } from "./ModeSelector";
 import { ModeSelector } from "./ModeSelector";
 import { AgentSelector } from "./AgentSelector";
+import { useViewportMenuPosition } from "../hooks/useViewportMenuPosition";
 import { fetchAgents, fetchShells, restartAgent, type AgentStatus, type ShellStatus } from "../services/agents";
 import { fetchCandidates, type CandidateItem } from "../services/candidates";
 import { fuzzyMatch, splitFuzzyHighlightSegments } from "../services/fuzzyMatch";
@@ -214,19 +216,32 @@ function ShellSelector({
   shells,
   onShellChange,
   compact = false,
+  viewportMenu = false,
 }: {
   shell: string;
   shells: ShellStatus[];
   onShellChange: (shell: string) => void;
   compact?: boolean;
+  viewportMenu?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const selected = shells.find((item) => item.id === shell || item.command === shell || item.resolved_command === shell) || shells.find((item) => item.default) || shells[0];
 
   useEffect(() => {
+    if (shells.length === 0) {
+      setIsOpen(false);
+    }
+  }, [shells.length]);
+
+  useEffect(() => {
     const handlePointerOutside = (event: PointerEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+      if (
+        dropdownRef.current &&
+        !dropdownRef.current.contains(event.target as Node) &&
+        !menuRef.current?.contains(event.target as Node)
+      ) {
         setIsOpen(false);
       }
     };
@@ -235,6 +250,89 @@ function ShellSelector({
       return () => document.removeEventListener("pointerdown", handlePointerOutside);
     }
   }, [isOpen]);
+
+  const viewportMenuPosition = useViewportMenuPosition({
+    open: isOpen && shells.length > 0,
+    enabled: viewportMenu,
+    anchorRef: dropdownRef,
+    menuRef,
+    deps: [shells.length],
+  });
+
+  const renderMenu = () => (
+    <div
+      ref={menuRef}
+      style={{
+        position: viewportMenu ? "fixed" : "absolute",
+        ...(viewportMenu
+          ? {
+              top: viewportMenuPosition?.top ?? 0,
+              left: viewportMenuPosition?.left ?? 0,
+              visibility: viewportMenuPosition ? "visible" : "hidden",
+            }
+          : { bottom: "calc(100% + 8px)", right: 0 }),
+        background: "var(--menu-bg)",
+        border: "1px solid var(--menu-border)",
+        borderRadius: "12px",
+        boxShadow: "0 8px 32px rgba(0,0,0,0.15)",
+        zIndex: viewportMenu ? 10100 : 1000,
+        width: "max-content",
+        minWidth: "104px",
+        maxWidth: "min(72vw, 180px)",
+        maxHeight: viewportMenu ? "calc(var(--mindfs-viewport-height, 100dvh) - 16px)" : undefined,
+        overflowY: viewportMenu ? "auto" : undefined,
+        padding: "8px 0",
+      }}
+    >
+      <div
+        style={{
+          padding: "6px 12px",
+          fontSize: "11px",
+          fontWeight: 600,
+          color: "var(--text-secondary)",
+          textTransform: "uppercase",
+        }}
+      >
+        Shell
+      </div>
+      {shells.map((item) => {
+        const isSelected = item.id === selected?.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => {
+              onShellChange(item.id);
+              setIsOpen(false);
+            }}
+            style={{
+              display: "block",
+              width: "100%",
+              padding: "9px 12px",
+              border: "none",
+              background: isSelected ? "rgba(59, 130, 246, 0.08)" : "transparent",
+              color: isSelected ? "var(--accent-color)" : "var(--text-primary)",
+              fontSize: "13px",
+              fontWeight: isSelected ? 700 : 500,
+              textAlign: "left",
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+            onMouseEnter={(event) => {
+              if (!isSelected) {
+                event.currentTarget.style.background = "rgba(0,0,0,0.04)";
+              }
+            }}
+            onMouseLeave={(event) => {
+              event.currentTarget.style.background = isSelected ? "rgba(59, 130, 246, 0.08)" : "transparent";
+            }}
+          >
+            {item.label}
+          </button>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div ref={dropdownRef} style={{ position: "relative" }}>
@@ -282,72 +380,11 @@ function ShellSelector({
         </span>
       </button>
 
-      {isOpen && (
-        <div
-          style={{
-            position: "absolute",
-            bottom: "calc(100% + 8px)",
-            right: 0,
-            background: "var(--menu-bg)",
-            border: "1px solid var(--menu-border)",
-            borderRadius: "12px",
-            boxShadow: "0 8px 32px rgba(0,0,0,0.15)",
-            zIndex: 1000,
-            width: "max-content",
-            minWidth: "104px",
-            maxWidth: "min(72vw, 180px)",
-            padding: "8px 0",
-          }}
-        >
-          <div
-            style={{
-              padding: "6px 12px",
-              fontSize: "11px",
-              fontWeight: 600,
-              color: "var(--text-secondary)",
-              textTransform: "uppercase",
-            }}
-          >
-            Shell
-          </div>
-          {shells.map((item) => {
-            const isSelected = item.id === selected?.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  onShellChange(item.id);
-                  setIsOpen(false);
-                }}
-                style={{
-                  display: "block",
-                  width: "100%",
-                  padding: "9px 12px",
-                  border: "none",
-                  background: isSelected ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                  color: isSelected ? "var(--accent-color)" : "var(--text-primary)",
-                  fontSize: "13px",
-                  fontWeight: isSelected ? 700 : 500,
-                  textAlign: "left",
-                  cursor: "pointer",
-                  whiteSpace: "nowrap",
-                }}
-                onMouseEnter={(event) => {
-                  if (!isSelected) {
-                    event.currentTarget.style.background = "rgba(0,0,0,0.04)";
-                  }
-                }}
-                onMouseLeave={(event) => {
-                  event.currentTarget.style.background = isSelected ? "rgba(59, 130, 246, 0.08)" : "transparent";
-                }}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {isOpen && shells.length > 0
+        ? viewportMenu && typeof document !== "undefined"
+          ? createPortal(renderMenu(), document.body)
+          : renderMenu()
+        : null}
     </div>
   );
 }
@@ -2030,6 +2067,7 @@ export function ActionBar({
                     shells={shells}
                     onShellChange={setShell}
                     compact={true}
+                    viewportMenu
                   />
                 )}
               </>

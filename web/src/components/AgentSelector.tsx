@@ -15,6 +15,7 @@ import { filterAgentModels, orderPinnedModels } from "./modelFiltering";
 import { getModelPins, getModelPinsRevision, setModelPinned, subscribeModelPins } from "../services/preferences";
 import { appPath } from "../services/base";
 import { useI18n } from "../i18n";
+import { useViewportMenuPosition } from "../hooks/useViewportMenuPosition";
 
 type AgentSelectorProps = {
   agent: string;
@@ -213,10 +214,6 @@ export function AgentSelector({
     }
   };
   const [menuHorizontalOffset, setMenuHorizontalOffset] = useState(0);
-  const [viewportMenuPosition, setViewportMenuPosition] = useState<{
-    top: number;
-    left: number;
-  } | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const agentColumnRef = useRef<HTMLDivElement>(null);
@@ -234,7 +231,6 @@ export function AgentSelector({
   }, [agents, agent, defaultExpandOptions]);
 
   const openAgentMenu = useCallback(() => {
-    setViewportMenuPosition(null);
     resetMenuState(true);
     setIsOpen(true);
   }, [resetMenuState]);
@@ -371,39 +367,26 @@ export function AgentSelector({
     );
   }, [isOpen, submenuAgent, agents.length]);
 
-  useLayoutEffect(() => {
-    if (!isOpen || !menuRef.current) {
-      return;
-    }
+  const viewportMenuPosition = useViewportMenuPosition({
+    open: isOpen,
+    enabled: viewportMenu,
+    anchorRef: dropdownRef,
+    menuRef,
+    placement: menuPlacement,
+    deps: [
+      effortSectionExpanded,
+      errorAgent,
+      filteredSubmenuModels.length,
+      menuBodyHeight,
+      modeSectionExpanded,
+      modelSectionExpanded,
+      serviceTierSectionExpanded,
+      submenuAgent,
+    ],
+  });
 
-    if (viewportMenu) {
-      const anchor = dropdownRef.current?.getBoundingClientRect();
-      const menu = menuRef.current.getBoundingClientRect();
-      if (!anchor) return;
-      const viewport = window.visualViewport;
-      const viewportLeft = viewport?.offsetLeft ?? 0;
-      const viewportTop = viewport?.offsetTop ?? 0;
-      const viewportWidth = viewport?.width ?? window.innerWidth;
-      const viewportHeight = viewport?.height ?? window.innerHeight;
-      const margin = 8;
-      const maxLeft = viewportLeft + viewportWidth - menu.width - margin;
-      // Match the original absolute positioning (`right: 0`): the menu's
-      // right edge stays aligned with the selector's right edge. The portal
-      // changes only the stacking context, not the visible placement.
-      const left = Math.max(
-        viewportLeft + margin,
-        Math.min(anchor.right - menu.width, maxLeft),
-      );
-      const below = anchor.bottom + 8;
-      const above = anchor.top - menu.height - 8;
-      const top = menuPlacement === "bottom" && below + menu.height <= viewportTop + viewportHeight - margin
-        ? below
-        : Math.max(viewportTop + margin, above);
-      setViewportMenuPosition((current) =>
-        current && Math.abs(current.top - top) < 0.5 && Math.abs(current.left - left) < 0.5
-          ? current
-          : { top, left },
-      );
+  useLayoutEffect(() => {
+    if (!isOpen || !menuRef.current || viewportMenu) {
       return;
     }
 
@@ -603,7 +586,6 @@ export function AgentSelector({
         type="button"
         onClick={() => {
           const next = !isOpen;
-          setViewportMenuPosition(null);
           resetMenuState(next);
           setIsOpen(next);
         }}
@@ -701,7 +683,9 @@ export function AgentSelector({
             display: "flex",
             alignItems: "stretch",
             height: menuBodyHeight ? `${menuBodyHeight + 16}px` : "auto",
-            maxHeight: "360px",
+            maxHeight: viewportMenu
+              ? "min(360px, calc(var(--mindfs-viewport-height, 100dvh) - 16px))"
+              : "360px",
             transform:
               viewportMenu || menuHorizontalOffset === 0
                 ? undefined

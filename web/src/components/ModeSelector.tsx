@@ -1,7 +1,8 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { ModeIcon } from "./ModeIcon";
 import { useI18n, type MessageKey } from "../i18n";
+import { useViewportMenuPosition } from "../hooks/useViewportMenuPosition";
 
 export type SessionMode = "chat" | "plugin" | "command";
 
@@ -30,9 +31,14 @@ export function ModeSelector({
 }: ModeSelectorProps) {
   const { t } = useI18n();
   const [isOpen, setIsOpen] = useState(false);
-  const [viewportMenuPosition, setViewportMenuPosition] = useState<{ top: number; left: number } | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const viewportMenuPosition = useViewportMenuPosition({
+    open: isOpen && !disabled,
+    enabled: viewportMenu,
+    anchorRef: dropdownRef,
+    menuRef,
+  });
 
   useEffect(() => {
     if (disabled) {
@@ -55,25 +61,6 @@ export function ModeSelector({
       return () => document.removeEventListener("pointerdown", handlePointerOutside);
     }
   }, [isOpen]);
-
-  useLayoutEffect(() => {
-    if (!isOpen || !viewportMenu || !dropdownRef.current || !menuRef.current) {
-      return;
-    }
-    const anchor = dropdownRef.current.getBoundingClientRect();
-    const menu = menuRef.current.getBoundingClientRect();
-    const viewport = window.visualViewport;
-    const viewportLeft = viewport?.offsetLeft ?? 0;
-    const viewportTop = viewport?.offsetTop ?? 0;
-    const viewportWidth = viewport?.width ?? window.innerWidth;
-    const margin = 8;
-    const left = Math.max(
-      viewportLeft + margin,
-      Math.min(anchor.right - menu.width, viewportLeft + viewportWidth - menu.width - margin),
-    );
-    const top = Math.max(viewportTop + margin, anchor.top - menu.height - 8);
-    setViewportMenuPosition({ top, left });
-  }, [isOpen, viewportMenu]);
 
   const handleModeSelect = useCallback(
     (newMode: SessionMode) => {
@@ -103,6 +90,8 @@ export function ModeSelector({
         width: "max-content",
         minWidth: "140px",
         maxWidth: "min(80vw, 260px)",
+        maxHeight: viewportMenu ? "calc(var(--mindfs-viewport-height, 100dvh) - 16px)" : undefined,
+        overflowY: viewportMenu ? "auto" : undefined,
         padding: "8px 0",
       }}
     >
@@ -124,8 +113,7 @@ export function ModeSelector({
         type="button"
         onClick={() => {
           if (!disabled) {
-            setViewportMenuPosition(null);
-            setIsOpen(!isOpen);
+            setIsOpen((prev) => !prev);
           }
         }}
         disabled={disabled}
