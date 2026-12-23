@@ -913,12 +913,14 @@ func (m *Manager) RecordRelatedWorktree(_ context.Context, key, rootID, path, br
 	if session.RelatedWorktree != nil && strings.TrimSpace(session.RelatedWorktree.Path) != "" {
 		return false, nil
 	}
+	now := m.now().UTC()
+	session.UpdatedAt = now
 	session.RelatedWorktree = &RelatedWorktree{
 		RootID:    rootID,
 		Path:      filepath.Clean(path),
 		Branch:    strings.TrimSpace(branch),
 		Head:      strings.TrimSpace(head),
-		UpdatedAt: m.now().UTC(),
+		UpdatedAt: now,
 	}
 	annotateRelatedWorktreeCurrent(session.RelatedWorktree, m.root.RootPath)
 	if err := m.upsertSessionMetaUnsafe(session); err != nil {

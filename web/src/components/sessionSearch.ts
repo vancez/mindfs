@@ -1,5 +1,9 @@
 import type { TimelineItem } from "../hooks/useSessionStream";
 import type { ToolCall } from "../services/session";
+import {
+  inlineTokenVisibleText,
+  stripImageAttachmentTokens,
+} from "./inlineTokenModel";
 
 export type SessionSearchMatch = {
   itemIndex: number;
@@ -110,6 +114,16 @@ export function collectSessionSearchFields(
   const seen = new Set<string>();
   switch (item.type) {
     case "user_text":
+      // User messages render token chips (basename for files, stripped image
+      // tokens), so count and highlight that same visible text.
+      addField(
+        fields,
+        seen,
+        "content",
+        inlineTokenVisibleText(stripImageAttachmentTokens(item.content)),
+        false,
+      );
+      break;
     case "assistant_text":
     case "thought":
       addField(
@@ -188,6 +202,45 @@ export function sessionSearchMatchKey(match: SessionSearchMatch): string {
 
 const MARKDOWN_MASK_CHAR = "\u0000";
 
+const SKIPPED_HTML_TAGS = [
+  "pre",
+  "code",
+  "script",
+  "style",
+  "svg",
+  "textarea",
+  "kbd",
+  "mark",
+];
+const AUTOLINK_RE =
+  /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)>/g;
+const HTML_ENTITY_RE =
+  /&(?:#[xX][0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]+);/g;
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  hellip: "…",
+  mdash: "—",
+  ndash: "–",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  times: "×",
+  divide: "÷",
+  plusmn: "±",
+  deg: "°",
+  middot: "·",
+  bull: "•",
+};
+
 function maskRange(chars: string[], start: number, end: number) {
   const from = Math.max(0, start);
   const to = Math.min(chars.length, end);
@@ -198,52 +251,387 @@ function maskRange(chars: string[], start: number, end: number) {
   }
 }
 
+function countLeadingSpaces(text: string): number {
+  let i = 0;
+  while (i < text.length && text[i] === " ") i += 1;
+  return i;
+}
+
+function stripIndent(text: string, indent: number): string {
+  let i = 0;
+  while (i < text.length && i < indent && text[i] === " ") i += 1;
+  return text.slice(i);
+}
+
+function isTableDelimiterRow(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || !trimmed.includes("-")) return false;
+  const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|");
+  if (cells.length === 0) return false;
+  return cells.every((cell) => /^:?-+:?$/.test(cell.trim()));
+}
+
+function maskUnescapedPipes(
+  chars: string[],
+  escaped: boolean[],
+  start: number,
+  end: number,
+) {
+  for (let i = start; i < end; i += 1) {
+    if (chars[i] === "|" && !escaped[i]) {
+      chars[i] = MARKDOWN_MASK_CHAR;
+    }
+  }
+}
+
+function findClosingParenthesis(masked: string, from: number): number {
+  let depth = 1;
+  let scan = from;
+  while (scan < masked.length && depth > 0) {
+    const ch = masked[scan];
+    if (ch === "\n") break;
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    scan += 1;
+  }
+  return depth === 0 ? scan : -1;
+}
+
+function findOpeningBracket(masked: string, closingIndex: number): number {
+  let depth = 0;
+  for (let i = closingIndex - 1; i >= 0; i -= 1) {
+    if (masked[i] === "]") depth += 1;
+    else if (masked[i] === "[") {
+      if (depth === 0) return i;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
 // Blank out Markdown source regions that never become highlighted text nodes
-// (code spans/blocks, math, link destinations, image alt text, raw HTML) while
-// preserving string length, so source offsets and rendered occurrence order
-// stay aligned.
+// (block/inline code, math, link destinations, image alt text, raw HTML,
+// hidden block markers) while preserving string length, so source offsets and
+// rendered occurrence order stay aligned.
 function maskMarkdownSource(source: string): string {
   const chars = source.split("");
-  let offset = 0;
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLength = 0;
+
+  // MarkdownViewer normalizes these LaTeX delimiters to dollar math before
+  // rendering, which KaTeX then lays out without highlightable text nodes.
+  let bracketMath = false;
+  let preFenced = false;
+  let preFenceMarker = "";
+  let preOffset = 0;
   for (const line of source.split("\n")) {
-    const lineStart = offset;
-    const lineEnd = offset + line.length;
-    offset = lineEnd + 1;
-    if (!inFence) {
-      const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-      if (open) {
-        inFence = true;
-        fenceChar = open[1][0];
-        fenceLength = open[1].length;
-        maskRange(chars, lineStart, lineEnd);
+    const lineStart = preOffset;
+    const lineEnd = lineStart + line.length;
+    preOffset = lineEnd + 1;
+    const fenceMatch = /^(\s*)(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[2][0];
+      if (!preFenced) {
+        preFenced = true;
+        preFenceMarker = marker;
+      } else if (marker === preFenceMarker) {
+        preFenced = false;
+        preFenceMarker = "";
       }
       continue;
     }
-    maskRange(chars, lineStart, lineEnd);
-    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-    if (close && close[1][0] === fenceChar && close[1].length >= fenceLength) {
-      inFence = false;
+    if (preFenced) continue;
+    const trimmed = line.trim();
+    if (bracketMath) {
+      maskRange(chars, lineStart, lineEnd);
+      if (trimmed === "\\]") bracketMath = false;
+      continue;
     }
+    if (trimmed === "\\[") {
+      bracketMath = true;
+      maskRange(chars, lineStart, lineEnd);
+    }
+  }
+  const inlineParenMath = /\\\([^\n]*?\\\)/g;
+  let parenMathMatch: RegExpExecArray | null;
+  while ((parenMathMatch = inlineParenMath.exec(source)) !== null) {
+    maskRange(
+      chars,
+      parenMathMatch.index,
+      parenMathMatch.index + parenMathMatch[0].length,
+    );
+  }
+
+  const escaped = new Array<boolean>(chars.length).fill(false);
+  // A backslash escape is not rendered, but the escaped punctuation is.
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    if (chars[i] !== "\\" || escaped[i]) continue;
+    if (!/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/.test(chars[i + 1])) {
+      continue;
+    }
+    escaped[i + 1] = true;
+    chars[i] = MARKDOWN_MASK_CHAR;
+    i += 1;
+  }
+
+  type LineInfo = {
+    start: number;
+    end: number;
+    restStart: number;
+    rest: string;
+  };
+  const lines: LineInfo[] = [];
+  let offset = 0;
+  for (const text of source.split("\n")) {
+    const start = offset;
+    const end = start + text.length;
+    offset = end + 1;
+    let cursor = 0;
+    for (;;) {
+      let probe = cursor;
+      let spaces = 0;
+      while (probe < text.length && text[probe] === " " && spaces < 3) {
+        probe += 1;
+        spaces += 1;
+      }
+      if (text[probe] !== ">") break;
+      let quoteEnd = probe + 1;
+      if (text[quoteEnd] === " " || text[quoteEnd] === "\t") {
+        quoteEnd += 1;
+      }
+      maskRange(chars, start + cursor, start + quoteEnd);
+      cursor = quoteEnd;
+    }
+    lines.push({
+      start,
+      end,
+      restStart: start + cursor,
+      rest: text.slice(cursor),
+    });
+  }
+
+  const listIndents: number[] = [];
+  const skippedTags = [...SKIPPED_HTML_TAGS].sort((a, b) => b.length - a.length);
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLength = 0;
+  let inHtmlSkip = "";
+  let htmlSkipCloseRe = /$^/;
+  let inIndentedCode = false;
+  let inParagraph = false;
+  let inTable = false;
+  let tableDelimiterIndex = -1;
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex];
+    const { end: lineEnd, restStart, rest } = line;
+
+    if (inFence) {
+      maskRange(chars, restStart, lineEnd);
+      const containerIndent = listIndents.length
+        ? listIndents[listIndents.length - 1]
+        : 0;
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(
+        stripIndent(rest, containerIndent),
+      );
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLength) {
+        inFence = false;
+      }
+      continue;
+    }
+    if (inHtmlSkip) {
+      maskRange(chars, restStart, lineEnd);
+      if (htmlSkipCloseRe.test(rest)) {
+        inHtmlSkip = "";
+        htmlSkipCloseRe = /$^/;
+        inParagraph = false;
+      }
+      continue;
+    }
+    if (/^[ \t]*$/.test(rest)) {
+      inParagraph = false;
+      inIndentedCode = false;
+      if (inTable) {
+        inTable = false;
+        tableDelimiterIndex = -1;
+      }
+      continue;
+    }
+    if (inTable && lineIndex === tableDelimiterIndex) {
+      maskRange(chars, restStart, lineEnd);
+      continue;
+    }
+
+    const indent = countLeadingSpaces(rest);
+    let exitedList = false;
+    while (
+      listIndents.length > 0 &&
+      indent < listIndents[listIndents.length - 1]
+    ) {
+      listIndents.pop();
+      exitedList = true;
+    }
+    if (exitedList) {
+      inParagraph = false;
+    }
+    const containerIndent = listIndents.length
+      ? listIndents[listIndents.length - 1]
+      : 0;
+    const relativeIndent = indent - containerIndent;
+    const relativeRest = rest.slice(Math.min(indent, containerIndent));
+    if (inTable) {
+      if (!relativeRest.includes("|")) {
+        inTable = false;
+        tableDelimiterIndex = -1;
+      } else {
+        maskUnescapedPipes(chars, escaped, restStart + containerIndent, lineEnd);
+        inParagraph = false;
+        continue;
+      }
+    }
+
+    if (inIndentedCode && relativeIndent >= 4) {
+      maskRange(chars, restStart, lineEnd);
+      continue;
+    }
+    inIndentedCode = false;
+    const fenceOpen = /^ {0,3}(`{3,}|~{3,})/.exec(relativeRest);
+    if (fenceOpen) {
+      inFence = true;
+      fenceChar = fenceOpen[1][0];
+      fenceLength = fenceOpen[1].length;
+      maskRange(chars, restStart, lineEnd);
+      inParagraph = false;
+      continue;
+    }
+    if (relativeIndent >= 4 && !inParagraph) {
+      maskRange(chars, restStart, lineEnd);
+      inIndentedCode = true;
+      continue;
+    }
+
+    const htmlSkipOpen = /^ {0,3}<([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/.exec(
+      relativeRest,
+    );
+    if (htmlSkipOpen && skippedTags.includes(htmlSkipOpen[1].toLowerCase())) {
+      const tag = htmlSkipOpen[1].toLowerCase();
+      const closeRe = new RegExp(`</${tag}\\s*>`, "i");
+      if (!closeRe.test(rest)) {
+        inHtmlSkip = tag;
+        htmlSkipCloseRe = closeRe;
+        maskRange(chars, restStart, lineEnd);
+        inParagraph = false;
+        continue;
+      }
+    }
+
+    if (
+      /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(
+        relativeRest,
+      ) ||
+      (inParagraph && /^ {0,3}(?:=+|-+)[ \t]*$/.test(relativeRest))
+    ) {
+      maskRange(chars, restStart, lineEnd);
+      inParagraph = false;
+      continue;
+    }
+
+    const headingMatch = /^ {0,3}(#{1,6})(?:[ \t]+|$)/.exec(relativeRest);
+    if (headingMatch) {
+      const headingStart = restStart + containerIndent;
+      maskRange(chars, headingStart, headingStart + headingMatch[0].length);
+      const closing = /[ \t]+#+[ \t]*$/.exec(relativeRest);
+      if (closing && closing.index >= headingMatch[0].length) {
+        maskRange(
+          chars,
+          headingStart + closing.index,
+          headingStart + closing.index + closing[0].length,
+        );
+      }
+      inParagraph = false;
+      continue;
+    }
+
+    const listMatch = /^ {0,3}([-+*]|\d{1,9}[.)])([ \t]+|$)/.exec(
+      relativeRest,
+    );
+    if (listMatch) {
+      const ordered = /\d/.test(listMatch[1]);
+      const startNumber = ordered ? Number.parseInt(listMatch[1], 10) : 0;
+      // Ordered lists can interrupt a paragraph only when starting at 1.
+      if (!ordered || !inParagraph || startNumber === 1) {
+        const markerStart = restStart + containerIndent;
+        let markerEnd = markerStart + listMatch[0].length;
+        maskRange(chars, markerStart, markerEnd);
+        const checkbox = /^\[[ xX]\](?:[ \t]+|$)/.exec(
+          relativeRest.slice(listMatch[0].length),
+        );
+        if (checkbox) {
+          maskRange(chars, markerEnd, markerEnd + checkbox[0].length);
+          markerEnd += checkbox[0].length;
+        }
+        const contentIndent =
+          containerIndent +
+          listMatch[0].length +
+          (listMatch[2].length > 0 ? 0 : 1);
+        listIndents.push(contentIndent);
+        inParagraph = rest.slice(contentIndent).trim().length > 0;
+        continue;
+      }
+    }
+
+    if (/^ {0,3}\[[^\]\n]+\]:[^\n]*$/.test(relativeRest)) {
+      maskRange(chars, restStart, lineEnd);
+      inParagraph = false;
+      inTable = false;
+      continue;
+    }
+
+    if (
+      relativeRest.includes("|") &&
+      lineIndex + 1 < lines.length &&
+      isTableDelimiterRow(
+        lines[lineIndex + 1].rest.slice(
+          Math.min(
+            countLeadingSpaces(lines[lineIndex + 1].rest),
+            containerIndent,
+          ),
+        ),
+      )
+    ) {
+      maskUnescapedPipes(chars, escaped, restStart + containerIndent, lineEnd);
+      inTable = true;
+      tableDelimiterIndex = lineIndex + 1;
+      inParagraph = false;
+      continue;
+    }
+
+    maskRange(chars, restStart, restStart + indent);
+    inParagraph = true;
   }
 
   let masked = chars.join("");
+  // Inline code spans.
   for (let i = 0; i < masked.length; i += 1) {
-    if (masked[i] !== "`") continue;
+    if (masked[i] !== "`" || escaped[i]) continue;
     let runEnd = i;
-    while (masked[runEnd] === "`") runEnd += 1;
+    while (
+      runEnd < masked.length &&
+      masked[runEnd] === "`" &&
+      !escaped[runEnd]
+    ) {
+      runEnd += 1;
+    }
     const runLength = runEnd - i;
     let closeIndex = -1;
     let scan = runEnd;
     while (scan < masked.length) {
-      if (masked[scan] !== "`") {
+      if (masked[scan] !== "`" || escaped[scan]) {
         scan += 1;
         continue;
       }
       let next = scan;
-      while (masked[next] === "`") next += 1;
+      while (next < masked.length && masked[next] === "`" && !escaped[next]) {
+        next += 1;
+      }
       if (next - scan === runLength) {
         closeIndex = next;
         break;
@@ -255,47 +643,160 @@ function maskMarkdownSource(source: string): string {
       continue;
     }
     maskRange(chars, i, closeIndex);
+    masked = chars.join("");
     i = closeIndex - 1;
   }
 
-  masked = chars.join("");
-  const maskRegex = (pattern: RegExp) => {
+  const applyMaskRegex = (
+    pattern: RegExp,
+    sampler?: (match: RegExpExecArray) => { start: number; end: number }[],
+  ) => {
     pattern.lastIndex = 0;
+    let changed = false;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(masked)) !== null) {
       if (!match[0]) {
         pattern.lastIndex += 1;
         continue;
       }
-      maskRange(chars, match.index, match.index + match[0].length);
+      const ranges = sampler
+        ? sampler(match)
+        : [{ start: match.index, end: match.index + match[0].length }];
+      for (const range of ranges) {
+        maskRange(chars, range.start, range.end);
+      }
+      changed = true;
     }
-    masked = chars.join("");
-  };
-  maskRegex(/\$\$[\s\S]*?\$\$/g);
-  maskRegex(/\\\([\s\S]*?\\\)/g);
-  maskRegex(/\\\[[\s\S]*?\\\]/g);
-  maskRegex(/<!--[\s\S]*?-->/g);
-  maskRegex(/!\[[^\]]*\]\([^)\n]*\)/g);
-  maskRegex(/!\[[^\]]*\]\[[^\]]*\]/g);
-  maskRegex(/^ {0,3}\[[^\]\n]+\]:[^\n]*$/gm);
-  maskRegex(/<\/?[A-Za-z][^>\n]*>/g);
-
-  for (let i = 0; i < masked.length; i += 1) {
-    if (masked[i] !== "]" || masked[i + 1] !== "(") continue;
-    let depth = 1;
-    let scan = i + 2;
-    while (scan < masked.length && depth > 0) {
-      const ch = masked[scan];
-      if (ch === "\n") break;
-      if (ch === "(") depth += 1;
-      else if (ch === ")") depth -= 1;
-      scan += 1;
-    }
-    if (depth === 0) {
-      maskRange(chars, i + 1, scan);
+    if (changed) {
       masked = chars.join("");
-      i = scan - 1;
     }
+  };
+
+  applyMaskRegex(/<!--[\s\S]*?-->/g);
+  // Angle-bracket autolinks render their URL/address as visible link text;
+  // only the angle brackets themselves disappear.
+  applyMaskRegex(AUTOLINK_RE, (match) => [
+    { start: match.index, end: match.index + 1 },
+    {
+      start: match.index + match[0].length - 1,
+      end: match.index + match[0].length,
+    },
+  ]);
+  for (const tag of skippedTags) {
+    applyMaskRegex(
+      new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, "gi"),
+    );
+  }
+  applyMaskRegex(/<\?[^>\n]*\?>|<!\[?[^>\n]*>/g);
+  applyMaskRegex(/<\/?[A-Za-z][^>\n]*>/g);
+
+  // Inline math: matching dollar runs (`$x$`, `$$x$$`, including line breaks).
+  for (let i = 0; i < masked.length; i += 1) {
+    if (masked[i] !== "$" || escaped[i]) continue;
+    let runEnd = i;
+    while (
+      runEnd < masked.length &&
+      masked[runEnd] === "$" &&
+      !escaped[runEnd]
+    ) {
+      runEnd += 1;
+    }
+    const runLength = runEnd - i;
+    let closeEnd = -1;
+    let scan = runEnd;
+    while (scan < masked.length) {
+      if (masked[scan] !== "$" || escaped[scan]) {
+        scan += 1;
+        continue;
+      }
+      let next = scan;
+      while (next < masked.length && masked[next] === "$" && !escaped[next]) {
+        next += 1;
+      }
+      if (next - scan === runLength) {
+        closeEnd = next;
+        break;
+      }
+      scan = next;
+    }
+    if (closeEnd < 0) {
+      i = runEnd - 1;
+      continue;
+    }
+    maskRange(chars, i, closeEnd);
+    masked = chars.join("");
+    i = closeEnd - 1;
+  }
+
+  // Inline images hide their alt text and destination.
+  for (let i = 0; i < masked.length; i += 1) {
+    if (masked[i] !== "!" || masked[i + 1] !== "[" || escaped[i]) continue;
+    const altClose = masked.indexOf("]", i + 2);
+    if (altClose < 0 || masked[altClose + 1] !== "(") continue;
+    const close = findClosingParenthesis(masked, altClose + 2);
+    if (close < 0) continue;
+    maskRange(chars, i, close);
+    masked = chars.join("");
+    i = close - 1;
+  }
+  applyMaskRegex(/!\[[^\]]*\]\[[^\]\n]*\]/g);
+  // Inline links keep their text but hide the brackets/destination.
+  for (let i = 0; i < masked.length; i += 1) {
+    if (masked[i] !== "]" || escaped[i]) continue;
+    if (masked[i + 1] === "(") {
+      const close = findClosingParenthesis(masked, i + 2);
+      if (close > 0) {
+        const open = findOpeningBracket(masked, i);
+        if (open >= 0) maskRange(chars, open, open + 1);
+        maskRange(chars, i, close);
+        masked = chars.join("");
+        i = close - 1;
+      }
+      continue;
+    }
+    if (masked[i + 1] === "[") {
+      const close = masked.indexOf("]", i + 2);
+      if (close > 0) {
+        const open = findOpeningBracket(masked, i);
+        if (open >= 0) maskRange(chars, open, open + 1);
+        maskRange(chars, i, close + 1);
+        masked = chars.join("");
+        i = close;
+      }
+    }
+  }
+
+  HTML_ENTITY_RE.lastIndex = 0;
+  let entityMatch: RegExpExecArray | null;
+  while ((entityMatch = HTML_ENTITY_RE.exec(masked)) !== null) {
+    const raw = entityMatch[0];
+    const body = raw.slice(1, -1);
+    let decoded = "";
+    if (body[0] === "#") {
+      const hex = body[1] === "x" || body[1] === "X";
+      const codePoint = Number.parseInt(
+        hex ? body.slice(2) : body.slice(1),
+        hex ? 16 : 10,
+      );
+      if (
+        Number.isFinite(codePoint) &&
+        codePoint > 0 &&
+        codePoint <= 0x10ffff &&
+        !(codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ) {
+        decoded = String.fromCodePoint(codePoint);
+      }
+    } else {
+      decoded = NAMED_ENTITIES[body.toLowerCase()] || "";
+    }
+    if (!decoded || decoded.length > raw.length) continue;
+    const start = entityMatch.index;
+    for (let i = 0; i < decoded.length; i += 1) {
+      chars[start + i] = decoded[i];
+    }
+    maskRange(chars, start + decoded.length, start + raw.length);
+    masked = chars.join("");
+    HTML_ENTITY_RE.lastIndex = start + raw.length;
   }
   return masked;
 }

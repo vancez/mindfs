@@ -98,6 +98,55 @@ func TestManagerRecordRelatedWorktreeDoesNotOverwriteExisting(t *testing.T) {
 	}
 }
 
+func TestManagerRecordRelatedWorktreeAdvancesSessionUpdatedAt(t *testing.T) {
+	rootDir := t.TempDir()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+	clock := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	manager := NewManager(root, WithClock(func() time.Time { return clock }))
+
+	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Reused worktree"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	createdUpdatedAt := created.UpdatedAt
+	clock = clock.Add(time.Minute)
+	wtPath := filepath.Join(rootDir, ".worktree", "reused-01")
+	if added, err := manager.RecordRelatedWorktree(context.Background(), created.Key, root.ID, wtPath, "feat/reused", "abc12345"); err != nil {
+		t.Fatalf("record related worktree: %v", err)
+	} else if !added {
+		t.Fatal("record related worktree added = false, want true")
+	}
+
+	current, err := manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if !current.UpdatedAt.After(createdUpdatedAt) {
+		t.Fatalf("session UpdatedAt = %s, want after %s so incremental reloads pick up the worktree badge", current.UpdatedAt, createdUpdatedAt)
+	}
+	if current.RelatedWorktree == nil || !current.RelatedWorktree.UpdatedAt.Equal(current.UpdatedAt) {
+		t.Fatalf("RelatedWorktree = %+v, want UpdatedAt %s", current.RelatedWorktree, current.UpdatedAt)
+	}
+
+	incremental, err := manager.List(context.Background(), ListOptions{AfterTime: createdUpdatedAt})
+	if err != nil {
+		t.Fatalf("list after created time: %v", err)
+	}
+	found := false
+	for _, item := range incremental {
+		if item.Key != created.Key {
+			continue
+		}
+		found = true
+		if item.RelatedWorktree == nil || item.RelatedWorktree.Path != filepath.Clean(wtPath) {
+			t.Fatalf("incremental worktree = %+v, want path %q", item.RelatedWorktree, filepath.Clean(wtPath))
+		}
+	}
+	if !found {
+		t.Fatal("incremental list after created.UpdatedAt did not include the session with the new related worktree")
+	}
+}
+
 func TestManagerSearchIncludesRelatedWorktree(t *testing.T) {
 	rootDir := t.TempDir()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)

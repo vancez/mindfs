@@ -3,6 +3,7 @@ import {
   highlightCodeToHtml,
   languageForExtension,
 } from "./codeHighlight";
+import { splitHighlightedHtmlLines } from "./codeHighlightLines";
 import { scrollElementIntoCenter } from "../services/fileNavigation";
 import {
   applyLineRangeOperation,
@@ -23,7 +24,6 @@ const CODE_PADDING_BOTTOM_PX = 24;
 const VIRTUALIZE_LINE_THRESHOLD = 400;
 const WINDOW_OVERSCAN_LINES = 80;
 const WINDOW_CHUNK_LINES = 40;
-const HIGHLIGHT_SLICE_CACHE_LIMIT = 48;
 
 const GutterLineNumbers = memo(function GutterLineNumbers({
   startLine,
@@ -256,36 +256,30 @@ export const CodeViewer = memo(function CodeViewer({
     : lineCount;
   const windowOffsetY = (windowStartLine - 1) * CODE_LINE_HEIGHT_PX;
 
-  const highlightCacheRef = useRef<{
-    content: string;
-    language: string;
-    slices: Map<string, string>;
-  }>({ content: "", language: "", slices: new Map() });
+  // Highlight the whole file once so multi-line tokens (block comments,
+  // template strings, raw strings) keep their state when the virtualized
+  // window moves, then slice pre-rendered lines for the visible window.
+  const highlightedLines = useMemo(() => {
+    if (!virtualized) return null;
+    return splitHighlightedHtmlLines(highlightCodeToHtml(content, language));
+  }, [content, language, virtualized]);
 
   const html = useMemo(() => {
     if (!virtualized) {
       return highlightCodeToHtml(content, language);
     }
-    const cache = highlightCacheRef.current;
-    if (cache.content !== content || cache.language !== language) {
-      cache.content = content;
-      cache.language = language;
-      cache.slices.clear();
-    }
-    const key = `${windowStartLine}:${windowEndLine}`;
-    const cached = cache.slices.get(key);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const sliceText = lines.slice(windowStartLine - 1, windowEndLine).join("\n");
-    const rendered = highlightCodeToHtml(sliceText, language);
-    if (cache.slices.size >= HIGHLIGHT_SLICE_CACHE_LIMIT) {
-      const oldestKey = cache.slices.keys().next().value;
-      if (oldestKey !== undefined) cache.slices.delete(oldestKey);
-    }
-    cache.slices.set(key, rendered);
-    return rendered;
-  }, [content, language, lines, virtualized, windowEndLine, windowStartLine]);
+    if (!highlightedLines) return "";
+    return highlightedLines
+      .slice(windowStartLine - 1, windowEndLine)
+      .join("\n");
+  }, [
+    content,
+    highlightedLines,
+    language,
+    virtualized,
+    windowEndLine,
+    windowStartLine,
+  ]);
 
   const clampedSelectedRanges = useMemo(
     () => mergeLineRanges(selectedLineRanges, lineCount),
@@ -298,10 +292,24 @@ export const CodeViewer = memo(function CodeViewer({
 
   useEffect(() => {
     isDraggingRef.current = false;
+    dragAnchorRef.current = null;
     dragLastLineRef.current = null;
+    dragBaseRangesRef.current = EMPTY_LINE_RANGES;
     draftRangesRef.current = null;
     setDraftRanges(null);
   }, [content]);
+
+  // A cleared selection (external clear or switching files) leaves no valid
+  // shift-click anchor to extend from.
+  useEffect(() => {
+    if (
+      clampedSelectedRanges.length === 0 &&
+      !isDraggingRef.current &&
+      draftRangesRef.current === null
+    ) {
+      dragAnchorRef.current = null;
+    }
+  }, [clampedSelectedRanges]);
 
   useEffect(() => {
     const commitDrag = () => {

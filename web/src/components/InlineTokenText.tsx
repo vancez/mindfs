@@ -3,36 +3,10 @@ import {
   countHighlightOccurrences,
   SearchHighlightedText,
 } from "./SearchHighlight";
-
-type TokenPart =
-  | { type: "text"; value: string }
-  | { type: "file"; value: string }
-  | { type: "skill"; value: string };
-
-function basename(path: string): string {
-  const normalized = path.replace(/\\/g, "/");
-  const parts = normalized.split("/");
-  return parts[parts.length - 1] || path;
-}
-
-function parseTokenText(content: string): TokenPart[] {
-  const parts: TokenPart[] = [];
-  const pattern = /\[(read file|file|use skill):\s*([^\]]+)\]/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push({ type: "text", value: content.slice(lastIndex, match.index) });
-    }
-    const kind = match[1] === "use skill" ? "skill" : "file";
-    parts.push({ type: kind, value: match[2].trim() });
-    lastIndex = pattern.lastIndex;
-  }
-  if (lastIndex < content.length) {
-    parts.push({ type: "text", value: content.slice(lastIndex) });
-  }
-  return parts;
-}
+import {
+  inlineTokenPartDisplayText,
+  parseInlineTokenParts,
+} from "./inlineTokenModel";
 
 export function InlineTokenText({
   content,
@@ -49,17 +23,12 @@ export function InlineTokenText({
   highlightActive?: boolean;
   highlightActiveOccurrence?: number;
 }) {
-  const parts = parseTokenText(content || "");
+  const parts = parseInlineTokenParts(content || "");
   let remainingActive = highlightActiveOccurrence;
   return (
     <>
       {parts.map((part, index) => {
-        const displayText =
-          part.type === "text"
-            ? part.value
-            : part.type === "file"
-              ? basename(part.value)
-              : part.value;
+        const displayText = inlineTokenPartDisplayText(part);
         const localActiveOccurrence = remainingActive;
         if (remainingActive !== undefined) {
           remainingActive -= countHighlightOccurrences(displayText, highlightQuery);

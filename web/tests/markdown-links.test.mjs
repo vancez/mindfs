@@ -178,4 +178,9 @@ test("CodeViewer and MarkdownViewer wait for visibility and honor targetLineNonc
   assert.match(codeViewer, /scrollElementIntoCenter\(target, scrollContainerRef\?\.current\)/);
   assert.match(markdownViewer, /if \(!isVisible \|\| !targetLine \|\| targetLine < 1/);
   assert.match(markdownViewer, /prev\.targetLineNonce === next\.targetLineNonce/);
+  assert.match(
+    markdownViewer,
+    /const targetAvailable = targetLine <= contentLineCount;[\s\S]*?!cancelled &&[\s\S]*?targetAvailable &&[\s\S]*?lastScrolledKeyRef\.current = scrollKey;/,
+    "truncated previews must not lock the target-line scroll key before the full content arrives",
+  );
 });

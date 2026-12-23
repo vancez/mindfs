@@ -1,5 +1,28 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { splitHighlightedHtmlLines } from "../src/components/codeHighlightLines.ts";
+
+assert.deepEqual(splitHighlightedHtmlLines("a\nb\n"), ["a", "b", ""]);
+assert.deepEqual(
+  splitHighlightedHtmlLines(
+    '<span class="token comment">/* a\nb */</span> tail',
+  ),
+  [
+    '<span class="token comment">/* a</span>',
+    '<span class="token comment">b */</span> tail',
+  ],
+  "multi-line token spans must close and reopen across line breaks",
+);
+assert.deepEqual(
+  splitHighlightedHtmlLines(
+    '<span class="token a"><span class="token b">x\ny</span> z</span>',
+  ),
+  [
+    '<span class="token a"><span class="token b">x</span></span>',
+    '<span class="token a"><span class="token b">y</span> z</span>',
+  ],
+  "nested token spans must keep their nesting on every line",
+);
 
 const highlight = readFileSync(new URL("../src/components/codeHighlight.tsx", import.meta.url), "utf8");
 const highlightCss = readFileSync(new URL("../src/components/codeHighlight.css", import.meta.url), "utf8");
@@ -18,6 +41,26 @@ assert.match(highlight, /prismjs\/components\/prism-lua/, "Lua grammar should be
 assert.match(highlight, /"\.lua": "lua"/, "Lua files should resolve to the Lua grammar");
 
 assert.match(codeViewer, /from "\.\/codeHighlight"/, "CodeViewer should use the shared highlighting module");
+assert.match(
+  codeViewer,
+  /splitHighlightedHtmlLines\(highlightCodeToHtml\(content, language\)\)/,
+  "virtualized CodeViewer should slice lines from a whole-file tokenization",
+);
+assert.doesNotMatch(
+  codeViewer,
+  /highlightCodeToHtml\(sliceText/,
+  "virtualized windows must not retokenize each slice independently",
+);
+assert.match(
+  codeViewer,
+  /useEffect\(\(\) => \{\s*isDraggingRef\.current = false;\s*dragAnchorRef\.current = null;/,
+  "content/file switches must clear the shift-click drag anchor",
+);
+assert.match(
+  codeViewer,
+  /clampedSelectedRanges\.length === 0 &&\s*!isDraggingRef\.current &&\s*draftRangesRef\.current === null[\s\S]*?dragAnchorRef\.current = null;/,
+  "an externally cleared selection must clear the drag anchor",
+);
 assert.doesNotMatch(codeViewer, /prismjs\/themes/, "CodeViewer should not import a separate Prism theme");
 assert.match(markdownViewer, /highlightCodeToHtml/, "Markdown code fences should use the shared highlighter");
 assert.doesNotMatch(markdownViewer, /from "prismjs"/, "Markdown should not own a separate Prism setup");
