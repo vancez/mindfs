@@ -614,3 +614,354 @@ test("numeric HTML entities count as rendered occurrences before later raw match
   const active = summarizeMarks(await renderMarkedTree(markdown, "2", 1));
   assert.equal(active.active, 1);
 });
+
+
+test("prototype-named entities stay literal without throwing", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "a &constructor; and constructor",
+      query: "constructor",
+      expected: [0, 1],
+    },
+    {
+      markdown: "a &toString; and toString",
+      query: "toString",
+      expected: [0, 1],
+    },
+    {
+      markdown: "a &hasOwnProperty; and hasOwnProperty",
+      query: "hasOwnProperty",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("blockquote blank marker lines reset paragraph/list/code state", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "> para\n>\n> 2. item 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> para\n>\n>     code 2\n> end 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> - a\n>\n>   2. b 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: ">\n>     code 2\n> end 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+test("multiline image alt and reference image alt are hidden like rendered images", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "![alt\nneedle](img.png) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![needle\nmore](img.png) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\nneedle][ref] and needle\n\n[ref]: img.png",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\n\nneedle](img.png) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("bracket math interrupt rules follow paragraph interrupt semantics", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "\\[\n2. x 2\n\\]\nend 2",
+      query: "2",
+      expected: [-1, -1, 0],
+    },
+    {
+      markdown: "\\[\nx 2\n</span>\n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "\\[\n1. x 2\n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("raw HTML blocks keep visible text without markdown parsing", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "<style>\n`code`\n</style>\nend code",
+      query: "code",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<style>\n    code 2\n* item 2\n</style>\nend 2",
+      query: "2",
+      expected: [0, 1, 2],
+    },
+    {
+      markdown: "<div>\n- code 2\n</div>\n\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("invalid numeric entities render as replacement characters", async () => {
+  const markdown = "&#0; then 0";
+  const rawStart = markdown.lastIndexOf("0");
+  assert.equal(
+    searchMod.computeProseMatchOccurrence(markdown, "0", rawStart),
+    0,
+  );
+  const active = summarizeMarks(await renderMarkedTree(markdown, "0", 0));
+  assert.equal(active.active, 1);
+});
+
+test("blockquote blank marker lines reset state for CRLF content", async () => {
+  const crlf = String.fromCharCode(13, 10);
+  await assertMarkOrdinalParity([
+    {
+      markdown: `> para${crlf}>${crlf}>     code 2${crlf}> end 2`,
+      query: "2",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+
+test("raw HTML verbatim state ends with blockquote and list containers", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "- item\n  <div>foo</div>\n- next `needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n- next [docs](https://example.com/needle) needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n- next **needle** needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n2. next 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n- next - flag",
+      query: "-",
+      expected: [-1, -1, 0],
+    },
+    {
+      markdown: "> <div>\n> t\n`needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> <div>\n> text\n- item 2",
+      query: "-",
+      expected: [-1],
+    },
+    {
+      markdown: "- item\n  <style>\n  `needle`\n- next `needle` needle",
+      query: "needle",
+      expected: [0, -1, 1],
+    },
+  ]);
+});
+
+test("multiline image alt stops at block boundaries, not soft line breaks", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "![alt\n- item](url)",
+      query: "item",
+      expected: [0],
+    },
+    {
+      markdown: "![alt\n# needle](url) needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "![alt\n```\nneedle\n```\nend needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\n> needle](url) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "![alt\n| a |\n| - |\n| needle |",
+      query: "needle",
+      expected: [0],
+    },
+    {
+      markdown: "![alt\n<div>\n](url) needle",
+      query: "needle",
+      expected: [0],
+    },
+    {
+      markdown: "![needle\n  more](url) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+test("setext underlines interrupt bracket math, empty list markers do not", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "\\[\nx 2\n-\n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "\\[\nx 2\n- \n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "\\[\nx 2\n+ \n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "\\[\nx 2\n* \n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+
+test("raw HTML verbatim container check strips exactly the opening quote depth", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "- item\n  <div>foo</div>\n> `needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n> [a](https://x.com/needle) needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n> - list `needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "<p>\n> `needle` needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<style>\n> `needle` needle\n</style>\nend needle",
+      query: "needle",
+      expected: [0, 1, 2],
+    },
+    {
+      markdown: "> <div>\n> text\n> `needle` needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n  > `needle` needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("blockquote lazy continuation keeps multiline image alt while deeper quotes break it", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "> ![alt\nneedle](url) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> ![needle\nmore](url) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\n> needle](url) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+
+test("blockquote lazy list markers end the quote instead of forming multiline images", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "> ![alt\n2. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n0. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n10. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n00. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n2) x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n1. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n2. needle](url) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "![alt\n2. x](url) and x",
+      query: "x",
+      expected: [-1, 0],
+    },
+  ]);
+});

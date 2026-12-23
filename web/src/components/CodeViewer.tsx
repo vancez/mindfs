@@ -5,6 +5,7 @@ import {
 } from "./codeHighlight";
 import {
   canHighlightCodeWholeFile,
+  canHighlightCodeWindow,
   sliceEscapedCodeWindow,
   splitHighlightedHtmlLines,
 } from "./codeHighlightLines";
@@ -28,6 +29,7 @@ const CODE_PADDING_BOTTOM_PX = 24;
 const VIRTUALIZE_LINE_THRESHOLD = 400;
 const WINDOW_OVERSCAN_LINES = 80;
 const WINDOW_CHUNK_LINES = 40;
+const HIGHLIGHT_SLICE_CACHE_LIMIT = 48;
 
 const GutterLineNumbers = memo(function GutterLineNumbers({
   startLine,
@@ -263,13 +265,19 @@ export const CodeViewer = memo(function CodeViewer({
   // Highlight the whole file once so multi-line tokens (block comments,
   // template strings, raw strings) keep their state when the virtualized
   // window moves, then slice pre-rendered lines for the visible window.
-  // Oversized files skip tokenization and render an escaped plain-text window.
+  // Oversized files fall back to window-level highlighting so scrolling stays
+  // responsive without losing all color, or plain text for oversized windows.
   const highlightAllowed = canHighlightCodeWholeFile(content, lineCount);
   const wholeFileHighlight = virtualized && highlightAllowed;
   const highlightedLines = useMemo(() => {
     if (!wholeFileHighlight) return null;
     return splitHighlightedHtmlLines(highlightCodeToHtml(content, language));
   }, [content, language, wholeFileHighlight]);
+  const windowHighlightCacheRef = useRef<{
+    content: string;
+    language: string;
+    windows: Map<string, string>;
+  }>({ content: "", language: "", windows: new Map() });
 
   const html = useMemo(() => {
     if (!virtualized) {
@@ -278,7 +286,27 @@ export const CodeViewer = memo(function CodeViewer({
         : sliceEscapedCodeWindow(lines, 1, lineCount);
     }
     if (!highlightAllowed) {
-      return sliceEscapedCodeWindow(lines, windowStartLine, windowEndLine);
+      const cache = windowHighlightCacheRef.current;
+      if (cache.content !== content || cache.language !== language) {
+        cache.content = content;
+        cache.language = language;
+        cache.windows.clear();
+      }
+      const key = `${windowStartLine}:${windowEndLine}`;
+      const cached = cache.windows.get(key);
+      if (cached !== undefined) return cached;
+      const windowText = lines
+        .slice(windowStartLine - 1, windowEndLine)
+        .join("\n");
+      const rendered = canHighlightCodeWindow(windowText)
+        ? highlightCodeToHtml(windowText, language)
+        : sliceEscapedCodeWindow(lines, windowStartLine, windowEndLine);
+      if (cache.windows.size >= HIGHLIGHT_SLICE_CACHE_LIMIT) {
+        const oldestKey = cache.windows.keys().next().value;
+        if (oldestKey !== undefined) cache.windows.delete(oldestKey);
+      }
+      cache.windows.set(key, rendered);
+      return rendered;
     }
     if (!highlightedLines) return "";
     return highlightedLines

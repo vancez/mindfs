@@ -14,6 +14,10 @@ export function canHighlightCodeWholeFile(
   );
 }
 
+export function canHighlightCodeWindow(windowText: string): boolean {
+  return windowText.length <= WHOLE_FILE_HIGHLIGHT_MAX_CHARS;
+}
+
 export function escapeCodeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
