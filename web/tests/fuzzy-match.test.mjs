@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fuzzyMatch, splitFuzzyHighlightSegments } from "../src/services/fuzzyMatch.ts";
+import {
+  buildMatchedProjectFiles,
+  fuzzyMatch,
+  isCurrentProjectSearchResult,
+  splitFuzzyHighlightSegments,
+} from "../src/services/fuzzyMatch.ts";
 import {
   applyLineRangeOperation,
   computeCodeVisibleWindow,
@@ -159,13 +164,68 @@ test("codeLineSelection supports non-contiguous multi-range add, remove, split, 
   );
 });
 
+test("project search result gating rejects stale root/query and drops non-matching files", () => {
+  assert.equal(isCurrentProjectSearchResult(null, "root", "abc"), false);
+  assert.equal(isCurrentProjectSearchResult(undefined, "root", "abc"), false);
+  assert.equal(
+    isCurrentProjectSearchResult(
+      { rootId: "root", query: "abc", files: ["src/abc.ts"] },
+      "root",
+      "abc",
+    ),
+    true,
+  );
+  assert.equal(
+    isCurrentProjectSearchResult(
+      { rootId: "root", query: "abc", files: ["src/abc.ts"] },
+      "other-root",
+      "abc",
+    ),
+    false,
+    "results fetched for another root must not be opened",
+  );
+  assert.equal(
+    isCurrentProjectSearchResult(
+      { rootId: "root", query: "abc", files: ["src/abc.ts"] },
+      "root",
+      "abcd",
+    ),
+    false,
+    "results from an older query must not survive a keystroke",
+  );
+  assert.equal(
+    isCurrentProjectSearchResult(
+      { rootId: "root", query: "abc", files: ["src/abc.ts"] },
+      "root",
+      "",
+    ),
+    false,
+  );
+
+  const matched = buildMatchedProjectFiles(
+    ["src/abc.ts", "src/other.ts", "src/Abc.md"],
+    "abc",
+  );
+  assert.deepEqual(
+    matched.map((item) => [item.filePath, item.fileName, item.dirPath]),
+    [
+      ["src/abc.ts", "abc.ts", "src"],
+      ["src/Abc.md", "Abc.md", "src"],
+    ],
+  );
+  assert.deepEqual(matched[0].nameIndices, [0, 1, 2]);
+  assert.deepEqual(matched[0].dirIndices, []);
+  assert.deepEqual(buildMatchedProjectFiles(["src/abc.ts"], "zzz"), []);
+});
+
 test("FileTree searches current project files via fzf and CodeViewer virtualizes large files with O(1) gutter delegation", () => {
   const fileTree = readFileSync(new URL("../src/components/FileTree.tsx", import.meta.url), "utf8");
   const codeViewer = readFileSync(new URL("../src/components/CodeViewer.tsx", import.meta.url), "utf8");
 
   assert.match(fileTree, /data-project-search-toggle/);
   assert.match(fileTree, /fetchCandidates\(\{[\s\S]*?rootId,[\s\S]*?type:\s*"file",[\s\S]*?query:\s*trimmedProjectSearch,[\s\S]*?limit:\s*50/);
-  assert.match(fileTree, /fuzzyMatch\(filePath, trimmedProjectSearch\)/);
+  assert.match(fileTree, /isCurrentProjectSearchResult\(/);
+  assert.match(fileTree, /buildMatchedProjectFiles\(/);
   assert.match(
     fileTree,
     /onKeyDown=\{\(event\) => \{\s*if \(event\.nativeEvent\.isComposing \|\| event\.nativeEvent\.keyCode === 229\) \{\s*return;/,
@@ -175,16 +235,6 @@ test("FileTree searches current project files via fzf and CodeViewer virtualizes
     fileTree,
     /projectSearchAbortRef\.current\?\.abort\(\);\s*setProjectSearchResult\(null\);\s*setProjectSearchActiveIndex\(0\);/,
     "query/root changes must clear stale project search results before refetching",
-  );
-  assert.match(
-    fileTree,
-    /projectSearchResult\.rootId !== rootId \|\|\s*projectSearchResult\.query !== trimmedProjectSearch/,
-    "results from another query or root must never be offered for opening",
-  );
-  assert.match(
-    fileTree,
-    /const match = fuzzyMatch\(filePath, trimmedProjectSearch\);\s*if \(!match\) continue;/,
-    "matched project files must drop entries that no longer match the query",
   );
   assert.match(codeViewer, /const mode: "add" \| "remove" = alreadySelected \? "remove" : "add";/);
   assert.match(codeViewer, /onMouseDown=\{handleGutterMouseDown\}/);

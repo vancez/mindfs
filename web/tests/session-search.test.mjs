@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import remarkRehype from "remark-rehype";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import rehypeKatex from "rehype-katex";
 import { createServer } from "vite";
+import { remarkTrimQuotedAutolinks } from "../src/components/markdownAutolinks.ts";
+import { normalizeMarkdownMathDelimiters } from "../src/components/markdownMathDelimiters.ts";
 
 let server;
 let searchMod;
@@ -328,4 +339,278 @@ test("user message active occurrence highlights the matching rendered token segm
     html,
     /Report\.md[\s\S]*mindfs-session-search-hit-active[^>]*>alpha</,
   );
+});
+
+async function renderMarkedTree(source, query, activeOccurrence) {
+  const normalized = normalizeMarkdownMathDelimiters(source);
+  const processor = unified()
+    .use(remarkParse)
+    .use(remarkGfm, { singleTilde: false })
+    .use(remarkMath)
+    .use(remarkTrimQuotedAutolinks)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(rehypeRaw)
+    .use(rehypeSanitize, defaultSchema)
+    .use(rehypeKatex)
+    .use(() =>
+      highlightMod.rehypeHighlightSessionSearch({
+        query,
+        active: activeOccurrence !== undefined,
+        activeOccurrence,
+      }),
+    );
+  return processor.run(processor.parse(normalized));
+}
+
+function summarizeMarks(tree) {
+  const texts = [];
+  let active = 0;
+  (function walk(node) {
+    if (!node) return;
+    if (node.type === "element" && node.tagName === "mark") {
+      const rawClasses = node.properties?.className;
+      const classes = Array.isArray(rawClasses)
+        ? rawClasses.map(String)
+        : typeof rawClasses === "string"
+          ? rawClasses.split(/\s+/)
+          : [];
+      let text = "";
+      (function collect(child) {
+        if (child.type === "text") text += child.value;
+        if (child.children) child.children.forEach(collect);
+      })(node);
+      texts.push(text);
+      if (classes.includes(highlightMod.SESSION_SEARCH_HIT_ACTIVE_CLASS)) {
+        active += 1;
+      }
+      return;
+    }
+    if (node.children) node.children.forEach(walk);
+  })(tree);
+  return { texts, active };
+}
+
+function occurrenceOrdinals(markdown, query) {
+  const lower = markdown.toLowerCase();
+  const needle = query.toLowerCase();
+  const ordinals = [];
+  let cursor = 0;
+  for (;;) {
+    const at = lower.indexOf(needle, cursor);
+    if (at < 0) break;
+    ordinals.push(
+      searchMod.computeProseMatchOccurrence(markdown, query, at),
+    );
+    cursor = at + needle.length;
+  }
+  return ordinals;
+}
+
+async function assertMarkOrdinalParity(cases) {
+  for (const { markdown, query, expected } of cases) {
+    const baseline = summarizeMarks(await renderMarkedTree(markdown, query));
+    const ordinals = occurrenceOrdinals(markdown, query);
+    if (expected) {
+      assert.deepEqual(ordinals, expected, markdown);
+    }
+    const kept = ordinals.filter((ordinal) => ordinal >= 0);
+    assert.equal(
+      baseline.texts.length,
+      kept.length,
+      `mark count mismatch for ${JSON.stringify(markdown)} (${JSON.stringify(ordinals)})`,
+    );
+    assert.deepEqual(
+      kept,
+      kept.map((_, index) => index),
+      `ordinals must be dense asc (${JSON.stringify(ordinals)}) for ${JSON.stringify(markdown)}`,
+    );
+    for (const text of baseline.texts) {
+      assert.equal(text.toLowerCase(), query.toLowerCase());
+    }
+    for (let ordinal = 0; ordinal < baseline.texts.length; ordinal += 1) {
+      const active = summarizeMarks(
+        await renderMarkedTree(markdown, query, ordinal),
+      );
+      assert.equal(
+        active.active,
+        1,
+        `active occurrence ${ordinal} should mark exactly one node in ${JSON.stringify(markdown)}`,
+      );
+    }
+    if (ordinals.some((ordinal) => ordinal < 0)) {
+      const none = summarizeMarks(await renderMarkedTree(markdown, query, -1));
+      assert.equal(none.active, 0);
+    }
+  }
+}
+
+test("markdown search ordinals match real sanitized/rehype rendering for hidden tags", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "see <style>.needle { color: red }</style> end needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<mark>needle</mark> then needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<textarea>needle</textarea> end needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<svg><text>needle</text></svg> end needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<script>needle</script> end needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "a <kbd>needle</kbd> end needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "<pre>needle</pre> end needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "a <code>needle</code> end needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+test("markdown search ordinals mirror standalone bracket math normalization", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "\\[\nx 2\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "\\[\nx 2\n\\] extra\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "\\[\nx 2\n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "\\[\nx 2\n\n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "- item\n  \\[\n  x 2\n- end 2",
+      query: "2",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("markdown search ordinals decode HTML5 named entities and keep escaped/unknown text", async () => {
+  await assertMarkOrdinalParity([
+    { markdown: "&alpha; then alpha", query: "alpha", expected: [-1, 0] },
+    { markdown: "&rarr; then rarr", query: "rarr", expected: [-1, 0] },
+    { markdown: "&larr; then larr", query: "larr", expected: [-1, 0] },
+    { markdown: "&euro; then euro", query: "euro", expected: [-1, 0] },
+    { markdown: "&le; then le", query: "le", expected: [-1, 0] },
+    { markdown: "&Alpha; then Alpha", query: "Alpha", expected: [-1, 0] },
+    { markdown: "\\&amp; then amp", query: "amp", expected: [0, 1] },
+    {
+      markdown: "&notanentity; then notanentity",
+      query: "notanentity",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("markdown search ordinals handle fence/quote/CRLF and table-vs-setext", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "```\n> ```\nstill code 2\n```\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "```\r\n> ```\r\nstill code 2\r\n```\r\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> ```\n> code 2\n> ```\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "a | b\n---\nend |",
+      query: "|",
+      expected: [0, 1],
+    },
+    {
+      markdown: "a | b\n--- | ---\n1 | 2",
+      query: "|",
+      expected: [-1, -1, -1],
+    },
+    {
+      markdown: "a | b | c\n--- | ---\n1 | 2",
+      query: "|",
+      expected: [0, 1, 2, 3],
+    },
+  ]);
+});
+
+test("markdown mask stays fast and reuses cached results across keystrokes", () => {
+  searchMod.clearMarkdownMaskCache();
+  const unit =
+    "Sentence needle with `code needle`, [link needle](https://example.com/needle), $x needle$, &amp; needle &alpha;.\n\n";
+  let markdown = "";
+  while (markdown.length < 337000) markdown += unit;
+  const last = markdown.lastIndexOf("needle");
+  const started = performance.now();
+  const first = searchMod.computeProseMatchOccurrence(
+    markdown,
+    "needle",
+    last,
+  );
+  const afterFirst = performance.now();
+  const second = searchMod.computeProseMatchOccurrence(
+    markdown,
+    "needle",
+    last,
+  );
+  const afterSecond = performance.now();
+  assert.ok(first >= 0);
+  assert.equal(second, first);
+  assert.ok(
+    afterFirst - started < 1500,
+    `cold 337KB mask took ${(afterFirst - started).toFixed(1)}ms`,
+  );
+  assert.ok(
+    afterSecond - afterFirst < 250,
+    `cached 337KB occurrence took ${(afterSecond - afterFirst).toFixed(1)}ms`,
+  );
+  searchMod.clearMarkdownMaskCache();
+});
+
+test("numeric HTML entities count as rendered occurrences before later raw matches", async () => {
+  const markdown = "&#50; then 2";
+  const finalStart = markdown.lastIndexOf("2");
+  assert.equal(
+    searchMod.computeProseMatchOccurrence(markdown, "2", finalStart),
+    1,
+  );
+  const active = summarizeMarks(await renderMarkedTree(markdown, "2", 1));
+  assert.equal(active.active, 1);
 });

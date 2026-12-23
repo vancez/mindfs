@@ -1,6 +1,79 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { splitHighlightedHtmlLines } from "../src/components/codeHighlightLines.ts";
+import {
+  canHighlightCodeWholeFile,
+  escapeCodeHtml,
+  sliceEscapedCodeWindow,
+  splitHighlightedHtmlLines,
+  WHOLE_FILE_HIGHLIGHT_MAX_CHARS,
+  WHOLE_FILE_HIGHLIGHT_MAX_LINES,
+} from "../src/components/codeHighlightLines.ts";
+
+{
+  const smallLines = Array.from(
+    { length: 1000 },
+    (_, index) => `const value${index} = ${index};`,
+  );
+  const smallContent = smallLines.join("\n");
+  assert.equal(canHighlightCodeWholeFile(smallContent, smallLines.length), true);
+  assert.equal(
+    canHighlightCodeWholeFile(
+      smallContent,
+      WHOLE_FILE_HIGHLIGHT_MAX_LINES + 1,
+    ),
+    false,
+    "virtualized files above the line limit must fall back to plain text windows",
+  );
+  assert.equal(
+    canHighlightCodeWholeFile(
+      "x".repeat(WHOLE_FILE_HIGHLIGHT_MAX_CHARS + 1),
+      1000,
+    ),
+    false,
+    "virtualized files above the byte limit must fall back to plain text windows",
+  );
+  const hugeLines = 20000;
+  const hugeContent = "x".repeat(2.6 * 1024 * 1024);
+  assert.equal(
+    canHighlightCodeWholeFile(hugeContent, hugeLines),
+    false,
+    "20k-line multi-MB files must not trigger a whole-file Prism pass",
+  );
+  assert.equal(
+    sliceEscapedCodeWindow(["a < b", "c & d", "e"], 2, 3),
+    "c &amp; d\ne",
+    "plain fallback must use exactly the same line slice and escape HTML",
+  );
+  assert.equal(
+    sliceEscapedCodeWindow(["a < b", "c & d", "e"], 1, 2),
+    "a &lt; b\nc &amp; d",
+  );
+  assert.equal(sliceEscapedCodeWindow(["a"], 2, 3), "");
+  assert.equal(escapeCodeHtml(`<&>"'`), "&lt;&amp;&gt;&quot;&#39;");
+
+  const content = Array.from({ length: 120 }, (_, index) => `line ${index + 1}`);
+  const lines = content;
+  const start = 41;
+  const end = 60;
+  const plainWindow = sliceEscapedCodeWindow(lines, start, end);
+  assert.deepEqual(
+    plainWindow.split("\n"),
+    lines.slice(start - 1, end),
+    "fallback window must align with the requested 1-based line range",
+  );
+  const highlightedLines = splitHighlightedHtmlLines(
+    '<span class="token comment">/* start\nmiddle\nend */</span> tail',
+  );
+  assert.equal(highlightedLines.length, 3);
+  assert.deepEqual(
+    highlightedLines.slice(1, 3).join("\n"),
+    [
+      '<span class="token comment">middle</span>',
+      '<span class="token comment">end */</span> tail',
+    ].join("\n"),
+    "highlighted windows must slice the same line range without losing token state",
+  );
+}
 
 assert.deepEqual(splitHighlightedHtmlLines("a\nb\n"), ["a", "b", ""]);
 assert.deepEqual(
@@ -45,6 +118,16 @@ assert.match(
   codeViewer,
   /splitHighlightedHtmlLines\(highlightCodeToHtml\(content, language\)\)/,
   "virtualized CodeViewer should slice lines from a whole-file tokenization",
+);
+assert.match(
+  codeViewer,
+  /canHighlightCodeWholeFile\(content, lineCount\)/,
+  "CodeViewer should gate whole-file highlighting by line/byte limits",
+);
+assert.match(
+  codeViewer,
+  /sliceEscapedCodeWindow\(lines, windowStartLine, windowEndLine\)/,
+  "oversized files should fall back to an aligned escaped plain-text window",
 );
 assert.doesNotMatch(
   codeViewer,
