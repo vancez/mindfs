@@ -20,11 +20,6 @@ const (
 	turnPollInterval     = 1200 * time.Millisecond
 	bgTaskPollInterval   = 2500 * time.Millisecond
 	subagentPollInterval = 1000 * time.Millisecond
-	// subagentTerminalSettleInterval waits briefly after a terminal cascade
-	// status so a trailing planner text step that lands one poll late is
-	// included in the child's final exchange instead of being lost or imported
-	// separately.
-	subagentTerminalSettleInterval = 150 * time.Millisecond
 )
 
 var (
@@ -37,7 +32,12 @@ var (
 	// clear) before the watcher treats an unchanged terminal/missing snapshot
 	// as final. Any new activity cancels the grace wait.
 	subagentIdleGraceDelay = 3 * time.Second
-	bgHandoffPollInterval  = 400 * time.Millisecond
+	// subagentTerminalSettleInterval waits briefly after a terminal cascade
+	// status so a trailing planner text step that lands one poll late is
+	// included in the child's final exchange instead of being lost or imported
+	// separately.
+	subagentTerminalSettleInterval = 150 * time.Millisecond
+	bgHandoffPollInterval          = 400 * time.Millisecond
 )
 
 var (
@@ -68,13 +68,21 @@ type session struct {
 	trajectoryID      string
 	lastStatus        string
 	pendingAsks       map[string]pendingAskQuestion
-	// cancelGen bumps on every CancelCurrentTurn; syncs that started before
-	// the cancel must not register/emit stale ask_question state.
+	// cancelGen bumps on every CancelCurrentTurn so a terminal completion can
+	// detect that its turn was canceled before emitting MessageDone.
 	cancelGen uint64
-	// suppressCanceledTurnAsks is set when the current turn is canceled and
-	// cleared when a new SendMessage turn starts. Waiting asks observed while
-	// set are stale snapshots from the canceled turn.
-	suppressCanceledTurnAsks bool
+	// canceledTurnOrdinal is the highest canceled user-turn ordinal; asks in
+	// that turn or earlier are stale, while new turns and out-of-turn
+	// continuations (newer USER_INPUT ordinals) remain answerable.
+	canceledTurnOrdinal uint64
+	// canceledOrdinalZero records a cancel with no observable turn ordinal;
+	// only ask steps without any preceding USER_INPUT are stale in that case.
+	canceledOrdinalZero bool
+	// userInputBaseline counts USER_INPUT steps present when the session
+	// opened; sentTurns counts SendMessage turns sent since. Together they
+	// bound the latest turn ordinal even while the trajectory cache lags.
+	userInputBaseline int
+	sentTurns         int
 	// canceledAskCallIDs tombstones ask_question tool calls that were canceled
 	// (or observed only after cancellation). Their late in_progress/completed
 	// tool updates must never overwrite the cancelled card.
@@ -93,8 +101,15 @@ type session struct {
 	// refresh kicks can all call syncTrajectoryAndState concurrently; applying
 	// snapshots under this lock (plus syncSeq ordering) keeps an older fetch
 	// from rolling back stepsCache/lastStatus or emitting regressed events.
-	syncMu             sync.Mutex
-	appliedSyncSeq     uint64
+	// It is never held across network RPCs or emit callbacks.
+	syncMu         sync.Mutex
+	appliedSyncSeq uint64
+	// eventMu/eventQueue serialize event delivery without holding syncMu or
+	// s.mu. Callers enqueue events in state-application order and drain them
+	// after releasing state locks; a blocked callback only blocks its drainer.
+	eventMu            sync.Mutex
+	eventQueue         []types.Event
+	eventDraining      bool
 	genMetaOffset      int
 	genMetaInit        bool
 	genMetaUnsupported bool
@@ -130,6 +145,7 @@ type session struct {
 
 type turnWaiter struct {
 	sawRunning bool
+	completing bool
 	startSteps int
 	done       chan error
 	doneOnce   sync.Once
@@ -250,6 +266,7 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		lastIdleSteps:      initialStep,
 		trajectoryID:       trajID,
 		pendingAsks:        make(map[string]pendingAskQuestion),
+		userInputBaseline:  countUserInputSteps(initialSteps),
 		canceledAskCallIDs: make(map[string]struct{}),
 		backgroundDaemons:  make(map[string]bool),
 		subagentGenOffsets: make(map[string]int),
@@ -429,13 +446,57 @@ func (s *session) BackgroundTasks() []types.BackgroundTask {
 	return out
 }
 
-func (s *session) emit(ev types.Event) {
+func (s *session) emitDirect(ev types.Event) {
 	s.mu.Lock()
 	cb := s.onUpdate
 	s.mu.Unlock()
 	if cb != nil {
 		cb(ev)
 	}
+}
+
+func (s *session) enqueueEvents(events []types.Event) {
+	if len(events) == 0 {
+		return
+	}
+	s.eventMu.Lock()
+	s.eventQueue = append(s.eventQueue, events...)
+	s.eventMu.Unlock()
+}
+
+func (s *session) enqueueEvent(ev types.Event) {
+	s.enqueueEvents([]types.Event{ev})
+}
+
+// drainEvents delivers queued events in order. If another goroutine is already
+// draining (possibly blocked in a slow callback), the caller returns after
+// enqueueing instead of waiting on that callback.
+func (s *session) drainEvents() {
+	s.eventMu.Lock()
+	if s.eventDraining {
+		s.eventMu.Unlock()
+		return
+	}
+	s.eventDraining = true
+	s.eventMu.Unlock()
+	for {
+		s.eventMu.Lock()
+		if len(s.eventQueue) == 0 {
+			s.eventDraining = false
+			s.eventMu.Unlock()
+			return
+		}
+		ev := s.eventQueue[0]
+		s.eventQueue[0] = types.Event{}
+		s.eventQueue = s.eventQueue[1:]
+		s.eventMu.Unlock()
+		s.emitDirect(ev)
+	}
+}
+
+func (s *session) emit(ev types.Event) {
+	s.enqueueEvent(ev)
+	s.drainEvents()
 }
 
 func (s *session) SendMessage(ctx context.Context, content string) error {
@@ -471,7 +532,6 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	s.activeTurn = waiter
 	s.outOfTurnActive = false
 	s.outOfTurnSawContent = false
-	s.suppressCanceledTurnAsks = false
 	s.bgHandoffUntil = time.Time{}
 	s.mu.Unlock()
 
@@ -514,6 +574,9 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 		waiter.finish(err)
 		return err
 	}
+	s.mu.Lock()
+	s.sentTurns++
+	s.mu.Unlock()
 
 	// Poll once quickly after send in case the response completes faster than stream frames.
 	pollTicker := time.NewTicker(turnPollInterval)
@@ -536,14 +599,24 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 
 func (s *session) CancelCurrentTurn() error {
 	s.turnCanceler.Cancel()
-	// Serialize cancellation with snapshot application/emission so a sync
-	// already in flight either finishes before the cancelled updates (and is
-	// then tombstoned/cleared) or observes the cancel generation and refuses
-	// to register/emit the canceled turn's ask_question.
 	s.syncMu.Lock()
 	s.mu.Lock()
 	s.cancelGen++
-	s.suppressCanceledTurnAsks = true
+	observedTurns := countUserInputSteps(s.stepsCache)
+	expectedTurns := s.userInputBaseline + s.sentTurns
+	watermark := observedTurns
+	if expectedTurns > watermark {
+		watermark = expectedTurns
+	}
+	if watermark == 0 && s.activeTurn != nil {
+		watermark = 1
+	}
+	if uint64(watermark) > s.canceledTurnOrdinal {
+		s.canceledTurnOrdinal = uint64(watermark)
+	}
+	if watermark == 0 {
+		s.canceledOrdinalZero = true
+	}
 	pending := make([]pendingAskQuestion, 0, len(s.pendingAsks))
 	for key, ask := range s.pendingAsks {
 		pending = append(pending, ask)
@@ -551,23 +624,24 @@ func (s *session) CancelCurrentTurn() error {
 		s.markCanceledAskLocked(callID)
 		delete(s.pendingAsks, key)
 	}
+	for idx, step := range s.stepsCache {
+		if stepIsWaitingAskQuestion(step) {
+			s.markCanceledAskLocked(stepCallID(step, idx))
+		}
+	}
 	s.mu.Unlock()
 	sort.Slice(pending, func(i, j int) bool { return pending[i].CallID < pending[j].CallID })
+	events := make([]types.Event, 0, len(pending))
 	for _, ask := range pending {
-		s.emit(types.Event{
-			Type:      types.EventTypeToolUpdate,
-			SessionID: s.cascadeID,
-			Data: types.ToolCall{
-				CallID:  ask.CallID,
-				Title:   "Ask User Question",
-				Status:  "cancelled",
-				Kind:    types.ToolKindAskUser,
-				RawType: "ask_question",
-			},
-		})
+		events = append(events, canceledAskEvent(s.cascadeID, ask.CallID))
 	}
+	// Enqueue while holding syncMu so no later sync can enqueue stale ask
+	// events ahead of the cancelled updates; delivery happens outside the lock.
+	s.enqueueEvents(events)
 	s.syncMu.Unlock()
-	return s.cancelUpstreamInvocation()
+	err := s.cancelUpstreamInvocation()
+	s.drainEvents()
+	return err
 }
 
 func (s *session) cancelUpstreamInvocation() error {
@@ -594,13 +668,18 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	requestedKey := strings.TrimSpace(answer.ToolUseID)
 	s.mu.Lock()
+	if requestedKey != "" && s.isCanceledAskLocked(requestedKey) {
+		s.mu.Unlock()
+		return errors.New("ask_question was cancelled")
+	}
 	var pending pendingAskQuestion
 	var matchedKey string
-	if key := strings.TrimSpace(answer.ToolUseID); key != "" {
-		if item, ok := s.pendingAsks[key]; ok {
+	if requestedKey != "" {
+		if item, ok := s.pendingAsks[requestedKey]; ok {
 			pending = item
-			matchedKey = key
+			matchedKey = requestedKey
 		}
 	}
 	if matchedKey == "" && len(s.pendingAsks) == 1 {
@@ -622,17 +701,17 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 	}
 
 	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
 	s.mu.Lock()
 	canceled := s.isCanceledAskLocked(pending.CallID)
 	delete(s.pendingAsks, matchedKey)
 	s.mu.Unlock()
 	if canceled {
+		s.syncMu.Unlock()
 		// CancelCurrentTurn already emitted the cancelled card (or suppressed
 		// this stale ask); never overwrite it with a late completed update.
 		return errors.New("ask_question was cancelled")
 	}
-	s.emit(types.Event{
+	s.enqueueEvent(types.Event{
 		Type:      types.EventTypeToolUpdate,
 		SessionID: s.cascadeID,
 		Data: types.ToolCall{
@@ -643,6 +722,8 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 			RawType: "ask_question",
 		},
 	})
+	s.syncMu.Unlock()
+	s.drainEvents()
 	return nil
 }
 
@@ -812,8 +893,6 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	cachedLen := len(s.stepsCache)
 	cachedTrajID := s.trajectoryID
 	prevStatus := s.lastStatus
-	startCancelGen := s.cancelGen
-	startSuppressAsks := s.suppressCanceledTurnAsks
 	s.mu.Unlock()
 
 	var (
@@ -857,8 +936,8 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	// order, so drop a result whose sync started before an already-applied
 	// one, and reject snapshots that regress the cached trajectory.
 	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
 	if seq < s.appliedSyncSeq {
+		s.syncMu.Unlock()
 		return
 	}
 
@@ -870,6 +949,7 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 
 	if fromTail {
 		if curTrajID != cachedTrajID || dirtyIdx > len(curSteps) {
+			s.syncMu.Unlock()
 			return
 		}
 		merged := make([]TrajectoryStep, dirtyIdx+len(tailSteps))
@@ -885,6 +965,7 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	}
 
 	if sameTrajectory(curTrajID, trajectoryID) && trajectorySnapshotRegressed(curSteps, steps) {
+		s.syncMu.Unlock()
 		return
 	}
 	s.appliedSyncSeq = seq
@@ -900,34 +981,32 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	if len(lastCfg) > 0 {
 		s.lastCascadeConfig = lastCfg
 	}
-	s.mu.Unlock()
 
-	s.mu.Lock()
 	diff := s.tracker.processSteps(s.trajectoryID, steps)
-	suppressAsks := startSuppressAsks || s.suppressCanceledTurnAsks || s.cancelGen != startCancelGen
-	latestInputIdx := latestUserInputStepIndex(steps)
 	for _, ask := range diff.PendingAskQuestions {
-		if s.isCanceledAskLocked(ask.CallID) || suppressAsks ||
-			(latestInputIdx >= 0 && ask.StepIndex < latestInputIdx) {
+		if s.askIsStaleLocked(steps, ask) {
 			s.markCanceledAskLocked(ask.CallID)
 			continue
 		}
 		s.pendingAsks[ask.CallID] = ask
 	}
-	s.prunePendingAsksLocked(steps)
+	var supersededEvents []types.Event
+	for _, ask := range s.prunePendingAsksLocked(steps) {
+		supersededEvents = append(supersededEvents, canceledAskEvent(s.cascadeID, ask.CallID))
+	}
 	hasPendingAsk := len(s.pendingAsks) > 0
-	emitEvents := make([]types.Event, 0, len(diff.Events))
+	diffEvents := make([]types.Event, 0, len(diff.Events))
 	for _, ev := range diff.Events {
 		if callID, ok := askToolEventCallID(ev); ok && s.isCanceledAskLocked(callID) {
 			continue
 		}
-		emitEvents = append(emitEvents, ev)
+		diffEvents = append(diffEvents, ev)
 	}
 	waiter := s.activeTurn
 	emitTurnStart := false
 	clearHeldBg := false
 	skipOrphanTerminalEvents := false
-	hasDiffAssistant := len(emitEvents) > 0 && hasAssistantOrToolEvent(emitEvents)
+	hasDiffAssistant := len(diffEvents) > 0 && hasAssistantOrToolEvent(diffEvents)
 	if waiter != nil {
 		if status == "CASCADE_RUN_STATUS_RUNNING" || len(steps) > waiter.startSteps {
 			waiter.sawRunning = true
@@ -948,7 +1027,7 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 				s.backgroundDaemons = make(map[string]bool)
 			}
 		} else if hasDiffAssistant {
-			if !isTerminalCascadeStatus(status) || hasSubstantiveAssistantEvent(diff.Events) {
+			if !isTerminalCascadeStatus(status) || hasSubstantiveAssistantEvent(diffEvents) {
 				s.outOfTurnActive = true
 				s.outOfTurnSawContent = true
 				emitTurnStart = true
@@ -972,15 +1051,16 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	}
 	outOfTurn := s.outOfTurnActive
 	cw := s.contextWindow
-	s.mu.Unlock()
 
+	emitBatch := make([]types.Event, 0, len(supersededEvents)+len(diffEvents)+2)
+	emitBatch = append(emitBatch, supersededEvents...)
 	if emitTurnStart {
-		s.emit(types.Event{
+		emitBatch = append(emitBatch, types.Event{
 			Type:      types.EventTypeTurnStart,
 			SessionID: s.cascadeID,
 		})
 		if clearHeldBg {
-			s.emit(types.Event{
+			emitBatch = append(emitBatch, types.Event{
 				Type:      types.EventTypeBackgroundTasks,
 				SessionID: s.cascadeID,
 				Data: types.BackgroundTasksUpdate{
@@ -989,7 +1069,7 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 			})
 		}
 	}
-	for _, ev := range emitEvents {
+	for _, ev := range diffEvents {
 		if skipOrphanTerminalEvents && hasAssistantOrToolEvent([]types.Event{ev}) {
 			// Let tool-card status updates through: a background command (or
 			// subagent card) that finishes while the cascade is idle must still
@@ -1000,9 +1080,57 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 				continue
 			}
 		}
-		s.emit(ev)
+		emitBatch = append(emitBatch, ev)
 	}
-	for _, approve := range diff.AutoApproveSteps {
+
+	const (
+		completionNone = iota
+		completionKindWaiter
+		completionKindOutOfTurn
+	)
+	completionKind := completionNone
+	var completionWaiter *turnWaiter
+	completionCW := cw
+	completionCancelGen := s.cancelGen
+	sawContentForCompletion := false
+	if statusObserved && status != "" && isTerminalCascadeStatus(status) && !hasPendingAsk {
+		if waiter != nil && waiter.sawRunning {
+			if !waiter.completing {
+				waiter.completing = true
+				s.lastIdleSteps = len(steps)
+				completionKind = completionKindWaiter
+				completionWaiter = waiter
+				completionCancelGen = s.cancelGen
+			}
+		} else if waiter == nil && outOfTurn {
+			stillOutOfTurn := s.outOfTurnActive
+			sawContent := s.outOfTurnSawContent
+			s.outOfTurnActive = false
+			s.outOfTurnSawContent = false
+			s.lastIdleSteps = len(steps)
+			if stillOutOfTurn {
+				completionKind = completionKindOutOfTurn
+				sawContentForCompletion = sawContent
+			}
+		} else if waiter == nil {
+			if len(steps) > s.lastIdleSteps {
+				s.lastIdleSteps = len(steps)
+			}
+		}
+	}
+	autoApproves := append([]autoApproveInteraction(nil), diff.AutoApproveSteps...)
+	newSubagents := append([]dispatchedSubagent(nil), diff.NewSubagents...)
+	s.mu.Unlock()
+
+	// Enqueue built events while still holding syncMu so event order matches
+	// state-application order relative to CancelCurrentTurn/AnswerQuestion.
+	s.enqueueEvents(emitBatch)
+	s.syncMu.Unlock()
+
+	if len(emitBatch) > 0 {
+		s.drainEvents()
+	}
+	for _, approve := range autoApproves {
 		item := approve
 		go func() {
 			aCtx, aCancel := context.WithTimeout(s.streamCtx, 5*time.Second)
@@ -1010,19 +1138,20 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 			_ = s.inst.client.HandleCascadeUserInteraction(aCtx, s.cascadeID, buildAutoApproveInteraction(item))
 		}()
 	}
-	for _, sub := range diff.NewSubagents {
+	for _, sub := range newSubagents {
 		s.startSubagentWatcher(sub)
 	}
 
-	if statusObserved && status != "" && isTerminalCascadeStatus(status) && !hasPendingAsk {
-		if waiter != nil && waiter.sawRunning {
-			s.mu.Lock()
-			s.lastIdleSteps = len(steps)
-			s.mu.Unlock()
-			s.refreshBackgroundTasks(fetchCtx)
-			tokenUsage, metaCW := s.consumeTurnTokenUsage(fetchCtx)
-			doneCW := mergeContextWindow(cw, metaCW)
-			s.emit(types.Event{
+	switch completionKind {
+	case completionKindWaiter:
+		s.refreshBackgroundTasks(fetchCtx)
+		tokenUsage, metaCW := s.consumeTurnTokenUsage(fetchCtx)
+		doneCW := mergeContextWindow(completionCW, metaCW)
+		s.syncMu.Lock()
+		s.mu.Lock()
+		stillValid := s.activeTurn == completionWaiter && s.cancelGen == completionCancelGen
+		if stillValid {
+			s.enqueueEvent(types.Event{
 				Type:      types.EventTypeMessageDone,
 				SessionID: s.cascadeID,
 				Data: types.MessageDone{
@@ -1030,39 +1159,29 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 					TokenUsage:    tokenUsage,
 				},
 			})
-			waiter.finish(nil)
-		} else if waiter == nil && outOfTurn {
-			s.mu.Lock()
-			stillOutOfTurn := s.outOfTurnActive
-			sawContent := s.outOfTurnSawContent
-			s.outOfTurnActive = false
-			s.outOfTurnSawContent = false
-			s.lastIdleSteps = len(steps)
-			s.mu.Unlock()
-			if stillOutOfTurn {
-				s.refreshBackgroundTasks(fetchCtx)
-				var tokenUsage *types.TokenUsage
-				var metaCW types.ContextWindow
-				if sawContent {
-					tokenUsage, metaCW = s.consumeTurnTokenUsage(fetchCtx)
-				}
-				doneCW := mergeContextWindow(cw, metaCW)
-				s.emit(types.Event{
-					Type:      types.EventTypeMessageDone,
-					SessionID: s.cascadeID,
-					Data: types.MessageDone{
-						ContextWindow: doneCW,
-						TokenUsage:    tokenUsage,
-					},
-				})
-			}
-		} else if waiter == nil {
-			s.mu.Lock()
-			if len(steps) > s.lastIdleSteps {
-				s.lastIdleSteps = len(steps)
-			}
-			s.mu.Unlock()
 		}
+		s.mu.Unlock()
+		s.syncMu.Unlock()
+		if stillValid {
+			s.drainEvents()
+			completionWaiter.finish(nil)
+		}
+	case completionKindOutOfTurn:
+		s.refreshBackgroundTasks(fetchCtx)
+		var tokenUsage *types.TokenUsage
+		var metaCW types.ContextWindow
+		if sawContentForCompletion {
+			tokenUsage, metaCW = s.consumeTurnTokenUsage(fetchCtx)
+		}
+		doneCW := mergeContextWindow(completionCW, metaCW)
+		s.emit(types.Event{
+			Type:      types.EventTypeMessageDone,
+			SessionID: s.cascadeID,
+			Data: types.MessageDone{
+				ContextWindow: doneCW,
+				TokenUsage:    tokenUsage,
+			},
+		})
 	}
 }
 
@@ -1103,15 +1222,19 @@ func trajectorySnapshotRegressed(cached, incoming []TrajectoryStep) bool {
 	return false
 }
 
+func stepIsWaitingAskQuestion(step TrajectoryStep) bool {
+	return step.Status == "CORTEX_STEP_STATUS_WAITING" &&
+		step.RequestedInteraction != nil &&
+		step.RequestedInteraction.AskQuestion != nil &&
+		len(step.RequestedInteraction.AskQuestion.Questions) > 0
+}
+
 func pendingAskStillWaiting(steps []TrajectoryStep, ask pendingAskQuestion) bool {
 	if ask.StepIndex < 0 || ask.StepIndex >= len(steps) {
 		return false
 	}
 	step := steps[ask.StepIndex]
-	if step.Status != "CORTEX_STEP_STATUS_WAITING" {
-		return false
-	}
-	if step.RequestedInteraction == nil || step.RequestedInteraction.AskQuestion == nil || len(step.RequestedInteraction.AskQuestion.Questions) == 0 {
+	if !stepIsWaitingAskQuestion(step) {
 		return false
 	}
 	if ask.CallID != "" && stepCallID(step, ask.StepIndex) != ask.CallID {
@@ -1129,12 +1252,91 @@ func latestUserInputStepIndex(steps []TrajectoryStep) int {
 	return -1
 }
 
-func (s *session) prunePendingAsksLocked(steps []TrajectoryStep) {
+func countUserInputSteps(steps []TrajectoryStep) int {
+	count := 0
+	for _, step := range steps {
+		if step.Type == "CORTEX_STEP_TYPE_USER_INPUT" {
+			count++
+		}
+	}
+	return count
+}
+
+// askTurnOrdinal returns the 1-based USER_INPUT ordinal of the turn containing
+// stepIdx (0 when no user input precedes it).
+func askTurnOrdinal(steps []TrajectoryStep, stepIdx int) uint64 {
+	if stepIdx < 0 || len(steps) == 0 {
+		return 0
+	}
+	if stepIdx >= len(steps) {
+		stepIdx = len(steps) - 1
+	}
+	var count uint64
+	for i := 0; i <= stepIdx; i++ {
+		if steps[i].Type == "CORTEX_STEP_TYPE_USER_INPUT" {
+			count++
+		}
+	}
+	return count
+}
+
+// askIsStaleLocked classifies a pending ask from a snapshot:
+//   - tombstoned call ids are always stale;
+//   - asks from the canceled turn (by turn ordinal watermark) are stale;
+//   - asks followed by a newer USER_INPUT in the same snapshot belong to an
+//     older turn and are stale.
+//
+// New turns and out-of-turn continuations have higher USER_INPUT ordinals and
+// are therefore never suppressed by a previous cancel.
+func (s *session) askIsStaleLocked(steps []TrajectoryStep, ask pendingAskQuestion) bool {
+	if s.isCanceledAskLocked(ask.CallID) {
+		return true
+	}
+	if s.canceledTurnOrdinal > 0 && askTurnOrdinal(steps, ask.StepIndex) <= s.canceledTurnOrdinal {
+		return true
+	}
+	if s.canceledTurnOrdinal == 0 && s.canceledOrdinalZero && askTurnOrdinal(steps, ask.StepIndex) == 0 {
+		return true
+	}
 	latestInputIdx := latestUserInputStepIndex(steps)
+	return latestInputIdx >= 0 && ask.StepIndex < latestInputIdx
+}
+
+func (s *session) prunePendingAsksLocked(steps []TrajectoryStep) []pendingAskQuestion {
+	latestInputIdx := latestUserInputStepIndex(steps)
+	var superseded []pendingAskQuestion
 	for key, ask := range s.pendingAsks {
-		if !pendingAskStillWaiting(steps, ask) || (latestInputIdx >= 0 && ask.StepIndex < latestInputIdx) {
+		if s.askIsStaleLocked(steps, ask) {
+			wasCanceled := s.isCanceledAskLocked(key)
+			s.markCanceledAskLocked(key)
+			delete(s.pendingAsks, key)
+			if !wasCanceled && latestInputIdx >= 0 && ask.StepIndex < latestInputIdx {
+				superseded = append(superseded, pendingAskQuestion{CallID: firstNonEmpty(ask.CallID, key)})
+			}
+			continue
+		}
+		if !pendingAskStillWaiting(steps, ask) {
+			if ask.StepIndex < 0 || ask.StepIndex >= len(steps) ||
+				(ask.CallID != "" && stepCallID(steps[ask.StepIndex], ask.StepIndex) != ask.CallID) {
+				s.markCanceledAskLocked(firstNonEmpty(ask.CallID, key))
+			}
 			delete(s.pendingAsks, key)
 		}
+	}
+	return superseded
+}
+
+func canceledAskEvent(cascadeID, callID string) types.Event {
+	return types.Event{
+		Type:      types.EventTypeToolUpdate,
+		SessionID: cascadeID,
+		Data: types.ToolCall{
+			CallID:  callID,
+			Title:   "Ask User Question",
+			Status:  "cancelled",
+			Kind:    types.ToolKindAskUser,
+			RawType: "ask_question",
+		},
 	}
 }
 
@@ -1821,7 +2023,7 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		defer cancel()
 		resp, err := s.inst.client.GetCascadeTrajectory(ctx, sub.ConversationID)
 		if err != nil || resp == nil {
-			if err != nil && hadPriorActivity && isConclusiveNotFoundError(err) {
+			if err != nil && sawActivity && isConclusiveNotFoundError(err) {
 				if missingSince.IsZero() {
 					missingSince = time.Now()
 				}
@@ -1854,6 +2056,8 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		}
 		if len(diff.Events) > 0 || len(resp.Trajectory.Steps) > prevSteps || status == "CASCADE_RUN_STATUS_RUNNING" {
 			sawActivity = true
+		}
+		if len(diff.Events) > 0 || status == "CASCADE_RUN_STATUS_RUNNING" {
 			watchProgressed = true
 		}
 		if len(resp.Trajectory.Steps) > prevSteps {
@@ -1980,16 +2184,18 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 
 	finishChild := func(failed bool) {
 		cleanup()
-		// A watcher that never emitted any child content (already-terminal
-		// reuse target, missing conversation, or a turn that only flipped
-		// status) must not emit a child MessageDone: downstream would
-		// materialize a ghost child session and persist an empty assistant
-		// exchange.
+		usageCtx := s.streamCtx
+		if usageCtx == nil {
+			usageCtx = context.Background()
+		}
+		// Always consume generator metadata so silent turns still advance
+		// subagentGenOffsets; only an actually-contentful turn emits the child
+		// MessageDone.
+		childUsage, metaCW := s.consumeSubagentTokenUsage(usageCtx, sub.ConversationID)
 		if emittedChildContent {
 			cwMu.Lock()
 			finalCW := cw
 			cwMu.Unlock()
-			childUsage, metaCW := s.consumeSubagentTokenUsage(s.streamCtx, sub.ConversationID)
 			finalCW = mergeContextWindow(finalCW, metaCW)
 			s.emit(types.Event{
 				Type:      types.EventTypeMessageDone,

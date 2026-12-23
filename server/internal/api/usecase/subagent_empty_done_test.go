@@ -169,3 +169,113 @@ func TestClaudeSubagentRouterEmptyReusedChildDoneDoesNotPersistEmptyExchange(t *
 		}
 	}
 }
+
+func TestClaudeSubagentRouterEmptyMessageChunkDoesNotCreateGhostSession(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	var (
+		created []*session.Session
+		updates []agenttypes.Event
+	)
+	router := newClaudeSubagentRouter(subagentSessionInput{
+		RootID:    root.ID,
+		Parent:    parent,
+		Agent:     "antigravity",
+		Manager:   manager,
+		OnCreated: func(child *session.Session) { created = append(created, child) },
+		OnUpdate:  func(_ string, update agenttypes.Event) { updates = append(updates, update) },
+	})
+	if consumed := router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "", ParentToolUseID: "subagent-empty-chunk", TaskID: "child-empty-chunk"},
+	}); !consumed {
+		t.Fatal("empty child MessageChunk was not consumed")
+	}
+	if len(created) != 0 || len(updates) != 0 {
+		t.Fatalf("empty MessageChunk created=%#v updates=%#v", created, updates)
+	}
+	sessions, err := manager.List(ctx, session.ListOptions{})
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("ghost child session persisted from empty MessageChunk, sessions=%d", len(sessions))
+	}
+}
+
+func TestAttachBackgroundSessionUpdatesUsageOnlyAndWhitespaceThought(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	child, err := manager.Create(ctx, session.CreateInput{
+		Type:             session.TypeChat,
+		ParentSessionKey: parent.Key,
+		ParentToolCallID: "subagent-usage-only",
+		Agent:            "antigravity",
+		Name:             "usage-child",
+	})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+	var updates []agenttypes.Event
+	runtime := &fakeUsecaseAgentSession{id: "usage-child-runtime"}
+	finish := attachBackgroundSessionUpdates(ctx, subagentSessionInput{
+		RootID:  root.ID,
+		Parent:  parent,
+		Agent:   "antigravity",
+		Manager: manager,
+		OnUpdate: func(_ string, update agenttypes.Event) {
+			updates = append(updates, update)
+		},
+	}, child, runtime)
+
+	runtime.emit(agenttypes.Event{
+		Type: agenttypes.EventTypeContextUpdate,
+		Data: agenttypes.ContextUpdate{
+			ContextWindow: agenttypes.ContextWindow{TotalTokens: 111, ModelContextWindow: 1000},
+			TokenUsage:    &agenttypes.TokenUsage{InputTokens: 5, OutputTokens: 3},
+		},
+	})
+	runtime.emit(agenttypes.Event{
+		Type: agenttypes.EventTypeThoughtChunk,
+		Data: agenttypes.ThoughtChunk{Content: "   \n\t "},
+	})
+	runtime.emit(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{},
+	})
+	finish()
+
+	loaded, err := manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 0 {
+		t.Fatalf("usage-only/whitespace turn persisted exchanges: %#v", loaded.Exchanges)
+	}
+	if loaded.LastContextWindow.TotalTokens != 111 || loaded.LastContextWindow.ModelContextWindow != 1000 {
+		t.Fatalf("LastContextWindow = %#v, want usage metadata updated", loaded.LastContextWindow)
+	}
+	doneCount := 0
+	for _, update := range updates {
+		if update.Type == agenttypes.EventTypeMessageDone {
+			done := update.Data.(agenttypes.MessageDone)
+			doneCount++
+			if done.ContextWindow.TotalTokens != 111 {
+				t.Fatalf("done context window = %#v, want 111", done.ContextWindow)
+			}
+		}
+	}
+	if doneCount != 1 {
+		t.Fatalf("MessageDone updates = %d, want 1 (no duplicate on cleanup)", doneCount)
+	}
+}
