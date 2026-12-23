@@ -89,7 +89,6 @@ func TestAskAfterCancelNewTurnVisibleAndAnswerable(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-cancel-new-ask", streamCtx, streamCancel)
-	s.sentTurns = 1
 	s.syncTrajectoryAndState(context.Background(), -1, "")
 	if err := s.CancelCurrentTurn(); err != nil {
 		t.Fatalf("CancelCurrentTurn err: %v", err)
@@ -378,8 +377,10 @@ func TestSlowFetchStartedBeforeCancelAllowsNewTurnAsk(t *testing.T) {
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
+	oldSnapTimeout := cancelSnapshotTimeout
+	cancelSnapshotTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { cancelSnapshotTimeout = oldSnapTimeout })
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-slow-fetch", streamCtx, streamCancel)
-	s.sentTurns = 1
 
 	syncDone := make(chan struct{})
 	go func() {
@@ -395,9 +396,6 @@ func TestSlowFetchStartedBeforeCancelAllowsNewTurnAsk(t *testing.T) {
 		t.Fatalf("CancelCurrentTurn err: %v", err)
 	}
 	// New SendMessage turn started while the slow fetch is still in flight.
-	s.mu.Lock()
-	s.sentTurns++
-	s.mu.Unlock()
 	close(release)
 	select {
 	case <-syncDone:
@@ -463,7 +461,10 @@ func TestCancelUnobservedOldAskDoesNotResurrectOrphanCard(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-unobserved", streamCtx, streamCancel)
-	s.sentTurns = 1 // canceled turn's USER_INPUT has not even been synced yet
+	// The old WAITING ask exists upstream but has never been synced locally.
+	mu.Lock()
+	steps = []TrajectoryStep{testUserInputStep(t), oldAsk}
+	mu.Unlock()
 	if err := s.CancelCurrentTurn(); err != nil {
 		t.Fatalf("CancelCurrentTurn err: %v", err)
 	}
@@ -479,9 +480,6 @@ func TestCancelUnobservedOldAskDoesNotResurrectOrphanCard(t *testing.T) {
 			evMu.Unlock()
 		}
 	})
-	mu.Lock()
-	steps = []TrajectoryStep{testUserInputStep(t), oldAsk}
-	mu.Unlock()
 	s.syncTrajectoryAndState(context.Background(), -1, "")
 	s.mu.Lock()
 	pending := len(s.pendingAsks)
@@ -1122,11 +1120,10 @@ func TestCancelDuringPreSendRPCKeepsNextTurnAskAnswerable(t *testing.T) {
 		t.Fatal("first SendMessage did not return after cancel")
 	}
 	s.mu.Lock()
-	reserved := s.sentTurns
-	watermark := s.canceledTurnOrdinal
+	boundary := s.canceledStepBoundary
 	s.mu.Unlock()
-	if reserved != 0 || watermark != 0 {
-		t.Fatalf("pre-send cancel reserved sentTurns=%d watermark=%d, want 0/0", reserved, watermark)
+	if boundary != 0 {
+		t.Fatalf("pre-send cancel boundary=%d, want 0", boundary)
 	}
 	mu.Lock()
 	firstSendCalls := sendCalls
@@ -1230,7 +1227,6 @@ func TestCancelDuringInFlightSendDoesNotResurrectTurnAsk(t *testing.T) {
 	defer streamCancel()
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-f2", streamCtx, streamCancel)
 	s.inst.commands = newSlashCommandCatalog()
-	s.sentTurns = 1 // turn 1 was sent earlier
 	s.syncTrajectoryAndState(context.Background(), -1, "")
 	sendErr := make(chan error, 1)
 	go func() { sendErr <- s.SendMessage(context.Background(), "second") }()
@@ -1435,6 +1431,9 @@ func TestCanceledSlowFetchDoesNotEmitMessageDone(t *testing.T) {
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
+	oldSnapTimeout := cancelSnapshotTimeout
+	cancelSnapshotTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { cancelSnapshotTimeout = oldSnapTimeout })
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-canceled-fetch", streamCtx, streamCancel)
 	waiter := &turnWaiter{startSteps: 0, done: make(chan error, 1)}
 	s.activeTurn = waiter
@@ -1569,5 +1568,600 @@ func TestCancelDeliversCancelledBeforeSlowCancelRPC(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("CancelCurrentTurn did not return")
+	}
+}
+
+func TestCancelInFlightSendFailureWithoutUpstreamInputDoesNotKillNextAsk(t *testing.T) {
+	user1 := testUserInputStep(t)
+	user2 := testUserInputStep(t)
+	ask := testAskStep(t, "ask-next-after-failed-send")
+	var (
+		mu          sync.Mutex
+		steps       = []TrajectoryStep{user1}
+		status      = "CASCADE_RUN_STATUS_RUNNING"
+		sendStarted = make(chan struct{}, 1)
+		sendRelease = make(chan struct{})
+		sendCount   int
+		sendCh      = make(chan int, 4)
+		rpcCalls    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			snapshot := append([]TrajectoryStep(nil), steps...)
+			st := status
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-failed-send"
+			resp.Trajectory.TrajectoryID = "traj-failed-send"
+			resp.Trajectory.Steps = snapshot
+			resp.Status = st
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "SendUserCascadeMessage":
+			mu.Lock()
+			sendCount++
+			n := sendCount
+			mu.Unlock()
+			if n == 1 {
+				sendStarted <- struct{}{}
+				<-sendRelease
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"code":"internal","message":"send failed"}`))
+				return
+			}
+			mu.Lock()
+			steps = []TrajectoryStep{user1, user2, ask}
+			status = "CASCADE_RUN_STATUS_RUNNING"
+			mu.Unlock()
+			sendCh <- n
+			_, _ = w.Write([]byte(`{}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		case "HandleCascadeUserInteraction":
+			rpcCalls.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case "CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-failed-send", streamCtx, streamCancel)
+	s.inst.commands = newSlashCommandCatalog()
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+
+	sendErr1 := make(chan error, 1)
+	go func() { sendErr1 <- s.SendMessage(context.Background(), "second") }()
+	select {
+	case <-sendStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first send did not start")
+	}
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("CancelCurrentTurn err: %v", err)
+	}
+	close(sendRelease)
+	select {
+	case err := <-sendErr1:
+		if err == nil {
+			t.Fatal("expected failed send error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("failed SendMessage did not return")
+	}
+
+	sendErr2 := make(chan error, 1)
+	go func() { sendErr2 <- s.SendMessage(context.Background(), "third") }()
+	select {
+	case n := <-sendCh:
+		if n != 2 {
+			t.Fatalf("send count = %d, want 2", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("next SendMessage did not reach upstream")
+	}
+	var (
+		evMu      sync.Mutex
+		askEvents []string
+	)
+	s.OnUpdate(func(ev types.Event) {
+		if callID, ok := askToolEventCallID(ev); ok {
+			tc := ev.Data.(types.ToolCall)
+			evMu.Lock()
+			askEvents = append(askEvents, callID+":"+tc.Status)
+			evMu.Unlock()
+		}
+	})
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	_, pending := s.pendingAsks["ask-next-after-failed-send"]
+	s.mu.Unlock()
+	if !pending {
+		t.Fatal("next real message ask was suppressed after canceled failed send")
+	}
+	if err := s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "ask-next-after-failed-send",
+		Answers:   map[string]string{"Question?": "A"},
+	}); err != nil {
+		t.Fatalf("AnswerQuestion err: %v", err)
+	}
+	if rpcCalls.Load() != 1 {
+		t.Fatalf("rpcCalls = %d, want 1", rpcCalls.Load())
+	}
+	evMu.Lock()
+	gotEvents := append([]string(nil), askEvents...)
+	evMu.Unlock()
+	if len(gotEvents) == 0 || gotEvents[0] != "ask-next-after-failed-send:in_progress" {
+		t.Fatalf("ask events = %#v", gotEvents)
+	}
+	_ = s.Close()
+	select {
+	case <-sendErr2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second SendMessage did not finish after close")
+	}
+}
+
+func TestCancelWithCachedUserInputTombstonesLateAskAtBoundary(t *testing.T) {
+	u1 := testUserInputStep(t)
+	p1 := testPlannerDoneStep(t, "one")
+	u2 := testUserInputStep(t)
+	p2 := testPlannerDoneStep(t, "two")
+	lateAsk := testAskStep(t, "ask-late-at-boundary")
+	var (
+		mu     sync.Mutex
+		steps  = []TrajectoryStep{u1, p1, u2, p2}
+		status = "CASCADE_RUN_STATUS_RUNNING"
+		rpc    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			snapshot := append([]TrajectoryStep(nil), steps...)
+			st := status
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-late-boundary"
+			resp.Trajectory.TrajectoryID = "traj-late-boundary"
+			resp.Trajectory.Steps = snapshot
+			resp.Status = st
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			rpc.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case "CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-late-boundary", streamCtx, streamCancel)
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	cachedLen := len(s.stepsCache)
+	s.mu.Unlock()
+	if cachedLen != 4 {
+		t.Fatalf("cached len = %d, want 4", cachedLen)
+	}
+	// Turn 2 WAITING ask appears at index == cached boundary, but upstream
+	// snapshot at cancel time includes it.
+	mu.Lock()
+	steps = []TrajectoryStep{u1, p1, u2, p2, lateAsk}
+	mu.Unlock()
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("CancelCurrentTurn err: %v", err)
+	}
+	s.mu.Lock()
+	boundary := s.canceledStepBoundary
+	_, tombstoned := s.canceledAskCallIDs["ask-late-at-boundary"]
+	s.mu.Unlock()
+	if boundary < 5 || !tombstoned {
+		t.Fatalf("boundary=%d tombstoned=%v, want cancel snapshot boundary/tombstone", boundary, tombstoned)
+	}
+	var (
+		evMu      sync.Mutex
+		askEvents []string
+	)
+	s.OnUpdate(func(ev types.Event) {
+		if callID, ok := askToolEventCallID(ev); ok {
+			tc := ev.Data.(types.ToolCall)
+			evMu.Lock()
+			askEvents = append(askEvents, callID+":"+tc.Status)
+			evMu.Unlock()
+		}
+	})
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	pending := len(s.pendingAsks)
+	s.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("late ask at boundary resurrected pending=%d", pending)
+	}
+	evMu.Lock()
+	got := append([]string(nil), askEvents...)
+	evMu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("late ask emitted events: %#v", got)
+	}
+	if err := s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "ask-late-at-boundary",
+		Answers:   map[string]string{"Question?": "A"},
+	}); err == nil {
+		t.Fatal("AnswerQuestion accepted tombstoned late ask")
+	}
+	if rpc.Load() != 0 {
+		t.Fatalf("rpc calls = %d, want 0", rpc.Load())
+	}
+}
+
+func TestOutOfTurnAskSurvivesSlowFailingNewSend(t *testing.T) {
+	u1 := testUserInputStep(t)
+	oldAsk := testAskStep(t, "ask-old-oot")
+	planner := testPlannerDoneStep(t, "resumed")
+	ootAsk := testAskStep(t, "ask-oot-keep")
+	var (
+		mu          sync.Mutex
+		steps       = []TrajectoryStep{u1, oldAsk}
+		status      = "CASCADE_RUN_STATUS_RUNNING"
+		sendStarted = make(chan struct{}, 1)
+		sendRelease = make(chan struct{})
+		rpcCalls    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			snapshot := append([]TrajectoryStep(nil), steps...)
+			st := status
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-oot-slow-send"
+			resp.Trajectory.TrajectoryID = "traj-oot-slow-send"
+			resp.Trajectory.Steps = snapshot
+			resp.Status = st
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "SendUserCascadeMessage":
+			sendStarted <- struct{}{}
+			<-sendRelease
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"internal","message":"send failed"}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		case "HandleCascadeUserInteraction":
+			rpcCalls.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case "CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-oot-slow-send", streamCtx, streamCancel)
+	s.inst.commands = newSlashCommandCatalog()
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("CancelCurrentTurn err: %v", err)
+	}
+	mu.Lock()
+	steps = []TrajectoryStep{u1, oldAsk, planner, ootAsk}
+	mu.Unlock()
+	var (
+		evMu      sync.Mutex
+		cancelled []string
+		askEvents []string
+	)
+	s.OnUpdate(func(ev types.Event) {
+		if callID, ok := askToolEventCallID(ev); ok {
+			tc := ev.Data.(types.ToolCall)
+			evMu.Lock()
+			askEvents = append(askEvents, callID+":"+tc.Status)
+			if tc.Status == "cancelled" {
+				cancelled = append(cancelled, callID)
+			}
+			evMu.Unlock()
+		}
+	})
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	_, pendingBefore := s.pendingAsks["ask-oot-keep"]
+	s.mu.Unlock()
+	if !pendingBefore {
+		t.Fatal("out-of-turn ask not pending before new send")
+	}
+
+	sendErr := make(chan error, 1)
+	go func() { sendErr <- s.SendMessage(context.Background(), "new message") }()
+	select {
+	case <-sendStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("new send did not start")
+	}
+	// Sync while the new send is in flight but no new USER_INPUT exists yet.
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	_, pendingDuring := s.pendingAsks["ask-oot-keep"]
+	_, tombstoned := s.canceledAskCallIDs["ask-oot-keep"]
+	s.mu.Unlock()
+	if !pendingDuring || tombstoned {
+		t.Fatalf("out-of-turn ask prematurely tombstoned during slow send: pending=%v tombstoned=%v", pendingDuring, tombstoned)
+	}
+	close(sendRelease)
+	select {
+	case err := <-sendErr:
+		if err == nil {
+			t.Fatal("expected failing send error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("failing SendMessage did not return")
+	}
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	_, pendingAfter := s.pendingAsks["ask-oot-keep"]
+	s.mu.Unlock()
+	if !pendingAfter {
+		t.Fatal("out-of-turn ask lost after failed new send")
+	}
+	if err := s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "ask-oot-keep",
+		Answers:   map[string]string{"Question?": "A"},
+	}); err != nil {
+		t.Fatalf("AnswerQuestion out-of-turn ask err: %v", err)
+	}
+	if rpcCalls.Load() != 1 {
+		t.Fatalf("rpcCalls = %d, want 1", rpcCalls.Load())
+	}
+	evMu.Lock()
+	gotEvents := append([]string(nil), askEvents...)
+	gotCancelled := append([]string(nil), cancelled...)
+	evMu.Unlock()
+	if len(gotCancelled) != 0 {
+		t.Fatalf("unexpected cancelled events for out-of-turn ask: %#v", gotCancelled)
+	}
+	foundCompleted := false
+	for _, entry := range gotEvents {
+		if entry == "ask-oot-keep:completed" {
+			foundCompleted = true
+		}
+	}
+	if !foundCompleted {
+		t.Fatalf("ask events = %#v, want ask-oot-keep completed", gotEvents)
+	}
+}
+
+func TestCancelSnapshotFailureFallsBackToObservedBoundary(t *testing.T) {
+	user := testUserInputStep(t)
+	oldAsk := testAskStep(t, "ask-old-fallback")
+	newAsk := testAskStep(t, "ask-new-after-fallback")
+	var (
+		mu     sync.Mutex
+		steps  = []TrajectoryStep{user, oldAsk}
+		status = "CASCADE_RUN_STATUS_RUNNING"
+		calls  atomic.Int32
+		rpc    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		switch method {
+		case "GetCascadeTrajectory":
+			n := calls.Add(1)
+			if n == 2 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"code":"internal","message":"snapshot failed"}`))
+				return
+			}
+			mu.Lock()
+			snapshot := append([]TrajectoryStep(nil), steps...)
+			st := status
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-fallback"
+			resp.Trajectory.TrajectoryID = "traj-fallback"
+			resp.Trajectory.Steps = snapshot
+			resp.Status = st
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			rpc.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case "CancelCascadeInvocation":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-fallback", streamCtx, streamCancel)
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	var cancelled []string
+	var evMu sync.Mutex
+	s.OnUpdate(func(ev types.Event) {
+		if callID, ok := askToolEventCallID(ev); ok {
+			tc := ev.Data.(types.ToolCall)
+			if tc.Status == "cancelled" {
+				evMu.Lock()
+				cancelled = append(cancelled, callID)
+				evMu.Unlock()
+			}
+		}
+	})
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("CancelCurrentTurn err: %v", err)
+	}
+	s.mu.Lock()
+	boundary := s.canceledStepBoundary
+	pending := len(s.pendingAsks)
+	_, tombstoned := s.canceledAskCallIDs["ask-old-fallback"]
+	s.mu.Unlock()
+	if boundary != 2 || pending != 0 || !tombstoned {
+		t.Fatalf("fallback state boundary=%d pending=%d tombstoned=%v, want 2/0/true", boundary, pending, tombstoned)
+	}
+	evMu.Lock()
+	gotCancelled := append([]string(nil), cancelled...)
+	evMu.Unlock()
+	if len(gotCancelled) != 1 || gotCancelled[0] != "ask-old-fallback" {
+		t.Fatalf("cancelled events = %#v, want old ask cancelled", gotCancelled)
+	}
+
+	mu.Lock()
+	steps = []TrajectoryStep{user, oldAsk, testUserInputStep(t), newAsk}
+	mu.Unlock()
+	var askEvents []string
+	s.OnUpdate(func(ev types.Event) {
+		if callID, ok := askToolEventCallID(ev); ok {
+			tc := ev.Data.(types.ToolCall)
+			evMu.Lock()
+			askEvents = append(askEvents, callID+":"+tc.Status)
+			evMu.Unlock()
+		}
+	})
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	_, newPending := s.pendingAsks["ask-new-after-fallback"]
+	s.mu.Unlock()
+	if !newPending {
+		t.Fatal("new ask after fallback boundary was not registered")
+	}
+	if err := s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "ask-new-after-fallback",
+		Answers:   map[string]string{"Question?": "A"},
+	}); err != nil {
+		t.Fatalf("AnswerQuestion new ask err: %v", err)
+	}
+	if rpc.Load() != 1 {
+		t.Fatalf("rpc = %d, want 1", rpc.Load())
+	}
+	evMu.Lock()
+	gotEvents := append([]string(nil), askEvents...)
+	evMu.Unlock()
+	if len(gotEvents) == 0 || gotEvents[0] != "ask-new-after-fallback:in_progress" {
+		t.Fatalf("new ask events = %#v", gotEvents)
+	}
+	_ = s.Close()
+}
+
+func TestConsecutiveCancelsKeepLaterNewAskAnswerable(t *testing.T) {
+	user := testUserInputStep(t)
+	planner := testPlannerDoneStep(t, "between cancels")
+	newAsk := testAskStep(t, "ask-after-two-cancels")
+	var (
+		mu     sync.Mutex
+		steps  = []TrajectoryStep{user}
+		status = "CASCADE_RUN_STATUS_RUNNING"
+		rpc    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			snapshot := append([]TrajectoryStep(nil), steps...)
+			st := status
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-two-cancels"
+			resp.Trajectory.TrajectoryID = "traj-two-cancels"
+			resp.Trajectory.Steps = snapshot
+			resp.Status = st
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			rpc.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case "CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-two-cancels", streamCtx, streamCancel)
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("first cancel err: %v", err)
+	}
+	mu.Lock()
+	steps = []TrajectoryStep{user, planner}
+	mu.Unlock()
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("second cancel err: %v", err)
+	}
+	s.mu.Lock()
+	boundary := s.canceledStepBoundary
+	s.mu.Unlock()
+	if boundary != 2 {
+		t.Fatalf("boundary after two cancels = %d, want 2", boundary)
+	}
+	mu.Lock()
+	steps = []TrajectoryStep{user, planner, testUserInputStep(t), newAsk}
+	mu.Unlock()
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	_, pending := s.pendingAsks["ask-after-two-cancels"]
+	s.mu.Unlock()
+	if !pending {
+		t.Fatal("ask after two consecutive cancels was suppressed")
+	}
+	if err := s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "ask-after-two-cancels",
+		Answers:   map[string]string{"Question?": "A"},
+	}); err != nil {
+		t.Fatalf("AnswerQuestion err: %v", err)
+	}
+	if rpc.Load() != 1 {
+		t.Fatalf("rpc = %d, want 1", rpc.Load())
 	}
 }
