@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -332,6 +335,38 @@ func TestFoldReplayEventsMirrorsClientMergeRules(t *testing.T) {
 	}
 }
 
+func TestFoldReplayEventsConcatenatesThoughtChunksWithoutID(t *testing.T) {
+	raw := []StreamEvent{
+		{Type: "thought_chunk", EventCursor: "1:1", Data: agenttypes.ThoughtChunk{Content: "to"}},
+		{Type: "thought_chunk", EventCursor: "1:2", Data: agenttypes.ThoughtChunk{Content: " to"}},
+	}
+	folded := foldReplayEvents(raw)
+	if len(folded) != 1 {
+		t.Fatalf("folded %d events, want 1: %#v", len(folded), folded)
+	}
+	thought, ok := folded[0].Data.(agenttypes.ThoughtChunk)
+	if !ok || thought.Content != "to to" || thought.ID != "" {
+		t.Fatalf("folded thought = %#v, want direct concatenation to to", folded[0].Data)
+	}
+	if folded[0].EventCursor != "1:2" {
+		t.Fatalf("folded cursor = %q, want 1:2", folded[0].EventCursor)
+	}
+
+	withID := []StreamEvent{
+		{Type: "thought_chunk", EventCursor: "2:1", Data: agenttypes.ThoughtChunk{ID: "t", Content: "a"}},
+		{Type: "thought_chunk", EventCursor: "2:2", Data: agenttypes.ThoughtChunk{ID: "t", Content: "ab"}},
+		{Type: "thought_chunk", EventCursor: "2:3", Data: agenttypes.ThoughtChunk{Content: " to"}},
+	}
+	folded = foldReplayEvents(withID)
+	if len(folded) != 1 {
+		t.Fatalf("folded %d events, want 1: %#v", len(folded), folded)
+	}
+	thought, ok = folded[0].Data.(agenttypes.ThoughtChunk)
+	if !ok || thought.ID != "t" || thought.Content != "ab to" {
+		t.Fatalf("folded thought = %#v, want id t with content ab to", folded[0].Data)
+	}
+}
+
 func TestSessionMessageContextHasNoDeadlineWithoutAppContext(t *testing.T) {
 	handler := &WSHandler{}
 
@@ -525,12 +560,17 @@ func TestStreamHubSetPendingUserAtUsesProvidedTimestamp(t *testing.T) {
 	}
 }
 
-func TestReserveClientRequestKeepsOriginalTimestamp(t *testing.T) {
+func TestReserveRequestKeepsOriginalTimestamp(t *testing.T) {
 	handler := &WSHandler{}
+	req := WSRequest{
+		ID:      "request-1",
+		Type:    "session.message",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-1"},
+	}
 
-	firstTimestamp, firstReserved := handler.reserveClientRequest("request-1")
+	first, firstReserved := handler.reserveRequest("client-1", req)
 	time.Sleep(time.Millisecond)
-	secondTimestamp, secondReserved := handler.reserveClientRequest("request-1")
+	second, secondReserved := handler.reserveRequest("client-1", req)
 
 	if !firstReserved {
 		t.Fatal("first request was not reserved")
@@ -538,8 +578,214 @@ func TestReserveClientRequestKeepsOriginalTimestamp(t *testing.T) {
 	if secondReserved {
 		t.Fatal("duplicate request was reserved again")
 	}
-	if !secondTimestamp.Equal(firstTimestamp) {
-		t.Fatalf("duplicate timestamp = %s, want %s", secondTimestamp.Format(time.RFC3339Nano), firstTimestamp.Format(time.RFC3339Nano))
+	if !second.at.Equal(first.at) {
+		t.Fatalf("duplicate timestamp = %s, want %s", second.at.Format(time.RFC3339Nano), first.at.Format(time.RFC3339Nano))
+	}
+}
+
+func TestReserveRequestScopesDedupByClientTypeAndSession(t *testing.T) {
+	handler := &WSHandler{}
+	base := WSRequest{
+		ID:      "same-id",
+		Type:    "session.cancel",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-a"},
+	}
+	if _, reserved := handler.reserveRequest("client-1", base); !reserved {
+		t.Fatal("first request was not reserved")
+	}
+	if _, reserved := handler.reserveRequest("client-1", base); reserved {
+		t.Fatal("identical replay was reserved twice")
+	}
+	otherSession := WSRequest{
+		ID:      "same-id",
+		Type:    "session.cancel",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-b"},
+	}
+	if _, reserved := handler.reserveRequest("client-1", otherSession); !reserved {
+		t.Fatal("same id for another session must be allowed")
+	}
+	if _, reserved := handler.reserveRequest("client-2", base); !reserved {
+		t.Fatal("same id for another client must be allowed")
+	}
+	otherType := WSRequest{
+		ID:      "same-id",
+		Type:    "session.queue.remove",
+		Payload: base.Payload,
+	}
+	if _, reserved := handler.reserveRequest("client-1", otherType); !reserved {
+		t.Fatal("same id for another request type must be allowed")
+	}
+}
+
+func TestReleaseRequestAllowsRetryAndKeepsWinner(t *testing.T) {
+	handler := &WSHandler{}
+	req := WSRequest{
+		ID:      "retry-1",
+		Type:    "session.cancel",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-a"},
+	}
+	reservation, reserved := handler.reserveRequest("client-1", req)
+	if !reserved {
+		t.Fatal("first request was not reserved")
+	}
+	handler.releaseRequest(reservation)
+	if _, retryReserved := handler.reserveRequest("client-1", req); !retryReserved {
+		t.Fatal("released request was not retryable")
+	}
+	duplicate, duplicateReserved := handler.reserveRequest("client-1", req)
+	if duplicateReserved {
+		t.Fatal("identical request after retry was reserved twice")
+	}
+	handler.releaseRequest(duplicate)
+	if _, stillReserved := handler.reserveRequest("client-1", req); stillReserved {
+		t.Fatal("releasing a duplicate reservation removed the winner")
+	}
+}
+
+func requestReserved(handler *WSHandler, clientID string, req WSRequest) bool {
+	handler.requestMu.Lock()
+	defer handler.requestMu.Unlock()
+	_, exists := handler.requests[clientRequestKey(clientID, req)]
+	return exists
+}
+
+func TestWSHandlerFailedRequestsReleaseReservation(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(*WSHandler, WSRequest)
+		req  WSRequest
+	}{
+		{
+			name: "cancel",
+			req: WSRequest{
+				ID:      "fail-cancel",
+				Type:    "session.cancel",
+				Payload: map[string]any{"root_id": "missing-root", "session_key": "missing-session"},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionCancel(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "answer_question",
+			req: WSRequest{
+				ID:   "fail-answer",
+				Type: "session.answer_question",
+				Payload: map[string]any{
+					"root_id":     "missing-root",
+					"session_key": "missing-session",
+					"tool_use_id": "tool-1",
+					"answers":     map[string]any{"q": "a"},
+				},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionAnswerQuestion(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "plan_mode",
+			req: WSRequest{
+				ID:      "fail-plan",
+				Type:    "session.plan_mode.set",
+				Payload: map[string]any{"root_id": "missing-root", "session_key": "missing-session", "enabled": true},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionPlanModeSet(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "queue_send_now",
+			req: WSRequest{
+				ID:      "fail-send-now",
+				Type:    "session.queue.send_now",
+				Payload: map[string]any{"root_id": "missing-root", "session_key": "missing-session", "queue_id": "missing-queue"},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionQueueSendNow(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "message",
+			req: WSRequest{
+				ID:   "fail-message",
+				Type: "session.message",
+				Payload: map[string]any{
+					"root_id": "missing-root",
+					"content": "hello",
+					"type":    "chat",
+					"agent":   "codex",
+				},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionMessage(context.Background(), nil, "client-1", req)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &WSHandler{AppContext: &AppContext{}}
+			tc.call(handler, tc.req)
+			if requestReserved(handler, "client-1", tc.req) {
+				t.Fatal("failed request left a reservation behind")
+			}
+			if _, reserved := handler.reserveRequest("client-1", tc.req); !reserved {
+				t.Fatal("retry after failure was treated as a duplicate")
+			}
+		})
+	}
+}
+
+func TestWSHandlerCancelSameRequestIDDifferentSessions(t *testing.T) {
+	app, rootID, _, _ := newE2EETestApp(t)
+	handler := &WSHandler{AppContext: app}
+	hub := app.GetSessionStreamHub()
+	sessions := []string{"transient-a", "transient-b"}
+	for _, key := range sessions {
+		hub.EnqueueSessionMessage(rootID, key, "title", QueuedUserMessage{
+			ID:                 "queued-" + key,
+			PendingUserMessage: PendingUserMessage{Content: "queued"},
+		})
+	}
+	const requestID = "cancel-same-millisecond"
+	for _, key := range sessions {
+		handler.handleSessionCancel(context.Background(), nil, "client-1", WSRequest{
+			ID:      requestID,
+			Type:    "session.cancel",
+			Payload: map[string]any{"root_id": rootID, "session_key": key},
+		})
+	}
+	for _, key := range sessions {
+		_, queue, frozen := hub.queueSnapshot(key)
+		if len(queue) != 1 || !frozen {
+			t.Fatalf("session %s cancel was skipped: queue=%#v frozen=%v", key, queue, frozen)
+		}
+	}
+}
+
+func TestWSHandlerSessionReadySameRequestIDBindsAndReplaysEachSession(t *testing.T) {
+	app := &AppContext{}
+	handler := &WSHandler{AppContext: app}
+	hub := app.GetSessionStreamHub()
+	hub.RegisterClient("client-1", &websocket.Conn{})
+	const requestID = "ready-same-millisecond"
+	sessions := []string{"sess-a", "sess-b"}
+	for _, key := range sessions {
+		handler.handleSessionReady("client-1", WSRequest{
+			ID:      requestID,
+			Type:    "session.ready",
+			Payload: map[string]any{"root_id": "root-1", "session_key": key},
+		})
+	}
+	for _, key := range sessions {
+		if ids := hub.GetSessionClientIDs(key, false); len(ids) != 1 || ids[0] != "client-1" {
+			t.Fatalf("session %s was not bound to client: %#v", key, ids)
+		}
+		hub.mu.Lock()
+		replay := hub.replayStates[pendingClientKey("client-1", key)]
+		hub.mu.Unlock()
+		if replay == nil {
+			t.Fatalf("session %s did not start replay", key)
+		}
 	}
 }
 
@@ -561,11 +807,42 @@ func TestRequireWSProofAcceptsValidProof(t *testing.T) {
 	proof := e2ee.BuildRequestProof(key, http.MethodGet, proofPath, ts, nonce, clientID)
 	req := httptest.NewRequest(http.MethodGet, proofPath+"&"+wsTSQuery+"="+url.QueryEscape(ts)+"&"+wsNonceQuery+"="+url.QueryEscape(nonce)+"&"+wsProofQuery+"="+url.QueryEscape(proof), nil)
 
-	if err := handler.requireWSProof(req, clientID); err != nil {
-		t.Fatalf("requireWSProof() error = %v", err)
+	ctx, err := handler.verifyWSProof(req, clientID)
+	if err != nil {
+		t.Fatalf("verifyWSProof() error = %v", err)
+	}
+	if ctx.ProtoVersion != e2ee.WSFrameProtocolVersionV2 || ctx.ConnectionNonce != nonce {
+		t.Fatalf("connection context = %#v, want v2 bound to nonce %q", ctx, nonce)
 	}
 	if err := handler.requireWSProof(req, clientID); err == nil {
 		t.Fatal("expected replayed nonce to be rejected")
+	}
+}
+
+func TestVerifyWSProofKeepsLegacyProtocolContext(t *testing.T) {
+	clientID := "web-legacy"
+	key := []byte("0123456789abcdef0123456789abcdef")
+	manager := e2ee.NewManager(e2ee.Config{
+		Enabled:       true,
+		NodeID:        "node",
+		PairingSecret: "secret",
+	})
+	if _, err := manager.OpenSessionForClientWithProtocol(clientID, e2ee.DerivedKey{Transport: key}, e2ee.WSFrameProtocolVersionV1); err != nil {
+		t.Fatalf("OpenSessionForClientWithProtocol: %v", err)
+	}
+	handler := &WSHandler{AppContext: &AppContext{E2EE: manager}}
+	ts := time.Now().UTC().Format(time.RFC3339)
+	nonce := "MDEyMzQ1Njc4OWFiY2RlZg"
+	proofPath := "/ws?client_id=" + url.QueryEscape(clientID)
+	proof := e2ee.BuildRequestProof(key, http.MethodGet, proofPath, ts, nonce, clientID)
+	req := httptest.NewRequest(http.MethodGet, proofPath+"&"+wsTSQuery+"="+url.QueryEscape(ts)+"&"+wsNonceQuery+"="+url.QueryEscape(nonce)+"&"+wsProofQuery+"="+url.QueryEscape(proof), nil)
+
+	ctx, err := handler.verifyWSProof(req, clientID)
+	if err != nil {
+		t.Fatalf("verifyWSProof() error = %v", err)
+	}
+	if ctx.ProtoVersion != e2ee.WSFrameProtocolVersionV1 || ctx.ConnectionNonce != "" {
+		t.Fatalf("legacy connection context = %#v, want v1 without a connection nonce", ctx)
 	}
 }
 
@@ -711,9 +988,17 @@ func TestStreamHubDecryptWSMessageEnforcesSequence(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	hub := NewStreamHub(nil)
 	conn := &websocket.Conn{}
+	const connectionNonce = "conn-nonce-a"
+	hub.RegisterClient("client-1", conn, e2ee.WSConnectionContext{
+		ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
+		ConnectionNonce: connectionNonce,
+	})
 	payload := []byte(`{"type":"client.focus","payload":{"focused":true}}`)
+	aad := func(sequence uint64) []byte {
+		return e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, connectionNonce, sequence)
+	}
 
-	first, err := e2ee.EncryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameClientToServer, 0), payload)
+	first, err := e2ee.EncryptBytesWithAAD(key, aad(0), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -728,7 +1013,7 @@ func TestStreamHubDecryptWSMessageEnforcesSequence(t *testing.T) {
 		t.Fatal("expected the replayed frame to be rejected")
 	}
 
-	second, err := e2ee.EncryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameClientToServer, 1), payload)
+	second, err := e2ee.EncryptBytesWithAAD(key, aad(1), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,12 +1021,65 @@ func TestStreamHubDecryptWSMessageEnforcesSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outOfOrder, err := e2ee.EncryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameClientToServer, 3), payload)
+	outOfOrder, err := e2ee.EncryptBytesWithAAD(key, aad(3), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := hub.DecryptWSMessage(conn, key, outOfOrder); err == nil {
 		t.Fatal("expected an out-of-order frame to be rejected")
+	}
+}
+
+func TestStreamHubDecryptWSMessageKeepsLegacyProtocolCompatibility(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	hub := NewStreamHub(nil)
+	conn := &websocket.Conn{}
+	hub.RegisterClient("client-legacy", conn, e2ee.WSConnectionContext{
+		ProtoVersion: e2ee.WSFrameProtocolVersionV1,
+	})
+	payload := []byte(`{"type":"client.focus","payload":{"focused":true}}`)
+	frame, err := e2ee.EncryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameClientToServer, 0), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := hub.DecryptWSMessage(conn, key, frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("payload = %q", got)
+	}
+}
+
+func TestStreamHubDecryptWSMessageRejectsFramesFromOtherConnection(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	hub := NewStreamHub(nil)
+	connA := &websocket.Conn{}
+	connB := &websocket.Conn{}
+	hub.RegisterClient("client-a", connA, e2ee.WSConnectionContext{
+		ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
+		ConnectionNonce: "conn-nonce-a",
+	})
+	hub.RegisterClient("client-b", connB, e2ee.WSConnectionContext{
+		ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
+		ConnectionNonce: "conn-nonce-b",
+	})
+	payload := []byte(`{"type":"client.focus","payload":{"focused":true}}`)
+	frame, err := e2ee.EncryptBytesWithAAD(
+		key,
+		e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, "conn-nonce-a", 0),
+		payload,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.DecryptWSMessage(connB, key, frame); err == nil {
+		t.Fatal("expected a frame captured from another connection to be rejected")
+	}
+	if got, err := hub.DecryptWSMessage(connA, key, frame); err != nil {
+		t.Fatal(err)
+	} else if string(got) != string(payload) {
+		t.Fatalf("payload = %q", got)
 	}
 }
 
@@ -754,12 +1092,16 @@ func TestStreamHubWriteJSONSequencesFrames(t *testing.T) {
 	hub := NewStreamHub(manager)
 	serverConnCh := make(chan *websocket.Conn, 1)
 	release := make(chan struct{})
+	const connectionNonce = "conn-nonce-1"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
-		hub.RegisterClient("client-1", conn)
+		hub.RegisterClient("client-1", conn, e2ee.WSConnectionContext{
+			ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
+			ConnectionNonce: connectionNonce,
+		})
 		serverConnCh <- conn
 		<-release
 		hub.UnregisterClient("client-1", conn)
@@ -784,7 +1126,10 @@ func TestStreamHubWriteJSONSequencesFrames(t *testing.T) {
 	if err := clientConn.ReadJSON(&firstEnvelope); err != nil {
 		t.Fatal(err)
 	}
-	firstPlaintext, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, 0), &firstEnvelope)
+	if _, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, "conn-nonce-other", 0), &firstEnvelope); err == nil {
+		t.Fatal("expected a frame bound to another connection nonce to be rejected")
+	}
+	firstPlaintext, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, connectionNonce, 0), &firstEnvelope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -798,15 +1143,232 @@ func TestStreamHubWriteJSONSequencesFrames(t *testing.T) {
 	if err := clientConn.ReadJSON(&secondEnvelope); err != nil {
 		t.Fatal(err)
 	}
-	secondPlaintext, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, 1), &secondEnvelope)
+	secondPlaintext, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, connectionNonce, 1), &secondEnvelope)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(secondPlaintext), `"test.second"`) {
 		t.Fatalf("second frame = %s", secondPlaintext)
 	}
-	if _, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, 0), &secondEnvelope); err == nil {
+	if _, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, connectionNonce, 0), &secondEnvelope); err == nil {
 		t.Fatal("expected a replayed sequence to be rejected")
 	}
 	close(release)
+}
+
+func TestE2EEOpenNegotiatesWSFrameProtocol(t *testing.T) {
+	const secret = "test-secret"
+	const nodeID = "node"
+	_, clientPub, err := e2ee.GenerateECDHKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientNonce := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+
+	open := func(t *testing.T, clientID string, requested int, proof string) (*httptest.ResponseRecorder, *e2ee.Manager) {
+		t.Helper()
+		manager := e2ee.NewManager(e2ee.Config{Enabled: true, NodeID: nodeID, PairingSecret: secret})
+		handler := &HTTPHandler{AppContext: &AppContext{E2EE: manager}}
+		body, err := json.Marshal(map[string]any{
+			"client_id":     clientID,
+			"node_id":       nodeID,
+			"client_eph_pk": clientPub,
+			"client_nonce":  clientNonce,
+			"proof":         proof,
+			"proto_version": requested,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/e2ee/open", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.handleE2EEOpen(rec, req)
+		return rec, manager
+	}
+	decode := func(t *testing.T, rec *httptest.ResponseRecorder) (string, string, string, int) {
+		t.Helper()
+		var resp struct {
+			NodeEphPK    string `json:"node_eph_pk"`
+			ServerNonce  string `json:"server_nonce"`
+			ServerProof  string `json:"server_proof"`
+			ProtoVersion int    `json:"proto_version"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode open response: %v (%s)", err, rec.Body.String())
+		}
+		return resp.NodeEphPK, resp.ServerNonce, resp.ServerProof, resp.ProtoVersion
+	}
+
+	rec, manager := open(t, "client-v2", e2ee.WSFrameProtocolVersionV2, e2ee.BuildOpenProofV2(secret, nodeID, clientPub, clientNonce, e2ee.WSFrameProtocolVersionV2))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v2 open status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	nodeEphPK, serverNonce, serverProof, protoVersion := decode(t, rec)
+	if protoVersion != e2ee.WSFrameProtocolVersionV2 {
+		t.Fatalf("v2 negotiated protocol = %d, want %d", protoVersion, e2ee.WSFrameProtocolVersionV2)
+	}
+	if want := e2ee.BuildAcceptProofV2(secret, nodeID, clientPub, nodeEphPK, clientNonce, serverNonce, e2ee.WSFrameProtocolVersionV2); serverProof != want {
+		t.Fatalf("v2 server proof = %q, want %q", serverProof, want)
+	}
+	if sess, sessErr := manager.SessionForClient("client-v2"); sessErr != nil || sess.ProtoVersion != e2ee.WSFrameProtocolVersionV2 {
+		t.Fatalf("v2 session = %#v, %v", sess, sessErr)
+	}
+
+	rec, manager = open(t, "client-v1", e2ee.WSFrameProtocolVersionV1, e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v1 open status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	nodeEphPK, serverNonce, serverProof, protoVersion = decode(t, rec)
+	if protoVersion != e2ee.WSFrameProtocolVersionV1 {
+		t.Fatalf("legacy negotiated protocol = %d, want %d", protoVersion, e2ee.WSFrameProtocolVersionV1)
+	}
+	if want := e2ee.BuildAcceptProof(secret, nodeID, clientPub, nodeEphPK, clientNonce, serverNonce); serverProof != want {
+		t.Fatalf("legacy server proof = %q, want %q", serverProof, want)
+	}
+	if sess, sessErr := manager.SessionForClient("client-v1"); sessErr != nil || sess.ProtoVersion != e2ee.WSFrameProtocolVersionV1 {
+		t.Fatalf("legacy session = %#v, %v", sess, sessErr)
+	}
+
+	rec, _ = open(t, "client-mismatch-v2", e2ee.WSFrameProtocolVersionV2, e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce))
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "e2ee_proof_invalid") {
+		t.Fatalf("v2 request with legacy proof = %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = open(t, "client-mismatch-v1", e2ee.WSFrameProtocolVersionV1, e2ee.BuildOpenProofV2(secret, nodeID, clientPub, clientNonce, e2ee.WSFrameProtocolVersionV2))
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "e2ee_proof_invalid") {
+		t.Fatalf("legacy request with v2 proof = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWSServeHTTPRejectsFrameReplayedAcrossConnections(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	manager := e2ee.NewManager(e2ee.Config{Enabled: true, NodeID: "node", PairingSecret: "secret"})
+	clientID := "web-replay"
+	if _, err := manager.OpenSessionForClientWithProtocol(clientID, e2ee.DerivedKey{Transport: key}, e2ee.WSFrameProtocolVersionV2); err != nil {
+		t.Fatal(err)
+	}
+	app := &AppContext{E2EE: manager}
+	handler := &WSHandler{AppContext: app}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	dial := func(t *testing.T, nonce string) *websocket.Conn {
+		t.Helper()
+		ts := time.Now().UTC().Format(time.RFC3339)
+		proofPath := "/ws?client_id=" + url.QueryEscape(clientID)
+		proof := e2ee.BuildRequestProof(key, http.MethodGet, proofPath, ts, nonce, clientID)
+		params := url.Values{
+			"client_id":  {clientID},
+			"e2ee_ts":    {ts},
+			"e2ee_nonce": {nonce},
+			"e2ee_proof": {proof},
+		}
+		dialURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?" + params.Encode()
+		conn, _, err := websocket.DefaultDialer.Dial(dialURL, nil)
+		if err != nil {
+			t.Fatalf("dial websocket: %v", err)
+		}
+		return conn
+	}
+
+	const nonce1 = "AAAAAAAAAAAAAAAAAAAAAA"
+	const nonce2 = "BBBBBBBBBBBBBBBBBBBBBB"
+	conn1 := dial(t, nonce1)
+	captured, err := e2ee.EncryptBytesWithAAD(
+		key,
+		e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, nonce1, 0),
+		[]byte(`{"type":"client.focus","payload":{"focused":true}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn1.WriteJSON(captured); err != nil {
+		t.Fatal(err)
+	}
+	hub := app.GetSessionStreamHub()
+	deadline := time.Now().Add(2 * time.Second)
+	for !hub.HasFocusedClient() {
+		if time.Now().After(deadline) {
+			t.Fatal("server did not process the first connection frame")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = conn1.Close()
+
+	conn2 := dial(t, nonce2)
+	defer conn2.Close()
+	if err := conn2.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn2.WriteJSON(captured); err != nil {
+		t.Fatal(err)
+	}
+	var resp WSResponse
+	if err := conn2.ReadJSON(&resp); err != nil {
+		t.Fatalf("read replay response: %v", err)
+	}
+	if resp.Type != "e2ee.error" {
+		t.Fatalf("replay response type = %q, want e2ee.error", resp.Type)
+	}
+
+	const nonce3 = "CCCCCCCCCCCCCCCCCCCCCC"
+	conn3 := dial(t, nonce3)
+	defer conn3.Close()
+	if err := conn3.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ping, err := e2ee.EncryptBytesWithAAD(
+		key,
+		e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, nonce3, 0),
+		[]byte(`{"type":"ping","id":"ping-1"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn3.WriteJSON(ping); err != nil {
+		t.Fatal(err)
+	}
+	var pongEnvelope e2ee.CipherEnvelope
+	if err := conn3.ReadJSON(&pongEnvelope); err != nil {
+		t.Fatalf("read pong envelope: %v", err)
+	}
+	pongPlaintext, err := e2ee.DecryptBytesWithAAD(
+		key,
+		e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, nonce3, 0),
+		&pongEnvelope,
+	)
+	if err != nil {
+		t.Fatalf("decrypt pong: %v", err)
+	}
+	if !strings.Contains(string(pongPlaintext), `"pong"`) {
+		t.Fatalf("pong frame = %s", pongPlaintext)
+	}
+}
+
+func TestWSHandlerDedupesReplayedQueueRemove(t *testing.T) {
+	app := &AppContext{}
+	handler := &WSHandler{AppContext: app}
+	hub := app.GetSessionStreamHub()
+	queued := QueuedUserMessage{
+		ID:                 "queue-1",
+		PendingUserMessage: PendingUserMessage{Content: "first"},
+	}
+	hub.EnqueueSessionMessage("root-1", "sess-1", "title", queued)
+	req := WSRequest{
+		ID:   "remove-1",
+		Type: "session.queue.remove",
+		Payload: map[string]any{
+			"root_id":     "root-1",
+			"session_key": "sess-1",
+			"queue_id":    "queue-1",
+		},
+	}
+	handler.handleSessionQueueRemove(context.Background(), nil, "client-1", req)
+	if _, queue, _ := hub.queueSnapshot("sess-1"); len(queue) != 0 {
+		t.Fatalf("first remove left queue = %#v", queue)
+	}
+	hub.EnqueueSessionMessage("root-1", "sess-1", "title", queued)
+	handler.handleSessionQueueRemove(context.Background(), nil, "client-1", req)
+	if _, queue, _ := hub.queueSnapshot("sess-1"); len(queue) != 1 || queue[0].ID != "queue-1" {
+		t.Fatalf("replayed remove mutated queue = %#v, want queue-1 preserved", queue)
+	}
 }

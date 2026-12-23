@@ -401,6 +401,7 @@ class SessionService {
   private socketOpenedAt = 0;
   private wsInboundSeq = 0;
   private wsOutboundSeq = 0;
+  private wsConnectionNonce = "";
   private wsReceiveChain: Promise<void> = Promise.resolve();
   private wsSendChain: Promise<unknown> = Promise.resolve();
   private connectionEnabled = false;
@@ -490,16 +491,20 @@ class SessionService {
     return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  private async buildWSUrl(): Promise<string> {
+  private async buildWSUrl(): Promise<{ url: string; connectionNonce: string }> {
     const params = new URLSearchParams({ client_id: this.clientId });
     const proofTarget = wsURL("/ws", params);
+    let connectionNonce = "";
     if (e2eeService.isRequired()) {
       const proofParams = await e2eeService.wsProofParams("GET", proofTarget);
       for (const [key, value] of proofParams) {
         params.set(key, value);
       }
+      // The handshake proof nonce is generated fresh for every connection and
+      // verified by the server; frame protocol v2 binds every frame AAD to it.
+      connectionNonce = String(proofParams.get("e2ee_nonce") || "");
     }
-    return wsURL("/ws", params);
+    return { url: wsURL("/ws", params), connectionNonce };
   }
 
   connect() {
@@ -552,8 +557,11 @@ class SessionService {
     this.openingStartedAt = Date.now();
     const attempt = ++this.openAttempt;
     let target = "";
+    let connectionNonce = "";
     try {
-      target = await this.buildWSUrl();
+      const prepared = await this.buildWSUrl();
+      target = prepared.url;
+      connectionNonce = prepared.connectionNonce;
     } catch (err) {
       if (attempt !== this.openAttempt) {
         return;
@@ -581,6 +589,7 @@ class SessionService {
     }
     this.wsInboundSeq = 0;
     this.wsOutboundSeq = 0;
+    this.wsConnectionNonce = connectionNonce;
     this.wsReceiveChain = Promise.resolve();
     this.wsSendChain = Promise.resolve();
     const ws = new WebSocket(target);
@@ -628,9 +637,10 @@ class SessionService {
             return;
           }
           const sequence = this.wsInboundSeq;
+          const connectionNonce = this.wsConnectionNonce;
           let msg: any | null = null;
           try {
-            msg = await this.parseWSMessage(event.data, sequence);
+            msg = await this.parseWSMessage(event.data, sequence, connectionNonce);
           } catch (err) {
             console.error("[Session] Failed to parse message:", err);
             if (this.ws === ws && e2eeService.isRequired()) {
@@ -1040,7 +1050,7 @@ class SessionService {
     }
   }
 
-  private async parseWSMessage(raw: unknown, sequence: number): Promise<any | null> {
+  private async parseWSMessage(raw: unknown, sequence: number, connectionNonce: string): Promise<any | null> {
     if (typeof raw !== "string") {
       return null;
     }
@@ -1048,7 +1058,7 @@ class SessionService {
     if (!e2eeService.isRequired() || parsed?.type === "e2ee.error") {
       return parsed;
     }
-    const message = await e2eeService.decodeWSMessage<any>(raw, sequence);
+    const message = await e2eeService.decodeWSMessage<any>(raw, sequence, connectionNonce);
     this.wsInboundSeq += 1;
     return message;
   }
@@ -1070,7 +1080,8 @@ class SessionService {
       }
       await e2eeService.ensureSession();
       const sequence = this.wsOutboundSeq;
-      const serialized = await e2eeService.encodeWSMessage(message, sequence);
+      const connectionNonce = this.wsConnectionNonce;
+      const serialized = await e2eeService.encodeWSMessage(message, sequence, connectionNonce);
       if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
         return false;
       }
@@ -1299,7 +1310,7 @@ class SessionService {
     }
 
     const msg = {
-      id: `cancel-${Date.now()}`,
+      id: this.createRequestId("cancel"),
       type: "session.cancel",
       payload: {
         root_id: rootId,
@@ -1315,7 +1326,7 @@ class SessionService {
       return false;
     }
     return this.sendWSMessage({
-      id: `queue-remove-${Date.now()}`,
+      id: this.createRequestId("queue-remove"),
       type: "session.queue.remove",
       payload: {
         root_id: rootId,
@@ -1330,7 +1341,7 @@ class SessionService {
       return false;
     }
     return this.sendWSMessage({
-      id: `queue-update-${Date.now()}`,
+      id: this.createRequestId("queue-update"),
       type: "session.queue.update",
       payload: {
         root_id: rootId,
@@ -1346,7 +1357,7 @@ class SessionService {
       return false;
     }
     return this.sendWSMessage({
-      id: `queue-send-now-${Date.now()}`,
+      id: this.createRequestId("queue-send-now"),
       type: "session.queue.send_now",
       payload: {
         root_id: rootId,
@@ -1426,7 +1437,6 @@ class SessionService {
     if (!rootId || !sessionKey) {
       return false;
     }
-    const now = Date.now();
     if (e2eeService.isRequired()) {
       await e2eeService.ensureSession();
     }
@@ -1434,7 +1444,7 @@ class SessionService {
       this.eventCursorKey(rootId, sessionKey),
     );
     return this.sendWSMessage({
-      id: `ready-${now}`,
+      id: this.createRequestId("ready"),
       type: "session.ready",
       payload: {
         root_id: rootId,

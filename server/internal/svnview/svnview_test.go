@@ -455,6 +455,19 @@ func TestCleanRelativePathRejectsDriveRelativePath(t *testing.T) {
 	}
 }
 
+func TestCommitPathKeyUsesFileSystemCaseSemantics(t *testing.T) {
+	same := commitPathKey("Foo.txt") == commitPathKey("foo.txt")
+	if runtime.GOOS == "windows" {
+		if !same {
+			t.Fatal("windows working copies must deduplicate paths case-insensitively")
+		}
+		return
+	}
+	if same {
+		t.Fatal("case-sensitive working copies must keep Foo.txt and foo.txt distinct")
+	}
+}
+
 func TestStatusItemFromEntryRootProperties(t *testing.T) {
 	entry := svnStatusEntry{Path: ".", Kind: "dir", Item: "normal", Props: "modified"}
 	item, ok := statusItemFromEntry(`C:\work`, entry)

@@ -2898,11 +2898,12 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.pairingLimiter.finish()
 	var req struct {
-		ClientID    string `json:"client_id"`
-		NodeID      string `json:"node_id"`
-		ClientEphPK string `json:"client_eph_pk"`
-		ClientNonce string `json:"client_nonce"`
-		Proof       string `json:"proof"`
+		ClientID     string `json:"client_id"`
+		NodeID       string `json:"node_id"`
+		ClientEphPK  string `json:"client_eph_pk"`
+		ClientNonce  string `json:"client_nonce"`
+		Proof        string `json:"proof"`
+		ProtoVersion int    `json:"proto_version"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("invalid e2ee open payload"))
@@ -2921,7 +2922,17 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, errInvalidRequest("e2ee_proof_invalid"))
 		return
 	}
-	expectedProof := e2ee.BuildOpenProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce)
+	requestedProto := req.ProtoVersion
+	if requestedProto < 0 {
+		requestedProto = 0
+	}
+	negotiatedProto := e2ee.NegotiateWSFrameProtocol(requestedProto)
+	var expectedProof string
+	if requestedProto >= e2ee.WSFrameProtocolVersionV2 {
+		expectedProof = e2ee.BuildOpenProofV2(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce, requestedProto)
+	} else {
+		expectedProof = e2ee.BuildOpenProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce)
+	}
 	if !e2ee.VerifyProof(expectedProof, req.Proof) {
 		respondError(w, http.StatusForbidden, errInvalidRequest("e2ee_proof_invalid"))
 		return
@@ -2947,15 +2958,22 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if _, err := manager.OpenSessionForClient(req.ClientID, derived); err != nil {
+	if _, err := manager.OpenSessionForClientWithProtocol(req.ClientID, derived, negotiatedProto); err != nil {
 		respondError(w, http.StatusServiceUnavailable, err)
 		return
 	}
+	var serverProof string
+	if negotiatedProto >= e2ee.WSFrameProtocolVersionV2 {
+		serverProof = e2ee.BuildAcceptProofV2(manager.PairingSecret(), req.NodeID, req.ClientEphPK, nodeEphPK, req.ClientNonce, serverNonce, negotiatedProto)
+	} else {
+		serverProof = e2ee.BuildAcceptProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, nodeEphPK, req.ClientNonce, serverNonce)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"node_eph_pk":  nodeEphPK,
-		"server_nonce": serverNonce,
-		"server_proof": e2ee.BuildAcceptProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, nodeEphPK, req.ClientNonce, serverNonce),
+		"ok":            true,
+		"node_eph_pk":   nodeEphPK,
+		"server_nonce":  serverNonce,
+		"server_proof":  serverProof,
+		"proto_version": negotiatedProto,
 	})
 }
 

@@ -45,10 +45,29 @@ assert.match(service, /private nextReconnectAt = 0;/, "reconnects should keep a 
 assert.match(service, /private failConnectingAttempt\(reason: string\)[\s\S]*?this\.reconnectFailures = Math\.min/, "handshake timeouts should count as failures");
 assert.match(service, /nextReconnectAt > Date\.now\(\)[\s\S]*?this\.scheduleReconnect\(\)/, "lifecycle events must respect the pending backoff");
 
-// E2EE WebSocket frames are bound to a per-connection, per-direction sequence.
+// E2EE WebSocket frames are bound to the handshake nonce and a per-connection,
+// per-direction sequence.
 assert.match(service, /private wsInboundSeq = 0;/, "inbound frame sequence must reset per socket");
 assert.match(service, /private wsOutboundSeq = 0;/, "outbound frame sequence must reset per socket");
-assert.match(service, /decodeWSMessage<any>\(raw, sequence\)/, "inbound frames must use the expected sequence");
-assert.match(service, /encodeWSMessage\(message, sequence\)/, "outbound frames must use the next sequence");
+assert.match(service, /private wsConnectionNonce = "";/, "connection nonce must reset per socket");
+assert.match(service, /proofParams\.get\("e2ee_nonce"\)/, "frames must bind to the authenticated handshake nonce");
+assert.match(service, /this\.wsConnectionNonce = connectionNonce;/, "each socket must use its own handshake nonce");
+assert.match(service, /decodeWSMessage<any>\(raw, sequence, connectionNonce\)/, "inbound frames must use the expected sequence and connection nonce");
+assert.match(service, /encodeWSMessage\(message, sequence, connectionNonce\)/, "outbound frames must use the next sequence and connection nonce");
+
+// Request ids sent concurrently must be unique; timestamp-only ids collide in
+// the same millisecond across sessions and are deduplicated server-side.
+for (const prefix of ["cancel", "queue-remove", "queue-update", "queue-send-now", "ready"]) {
+  assert.match(
+    service,
+    new RegExp(`id: this\\.createRequestId\\("${prefix}"\\)`),
+    `${prefix} requests must use a unique request id`,
+  );
+}
+assert.doesNotMatch(
+  service,
+  /id: `(?:cancel|queue-remove|queue-update|queue-send-now|ready)-\$\{/,
+  "timestamp-based request ids must not be used for cancel/queue/ready",
+);
 assert.match(service, /const next = this\.wsSendChain\.then\(send, send\);/, "outbound sends must stay ordered");
 assert.match(service, /this\.wsReceiveChain = this\.wsReceiveChain/, "inbound frames must be processed in order");

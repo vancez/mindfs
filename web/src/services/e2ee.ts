@@ -2,9 +2,11 @@ import { appURL } from "./base";
 import {
   buildEnvelopeAAD,
   buildRequestProof,
-  buildWSAAD,
+  buildWSAADForProtocol,
   generateRequestNonce,
   REQUEST_NONCE_HEADER,
+  WS_FRAME_PROTOCOL_V2,
+  WS_FRAME_PROTOCOL_VERSION,
 } from "./e2eeProof";
 import { responseProtectionError } from "./e2eeResponse";
 
@@ -29,6 +31,7 @@ type OpenResponse = {
   node_eph_pk?: string;
   server_nonce?: string;
   server_proof?: string;
+  proto_version?: number;
 };
 
 type CipherEnvelope = {
@@ -39,6 +42,7 @@ type CipherEnvelope = {
 type SessionContext = {
   transportKey: CryptoKey;
   transportKeyBytes: Uint8Array;
+  protoVersion: number;
 };
 
 export type E2EEResponseContext = {
@@ -196,23 +200,31 @@ class E2EEService {
     }
   }
 
-  async encodeWSMessage(value: unknown, sequence: number): Promise<string> {
+  async encodeWSMessage(value: unknown, sequence: number, connectionNonce = ""): Promise<string> {
     const session = await this.ensureSession();
     if (!session) {
       throw new Error("e2ee_required");
     }
     const plaintext = new TextEncoder().encode(JSON.stringify(value));
-    const envelope = await encryptBytes(session.transportKey, plaintext, buildWSAAD("c2s", sequence));
+    const envelope = await encryptBytes(
+      session.transportKey,
+      plaintext,
+      buildWSAADForProtocol(session.protoVersion, "c2s", connectionNonce, sequence),
+    );
     return JSON.stringify(envelope);
   }
 
-  async decodeWSMessage<T>(raw: string, sequence: number): Promise<T> {
+  async decodeWSMessage<T>(raw: string, sequence: number, connectionNonce = ""): Promise<T> {
     const session = await this.ensureSession();
     if (!session) {
       throw new Error("e2ee_required");
     }
     const envelope = JSON.parse(raw) as CipherEnvelope;
-    const plaintext = await decryptBytes(session.transportKey, envelope, buildWSAAD("s2c", sequence));
+    const plaintext = await decryptBytes(
+      session.transportKey,
+      envelope,
+      buildWSAADForProtocol(session.protoVersion, "s2c", connectionNonce, sequence),
+    );
     return JSON.parse(new TextDecoder().decode(plaintext)) as T;
   }
 
@@ -472,7 +484,14 @@ class E2EEService {
     const clientNonceBytes = crypto.getRandomValues(new Uint8Array(16));
     const clientEphPK = encodeBase64(rawPublicKey);
     const clientNonce = encodeBase64(clientNonceBytes);
-    const proof = await buildOpenProof(secret, this.nodeId, clientEphPK, clientNonce);
+    const requestedProtoVersion = WS_FRAME_PROTOCOL_VERSION;
+    const proof = await buildOpenProof(
+      secret,
+      this.nodeId,
+      clientEphPK,
+      clientNonce,
+      requestedProtoVersion,
+    );
 
     const response = await fetch(appURL("/api/e2ee/open"), {
       method: "POST",
@@ -485,7 +504,7 @@ class E2EEService {
         client_eph_pk: clientEphPK,
         client_nonce: clientNonce,
         proof,
-        proto_version: 1,
+        proto_version: requestedProtoVersion,
       }),
     });
     const payload = (await response.json().catch(() => ({}))) as OpenResponse & {
@@ -502,6 +521,11 @@ class E2EEService {
     if (!nodeEphPK || !serverNonce || !serverProof) {
       throw new Error("e2ee_open_invalid_response");
     }
+    const negotiatedProtoVersion = Number(payload.proto_version || 0);
+    if (negotiatedProtoVersion !== WS_FRAME_PROTOCOL_V2) {
+      throw new Error("e2ee_proto_version_unsupported");
+    }
+    const protoVersion = negotiatedProtoVersion;
     const expectedServerProof = await buildAcceptProof(
       secret,
       this.nodeId,
@@ -509,6 +533,7 @@ class E2EEService {
       nodeEphPK,
       clientNonce,
       serverNonce,
+      protoVersion,
     );
     if (expectedServerProof !== serverProof) {
       throw new Error("e2ee_proof_invalid");
@@ -541,6 +566,7 @@ class E2EEService {
     return {
       transportKey,
       transportKeyBytes,
+      protoVersion,
     };
   }
 
@@ -563,11 +589,29 @@ class E2EEService {
   }
 }
 
-async function buildOpenProof(secret: string, nodeId: string, clientEphPK: string, clientNonce: string): Promise<string> {
+async function buildOpenProof(secret: string, nodeId: string, clientEphPK: string, clientNonce: string, protoVersion: number): Promise<string> {
+  if (protoVersion >= WS_FRAME_PROTOCOL_V2) {
+    return buildHmacProof(secret, "mindfs-e2ee-open-v2", [
+      nodeId,
+      clientEphPK,
+      clientNonce,
+      String(protoVersion),
+    ]);
+  }
   return buildHmacProof(secret, "mindfs-e2ee-open", [nodeId, clientEphPK, clientNonce]);
 }
 
-async function buildAcceptProof(secret: string, nodeId: string, clientEphPK: string, nodeEphPK: string, clientNonce: string, serverNonce: string): Promise<string> {
+async function buildAcceptProof(secret: string, nodeId: string, clientEphPK: string, nodeEphPK: string, clientNonce: string, serverNonce: string, protoVersion: number): Promise<string> {
+  if (protoVersion >= WS_FRAME_PROTOCOL_V2) {
+    return buildHmacProof(secret, "mindfs-e2ee-accept-v2", [
+      nodeId,
+      clientEphPK,
+      nodeEphPK,
+      clientNonce,
+      serverNonce,
+      String(protoVersion),
+    ]);
+  }
   return buildHmacProof(secret, "mindfs-e2ee-accept", [nodeId, clientEphPK, nodeEphPK, clientNonce, serverNonce]);
 }
 

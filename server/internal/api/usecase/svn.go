@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,6 +189,7 @@ func (s *Service) GetSvnRelatedFileDiff(ctx context.Context, in SvnRelatedFileDi
 
 	repoPath := strings.TrimSpace(in.RepoPath)
 	rootLocal := false
+	requestedRepoPath := ""
 	var relPath string
 	if repoPath == "" {
 		repoPath = root.RootPath
@@ -197,6 +199,7 @@ func (s *Service) GetSvnRelatedFileDiff(ctx context.Context, in SvnRelatedFileDi
 			return SvnRelatedFileDiffOutput{}, errors.New("repo path must be absolute")
 		}
 		repoPath = filepath.Clean(repoPath)
+		requestedRepoPath = repoPath
 		// The caller controls repo_path. Restrict it to the managed root (or a
 		// directory below it, such as an external working copy) so the
 		// endpoint cannot read arbitrary working copies on the server.
@@ -205,11 +208,34 @@ func (s *Service) GetSvnRelatedFileDiff(ctx context.Context, in SvnRelatedFileDi
 			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 				return SvnRelatedFileDiffOutput{}, errors.New("repo path must be inside the managed root")
 			}
-			if stat, statErr := os.Stat(repoPath); statErr != nil || !stat.IsDir() {
+		}
+		// Resolve symlinks and junctions before checking containment so a link
+		// inside the managed root cannot point the endpoint at a working copy
+		// outside it.
+		rootReal, rootErr := filepath.EvalSymlinks(root.RootPath)
+		if rootErr != nil {
+			return SvnRelatedFileDiffOutput{}, fmt.Errorf("resolve managed root path: %w", rootErr)
+		}
+		repoReal, repoErr := filepath.EvalSymlinks(repoPath)
+		if repoErr != nil {
+			return SvnRelatedFileDiffOutput{}, errors.New("repo path is not a directory")
+		}
+		rootReal = filepath.Clean(rootReal)
+		repoReal = filepath.Clean(repoReal)
+		if sameManagedDirPath(repoReal, rootReal) {
+			rootLocal = true
+			repoPath = root.RootPath
+		} else {
+			rel, relErr := filepath.Rel(rootReal, repoReal)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return SvnRelatedFileDiffOutput{}, errors.New("repo path must be inside the managed root")
+			}
+			if stat, statErr := os.Stat(repoReal); statErr != nil || !stat.IsDir() {
 				return SvnRelatedFileDiffOutput{}, errors.New("repo path is not a directory")
 			}
-		} else {
-			rootLocal = true
+			// Use the resolved path for SVN operations so a later symlink swap
+			// cannot redirect them outside the managed root.
+			repoPath = repoReal
 		}
 	}
 
@@ -219,7 +245,7 @@ func (s *Service) GetSvnRelatedFileDiff(ctx context.Context, in SvnRelatedFileDi
 			return SvnRelatedFileDiffOutput{}, err
 		}
 	} else {
-		relPath, err = normalizeSvnRelatedPath(repoPath, in.Path)
+		relPath, err = normalizeSvnRelatedPath(requestedRepoPath, in.Path)
 		if err != nil {
 			return SvnRelatedFileDiffOutput{}, err
 		}

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	"golang.org/x/crypto/hkdf"
 )
@@ -49,8 +50,20 @@ func BuildOpenProof(pairingSecret, nodeID, clientEphPK, clientNonce string) stri
 	return buildProof(pairingSecret, "mindfs-e2ee-open", nodeID, clientEphPK, clientNonce)
 }
 
+// BuildOpenProofV2 binds the requested WebSocket frame protocol version into
+// the pairing proof so a relay cannot downgrade the negotiated protocol.
+func BuildOpenProofV2(pairingSecret, nodeID, clientEphPK, clientNonce string, protoVersion int) string {
+	return buildProof(pairingSecret, "mindfs-e2ee-open-v2", nodeID, clientEphPK, clientNonce, strconv.Itoa(protoVersion))
+}
+
 func BuildAcceptProof(pairingSecret, nodeID, clientEphPK, nodeEphPK, clientNonce, serverNonce string) string {
 	return buildProof(pairingSecret, "mindfs-e2ee-accept", nodeID, clientEphPK, nodeEphPK, clientNonce, serverNonce)
+}
+
+// BuildAcceptProofV2 authenticates the negotiated WebSocket frame protocol
+// version in addition to the legacy accept proof fields.
+func BuildAcceptProofV2(pairingSecret, nodeID, clientEphPK, nodeEphPK, clientNonce, serverNonce string, protoVersion int) string {
+	return buildProof(pairingSecret, "mindfs-e2ee-accept-v2", nodeID, clientEphPK, nodeEphPK, clientNonce, serverNonce, strconv.Itoa(protoVersion))
 }
 
 func buildProof(pairingSecret, label string, parts ...string) string {

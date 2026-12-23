@@ -20,9 +20,11 @@ import (
 )
 
 type wsFrameState struct {
-	mu       sync.Mutex
-	inbound  uint64
-	outbound uint64
+	mu              sync.Mutex
+	inbound         uint64
+	outbound        uint64
+	protoVersion    int
+	connectionNonce string
 }
 
 type StreamHub struct {
@@ -297,9 +299,17 @@ func (h *StreamHub) clearReplayStatesForSessionLocked(sessionKey string) {
 	}
 }
 
-func (h *StreamHub) RegisterClient(clientID string, conn *websocket.Conn) *websocket.Conn {
+func (h *StreamHub) RegisterClient(clientID string, conn *websocket.Conn, contexts ...e2ee.WSConnectionContext) *websocket.Conn {
 	if blank(clientID) || conn == nil {
 		return nil
+	}
+	frameCtx := e2ee.WSConnectionContext{ProtoVersion: e2ee.WSFrameProtocolVersionV1}
+	if len(contexts) > 0 {
+		frameCtx = contexts[0]
+		if frameCtx.ProtoVersion <= 0 {
+			frameCtx.ProtoVersion = e2ee.WSFrameProtocolVersionV1
+		}
+		frameCtx.ConnectionNonce = strings.TrimSpace(frameCtx.ConnectionNonce)
 	}
 	h.mu.Lock()
 	previous := h.clients[clientID]
@@ -308,10 +318,10 @@ func (h *StreamHub) RegisterClient(clientID string, conn *websocket.Conn) *webso
 		h.connLocks[conn] = &sync.Mutex{}
 	}
 	if _, ok := h.frameStates[conn]; !ok {
-		h.frameStates[conn] = &wsFrameState{}
-	}
-	if previous != nil && previous != conn {
-		delete(h.frameStates, previous)
+		h.frameStates[conn] = &wsFrameState{
+			protoVersion:    frameCtx.ProtoVersion,
+			connectionNonce: frameCtx.ConnectionNonce,
+		}
 	}
 	h.mu.Unlock()
 	if previous == conn {
@@ -1280,10 +1290,15 @@ func (h *StreamHub) WriteJSON(clientID string, conn *websocket.Conn, value any) 
 		state := h.frameState(conn)
 		state.mu.Lock()
 		sequence := state.outbound
+		protoVersion := state.protoVersion
+		connectionNonce := state.connectionNonce
 		state.mu.Unlock()
+		if protoVersion >= e2ee.WSFrameProtocolVersionV2 && connectionNonce == "" {
+			return e2ee.ErrStreamInvalid
+		}
 		envelope, err := e2ee.EncryptBytesWithAAD(
 			sess.Key,
-			e2ee.WSAAD(e2ee.WSFrameServerToClient, sequence),
+			e2ee.WSAADForProtocol(protoVersion, e2ee.WSFrameServerToClient, connectionNonce, sequence),
 			payload,
 		)
 		if err != nil {
@@ -1307,22 +1322,32 @@ func (h *StreamHub) frameState(conn *websocket.Conn) *wsFrameState {
 	}
 	state := h.frameStates[conn]
 	if state == nil {
-		state = &wsFrameState{}
+		// Unregistered connections default to the current frame protocol with
+		// no connection nonce and therefore fail closed in WriteJSON and
+		// DecryptWSMessage rather than downgrading to legacy framing.
+		state = &wsFrameState{protoVersion: e2ee.WSFrameProtocolVersion}
 		h.frameStates[conn] = state
 	}
 	return state
 }
 
 // DecryptWSMessage enforces the per-connection, per-direction frame sequence.
-// A replayed or out-of-order frame fails authentication.
+// For protocol v2 the frame AAD is also bound to the connection's random
+// handshake nonce, so frames from an earlier connection fail authentication
+// even after the sequence restarts at zero.
 func (h *StreamHub) DecryptWSMessage(conn *websocket.Conn, key []byte, envelope *e2ee.CipherEnvelope) ([]byte, error) {
 	state := h.frameState(conn)
 	state.mu.Lock()
 	sequence := state.inbound
+	protoVersion := state.protoVersion
+	connectionNonce := state.connectionNonce
 	state.mu.Unlock()
+	if protoVersion >= e2ee.WSFrameProtocolVersionV2 && connectionNonce == "" {
+		return nil, e2ee.ErrStreamInvalid
+	}
 	plaintext, err := e2ee.DecryptBytesWithAAD(
 		key,
-		e2ee.WSAAD(e2ee.WSFrameClientToServer, sequence),
+		e2ee.WSAADForProtocol(protoVersion, e2ee.WSFrameClientToServer, connectionNonce, sequence),
 		envelope,
 	)
 	if err != nil {
@@ -1447,7 +1472,7 @@ func foldReplayEvent(tail *StreamEvent, next StreamEvent) bool {
 	case "thought_chunk":
 		prev, prevOK := tail.Data.(agenttypes.ThoughtChunk)
 		cur, curOK := next.Data.(agenttypes.ThoughtChunk)
-		if tail.Type != next.Type || !prevOK || !curOK || prev.ID != cur.ID {
+		if tail.Type != next.Type || !prevOK || !curOK {
 			return false
 		}
 		if prev.ParentToolUseID != cur.ParentToolUseID ||
@@ -1456,7 +1481,17 @@ func foldReplayEvent(tail *StreamEvent, next StreamEvent) bool {
 			prev.TaskDescription != cur.TaskDescription {
 			return false
 		}
-		prev.Content = mergeThoughtChunkContent(prev.Content, cur.Content)
+		if cur.ID == "" {
+			// appendThoughtChunkForSession skips the cumulative-snapshot
+			// heuristic when the chunk has no thought id and appends the text
+			// directly to the trailing thought block.
+			prev.Content += cur.Content
+		} else {
+			if prev.ID != cur.ID {
+				return false
+			}
+			prev.Content = mergeThoughtChunkContent(prev.Content, cur.Content)
+		}
 		tail.Data = prev
 		return true
 	case "tool_call", "tool_call_update":
@@ -1526,8 +1561,10 @@ func foldReplayEvent(tail *StreamEvent, next StreamEvent) bool {
 	return false
 }
 
-// mergeThoughtChunkContent mirrors appendThoughtChunkForSession: a chunk that
-// already contains the accumulated text is treated as a cumulative snapshot.
+// mergeThoughtChunkContent mirrors the id-scoped branch of
+// appendThoughtChunkForSession: a chunk that already contains the accumulated
+// text is treated as a cumulative snapshot. Chunks without a thought id are
+// concatenated directly instead of using this heuristic.
 func mergeThoughtChunkContent(accumulated, chunk string) string {
 	if chunk == "" {
 		return accumulated
