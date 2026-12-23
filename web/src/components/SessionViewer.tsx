@@ -543,13 +543,27 @@ function PlanUpdateCard({
   );
 }
 
+function normalizeCompactSummary(summary?: string): string {
+  const trimmed = `${summary || ""}`.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replace(/^<summary>\s*/i, "")
+    .replace(/\s*<\/summary>$/i, "")
+    .trim();
+}
+
 function CompactNoticeCard({
   status,
   summary,
+  rootId,
+  onFileClick,
 }: {
   status?: string;
   summary?: string;
+  rootId?: string | null;
+  onFileClick?: (path: string) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const normalizedStatus = `${status || ""}`.toLowerCase();
   const label =
     normalizedStatus === "running"
@@ -557,6 +571,8 @@ function CompactNoticeCard({
       : normalizedStatus === "error"
         ? "Context compaction failed"
         : "Context compacted";
+  const cleanedSummary = useMemo(() => normalizeCompactSummary(summary), [summary]);
+  const hasSummary = cleanedSummary.length > 0;
   return (
     <div
       style={{
@@ -565,13 +581,66 @@ function CompactNoticeCard({
         borderRadius: "10px",
         border: "1px solid rgba(148, 163, 184, 0.28)",
         background: "rgba(148, 163, 184, 0.08)",
-        padding: "10px",
         color: "var(--text-secondary)",
-        fontSize: "13px",
+        fontSize: "12px",
+        overflow: "hidden",
       }}
     >
-      <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{label}</div>
-      {summary ? <div style={{ marginTop: "6px" }}>{summary}</div> : null}
+      <button
+        type="button"
+        disabled={!hasSummary}
+        aria-expanded={hasSummary ? expanded : undefined}
+        onClick={hasSummary ? () => setExpanded((prev) => !prev) : undefined}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "8px",
+          padding: "7px 10px",
+          background: "transparent",
+          border: "none",
+          cursor: hasSummary ? "pointer" : "default",
+          textAlign: "left",
+          color: "var(--text-primary)",
+          fontSize: "12px",
+          fontWeight: 600,
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+          <span>🗜️</span>
+          <span>{label}</span>
+        </span>
+        {hasSummary ? (
+          <span
+            style={{
+              flexShrink: 0,
+              display: "inline-flex",
+              alignItems: "center",
+              color: "var(--text-secondary)",
+              transform: expanded ? "rotate(90deg)" : "rotate(0deg)",
+              transition: "transform 0.2s",
+            }}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+          </span>
+        ) : null}
+      </button>
+      {hasSummary && expanded ? (
+        <div
+          style={{
+            borderTop: "1px solid rgba(148, 163, 184, 0.22)",
+            padding: "10px",
+            maxHeight: "360px",
+            overflowY: "auto",
+            fontSize: "13px",
+          }}
+        >
+          <MarkdownViewer content={cleanedSummary} root={rootId || undefined} onFileClick={onFileClick} />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -4406,6 +4475,8 @@ function SessionViewerInner({
           <CompactNoticeCard
             status={item.compactNotice?.status}
             summary={item.compactNotice?.summary}
+            rootId={rootId}
+            onFileClick={handleMarkdownFileClick}
           />
         </div>
       );

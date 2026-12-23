@@ -1060,15 +1060,31 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 			h.AppContext.BroadcastSessionDone(rootID, key, "")
 			h.startNextQueuedSessionMessage(rootID, key)
 		},
+		OnOutOfTurnSilentDone: func() {
+			h.AppContext.BroadcastSessionDoneSilent(rootID, key, "")
+			h.startNextQueuedSessionMessage(rootID, key)
+		},
 		OnOutOfTurnSubSessionCreate: func(created *session.Session) {
 			if created != nil {
 				streamHub.SetPendingReply(rootID, created.Key, created.Name)
+				streamHub.BroadcastSessionPending(rootID, created.Key, true)
 			}
 			h.broadcastSessionMetaUpdated(rootID, created)
 		},
 		OnOutOfTurnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
+			if update.Type == agenttypes.EventTypeTurnStart {
+				if streamHub.EnsurePendingReply(rootID, sessionKey, "") {
+					streamHub.BroadcastSessionPending(rootID, sessionKey, true)
+				}
+				return
+			}
 			if updateToEvent(update) == nil {
 				return
+			}
+			if update.Type != agenttypes.EventTypeMessageDone && update.Type != agenttypes.EventTypeContextUpdate {
+				if streamHub.EnsurePendingReply(rootID, sessionKey, "") {
+					streamHub.BroadcastSessionPending(rootID, sessionKey, true)
+				}
 			}
 			h.AppContext.BroadcastSessionUpdate(rootID, sessionKey, update)
 			if update.Type == agenttypes.EventTypeMessageDone {
@@ -1082,6 +1098,7 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 		OnSubSessionCreated: func(created *session.Session) {
 			if created != nil {
 				streamHub.SetPendingReply(rootID, created.Key, created.Name)
+				streamHub.BroadcastSessionPending(rootID, created.Key, true)
 			}
 			h.broadcastSessionMetaUpdated(rootID, created)
 		},
@@ -1091,9 +1108,21 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 			}
 			tracker := subTrackerFor(sessionKey)
 			tracker.Begin()
+			if update.Type == agenttypes.EventTypeTurnStart {
+				if streamHub.EnsurePendingReply(rootID, sessionKey, "") {
+					streamHub.BroadcastSessionPending(rootID, sessionKey, true)
+				}
+				tracker.End()
+				return
+			}
 			if updateToEvent(update) == nil {
 				tracker.End()
 				return
+			}
+			if update.Type != agenttypes.EventTypeMessageDone && update.Type != agenttypes.EventTypeContextUpdate {
+				if streamHub.EnsurePendingReply(rootID, sessionKey, "") {
+					streamHub.BroadcastSessionPending(rootID, sessionKey, true)
+				}
 			}
 			h.AppContext.BroadcastSessionUpdate(rootID, sessionKey, update)
 			if update.Type == agenttypes.EventTypeMessageDone {

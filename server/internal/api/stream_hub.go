@@ -177,13 +177,16 @@ func buildSessionStreamResponse(rootID, sessionKey string, event *StreamEvent) W
 	}
 }
 
-func buildSessionDoneResponse(rootID, sessionKey, requestID string, replay bool) WSResponse {
+func buildSessionDoneResponse(rootID, sessionKey, requestID string, replay bool, silent ...bool) WSResponse {
 	payload := map[string]any{
 		"root_id":     rootID,
 		"session_key": sessionKey,
 	}
 	if replay {
 		payload["replay"] = true
+	}
+	if len(silent) > 0 && silent[0] {
+		payload["silent"] = true
 	}
 	return WSResponse{
 		ID:      requestID,
@@ -711,6 +714,32 @@ func (h *StreamHub) SetPendingReplyAt(rootID, sessionKey, sessionTitle string, b
 	}
 }
 
+// EnsurePendingReply marks the session active if it is not already pending
+// and reports whether it transitioned from idle to active.
+func (h *StreamHub) EnsurePendingReply(rootID, sessionKey, sessionTitle string) bool {
+	if h == nil || blank(sessionKey) {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing := h.pendingSessions[sessionKey]; existing != nil && existing.Active {
+		return false
+	}
+	state := h.ensurePendingSessionLocked(sessionKey)
+	delete(h.completed, sessionKey)
+	if !blank(rootID) {
+		state.RootID = rootID
+	}
+	if trimmed := strings.TrimSpace(sessionTitle); trimmed != "" {
+		state.SessionTitle = trimmed
+	}
+	state.Active = true
+	if state.UpdatedAt.IsZero() {
+		state.UpdatedAt = time.Now().UTC()
+	}
+	return true
+}
+
 func (h *StreamHub) GetPendingUserExchange(sessionKey string) *session.Exchange {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -969,13 +998,21 @@ func (h *StreamHub) BroadcastSessionStream(rootID, sessionKey string, event *Str
 }
 
 func (h *StreamHub) BroadcastSessionDone(rootID, sessionKey, requestID string) {
+	h.broadcastSessionDone(rootID, sessionKey, requestID, false)
+}
+
+func (h *StreamHub) BroadcastSessionDoneSilent(rootID, sessionKey, requestID string) {
+	h.broadcastSessionDone(rootID, sessionKey, requestID, true)
+}
+
+func (h *StreamHub) broadcastSessionDone(rootID, sessionKey, requestID string, silent bool) {
 	h.mu.Lock()
 	h.completed[sessionKey] = &CompletedSessionState{
 		RequestID: requestID,
 		Completed: time.Now().UTC(),
 	}
 	h.mu.Unlock()
-	resp := buildSessionDoneResponse(rootID, sessionKey, requestID, false)
+	resp := buildSessionDoneResponse(rootID, sessionKey, requestID, false, silent)
 	for _, clientID := range h.GetSessionClientIDs(sessionKey, false) {
 		h.SendToClient(clientID, resp)
 	}

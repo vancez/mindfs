@@ -568,6 +568,19 @@ func (m *Manager) AddExchangeForAgentAt(ctx context.Context, session *Session, r
 	return m.addExchangeForAgentAt(session, role, content, agent, exchangeModelDisplayNameFromContext(ctx), exchangeTokenUsageFromContext(ctx), mode, effort, fastService, timestamp)
 }
 
+// MaxExchangeSeq returns the highest sequence number across exchanges (at least
+// len(exchanges)), ensuring subsequent exchange and aux sequence numbers stay
+// aligned and monotonically increasing even when historical records have gaps.
+func MaxExchangeSeq(exchanges []Exchange) int {
+	maxSeq := len(exchanges)
+	for _, existing := range exchanges {
+		if existing.Seq > maxSeq {
+			maxSeq = existing.Seq
+		}
+	}
+	return maxSeq
+}
+
 func (m *Manager) addExchangeForAgentAt(session *Session, role, content, agent, modelDisplayName string, tokenUsage *agenttypes.TokenUsage, mode, effort, fastService string, timestamp time.Time) error {
 	if session == nil || strings.TrimSpace(session.Key) == "" {
 		return errors.New("session required")
@@ -587,7 +600,7 @@ func (m *Manager) addExchangeForAgentAt(session *Session, role, content, agent, 
 		session.ClosedAt = nil
 	}
 	resolvedAgent := strings.TrimSpace(agent)
-	nextSeq := len(session.Exchanges) + 1
+	nextSeq := MaxExchangeSeq(session.Exchanges) + 1
 	ts := timestamp.UTC()
 	if ts.IsZero() {
 		ts = m.now().UTC()

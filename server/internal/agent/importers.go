@@ -7,12 +7,25 @@ import (
 	"strings"
 
 	"mindfs/server/internal/agent/acp"
+	"mindfs/server/internal/agent/antigravity"
 	"mindfs/server/internal/agent/claude"
 	"mindfs/server/internal/agent/codex"
 	agenttypes "mindfs/server/internal/agent/types"
 )
 
+func (p *Pool) NewExternalSessionImporter(def Definition) (agenttypes.ExternalSessionImporter, error) {
+	var rt *antigravity.Runtime
+	if p != nil {
+		rt = p.antigravity
+	}
+	return newExternalSessionImporter(def, rt)
+}
+
 func NewExternalSessionImporter(def Definition) (agenttypes.ExternalSessionImporter, error) {
+	return newExternalSessionImporter(def, nil)
+}
+
+func newExternalSessionImporter(def Definition, agyRuntime *antigravity.Runtime) (agenttypes.ExternalSessionImporter, error) {
 	agentName := strings.TrimSpace(def.Name)
 	if agentName == "" {
 		return nil, errors.New("agent name required")
@@ -29,6 +42,14 @@ func NewExternalSessionImporter(def Definition) (agenttypes.ExternalSessionImpor
 	case ProtocolCodexSDK:
 		return codex.NewImporter(codex.ImporterOptions{
 			AgentName: agentName,
+		}), nil
+	case ProtocolAntigravityRPC:
+		return antigravity.NewImporter(antigravity.ImporterOptions{
+			AgentName: agentName,
+			Command:   strings.TrimSpace(def.Command),
+			Args:      append([]string{}, def.Args...),
+			Env:       cloneEnv(def.Env),
+			Runtime:   agyRuntime,
 		}), nil
 	case ProtocolACP:
 		return acp.NewImporter(acp.ImporterOptions{

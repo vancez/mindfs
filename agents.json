@@ -82,16 +82,16 @@
     },
     {
       "name": "antigravity",
-      "brief": "Google 的 Antigravity 开发 agent，通过 shindgew/agy-acp 适配器接入，复用本机 agy CLI 的登录状态；首次使用前请运行 agy 完成登录，需要 Node.js 22+。",
+      "brief": "Google 的 Antigravity 开发 agent，通过本地 ConnectRPC 直连共享 agy server（支持子代理流、后台任务、步骤清单、交互提问、实时配额与会话分叉，且多会话共享单份 MCP）；首次使用前请运行 agy 完成登录。",
       "installCommands": [
-        { "os": ["darwin", "linux", "windows"], "command": "npm install -g agy-acp@0.5.2" }
+        { "os": ["darwin", "linux"], "command": "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
+        { "os": "windows", "command": "irm https://antigravity.google/cli/install.ps1 | iex" }
       ],
       "updateCommands": [
-        { "os": ["darwin", "linux", "windows"], "command": "agy update" },
-        { "os": ["darwin", "linux", "windows"], "command": "npm install -g agy-acp@0.5.2" }
+        { "os": ["darwin", "linux", "windows"], "command": "agy update" }
       ],
-      "command": "agy-acp",
-      "protocol": "acp",
+      "command": "agy",
+      "protocol": "antigravity-rpc",
       "args": [],
       "configBackup": {
         "fileSources": [
@@ -99,10 +99,12 @@
           "~/.gemini/config/mcp_config.json"
         ],
         "envKeys": [
-          "AGY_BIN",
           "GEMINI_HOME",
           "GEMINI_API_KEY",
-          "GOOGLE_GEMINI_BASE_URL"
+          "GOOGLE_GEMINI_BASE_URL",
+          "GOOGLE_GENAI_USE_VERTEXAI",
+          "GOOGLE_CLOUD_PROJECT",
+          "GOOGLE_CLOUD_LOCATION"
         ]
       }
     },

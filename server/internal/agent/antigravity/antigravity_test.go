@@ -1,0 +1,2016 @@
+package antigravity
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	types "mindfs/server/internal/agent/types"
+)
+
+func writeConnectFrame(w http.ResponseWriter, flusher http.Flusher, flag byte, payload any) {
+	raw, _ := json.Marshal(payload)
+	var hdr [5]byte
+	hdr[0] = flag
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(raw)))
+	_, _ = w.Write(hdr[:])
+	_, _ = w.Write(raw)
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func TestReadConnectEnvelopeGzipAndTrailer(t *testing.T) {
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	_, _ = gz.Write([]byte(`{"hello":"world"}`))
+	_ = gz.Close()
+
+	var wire bytes.Buffer
+	var hdr [5]byte
+	hdr[0] = 0x01 // gzip compressed data
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(gzBuf.Len()))
+	wire.Write(hdr[:])
+	wire.Write(gzBuf.Bytes())
+
+	trailer := []byte(`{}`)
+	hdr[0] = 0x02 // end-of-stream trailer
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(trailer)))
+	wire.Write(hdr[:])
+	wire.Write(trailer)
+
+	flag, body, err := readConnectEnvelope(&wire)
+	if err != nil {
+		t.Fatalf("readConnectEnvelope(data) err: %v", err)
+	}
+	if flag != 0 || string(body) != `{"hello":"world"}` {
+		t.Fatalf("unexpected data frame: flag=%d body=%s", flag, string(body))
+	}
+
+	flag, body, err = readConnectEnvelope(&wire)
+	if err != nil {
+		t.Fatalf("readConnectEnvelope(trailer) err: %v", err)
+	}
+	if flag != 2 || string(body) != `{}` {
+		t.Fatalf("unexpected trailer frame: flag=%d body=%s", flag, string(body))
+	}
+}
+
+func TestModelCatalogEffortResolutionAndCascadeConfig(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != lsServicePath+"GetAvailableModels" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"response": {
+				"defaultAgentModelId": "gemini-4-neon-high",
+				"agentModelSorts": [{
+					"displayName": "Recommended",
+					"groups": [{
+						"modelIds": [
+							"gemini-4-neon-xhigh",
+							"gemini-4-neon-high",
+							"gemini-4-neon-medium",
+							"claude-opus-5-5-high",
+							"chat_internal_placeholder"
+						]
+					}]
+				}],
+				"models": {
+					"gemini-4-neon-xhigh": {"displayName":"Gemini 4 Neon (XHigh)","model":"MODEL_PLACEHOLDER_M535","modelProvider":"GOOGLE","recommended":true,"supportsThinking":true},
+					"gemini-4-neon-high": {"displayName":"Gemini 4 Neon (High)","model":"MODEL_PLACEHOLDER_M532","modelProvider":"GOOGLE","recommended":true,"supportsThinking":true},
+					"gemini-4-neon-medium": {"displayName":"Gemini 4 Neon (Medium)","model":"MODEL_PLACEHOLDER_M533","modelProvider":"GOOGLE","recommended":true,"supportsThinking":true},
+					"claude-opus-5-5-high": {"displayName":"Claude Opus 5.5 (High)","model":"MODEL_PLACEHOLDER_M402","modelProvider":"ANTHROPIC","recommended":true,"supportsThinking":true},
+					"chat_internal_placeholder": {"displayName":"Internal","model":"MODEL_INTERNAL","isInternal":true}
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-csrf")
+	cat := newModelCatalog()
+	if err := cat.ensureFresh(context.Background(), client); err != nil {
+		t.Fatalf("ensureFresh failed: %v", err)
+	}
+
+	list := cat.toModelList("")
+	if list.CurrentModelID != "gemini-4-neon" {
+		t.Fatalf("CurrentModelID = %q, want gemini-4-neon", list.CurrentModelID)
+	}
+	if len(list.Models) != 2 {
+		t.Fatalf("len(Models) = %d, want 2 (collapsed gemini-4-neon + claude-opus-5-5-high)", len(list.Models))
+	}
+	if list.Models[0].ID != "gemini-4-neon" || list.Models[0].Name != "Gemini 4 Neon" || !list.Models[0].SupportEffort || len(list.Models[0].Efforts) != 3 {
+		t.Fatalf("expected collapsed family effort support on gemini-4-neon, got %#v", list.Models[0])
+	}
+
+	resolved, ok := cat.resolve("gemini-4-neon", "xhigh")
+	if !ok || resolved.ID != "gemini-4-neon-xhigh" || resolved.Enum != "MODEL_PLACEHOLDER_M535" {
+		t.Fatalf("resolve family+effort failed: %#v ok=%v", resolved, ok)
+	}
+	resolved2, ok := cat.resolve("gemini-4-neon-high", "xhigh")
+	if !ok || resolved2.ID != "gemini-4-neon-xhigh" || resolved2.Enum != "MODEL_PLACEHOLDER_M535" {
+		t.Fatalf("resolve suffixed+effort failed: %#v ok=%v", resolved2, ok)
+	}
+
+	claudeEntry, ok := cat.resolve("claude-opus-5-5-high", "")
+	if !ok {
+		t.Fatalf("resolve claude failed")
+	}
+	cfg := buildCascadeConfig(claudeEntry, nil)
+	cp := cfg["checkpointConfig"].(map[string]any)
+	if cp["maxTokenLimit"] != 160000 {
+		t.Fatalf("claude maxTokenLimit = %v, want 160000", cp["maxTokenLimit"])
+	}
+}
+
+func TestConnectRPCQuotaSummary(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != lsServicePath+"RetrieveUserQuotaSummary" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("x-codeium-csrf-token") != "secret-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"response": {
+				"description": "Quota summary",
+				"groups": [{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "remainingFraction": 0.85, "resetTime": "2026-12-22T12:00:00Z"},
+						{"bucketId": "gemini-weekly", "remainingFraction": 0.92, "resetTime": "2026-12-28T00:00:00Z"}
+					]
+				}]
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "secret-token")
+	status, err := fetchQuotaFromClient(context.Background(), client, newModelCatalog(), time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatalf("fetchQuotaFromClient err: %v", err)
+	}
+	if !status.Available || len(status.Groups) != 1 || len(status.Groups[0].Buckets) != 2 {
+		t.Fatalf("unexpected quota status: %#v", status)
+	}
+	if status.Groups[0].Buckets[0].Window != "5h" || status.Groups[0].Buckets[0].RemainingPercent != 85 {
+		t.Fatalf("unexpected 5h bucket: %#v", status.Groups[0].Buckets[0])
+	}
+}
+
+func TestSessionStreamSubagentBackgroundTaskAndAskQuestion(t *testing.T) {
+	var (
+		mu                   sync.Mutex
+		parentStatus         = "CASCADE_RUN_STATUS_IDLE"
+		parentSteps          []TrajectoryStep
+		childStatus          = "CASCADE_RUN_STATUS_RUNNING"
+		childSteps           []TrajectoryStep
+		bgTasks              []map[string]any
+		answeredInteraction  map[string]any
+		planAnnotated        bool
+		parentWake           = make(chan struct{}, 8)
+		childWake            = make(chan struct{}, 8)
+		slashExpanded        bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		switch method {
+		case "GetStatus":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+		case "GetAvailableModels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"response": {
+					"defaultAgentModelId": "gemini-4-neon-high",
+					"models": {
+						"gemini-4-neon-high": {"displayName":"Gemini 4 Neon (High)","model":"MODEL_PLACEHOLDER_M532","modelProvider":"GOOGLE","recommended":true}
+					}
+				}
+			}`))
+
+		case "GetSlashCommands":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"commands": [{
+					"title": "Plan",
+					"description": "Create a plan",
+					"info": {"name": "plan", "type": "SLASH_COMMAND_TYPE_SYSTEM", "modelFacingText": "PLAN_TEXT"}
+				}]
+			}`))
+
+		case "StartCascade":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"cascadeId": "parent-cascade-1"}`))
+
+		case "UpdateConversationAnnotations":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if ann, ok := req["annotations"].(map[string]any); ok {
+				if v, ok := ann["planExecute"].(bool); ok && v {
+					mu.Lock()
+					planAnnotated = true
+					mu.Unlock()
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+		case "SendUserCascadeMessage":
+			var req struct {
+				Items []map[string]any `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			if len(req.Items) > 0 {
+				if _, hasItem := req.Items[0]["item"]; hasItem {
+					slashExpanded = true
+				}
+			}
+			parentStatus = "CASCADE_RUN_STATUS_RUNNING"
+			parentSteps = []TrajectoryStep{
+				{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+				{
+					Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					Status: "CORTEX_STEP_STATUS_RUNNING",
+					PlannerResponse: &struct {
+						Response         string `json:"response"`
+						ModifiedResponse string `json:"modifiedResponse,omitempty"`
+						Thinking         string `json:"thinking"`
+						RawThinking      string `json:"rawThinking,omitempty"`
+						ToolCalls        []struct {
+							ID            string `json:"id,omitempty"`
+							Name          string `json:"name,omitempty"`
+							ArgumentsJson string `json:"argumentsJson,omitempty"`
+						} `json:"toolCalls,omitempty"`
+					}{
+						Thinking: "Inspecting codebase...",
+						Response: "Starting work. ",
+					},
+				},
+				{
+					Type:   "CORTEX_STEP_TYPE_GENERIC",
+					Status: "CORTEX_STEP_STATUS_DONE",
+					ToolCall: &struct {
+						ID            string `json:"id"`
+						Name          string `json:"name"`
+						ToolSummary   string `json:"toolSummary,omitempty"`
+						ToolAction    string `json:"toolAction,omitempty"`
+						ArgumentsJson string `json:"argumentsJson,omitempty"`
+					}{
+						ID:            "tc-steps",
+						Name:          "update_steps",
+						ArgumentsJson: `{"steps":[{"title":"Inspect","status":"in_progress"},{"title":"Implement","status":"pending"}]}`,
+					},
+				},
+				{
+					Type:   "CORTEX_STEP_TYPE_INVOKE_SUBAGENT",
+					Status: "CORTEX_STEP_STATUS_RUNNING",
+					InvokeSubagent: &struct {
+						Subagents []struct {
+							TypeName      string `json:"typeName"`
+							Role          string `json:"role"`
+							InitialPrompt string `json:"initialPrompt"`
+							ModelTier     string `json:"modelTier"`
+						} `json:"subagents"`
+						Results []struct {
+							ConversationID string `json:"conversationId"`
+						} `json:"results"`
+					}{
+						Subagents: []struct {
+							TypeName      string `json:"typeName"`
+							Role          string `json:"role"`
+							InitialPrompt string `json:"initialPrompt"`
+							ModelTier     string `json:"modelTier"`
+						}{{TypeName: "research", Role: "Code Researcher", InitialPrompt: "Find files"}},
+						Results: []struct {
+							ConversationID string `json:"conversationId"`
+						}{{ConversationID: "child-cascade-1"}},
+					},
+				},
+				{
+					Type:   "CORTEX_STEP_TYPE_ASK_QUESTION",
+					Status: "CORTEX_STEP_STATUS_WAITING",
+					ToolCall: &struct {
+						ID            string `json:"id"`
+						Name          string `json:"name"`
+						ToolSummary   string `json:"toolSummary,omitempty"`
+						ToolAction    string `json:"toolAction,omitempty"`
+						ArgumentsJson string `json:"argumentsJson,omitempty"`
+					}{ID: "ask-1", Name: "ask_question"},
+					RequestedInteraction: &UpstreamRequestedInteraction{
+						AskQuestion: &struct {
+							Questions []UpstreamAskQuestion `json:"questions"`
+						}{
+							Questions: []UpstreamAskQuestion{{
+								Question: "Choose mode?",
+								Options: []struct {
+									ID   string `json:"id"`
+									Text string `json:"text"`
+								}{{ID: "opt-a", Text: "Fast"}, {ID: "opt-b", Text: "Thorough"}},
+							}},
+						},
+					},
+				},
+			}
+			childSteps = []TrajectoryStep{
+				{
+					Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					Status: "CORTEX_STEP_STATUS_DONE",
+					PlannerResponse: &struct {
+						Response         string `json:"response"`
+						ModifiedResponse string `json:"modifiedResponse,omitempty"`
+						Thinking         string `json:"thinking"`
+						RawThinking      string `json:"rawThinking,omitempty"`
+						ToolCalls        []struct {
+							ID            string `json:"id,omitempty"`
+							Name          string `json:"name,omitempty"`
+							ArgumentsJson string `json:"argumentsJson,omitempty"`
+						} `json:"toolCalls,omitempty"`
+					}{
+						Thinking: "Child thinking",
+						Response: "Child found 3 files",
+					},
+				},
+			}
+			childStatus = "CASCADE_RUN_STATUS_IDLE"
+			bgTasks = []map[string]any{
+				{
+					"conversationId": "parent-cascade-1",
+					"task": map[string]any{
+						"taskId":      "bg-1",
+						"stepIndex":   10,
+						"toolName":    "run_command",
+						"toolSummary": "Dev server",
+						"isDaemon":    true,
+					},
+				},
+			}
+			mu.Unlock()
+			select {
+			case parentWake <- struct{}{}:
+			default:
+			}
+			select {
+			case childWake <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+		case "HandleCascadeUserInteraction":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			answeredInteraction = req
+			// Mark ask_question done, append final response, and mark cascade IDLE.
+			parentSteps[4].Status = "CORTEX_STEP_STATUS_DONE"
+			parentSteps[1].PlannerResponse.Response = "Starting work. All done!"
+			parentSteps[1].Status = "CORTEX_STEP_STATUS_DONE"
+			parentStatus = "CASCADE_RUN_STATUS_IDLE"
+			mu.Unlock()
+			select {
+			case parentWake <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+		case "GetCascadeTrajectory":
+			var req struct {
+				CascadeID string `json:"cascadeId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			resp := UpstreamTrajectoryResp{}
+			if req.CascadeID == "child-cascade-1" {
+				resp.Trajectory.CascadeID = "child-cascade-1"
+				resp.Trajectory.TrajectoryID = "traj-child-1"
+				resp.Trajectory.Steps = append([]TrajectoryStep(nil), childSteps...)
+				resp.Status = childStatus
+			} else {
+				resp.Trajectory.CascadeID = "parent-cascade-1"
+				resp.Trajectory.TrajectoryID = "traj-parent-1"
+				resp.Trajectory.Steps = append([]TrajectoryStep(nil), parentSteps...)
+				resp.Status = parentStatus
+			}
+			payload, _ := json.Marshal(resp)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+
+		case "ListBackgroundTasks":
+			mu.Lock()
+			tasks := append([]map[string]any(nil), bgTasks...)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": tasks})
+
+		case "StreamAgentStateUpdates":
+			var req struct {
+				ConversationID string `json:"conversationId"`
+			}
+			// Skip 5-byte Connect envelope header.
+			_, body, err := readConnectEnvelope(r.Body)
+			if err == nil {
+				_ = json.Unmarshal(body, &req)
+			}
+			w.Header().Set("Content-Type", "application/connect+json")
+			flusher, _ := w.(http.Flusher)
+			writeConnectFrame(w, flusher, 0, map[string]any{
+				"update": map[string]any{
+					"conversationId": req.ConversationID,
+					"status":         "CASCADE_RUN_STATUS_IDLE",
+					"contextWindowUsage": map[string]any{
+						"estimatedTokensUsed": 12000,
+						"maxContextTokens":    1000000,
+					},
+				},
+			})
+			wake := parentWake
+			if req.ConversationID == "child-cascade-1" {
+				wake = childWake
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-wake:
+					mu.Lock()
+					st := parentStatus
+					n := len(parentSteps)
+					if req.ConversationID == "child-cascade-1" {
+						st = childStatus
+						n = len(childSteps)
+					}
+					mu.Unlock()
+					writeConnectFrame(w, flusher, 0, map[string]any{
+						"update": map[string]any{
+							"conversationId": req.ConversationID,
+							"status":         st,
+							"mainTrajectoryUpdate": map[string]any{
+								"stepsUpdate": map[string]any{
+									"indices":     []int{0},
+									"totalLength": n,
+								},
+							},
+						},
+					})
+				}
+			}
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rt := NewRuntime(context.Background())
+	rt.overrideClientFn = func(string) (*Client, bool) {
+		return NewClient(srv.URL, "test-token"), true
+	}
+
+	sess, err := rt.OpenSession(context.Background(), OpenOptions{
+		AgentName:  "antigravity",
+		SessionKey: "test-sess-1",
+		RootPath:   t.TempDir(),
+		PlanMode:   true,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession err: %v", err)
+	}
+	defer sess.Close()
+
+	var (
+		evMu             sync.Mutex
+		events           []types.Event
+		askCallIDCh      = make(chan string, 1)
+		childDoneCh      = make(chan struct{}, 1)
+	)
+	sess.OnUpdate(func(ev types.Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+		if ev.Type == types.EventTypeToolCall {
+			if tc, ok := ev.Data.(types.ToolCall); ok && tc.Kind == types.ToolKindAskUser {
+				select {
+				case askCallIDCh <- tc.CallID:
+				default:
+				}
+			}
+		}
+		if ev.Type == types.EventTypeMessageDone {
+			if done, ok := ev.Data.(types.MessageDone); ok && done.ParentToolUseID != "" {
+				select {
+				case childDoneCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	})
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		sendErrCh <- sess.SendMessage(context.Background(), "/plan Build feature")
+	}()
+
+	// Wait for ask_question tool call, then answer it.
+	select {
+	case askID := <-askCallIDCh:
+		if err := sess.AnswerQuestion(context.Background(), types.AskUserAnswer{
+			ToolUseID: askID,
+			Answers:   map[string]string{"Choose mode?": "Fast"},
+		}); err != nil {
+			t.Fatalf("AnswerQuestion err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for ask_question event")
+	}
+
+	select {
+	case err := <-sendErrCh:
+		if err != nil {
+			t.Fatalf("SendMessage err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for SendMessage completion")
+	}
+
+	select {
+	case <-childDoneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for child subagent completion")
+	}
+
+	mu.Lock()
+	gotSlash := slashExpanded
+	gotPlan := planAnnotated
+	gotAns := answeredInteraction
+	mu.Unlock()
+
+	if !gotSlash {
+		t.Fatalf("expected /plan to expand into native SlashCommandScopeItem")
+	}
+	if !gotPlan {
+		t.Fatalf("expected PlanMode to annotate planExecute=true")
+	}
+	if gotAns == nil {
+		t.Fatalf("expected HandleCascadeUserInteraction to be called")
+	}
+
+	tracker := sess.(types.BackgroundTaskTracker)
+	if !tracker.HasBackgroundTasks() || len(tracker.BackgroundTasks()) != 1 {
+		t.Fatalf("expected 1 background task, got %#v", tracker.BackgroundTasks())
+	}
+
+	evMu.Lock()
+	var (
+		gotThought      bool
+		gotParentText   strings.Builder
+		gotChildText    strings.Builder
+		gotTaskUpdate   bool
+		gotContext      bool
+		gotParentDone   bool
+	)
+	for _, ev := range events {
+		switch ev.Type {
+		case types.EventTypeThoughtChunk:
+			if c, ok := ev.Data.(types.ThoughtChunk); ok && c.ParentToolUseID == "" {
+				gotThought = true
+			}
+		case types.EventTypeMessageChunk:
+			if c, ok := ev.Data.(types.MessageChunk); ok {
+				if c.ParentToolUseID == "" {
+					gotParentText.WriteString(c.Content)
+				} else {
+					gotChildText.WriteString(c.Content)
+				}
+			}
+		case types.EventTypeTaskUpdate:
+			if tu, ok := ev.Data.(types.TaskListUpdate); ok && len(tu.Items) == 2 && tu.Items[0].Status == "running" {
+				gotTaskUpdate = true
+			}
+		case types.EventTypeContextUpdate:
+			if cu, ok := ev.Data.(types.ContextUpdate); ok && cu.ContextWindow.TotalTokens == 12000 {
+				gotContext = true
+			}
+		case types.EventTypeMessageDone:
+			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID == "" {
+				gotParentDone = true
+			}
+		}
+	}
+	evMu.Unlock()
+
+	if !gotThought {
+		t.Errorf("expected parent ThoughtChunk")
+	}
+	if gotParentText.String() != "Starting work. All done!" {
+		t.Errorf("parent text = %q, want %q", gotParentText.String(), "Starting work. All done!")
+	}
+	if gotChildText.String() != "Child found 3 files" {
+		t.Errorf("child subagent text = %q, want %q", gotChildText.String(), "Child found 3 files")
+	}
+	if !gotTaskUpdate {
+		t.Errorf("expected TaskListUpdate from update_steps")
+	}
+	if !gotContext {
+		t.Errorf("expected ContextUpdate from StreamAgentStateUpdates")
+	}
+	if !gotParentDone {
+		t.Errorf("expected parent MessageDone")
+	}
+}
+
+func TestImporterListImportAndForkPoint(t *testing.T) {
+	wsDir := t.TempDir()
+	wsURI := PathToFileURI(wsDir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetStatus", "LoadTrajectory":
+			_, _ = w.Write([]byte(`{}`))
+		case "GetAllCascadeTrajectories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					"root-1": map[string]any{
+						"summary":          "Fix bug",
+						"lastModifiedTime": "2026-12-22T01:00:00Z",
+						"workspaceUris":    []string{wsURI},
+					},
+					"sub-1": map[string]any{
+						"summary":          "Child",
+						"lastModifiedTime": "2026-12-22T01:05:00Z",
+						"workspaceUris":    []string{wsURI},
+						"trajectoryMetadata": map[string]any{
+							"parentConversationId": "root-1",
+						},
+					},
+				},
+			})
+		case "GetCascadeTrajectory":
+			var req struct {
+				CascadeID string `json:"cascadeId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.CascadeID == "sub-1" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"trajectory": map[string]any{
+						"cascadeId": "sub-1",
+						"steps": []map[string]any{
+							{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": map[string]any{"userResponse": "Research X"}},
+							{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": map[string]any{"response": "Found X"}},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectory": map[string]any{
+					"cascadeId":     "root-1",
+					"workspaceUris": []string{wsURI},
+					"summary":       "Fix bug",
+					"steps": []map[string]any{
+						{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": map[string]any{"userResponse": "Turn 1"}},
+						{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": map[string]any{"response": "Answer 1"}},
+						{
+							"type": "CORTEX_STEP_TYPE_INVOKE_SUBAGENT",
+							"invokeSubagent": map[string]any{
+								"subagents": []map[string]any{{"typeName": "research", "role": "Researcher", "initialPrompt": "Research X"}},
+								"results":   []map[string]any{{"conversationId": "sub-1"}},
+							},
+						},
+						{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": map[string]any{"userResponse": "Turn 2"}},
+						{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": map[string]any{"response": "Answer 2"}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rt := NewRuntime(context.Background())
+	rt.overrideClientFn = func(string) (*Client, bool) {
+		return NewClient(srv.URL, "tok"), true
+	}
+	imp := NewImporter(ImporterOptions{AgentName: "antigravity", Runtime: rt})
+
+	listed, err := imp.ListExternalSessions(context.Background(), types.ListExternalSessionsInput{RootPath: wsDir, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListExternalSessions err: %v", err)
+	}
+	if len(listed.Items) != 1 || listed.Items[0].AgentSessionID != "root-1" {
+		t.Fatalf("unexpected listed sessions: %#v", listed.Items)
+	}
+
+	imported, err := imp.ImportExternalSession(context.Background(), types.ImportExternalSessionInput{AgentSessionID: "root-1"})
+	if err != nil {
+		t.Fatalf("ImportExternalSession err: %v", err)
+	}
+	if len(imported.Exchanges) != 4 {
+		t.Fatalf("len(Exchanges) = %d, want 4", len(imported.Exchanges))
+	}
+	if len(imported.Subagents) != 1 || imported.Subagents[0].AgentSessionID != "sub-1" {
+		t.Fatalf("unexpected imported subagents: %#v", imported.Subagents)
+	}
+
+	fp, err := imp.ResolveForkPointByAgentTurnIndex(context.Background(), types.ResolveForkPointInput{
+		AgentSessionID: "root-1",
+		AgentTurnIndex: 1,
+	})
+	if err != nil {
+		t.Fatalf("ResolveForkPointByAgentTurnIndex err: %v", err)
+	}
+	if fp.Kind != types.ForkPointAntigravityStep || fp.AntigravityStepIndex != 2 {
+		t.Fatalf("unexpected fork point: %#v (want step 2)", fp)
+	}
+}
+
+func TestDaemonDiscoveryCLIServerJSON(t *testing.T) {
+	dir := t.TempDir()
+	// Write cli-server.json pointing to current test process PID (guaranteed alive).
+	payload, _ := json.Marshal(map[string]any{
+		"pid":       os.Getpid(),
+		"port":      43210,
+		"version":   "1.6.1",
+		"csrfToken": "abc-123",
+		"mode":      "local",
+	})
+	if err := os.WriteFile(filepath.Join(dir, cliServerDiscoveryFilename), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Also write an ephemeral cli_*.json for another PID; external discovery must ignore it.
+	ephemeral, _ := json.Marshal(map[string]any{
+		"pid":       os.Getpid() + 99999,
+		"httpPort":  49243,
+		"lsVersion": "1.6.1",
+		"csrfToken": "eph-token",
+	})
+	if err := os.WriteFile(filepath.Join(dir, "cli_49243.json"), ephemeral, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cands := scanDaemonDiscoveryCandidates([]string{dir}, 0)
+	if len(cands) != 1 {
+		t.Fatalf("len(cands) = %d, want 1", len(cands))
+	}
+	if !cands[0].isCLIServer || cands[0].info.HTTPPort != 43210 || cands[0].info.LSVersion != "1.6.1" {
+		t.Fatalf("unexpected discovery candidate: %#v", cands[0])
+	}
+}
+
+
+func TestAntigravityStepTrackerSendMessageReusesSubagent(t *testing.T) {
+	tracker := newStepTracker("parent-1", 0, subagentAttribution{})
+	steps := []TrajectoryStep{
+		{
+			Type:   "CORTEX_STEP_TYPE_GENERIC",
+			Status: "CORTEX_STEP_STATUS_DONE",
+			ToolCall: &struct {
+				ID            string `json:"id"`
+				Name          string `json:"name"`
+				ToolSummary   string `json:"toolSummary,omitempty"`
+				ToolAction    string `json:"toolAction,omitempty"`
+				ArgumentsJson string `json:"argumentsJson,omitempty"`
+			}{
+				ID:            "call-send-1",
+				Name:          "send_message",
+				ArgumentsJson: `{"Recipient":"child-cid-9","Message":"Check edge case"}`,
+			},
+		},
+	}
+
+	diff := tracker.processSteps("traj-1", steps)
+	if len(diff.NewSubagents) != 1 {
+		t.Fatalf("len(NewSubagents) = %d, want 1", len(diff.NewSubagents))
+	}
+	sub := diff.NewSubagents[0]
+	if !sub.IsReuse || sub.ConversationID != "child-cid-9" || sub.InitialPrompt != "Check edge case" || sub.CallID != "call-send-1" {
+		t.Fatalf("unexpected reused subagent: %#v", sub)
+	}
+	if len(diff.Events) != 1 || diff.Events[0].Type != types.EventTypeToolCall {
+		t.Fatalf("unexpected events: %#v", diff.Events)
+	}
+	tc := diff.Events[0].Data.(types.ToolCall)
+	if tc.Meta["taskId"] != "child-cid-9" || tc.Meta["prompt"] != "Check edge case" {
+		t.Fatalf("unexpected send_message tool meta: %#v", tc.Meta)
+	}
+}
+
+func TestWindowsAntigravityProcessCreationFlagsSuppressConsoleWindow(t *testing.T) {
+	const (
+		createNewProcessGroup  = uint32(0x00000200)
+		createDefaultErrorMode = uint32(0x04000000)
+		createNoWindow         = uint32(0x08000000)
+	)
+	flags := windowsAntigravityProcessCreationFlags()
+	if flags&createNewProcessGroup == 0 {
+		t.Fatalf("flags = %#x, want CREATE_NEW_PROCESS_GROUP", flags)
+	}
+	if flags&createDefaultErrorMode == 0 {
+		t.Fatalf("flags = %#x, want CREATE_DEFAULT_ERROR_MODE", flags)
+	}
+	if flags&createNoWindow == 0 {
+		t.Fatalf("flags = %#x, want CREATE_NO_WINDOW", flags)
+	}
+}
+
+func TestEnsureInstanceSingleflight(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	rt := NewRuntime(context.Background())
+	rt.daemonDirsFn = func(map[string]string) []string { return []string{t.TempDir()} }
+
+	var starts atomic.Int32
+	rt.startManagedFn = func(ctx context.Context, opts OpenOptions, dirs []string) (*serverInstance, error) {
+		starts.Add(1)
+		time.Sleep(60 * time.Millisecond)
+		return &serverInstance{
+			client:        NewClient(srv.URL, "tok"),
+			pid:           12345,
+			version:       "1.6.1",
+			lastHealthyAt: time.Now(),
+			models:        newModelCatalog(),
+			commands:      newSlashCommandCatalog(),
+		}, nil
+	}
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			inst, err := rt.EnsureInstance(context.Background(), OpenOptions{AgentName: "antigravity"})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if inst == nil || inst.pid != 12345 {
+				errs <- os.ErrInvalid
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("EnsureInstance concurrent error: %v", err)
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("managed server start count = %d, want 1", got)
+	}
+}
+
+func TestImporterDeltaSyncAfterTimestampRoleAndCursor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetStatus", "LoadTrajectory":
+			_, _ = w.Write([]byte(`{}`))
+		case "GetCascadeTrajectory":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectory": map[string]any{
+					"cascadeId": "cid-delta",
+					"steps": []map[string]any{
+						{
+							"type":      "CORTEX_STEP_TYPE_USER_INPUT",
+							"metadata":  map[string]any{"createdAt": "2026-12-22T07:10:07.408Z"},
+							"userInput": map[string]any{"userResponse": "Old prompt 1"},
+						},
+						{
+							"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+							"metadata":        map[string]any{"completedAt": "2026-12-22T07:19:59.000Z"},
+							"plannerResponse": map[string]any{"modifiedResponse": "Old reply 1"},
+						},
+						{
+							"type":      "CORTEX_STEP_TYPE_USER_INPUT",
+							"metadata":  map[string]any{"createdAt": "2026-12-22T10:26:21.621Z"},
+							"userInput": map[string]any{"userResponse": "Old prompt 2"},
+						},
+						{
+							"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+							"metadata":        map[string]any{"completedAt": "2026-12-22T10:26:55.500Z"},
+							"plannerResponse": map[string]any{"response": "Old reply 2"},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rt := NewRuntime(context.Background())
+	rt.overrideClientFn = func(string) (*Client, bool) {
+		return NewClient(srv.URL, "tok"), true
+	}
+	imp := NewImporter(ImporterOptions{AgentName: "antigravity", Runtime: rt})
+
+	// 1. Full import must use Role "agent" (not "assistant") and preserve modifiedResponse.
+	full, err := imp.ImportExternalSession(context.Background(), types.ImportExternalSessionInput{
+		AgentSessionID: "cid-delta",
+	})
+	if err != nil {
+		t.Fatalf("full import err: %v", err)
+	}
+	if len(full.Exchanges) != 4 {
+		t.Fatalf("len(full.Exchanges) = %d, want 4", len(full.Exchanges))
+	}
+	if full.Exchanges[1].Role != "agent" || full.Exchanges[1].Content != "Old reply 1" {
+		t.Fatalf("unexpected exchange[1]: %#v", full.Exchanges[1])
+	}
+	if full.Exchanges[3].Role != "agent" || full.Exchanges[3].Content != "Old reply 2" {
+		t.Fatalf("unexpected exchange[3]: %#v", full.Exchanges[3])
+	}
+	if full.Cursor.SourcePath != "antigravity:cid-delta" || full.Cursor.Offset != 4 {
+		t.Fatalf("unexpected cursor: %#v", full.Cursor)
+	}
+
+	// 2. Delta sync with AfterTimestamp at end of last MindFS exchange must return 0 exchanges.
+	afterLast, _ := time.Parse(time.RFC3339Nano, "2026-12-22T10:26:56.042Z")
+	delta, err := imp.ImportExternalSession(context.Background(), types.ImportExternalSessionInput{
+		AgentSessionID: "cid-delta",
+		AfterTimestamp: afterLast,
+	})
+	if err != nil {
+		t.Fatalf("delta import err: %v", err)
+	}
+	if len(delta.Exchanges) != 0 {
+		t.Fatalf("delta after last exchange returned %d duplicates: %#v", len(delta.Exchanges), delta.Exchanges)
+	}
+
+	// 3. Delta sync with AfterTimestamp between turn 1 and turn 2 returns only turn 2.
+	midTime, _ := time.Parse(time.RFC3339Nano, "2026-12-22T08:00:00Z")
+	midDelta, err := imp.ImportExternalSession(context.Background(), types.ImportExternalSessionInput{
+		AgentSessionID: "cid-delta",
+		AfterTimestamp: midTime,
+	})
+	if err != nil {
+		t.Fatalf("mid delta err: %v", err)
+	}
+	if len(midDelta.Exchanges) != 2 || midDelta.Exchanges[0].Content != "Old prompt 2" || midDelta.Exchanges[1].Role != "agent" {
+		t.Fatalf("unexpected mid delta: %#v", midDelta.Exchanges)
+	}
+
+	// 4. Delta sync with unchanged cursor short-circuits cleanly.
+	cachedDelta, err := imp.ImportExternalSession(context.Background(), types.ImportExternalSessionInput{
+		AgentSessionID: "cid-delta",
+		AfterTimestamp: midTime,
+		Cursor:         full.Cursor,
+	})
+	if err != nil {
+		t.Fatalf("cached delta err: %v", err)
+	}
+	if len(cachedDelta.Exchanges) != 0 {
+		t.Fatalf("expected 0 exchanges on unchanged cursor, got %d", len(cachedDelta.Exchanges))
+	}
+}
+
+func TestFetchQuotaTopLevelBuckets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "RetrieveUserQuotaSummary":
+			_, _ = w.Write([]byte(`{
+				"buckets": [
+					{"bucketId": "gemini-5h", "remainingFraction": 0.85, "resetTime": "2030-01-01T05:00:00Z"},
+					{"bucketId": "3p-5h", "remainingFraction": 0.42, "resetTime": "2030-01-01T05:00:00Z"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	q, err := fetchQuotaFromClient(context.Background(), NewClient(srv.URL, "tok"), newModelCatalog(), time.Now())
+	if err != nil {
+		t.Fatalf("fetchQuotaFromClient err: %v", err)
+	}
+	if !q.Available || len(q.Groups) != 2 {
+		t.Fatalf("unexpected quota result: %#v", q)
+	}
+	if q.Groups[0].Name != "Gemini Models" || q.Groups[0].Buckets[0].RemainingPercent != 85 {
+		t.Fatalf("unexpected group[0]: %#v", q.Groups[0])
+	}
+	if q.Groups[1].Name != "Claude and GPT models" || q.Groups[1].Buckets[0].RemainingPercent != 42 {
+		t.Fatalf("unexpected group[1]: %#v", q.Groups[1])
+	}
+}
+
+func TestStepTrackerUpdateStepsNoFlipFlop(t *testing.T) {
+	tracker := newStepTracker("root-1", 0, subagentAttribution{})
+	mkUpdateStep := func(id, args string) TrajectoryStep {
+		return TrajectoryStep{
+			Type:   "CORTEX_STEP_TYPE_GENERIC",
+			Status: "CORTEX_STEP_STATUS_DONE",
+			ToolCall: &struct {
+				ID            string `json:"id"`
+				Name          string `json:"name"`
+				ToolSummary   string `json:"toolSummary,omitempty"`
+				ToolAction    string `json:"toolAction,omitempty"`
+				ArgumentsJson string `json:"argumentsJson,omitempty"`
+			}{
+				ID:            id,
+				Name:          "update_steps",
+				ArgumentsJson: args,
+			},
+		}
+	}
+
+	steps := []TrajectoryStep{
+		mkUpdateStep("u1", `{"steps":[{"title":"Step A","status":"in_progress"},{"title":"Step B","status":"pending"}]}`),
+		mkUpdateStep("u2", `{"steps":[{"title":"Step A","status":"done"},{"title":"Step B","status":"in_progress"}]}`),
+	}
+
+	// First scan emits ONLY the latest task list once.
+	diff1 := tracker.processSteps("traj-1", steps)
+	if len(diff1.Events) != 1 || diff1.Events[0].Type != types.EventTypeTaskUpdate {
+		t.Fatalf("first processSteps events = %#v, want 1 TaskUpdate", diff1.Events)
+	}
+	tu := diff1.Events[0].Data.(types.TaskListUpdate)
+	if len(tu.Items) != 2 || tu.Items[0].Status != "complete" || tu.Items[1].Status != "running" {
+		t.Fatalf("unexpected task items: %#v", tu.Items)
+	}
+
+	// Subsequent scans over the same steps MUST emit 0 events (no flip-flop!).
+	for i := 0; i < 5; i++ {
+		diff := tracker.processSteps("traj-1", steps)
+		if len(diff.Events) != 0 {
+			t.Fatalf("poll #%d emitted %d spurious events (flip-flop regression): %#v", i+1, len(diff.Events), diff.Events)
+		}
+	}
+
+	// Appending a newer update_steps step emits exactly 1 update.
+	steps = append(steps, mkUpdateStep("u3", `{"steps":[{"title":"Step A","status":"done"},{"title":"Step B","status":"done"}]}`))
+	diff3 := tracker.processSteps("traj-1", steps)
+	if len(diff3.Events) != 1 || diff3.Events[0].Type != types.EventTypeTaskUpdate {
+		t.Fatalf("third update_steps events = %#v, want 1 TaskUpdate", diff3.Events)
+	}
+}
+
+func TestBuildAskQuestionInteractionResponseSupportsQPrefixKeys(t *testing.T) {
+	pending := pendingAskQuestion{
+		CallID:       "call-ask-1",
+		TrajectoryID: "traj-1",
+		StepIndex:    12,
+		Questions: []UpstreamAskQuestion{
+			{
+				Question: "Proceed with commit?",
+				Options: []struct {
+					ID   string `json:"id"`
+					Text string `json:"text"`
+				}{
+					{ID: "opt-1", Text: "(Recommended) Commit and push"},
+					{ID: "opt-2", Text: "Skip"},
+				},
+			},
+		},
+	}
+
+	payload := buildAskQuestionInteractionResponse(pending, types.AskUserAnswer{
+		ToolUseID: "call-ask-1",
+		Answers: map[string]string{
+			"q_0": "(Recommended) Commit and push",
+		},
+	})
+	ask := payload["askQuestion"].(map[string]any)
+	resps := ask["responses"].([]map[string]any)
+	if len(resps) != 1 {
+		t.Fatalf("len(responses) = %d, want 1", len(resps))
+	}
+	if skipped, _ := resps[0]["skipped"].(bool); skipped {
+		t.Fatalf("expected skipped=false when q_0 answer provided, got %#v", resps[0])
+	}
+	ids := resps[0]["selectedOptionIds"].([]string)
+	if len(ids) != 1 || ids[0] != "opt-1" {
+		t.Fatalf("selectedOptionIds = %#v, want [opt-1]", ids)
+	}
+}
+
+func TestModelCatalogFallbackToGetUserStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetAvailableModels":
+			_, _ = w.Write([]byte(`{}`))
+		case "GetUserStatus":
+			_, _ = w.Write([]byte(`{
+				"userStatus": {
+					"cascadeModelConfigData": {
+						"clientModelConfigs": [
+							{"label":"Gemini Neon (High)","modelId":"gemini-4-neon-high","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M532"}},
+							{"label":"Gemini Neon (Low)","modelId":"gemini-4-neon-low","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M534"}}
+						]
+					}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cat := newModelCatalog()
+	if err := cat.ensureFresh(context.Background(), NewClient(srv.URL, "tok")); err != nil {
+		t.Fatalf("ensureFresh fallback failed: %v", err)
+	}
+	list := cat.toModelList("")
+	if len(list.Models) != 1 || list.Models[0].ID != "gemini-4-neon" || len(list.Models[0].Efforts) != 2 {
+		t.Fatalf("unexpected fallback model list: %#v", list)
+	}
+}
+
+func TestModelCatalogRefreshWaitsForAuthBeforeFetchingModels(t *testing.T) {
+	oldPoll, oldBudget := modelAuthPollInterval, modelAuthWaitBudget
+	modelAuthPollInterval = 5 * time.Millisecond
+	modelAuthWaitBudget = 2 * time.Second
+	defer func() { modelAuthPollInterval, modelAuthWaitBudget = oldPoll, oldBudget }()
+
+	var authCalls atomic.Int32
+	var preAuthFetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetAuthStatus":
+			if authCalls.Add(1) < 4 {
+				// Cold start: the host answers, but its OAuth setup is still running.
+				_, _ = w.Write([]byte(`{"authResult":{"uiMessage":"Sign in from the CLI session that started remote control."}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"authResult":{"hasValidAuth":true}}`))
+		case "GetAvailableModels":
+			if authCalls.Load() < 4 {
+				preAuthFetches.Add(1)
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"response": {
+					"defaultAgentModelId": "gemini-4-neon-high",
+					"agentModelSorts": [{"groups": [{"modelIds": ["gemini-4-neon-high"]}]}],
+					"models": {
+						"gemini-4-neon-high": {"displayName":"Gemini 4 Neon (High)","model":"MODEL_PLACEHOLDER_M532","modelProvider":"GOOGLE","recommended":true}
+					}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cat := newModelCatalog()
+	if err := cat.ensureFresh(context.Background(), NewClient(srv.URL, "tok")); err != nil {
+		t.Fatalf("ensureFresh failed: %v", err)
+	}
+	if n := preAuthFetches.Load(); n != 0 {
+		t.Fatalf("expected model fetch to wait for auth, got %d pre-auth fetches", n)
+	}
+	list := cat.toModelList("")
+	if len(list.Models) != 1 || list.Models[0].ID != "gemini-4-neon-high" {
+		t.Fatalf("unexpected model list after cold-start auth: %#v", list.Models)
+	}
+}
+
+func TestModelCatalogRefreshReportsAuthNotReady(t *testing.T) {
+	oldPoll, oldBudget := modelAuthPollInterval, modelAuthWaitBudget
+	modelAuthPollInterval = 5 * time.Millisecond
+	modelAuthWaitBudget = 40 * time.Millisecond
+	defer func() { modelAuthPollInterval, modelAuthWaitBudget = oldPoll, oldBudget }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/GetAuthStatus") {
+			_, _ = w.Write([]byte(`{"authResult":{"uiMessage":"Sign in from the CLI session that started remote control."}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	err := newModelCatalog().ensureFresh(context.Background(), NewClient(srv.URL, "tok"))
+	if err == nil || !strings.Contains(err.Error(), "agy login") {
+		t.Fatalf("expected auth-not-ready error mentioning agy login, got %v", err)
+	}
+}
+
+func TestClientGetAuthStatusUnauthenticatedCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"login required"}`))
+	}))
+	defer srv.Close()
+
+	valid, err := NewClient(srv.URL, "tok").GetAuthStatus(context.Background())
+	if err != nil || valid {
+		t.Fatalf("GetAuthStatus = (%v, %v), want (false, nil)", valid, err)
+	}
+}
+
+func TestDiscoveredAuthReady(t *testing.T) {
+	pending := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"authResult":{"uiMessage":"Sign in from the CLI session that started remote control."}}`))
+	}))
+	defer pending.Close()
+	if discoveredAuthReady(context.Background(), &serverInstance{client: NewClient(pending.URL, "tok")}) {
+		t.Fatalf("expected pending OAuth instance to be not ready")
+	}
+
+	valid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"authResult":{"hasValidAuth":true}}`))
+	}))
+	defer valid.Close()
+	if !discoveredAuthReady(context.Background(), &serverInstance{client: NewClient(valid.URL, "tok")}) {
+		t.Fatalf("expected valid-auth instance to be ready")
+	}
+
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer legacy.Close()
+	if !discoveredAuthReady(context.Background(), &serverInstance{client: NewClient(legacy.URL, "tok")}) {
+		t.Fatalf("expected build without GetAuthStatus to count as ready")
+	}
+}
+
+func TestBuildAutoApprovePermissionOmitsEditedTarget(t *testing.T) {
+	var req UpstreamRequestedInteraction
+	if err := json.Unmarshal([]byte(`{"permission":{"resource":{"action":"command","target":"Start-Sleep -Seconds 25"}}}`), &req); err != nil {
+		t.Fatalf("unmarshal interaction: %v", err)
+	}
+	payload := buildAutoApproveInteraction(autoApproveInteraction{
+		TrajectoryID: "traj-1",
+		StepIndex:    12,
+		Interaction:  &req,
+	})
+	perm, ok := payload["permission"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing permission payload: %#v", payload)
+	}
+	if _, hasEdited := perm["editedTarget"]; hasEdited {
+		t.Fatalf("permission auto-approve must omit editedTarget, got %#v", perm)
+	}
+	if allow, _ := perm["allow"].(bool); !allow {
+		t.Fatalf("expected allow=true, got %#v", perm)
+	}
+}
+
+func TestImporterDeltaSyncSkipsEarlierStepsInSameTurn(t *testing.T) {
+	t0 := "2026-12-22T11:16:02Z"
+	t1 := "2026-12-22T11:16:51Z"
+	t2 := "2026-12-22T11:23:49Z"
+	t3 := "2026-12-22T11:24:29Z"
+	steps := []TrajectoryStep{
+		{
+			Type:   "CORTEX_STEP_TYPE_USER_INPUT",
+			Status: "CORTEX_STEP_STATUS_DONE",
+		},
+		{
+			Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			Status: "CORTEX_STEP_STATUS_DONE",
+			PlannerResponse: &struct {
+				Response         string `json:"response"`
+				ModifiedResponse string `json:"modifiedResponse,omitempty"`
+				Thinking         string `json:"thinking"`
+				RawThinking      string `json:"rawThinking,omitempty"`
+				ToolCalls        []struct {
+					ID            string `json:"id,omitempty"`
+					Name          string `json:"name,omitempty"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCalls,omitempty"`
+			}{Response: "first turn reply"},
+		},
+		{
+			Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			Status: "CORTEX_STEP_STATUS_DONE",
+			PlannerResponse: &struct {
+				Response         string `json:"response"`
+				ModifiedResponse string `json:"modifiedResponse,omitempty"`
+				Thinking         string `json:"thinking"`
+				RawThinking      string `json:"rawThinking,omitempty"`
+				ToolCalls        []struct {
+					ID            string `json:"id,omitempty"`
+					Name          string `json:"name,omitempty"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCalls,omitempty"`
+			}{Response: "second turn reply"},
+		},
+		{
+			Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			Status: "CORTEX_STEP_STATUS_DONE",
+			PlannerResponse: &struct {
+				Response         string `json:"response"`
+				ModifiedResponse string `json:"modifiedResponse,omitempty"`
+				Thinking         string `json:"thinking"`
+				RawThinking      string `json:"rawThinking,omitempty"`
+				ToolCalls        []struct {
+					ID            string `json:"id,omitempty"`
+					Name          string `json:"name,omitempty"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCalls,omitempty"`
+			}{Response: "out-of-turn callback reply"},
+		},
+	}
+	steps[0].Metadata.CompletedAt = t0
+	steps[1].Metadata.CompletedAt = t1
+	steps[2].Metadata.CompletedAt = t2
+	steps[3].Metadata.CompletedAt = t3
+
+	after, _ := time.Parse(time.RFC3339, t2)
+	exchanges, _ := convertStepsToImportedExchangesAfter(steps, 0, after)
+	if len(exchanges) != 1 {
+		t.Fatalf("expected 1 new exchange after %s, got %d: %#v", t2, len(exchanges), exchanges)
+	}
+	if exchanges[0].Content != "out-of-turn callback reply" {
+		t.Fatalf("delta import must not re-include earlier replies in same turn, got %q", exchanges[0].Content)
+	}
+}
+
+func TestBuildToolCallFromStepCodeActionDiffAndConciseTitle(t *testing.T) {
+	raw := `{
+		"type": "CORTEX_STEP_TYPE_CODE_ACTION",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {
+			"toolSummary": "Edit antigravity_test.go",
+			"toolCall": {
+				"id": "call_edit_1",
+				"name": "edit_file",
+				"argumentsJson": "{\"Path\":\"D:\\\\mindfs\\\\server\\\\internal\\\\agent\\\\antigravity\\\\antigravity_test.go\",\"Target\":\"oldLine\",\"Replacement\":\"newLine\"}"
+			}
+		},
+		"codeAction": {
+			"actionResult": {
+				"edit": {
+					"absoluteUri": "file:///D:/mindfs/server/internal/agent/antigravity/antigravity_test.go"
+				}
+			}
+		}
+	}`
+	var step TrajectoryStep
+	if err := json.Unmarshal([]byte(raw), &step); err != nil {
+		t.Fatalf("unmarshal step: %v", err)
+	}
+	tc, ok := buildToolCallFromStep(step, 5)
+	if !ok {
+		t.Fatal("expected buildToolCallFromStep to return ok=true")
+	}
+	if tc.Title != "antigravity_test.go" {
+		t.Fatalf("expected Claude-style basename title, got %q", tc.Title)
+	}
+	if len(tc.Content) != 1 || tc.Content[0].Type != "diff" || tc.Content[0].OldText == nil || *tc.Content[0].OldText != "oldLine" || tc.Content[0].NewText != "newLine" {
+		t.Fatalf("expected structured diff content, got %#v", tc.Content)
+	}
+	if len(tc.Locations) != 1 || tc.Locations[0].Path == "" {
+		t.Fatalf("expected file location for edit badge, got %#v", tc.Locations)
+	}
+}
+
+func TestConsumeTurnTokenUsageAggregatesNewGeneratorMetadata(t *testing.T) {
+	allMeta := []map[string]any{
+		{
+			"chatModel": map[string]any{
+				"usage": map[string]any{
+					"inputTokens":          "1000",
+					"cacheReadTokens":      "9000",
+					"outputTokens":         "200",
+					"thinkingOutputTokens": "50",
+				},
+			},
+		},
+		{
+			"chatModel": map[string]any{
+				"usage": map[string]any{
+					"inputTokens":          "500",
+					"cacheReadTokens":      "9500",
+					"cacheCreationTokens":  "100",
+					"outputTokens":         "300",
+					"thinkingOutputTokens": "100",
+				},
+			},
+		},
+		{
+			"chatModel": map[string]any{
+				"chatStartMetadata": map[string]any{
+					"contextWindowMetadata": map[string]any{
+						"estimatedTokensUsed": "12000",
+						"maxContextTokens":    "256000",
+					},
+				},
+				"usage": map[string]any{
+					"inputTokens":          "200",
+					"cacheReadTokens":      "11800",
+					"outputTokens":         "400",
+					"thinkingOutputTokens": "80",
+				},
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimPrefix(r.URL.Path, lsServicePath) != "GetCascadeTrajectoryGeneratorMetadata" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			GeneratorMetadataOffset int `json:"generatorMetadataOffset"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		off := req.GeneratorMetadataOffset
+		if off < 0 {
+			off = 0
+		}
+		if off > len(allMeta) {
+			off = len(allMeta)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"generatorMetadata": allMeta[off:],
+		})
+	}))
+	defer srv.Close()
+
+	s := &session{
+		inst: &serverInstance{
+			client: NewClient(srv.URL, "tok"),
+		},
+		cascadeID:     "cid-usage-1",
+		genMetaOffset: 1, // entry 0 belonged to a prior turn
+		genMetaInit:   true,
+	}
+
+	usage, cw := s.consumeTurnTokenUsage(context.Background())
+	if usage == nil {
+		t.Fatal("expected non-nil TokenUsage")
+	}
+	// Entry 1: input = 500 + 100 + 9500 = 10100, output = 300 + 100 = 400, cacheRead = 9500, cacheWrite = 100
+	// Entry 2: input = 200 + 0 + 11800 = 12000, output = 400 + 80 = 480, cacheRead = 11800, cacheWrite = 0
+	if usage.InputTokens != 22100 || usage.OutputTokens != 880 {
+		t.Fatalf("unexpected token totals: %+v", usage)
+	}
+	if usage.CacheReadTokens == nil || *usage.CacheReadTokens != 21300 {
+		t.Fatalf("unexpected cacheReadTokens: %+v", usage.CacheReadTokens)
+	}
+	if usage.CacheWriteTokens == nil || *usage.CacheWriteTokens != 100 {
+		t.Fatalf("unexpected cacheWriteTokens: %+v", usage.CacheWriteTokens)
+	}
+	if cw.TotalTokens != 12000 || cw.ModelContextWindow != 256000 {
+		t.Fatalf("unexpected fallback context window: %+v", cw)
+	}
+	if s.genMetaOffset != 3 {
+		t.Fatalf("expected genMetaOffset=3, got %d", s.genMetaOffset)
+	}
+	// Second consume with no new entries returns nil.
+	if nextUsage, _ := s.consumeTurnTokenUsage(context.Background()); nextUsage != nil {
+		t.Fatalf("expected nil TokenUsage when no new metadata entries, got %+v", nextUsage)
+	}
+}
+
+func TestBackgroundTaskHandoffAvoidsCompletedFlash(t *testing.T) {
+	oldGrace := bgHandoffGrace
+	bgHandoffGrace = 120 * time.Millisecond
+	t.Cleanup(func() { bgHandoffGrace = oldGrace })
+
+	var mu sync.Mutex
+	bgTasks := []map[string]any{
+		{
+			"taskId":         "cmd-bg-1",
+			"conversationId": "cid-handoff",
+			"toolName":       "run_command",
+			"toolSummary":    "Sleep 5s",
+			"stepIndex":      1,
+			"isDaemon":       false,
+		},
+	}
+	cascadeStatus := "CASCADE_RUN_STATUS_IDLE"
+	steps := []map[string]any{
+		{
+			"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+			"status": "CORTEX_STEP_STATUS_RUNNING",
+			"runCommand": map[string]any{
+				"commandLine": "Start-Sleep 5",
+			},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "ListBackgroundTasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": bgTasks})
+		case "GetCascadeTrajectory":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": cascadeStatus,
+				"trajectory": map[string]any{
+					"cascadeId":    "cid-handoff",
+					"trajectoryId": "traj-handoff",
+					"steps":        steps,
+				},
+			})
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	var eventsMu sync.Mutex
+	var events []types.Event
+	s := &session{
+		inst:               &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:          "cid-handoff",
+		tracker:            newStepTracker("cid-handoff", 0, subagentAttribution{}),
+		pendingAsks:        make(map[string]pendingAskQuestion),
+		backgroundDaemons:  make(map[string]bool),
+		subagentGenOffsets: make(map[string]int),
+		subagentTrackers:   make(map[string]*stepTracker),
+		activeSubagents:    make(map[string]types.BackgroundTask),
+		subagentStepsCount: make(map[string]int),
+		streamCtx:          streamCtx,
+		streamCancel:       streamCancel,
+	}
+	s.OnUpdate(func(ev types.Event) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	})
+
+	// Seed initial running step and active non-daemon background task.
+	s.tracker.processSteps("traj-handoff", []TrajectoryStep{{
+		Type:   "CORTEX_STEP_TYPE_RUN_COMMAND",
+		Status: "CORTEX_STEP_STATUS_RUNNING",
+	}})
+	s.refreshBackgroundTasks(context.Background())
+	if len(s.BackgroundTasks()) != 1 {
+		t.Fatalf("expected 1 active background task, got %d", len(s.BackgroundTasks()))
+	}
+
+	eventsMu.Lock()
+	events = nil
+	eventsMu.Unlock()
+
+	// 1. Background command step completes while cascade is still IDLE:
+	// must NOT emit a spurious empty MessageDone or start a phantom turn.
+	mu.Lock()
+	steps[0]["status"] = "CORTEX_STEP_STATUS_DONE"
+	mu.Unlock()
+	s.syncTrajectoryAndState(context.Background(), -1, "CASCADE_RUN_STATUS_IDLE")
+
+	eventsMu.Lock()
+	for _, ev := range events {
+		if ev.Type == types.EventTypeMessageDone || ev.Type == types.EventTypeToolUpdate {
+			eventsMu.Unlock()
+			t.Fatalf("unexpected event during IDLE background completion: %+v", ev)
+		}
+	}
+	eventsMu.Unlock()
+
+	// 2. ListBackgroundTasks now returns empty while cascade is still IDLE:
+	// handoff grace window must hold the amber bar (no empty background_tasks emitted yet).
+	mu.Lock()
+	bgTasks = nil
+	mu.Unlock()
+	s.refreshBackgroundTasksWithHandoff(context.Background(), true)
+
+	if len(s.BackgroundTasks()) != 1 {
+		t.Fatalf("expected background task held during handoff grace, got %d", len(s.BackgroundTasks()))
+	}
+
+	// 3. Upstream cascade transitions to RUNNING: must emit TurnStart FIRST,
+	// then clear held background tasks so UI transitions atomically Amber -> Blue.
+	s.emitOutOfTurnStartIfNeeded("CASCADE_RUN_STATUS_RUNNING")
+
+	eventsMu.Lock()
+	gotEvents := append([]types.Event(nil), events...)
+	eventsMu.Unlock()
+	turnStartIdx, bgClearIdx := -1, -1
+	for i, ev := range gotEvents {
+		if ev.Type == types.EventTypeTurnStart && turnStartIdx < 0 {
+			turnStartIdx = i
+		}
+		if ev.Type == types.EventTypeBackgroundTasks {
+			if bg, ok := ev.Data.(types.BackgroundTasksUpdate); ok && len(bg.Tasks) == 0 && bgClearIdx < 0 {
+				bgClearIdx = i
+			}
+		}
+	}
+	if turnStartIdx < 0 || bgClearIdx < 0 || turnStartIdx >= bgClearIdx {
+		t.Fatalf("expected TurnStart before empty BackgroundTasks, got turnStartIdx=%d bgClearIdx=%d events=%+v", turnStartIdx, bgClearIdx, gotEvents)
+	}
+
+	// 4. Verify handoff grace expires cleanly if no continuation starts.
+	s.mu.Lock()
+	s.outOfTurnActive = false
+	s.backgroundTasks = []types.BackgroundTask{{TaskID: "cmd-bg-2", Description: "Cancelled"}}
+	s.backgroundDaemons = map[string]bool{}
+	s.bgHandoffUntil = time.Time{}
+	s.mu.Unlock()
+
+	s.refreshBackgroundTasksWithHandoff(context.Background(), true)
+	if len(s.BackgroundTasks()) != 1 {
+		t.Fatalf("expected task held right after entering grace")
+	}
+	time.Sleep(150 * time.Millisecond)
+	s.refreshBackgroundTasksWithHandoff(context.Background(), true)
+	if len(s.BackgroundTasks()) != 0 {
+		t.Fatalf("expected task cleared after grace expiry, got %d", len(s.BackgroundTasks()))
+	}
+}
+
+func TestIdleSessionIgnoresStaleRunningStatusWithoutContinuationSignal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "CASCADE_RUN_STATUS_IDLE",
+				"trajectory": map[string]any{
+					"cascadeId":    "cid-idle",
+					"trajectoryId": "traj-idle",
+					"steps": []map[string]any{
+						{
+							"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+							"status":          "CORTEX_STEP_STATUS_DONE",
+							"plannerResponse": map[string]any{"response": "Already done"},
+						},
+					},
+				},
+			})
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	var events []types.Event
+	s := &session{
+		inst:               &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:          "cid-idle",
+		tracker:            newStepTracker("cid-idle", 1, subagentAttribution{}),
+		lastIdleSteps:      1,
+		pendingAsks:        make(map[string]pendingAskQuestion),
+		backgroundDaemons:  make(map[string]bool),
+		subagentGenOffsets: make(map[string]int),
+		subagentTrackers:   make(map[string]*stepTracker),
+		activeSubagents:    make(map[string]types.BackgroundTask),
+		subagentStepsCount: make(map[string]int),
+		streamCtx:          streamCtx,
+		streamCancel:       streamCancel,
+	}
+	s.OnUpdate(func(ev types.Event) {
+		events = append(events, ev)
+	})
+
+	// A stale RUNNING hint while idle with no background task or new steps must
+	// not trigger TurnStart or an empty MessageDone loop.
+	s.emitOutOfTurnStartIfNeeded("CASCADE_RUN_STATUS_RUNNING")
+	s.syncTrajectoryAndState(context.Background(), -1, "CASCADE_RUN_STATUS_RUNNING")
+
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events for stale RUNNING on idle cascade, got %+v", events)
+	}
+	if s.outOfTurnActive {
+		t.Fatal("expected outOfTurnActive to remain false")
+	}
+}
+
+func TestActiveSubagentReflectedInParentBackgroundTasks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tasks":[]}`))
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	s := &session{
+		inst:               &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:          "cid-parent",
+		tracker:            newStepTracker("cid-parent", 0, subagentAttribution{}),
+		pendingAsks:        make(map[string]pendingAskQuestion),
+		backgroundDaemons:  make(map[string]bool),
+		subagentGenOffsets: make(map[string]int),
+		subagentTrackers:   make(map[string]*stepTracker),
+		activeSubagents: map[string]types.BackgroundTask{
+			"child-1": {
+				TaskID:      "subagent:child-1",
+				ToolUseID:   "call-1",
+				TaskType:    "subagent",
+				Description: "Final Verification Subagent",
+			},
+		},
+		subagentStepsCount: make(map[string]int),
+		streamCtx:          streamCtx,
+		streamCancel:       streamCancel,
+	}
+
+	s.refreshBackgroundTasks(context.Background())
+	got := s.BackgroundTasks()
+	if len(got) != 1 || got[0].TaskID != "subagent:child-1" || got[0].Description != "Final Verification Subagent" {
+		t.Fatalf("expected active subagent in BackgroundTasks, got %+v", got)
+	}
+}
+
+func TestStartCascadeIncludesTrajectorySource(t *testing.T) {
+	var payloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode StartCascade body: %v", err)
+		}
+		payloads = append(payloads, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"cascadeId":"cid-new-1"}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	if _, err := client.StartCascade(context.Background(), "/tmp/project", "MODEL_TEST"); err != nil {
+		t.Fatalf("StartCascade(workspace) err: %v", err)
+	}
+	if _, err := client.StartCascade(context.Background(), "", ""); err != nil {
+		t.Fatalf("StartCascade(empty) err: %v", err)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("got %d payloads, want 2", len(payloads))
+	}
+	if payloads[0]["source"] != "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE" {
+		t.Fatalf("workspace source = %v, want CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE", payloads[0]["source"])
+	}
+	if payloads[1]["source"] != "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" {
+		t.Fatalf("empty workspace source = %v, want CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT", payloads[1]["source"])
+	}
+}
+
+func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
+	t.Run("generic args and result output", func(t *testing.T) {
+		raw := `{
+			"type": "CORTEX_STEP_TYPE_GENERIC",
+			"status": "CORTEX_STEP_STATUS_DONE",
+			"metadata": {
+				"toolCall": {
+					"id": "call-mt-1",
+					"name": "manage_task"
+				}
+			},
+			"generic": {
+				"args": {
+					"Action": "\"kill\"",
+					"TaskId": "\"conv-1/task-4\""
+				},
+				"result": {
+					"output": "Task \"conv-1/task-4\" is not running (status: DONE); nothing to kill."
+				}
+			}
+		}`
+		var step TrajectoryStep
+		if err := json.Unmarshal([]byte(raw), &step); err != nil {
+			t.Fatalf("unmarshal step: %v", err)
+		}
+		tc, ok := buildToolCallFromStep(step, 6)
+		if !ok {
+			t.Fatal("expected tool call to be emitted")
+		}
+		if tc.Title != "manage_task (kill)" {
+			t.Fatalf("title = %q, want %q", tc.Title, "manage_task (kill)")
+		}
+		if len(tc.Content) != 2 {
+			t.Fatalf("expected 2 content items (args + output), got %#v", tc.Content)
+		}
+		if !strings.Contains(tc.Content[0].Text, `"Action": "kill"`) || !strings.Contains(tc.Content[0].Text, `"TaskId": "conv-1/task-4"`) {
+			t.Fatalf("unexpected args content: %q", tc.Content[0].Text)
+		}
+		if !strings.Contains(tc.Content[1].Text, `Task "conv-1/task-4" is not running (status: DONE); nothing to kill.`) {
+			t.Fatalf("unexpected output content: %q", tc.Content[1].Text)
+		}
+	})
+
+	t.Run("partial stepRenderInfo falls back to args and nested result parts", func(t *testing.T) {
+		raw := `{
+			"type": "CORTEX_STEP_TYPE_GENERIC",
+			"status": "CORTEX_STEP_STATUS_DONE",
+			"metadata": {
+				"toolCall": {
+					"id": "call-mt-2",
+					"name": "manage_task",
+					"argumentsJson": "{\"Action\":\"list\"}"
+				}
+			},
+			"generic": {
+				"result": {
+					"stepRenderInfo": {
+						"title": "List tasks"
+					},
+					"response": {
+						"parts": [
+							{"text": "No active background tasks."}
+						]
+					}
+				}
+			}
+		}`
+		var step TrajectoryStep
+		if err := json.Unmarshal([]byte(raw), &step); err != nil {
+			t.Fatalf("unmarshal step: %v", err)
+		}
+		tc, ok := buildToolCallFromStep(step, 7)
+		if !ok {
+			t.Fatal("expected tool call to be emitted")
+		}
+		if tc.Title != "List tasks" {
+			t.Fatalf("title = %q, want %q", tc.Title, "List tasks")
+		}
+		if len(tc.Content) != 2 {
+			t.Fatalf("expected 2 content items, got %#v", tc.Content)
+		}
+		if !strings.Contains(tc.Content[0].Text, `"Action": "list"`) {
+			t.Fatalf("unexpected args content: %q", tc.Content[0].Text)
+		}
+		if tc.Content[1].Text != "No active background tasks." {
+			t.Fatalf("unexpected output content: %q", tc.Content[1].Text)
+		}
+	})
+
+	t.Run("step content fallback and ignores stray scalar metadata", func(t *testing.T) {
+		raw := `{
+			"type": "CORTEX_STEP_TYPE_GENERIC",
+			"status": "CORTEX_STEP_STATUS_DONE",
+			"durationMs": 42,
+			"metadata": {
+				"toolCall": {
+					"id": "call-mt-3",
+					"name": "manage_task",
+					"argumentsJson": "{\"Action\":\"status\",\"TaskId\":\"task-9\"}"
+				}
+			},
+			"content": "Task task-9 is running."
+		}`
+		var step TrajectoryStep
+		if err := json.Unmarshal([]byte(raw), &step); err != nil {
+			t.Fatalf("unmarshal step: %v", err)
+		}
+		tc, ok := buildToolCallFromStep(step, 8)
+		if !ok {
+			t.Fatal("expected tool call to be emitted")
+		}
+		if len(tc.Content) != 2 {
+			t.Fatalf("expected 2 content items, got %#v", tc.Content)
+		}
+		if tc.Content[1].Text != "Task task-9 is running." {
+			t.Fatalf("unexpected output content: %q", tc.Content[1].Text)
+		}
+	})
+
+	t.Run("unknown top-level payload object extracted without scalar noise", func(t *testing.T) {
+		raw := `{
+			"type": "CORTEX_STEP_TYPE_MANAGE_TASK",
+			"status": "CORTEX_STEP_STATUS_DONE",
+			"stepId": "ignore-me",
+			"metadata": {
+				"toolCall": {
+					"id": "call-mt-4",
+					"name": "manage_task",
+					"argumentsJson": "{\"Action\":\"kill\",\"TaskId\":\"task-4\"}"
+				}
+			},
+			"manageTask": {
+				"action": "kill",
+				"taskId": "task-4",
+				"output": "Killed task-4."
+			}
+		}`
+		var step TrajectoryStep
+		if err := json.Unmarshal([]byte(raw), &step); err != nil {
+			t.Fatalf("unmarshal step: %v", err)
+		}
+		tc, ok := buildToolCallFromStep(step, 9)
+		if !ok {
+			t.Fatal("expected tool call to be emitted")
+		}
+		if len(tc.Content) != 2 || tc.Content[1].Text != "Killed task-4." {
+			t.Fatalf("unexpected content: %#v", tc.Content)
+		}
+	})
+
+	t.Run("curated stepRenderInfo preserves markdown without duplicating args", func(t *testing.T) {
+		raw := `{
+			"type": "CORTEX_STEP_TYPE_GENERIC",
+			"status": "CORTEX_STEP_STATUS_DONE",
+			"metadata": {
+				"toolCall": {
+					"id": "call-mt-5",
+					"name": "manage_task",
+					"argumentsJson": "{\"Action\":\"list\"}"
+				}
+			},
+			"generic": {
+				"result": {
+					"stepRenderInfo": {
+						"title": "Tasks",
+						"contentBlocks": [
+							{"text": "All clear"}
+						]
+					},
+					"output": "Duplicate raw output"
+				}
+			}
+		}`
+		var step TrajectoryStep
+		if err := json.Unmarshal([]byte(raw), &step); err != nil {
+			t.Fatalf("unmarshal step: %v", err)
+		}
+		tc, ok := buildToolCallFromStep(step, 10)
+		if !ok {
+			t.Fatal("expected tool call to be emitted")
+		}
+		if len(tc.Content) != 1 || tc.Content[0].Text != "All clear" {
+			t.Fatalf("expected only stepRenderInfo content, got %#v", tc.Content)
+		}
+	})
+
+	t.Run("streaming transition from running args to done output emits update", func(t *testing.T) {
+		tracker := newStepTracker("cid-stream", 0, subagentAttribution{})
+		var runningStep TrajectoryStep
+		if err := json.Unmarshal([]byte(`{
+			"type": "CORTEX_STEP_TYPE_GENERIC",
+			"status": "CORTEX_STEP_STATUS_RUNNING",
+			"metadata": {"toolCall": {"id": "call-mt-6", "name": "manage_task", "argumentsJson": "{\"Action\":\"kill\",\"TaskId\":\"task-4\"}"}}
+		}`), &runningStep); err != nil {
+			t.Fatalf("unmarshal runningStep: %v", err)
+		}
+		diff1 := tracker.processSteps("traj-1", []TrajectoryStep{runningStep})
+		if len(diff1.Events) != 1 || diff1.Events[0].Type != types.EventTypeToolCall {
+			t.Fatalf("diff1 events = %#v, want 1 ToolCall", diff1.Events)
+		}
+		tc1 := diff1.Events[0].Data.(types.ToolCall)
+		if len(tc1.Content) != 1 || !strings.Contains(tc1.Content[0].Text, `"Action": "kill"`) {
+			t.Fatalf("running tool call should include args, got %#v", tc1.Content)
+		}
+
+		var doneStep TrajectoryStep
+		if err := json.Unmarshal([]byte(`{
+			"type": "CORTEX_STEP_TYPE_GENERIC",
+			"status": "CORTEX_STEP_STATUS_DONE",
+			"metadata": {"toolCall": {"id": "call-mt-6", "name": "manage_task", "argumentsJson": "{\"Action\":\"kill\",\"TaskId\":\"task-4\"}"}},
+			"generic": {"result": "Task \"task-4\" is not running."}
+		}`), &doneStep); err != nil {
+			t.Fatalf("unmarshal doneStep: %v", err)
+		}
+		diff2 := tracker.processSteps("traj-1", []TrajectoryStep{doneStep})
+		if len(diff2.Events) != 1 || diff2.Events[0].Type != types.EventTypeToolUpdate {
+			t.Fatalf("diff2 events = %#v, want 1 ToolUpdate", diff2.Events)
+		}
+		tc2 := diff2.Events[0].Data.(types.ToolCall)
+		if len(tc2.Content) != 2 || tc2.Content[1].Text != `Task "task-4" is not running.` {
+			t.Fatalf("done tool update should include args + result, got %#v", tc2.Content)
+		}
+	})
+}

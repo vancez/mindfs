@@ -11146,8 +11146,12 @@ export function App({ onGoHome }: AppProps) {
           // here sends another session.ready, which makes the server replay
           // done again and creates an endless getSession + session-list loop.
           const replayedDone = payload?.replay === true;
+          const silentDone = payload?.silent === true;
           if (rootID && sessionKey) {
-            if (!replayedDone) {
+            const doneCacheKey = rootSessionKey(rootID, sessionKey);
+            const cachedSession = sessionCacheRef.current[doneCacheKey] as any;
+            const isSubSession = Boolean(cachedSession?.parent_session_key);
+            if (!replayedDone && !silentDone && !isSubSession) {
               playCompletionSound();
             }
             setMultiProjectSessionPending(rootID, sessionKey, false);
@@ -11157,7 +11161,6 @@ export function App({ onGoHome }: AppProps) {
               // streamed (seq-less) messages get their server seqs; otherwise
               // "fork from message" keeps an inferred seq and the server rejects
               // it with "message not found".
-              const doneCacheKey = rootSessionKey(rootID, sessionKey);
               const queued = queuedMessagesBySessionRef.current[doneCacheKey] || [];
               const queueFrozen = !!queueFrozenBySessionRef.current[doneCacheKey];
               const hiddenQueued = optimisticDequeuedIdsRef.current[doneCacheKey];

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mindfs/server/internal/agent/acp"
+	"mindfs/server/internal/agent/antigravity"
 	"mindfs/server/internal/agent/claude"
 	"mindfs/server/internal/agent/codex"
 	agenttypes "mindfs/server/internal/agent/types"
@@ -25,6 +26,7 @@ type Pool struct {
 	runtimeEnv      map[string]map[string]string
 	closed          bool
 	acp              *acp.Runtime
+	antigravity      *antigravity.Runtime
 	claude           *claude.Runtime
 	codex            *codex.Runtime
 	antigravityQuota *antigravityQuotaStore
@@ -56,6 +58,7 @@ func NewPool(cfg Config) *Pool {
 		sessions:     make(map[string]*sessionEntry),
 		runtimeEnv:   make(map[string]map[string]string),
 		acp:              acp.NewRuntime(processCtx),
+		antigravity:      antigravity.NewRuntime(processCtx),
 		claude:           claude.NewRuntime(),
 		codex:            codex.NewRuntime(),
 		antigravityQuota: newAntigravityQuotaStore(),
@@ -405,6 +408,28 @@ func (p *Pool) openSession(ctx context.Context, protocol Protocol, def Definitio
 			ForkSessionID:         in.ForkPoint.AgentSessionID,
 			CodexUserOrdinal:      codexUserOrdinal,
 		})
+	case ProtocolAntigravityRPC:
+		var forkStep *int
+		if in.ForkPoint.Kind == agenttypes.ForkPointAntigravityStep {
+			v := in.ForkPoint.AntigravityStepIndex
+			forkStep = &v
+		}
+		return p.antigravity.OpenSession(ctx, antigravity.OpenOptions{
+			AgentName:       in.AgentName,
+			SessionKey:      in.SessionKey,
+			Model:           in.Model,
+			Mode:            in.Mode,
+			Effort:          in.Effort,
+			PlanMode:        in.PlanMode,
+			Probe:           in.Probe,
+			RootPath:        in.RootPath,
+			Command:         def.Command,
+			Args:            append([]string(nil), def.Args...),
+			Env:             cloneEnv(def.Env),
+			ResumeSessionID: in.AgentSessionID,
+			ForkSessionID:   in.ForkPoint.AgentSessionID,
+			ForkAtStepIndex: forkStep,
+		})
 	case ProtocolACP:
 		fallthrough
 	default:
@@ -447,6 +472,12 @@ func (p *Pool) KillAgentProcess(agentName string, wait time.Duration) (string, b
 		p.closeSessionsForAgent(agentName, ProtocolCodexSDK)
 		_ = p.codex.Close(agentName)
 		log.Printf("[agent/pool] kill_agent_process.codex_closed agent=%s", agentName)
+		return "", true
+	case ProtocolAntigravityRPC:
+		p.closeSessionsForAgent(agentName, ProtocolAntigravityRPC)
+		_ = p.antigravity.Close(agentName)
+		p.antigravityQuota.invalidate(agentName)
+		log.Printf("[agent/pool] kill_agent_process.antigravity_closed agent=%s", agentName)
 		return "", true
 	case ProtocolACP:
 		p.closeSessionsForAgent(agentName, ProtocolACP)
@@ -669,6 +700,7 @@ func (p *Pool) CloseAll() {
 	sessions := p.sessions
 	p.sessions = make(map[string]*sessionEntry)
 	acpRuntime := p.acp
+	antigravityRuntime := p.antigravity
 	claudeRuntime := p.claude
 	codexRuntime := p.codex
 	p.mu.Unlock()
@@ -693,6 +725,9 @@ func (p *Pool) CloseAll() {
 
 	if acpRuntime != nil {
 		acpRuntime.CloseAll()
+	}
+	if antigravityRuntime != nil {
+		antigravityRuntime.CloseAll()
 	}
 	if claudeRuntime != nil {
 		claudeRuntime.CloseAll()

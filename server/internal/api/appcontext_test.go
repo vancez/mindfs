@@ -61,6 +61,24 @@ func TestBroadcastSubSessionDoneSkipsNotification(t *testing.T) {
 	if notified["parent-1"] != 1 {
 		t.Fatalf("parent completion notified %d times, want 1", notified["parent-1"])
 	}
+
+	// When background tasks (including running subagents) are still active,
+	// intermediate turn completion must not fire a done notification.
+	hub.SetSessionBackgroundTasks("root", "parent-bg", []agenttypes.BackgroundTask{
+		{TaskID: "subagent:c1", TaskType: "subagent", Description: "Worker"},
+	})
+	hub.SetPendingReply("root", "parent-bg", "Parent BG")
+	app.BroadcastSessionDone("root", "parent-bg", "req-2")
+	if notified["parent-bg"] != 0 {
+		t.Fatalf("parent with active background tasks notified %d times, want 0", notified["parent-bg"])
+	}
+	// Once background tasks clear, the final turn completion notifies once.
+	hub.SetSessionBackgroundTasks("root", "parent-bg", nil)
+	hub.SetPendingReply("root", "parent-bg", "Parent BG")
+	app.BroadcastSessionDone("root", "parent-bg", "req-3")
+	if notified["parent-bg"] != 1 {
+		t.Fatalf("parent after background tasks cleared notified %d times, want 1", notified["parent-bg"])
+	}
 }
 
 func TestListRootsRemovesDeletedManagedDirWithoutRecreatingIt(t *testing.T) {

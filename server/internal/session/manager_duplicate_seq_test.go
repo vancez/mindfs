@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -95,5 +96,40 @@ func TestLoadExchangesDuplicateSeqKeepsLegacySequenceAssignment(t *testing.T) {
 	want := []Exchange{{Seq: 5, Role: "agent", Content: "reply"}, {Seq: 6, Role: "user", Content: "legacy"}}
 	if maxSeq != 6 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("exchanges = %#v, maxSeq = %d; want %#v, 6", got, maxSeq, want)
+	}
+}
+
+func TestAddExchangeSeqNeverRegressesBelowExistingMaxSeq(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("test", "test", t.TempDir())
+	manager := NewManager(root)
+	created, err := manager.Create(ctx, CreateInput{Type: "chat", Name: "gap-seq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manager.exchangePath(created.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("{\"seq\":1,\"role\":\"user\",\"content\":\"hi\"}\n{\"seq\":78,\"role\":\"agent\",\"content\":\"cleaned\"}\n")
+	if err := root.WriteMetaFile(path, payload); err != nil {
+		t.Fatal(err)
+	}
+	// Reload into a fresh manager and append a new exchange; seq must advance to 79, not regress to 3.
+	reloaded := NewManager(root)
+	sess, err := reloaded.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.AddExchangeForAgent(ctx, sess, "user", "next", "antigravity", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reloaded.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := after.Exchanges[len(after.Exchanges)-1]
+	if last.Seq != 79 {
+		t.Fatalf("expected monotonic next seq 79, got %d", last.Seq)
 	}
 }

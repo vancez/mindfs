@@ -35,10 +35,12 @@ type outOfTurnConfig struct {
 	Pool                *agent.Pool
 	Watcher             *fs.SharedFileWatcher
 	Runtime             agenttypes.Session
+	InitialSubagents    *claudeSubagentRouter
 	OnBackgroundTasks   func([]agenttypes.BackgroundTask)
 	OnStart             func(OutOfTurnStart)
 	OnUpdate            func(agenttypes.Event)
 	OnDone              func(error)
+	OnSilentDone        func()
 	OnSubSessionCreated func(*session.Session)
 	OnSubSessionUpdate  func(sessionKey string, update agenttypes.Event)
 }
@@ -64,14 +66,15 @@ type outOfTurnRun struct {
 }
 
 type outOfTurnObserver struct {
-	service     *Service
-	cfg         outOfTurnConfig
-	mu          sync.Mutex
-	paused      bool
-	deactivated bool
-	buffered    []agenttypes.Event
-	run         *outOfTurnRun
-	runDone     chan struct{}
+	service         *Service
+	cfg             outOfTurnConfig
+	mu              sync.Mutex
+	paused          bool
+	deactivated     bool
+	buffered        []agenttypes.Event
+	claudeSubagents *claudeSubagentRouter
+	run             *outOfTurnRun
+	runDone         chan struct{}
 }
 
 // supportsOutOfTurnObserver reports whether a runtime session emits explicit
@@ -85,10 +88,14 @@ func supportsOutOfTurnObserver(sess agenttypes.Session) bool {
 }
 
 func (s *Service) attachOutOfTurnObserver(cfg outOfTurnConfig) *outOfTurnObserver {
+	if cfg.InitialSubagents != nil {
+		cfg.InitialSubagents.SetCallbacks(cfg.OnSubSessionCreated, cfg.OnSubSessionUpdate)
+	}
 	obs := &outOfTurnObserver{
-		service: s,
-		cfg:     cfg,
-		paused:  true,
+		service:         s,
+		cfg:             cfg,
+		paused:          true,
+		claudeSubagents: cfg.InitialSubagents,
 	}
 	outOfTurnObserversMu.Lock()
 	if prev := outOfTurnObservers[cfg.SessionKey]; prev != nil {
@@ -176,6 +183,41 @@ func (o *outOfTurnObserver) Start() {
 	}
 }
 
+func (o *outOfTurnObserver) subagentRouter() *claudeSubagentRouter {
+	o.mu.Lock()
+	if o.claudeSubagents != nil {
+		router := o.claudeSubagents
+		o.mu.Unlock()
+		return router
+	}
+	o.mu.Unlock()
+	if o.cfg.Manager == nil {
+		return nil
+	}
+	current, err := o.cfg.Manager.Get(context.Background(), o.cfg.SessionKey, 0)
+	if err != nil || current == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.claudeSubagents == nil {
+		o.claudeSubagents = newClaudeSubagentRouter(subagentSessionInput{
+			RootID:      o.cfg.RootID,
+			Parent:      current,
+			Agent:       o.cfg.Agent,
+			Model:       o.cfg.Model,
+			Mode:        o.cfg.Mode,
+			Effort:      o.cfg.Effort,
+			FastService: o.cfg.FastService,
+			RootAbs:     o.cfg.RootAbs,
+			Manager:     o.cfg.Manager,
+			OnCreated:   o.cfg.OnSubSessionCreated,
+			OnUpdate:    o.cfg.OnSubSessionUpdate,
+		})
+	}
+	return o.claudeSubagents
+}
+
 func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 	o.mu.Lock()
 	if o.deactivated && o.run == nil {
@@ -198,6 +240,12 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 
 	update = normalizeAgentUpdatePaths(o.cfg.Root, update)
 
+	// Route subagent events directly to the persistent subagent router even
+	// while the parent session is idle waiting for background subagents.
+	if router := o.subagentRouter(); router != nil && router.Handle(context.Background(), update) {
+		return
+	}
+
 	o.mu.Lock()
 	run := o.run
 	if run == nil {
@@ -218,15 +266,17 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 
 func isOutOfTurnStartEvent(update agenttypes.Event) bool {
 	switch update.Type {
-	case agenttypes.EventTypeMessageChunk,
+	case agenttypes.EventTypeTurnStart,
+		agenttypes.EventTypeMessageChunk,
 		agenttypes.EventTypeThoughtChunk,
 		agenttypes.EventTypeToolCall,
-		agenttypes.EventTypeToolUpdate,
 		agenttypes.EventTypeTodoUpdate,
 		agenttypes.EventTypeTaskUpdate,
 		agenttypes.EventTypePlanUpdate,
 		agenttypes.EventTypeCompact:
 		return true
+	case agenttypes.EventTypeToolUpdate:
+		return !isClaudeParentTaskLifecycle(update)
 	default:
 		return false
 	}
@@ -238,7 +288,7 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		log.Printf("[session/out_of_turn] load.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
 		return nil
 	}
-	baseSeq := len(current.Exchanges)
+	baseSeq := session.MaxExchangeSeq(current.Exchanges)
 	_, turnCancel := context.WithCancel(context.Background())
 	registerActiveTurn(o.cfg.RootID, o.cfg.SessionKey, turnCancel)
 	setActiveTurnSession(o.cfg.RootID, o.cfg.SessionKey, o.cfg.Runtime)
@@ -248,13 +298,8 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		finishUse = o.cfg.Pool.BeginSessionUse(agentPoolSessionKey(o.cfg.SessionKey, o.cfg.Agent))
 	}
 
-	run := &outOfTurnRun{
-		session:             current,
-		plannedAssistantSeq: baseSeq + 1,
-		auxBuffer:           make([]session.ExchangeAux, 0, 8),
-		seenToolCalls:       make(map[string]bool),
-		finishUse:           finishUse,
-		claudeSubagents: newClaudeSubagentRouter(subagentSessionInput{
+	if o.claudeSubagents == nil {
+		o.claudeSubagents = newClaudeSubagentRouter(subagentSessionInput{
 			RootID:      o.cfg.RootID,
 			Parent:      current,
 			Agent:       o.cfg.Agent,
@@ -266,7 +311,15 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 			Manager:     o.cfg.Manager,
 			OnCreated:   o.cfg.OnSubSessionCreated,
 			OnUpdate:    o.cfg.OnSubSessionUpdate,
-		}),
+		})
+	}
+	run := &outOfTurnRun{
+		session:             current,
+		plannedAssistantSeq: baseSeq + 1,
+		auxBuffer:           make([]session.ExchangeAux, 0, 8),
+		seenToolCalls:       make(map[string]bool),
+		finishUse:           finishUse,
+		claudeSubagents:     o.claudeSubagents,
 	}
 	o.run = run
 	o.runDone = make(chan struct{})
@@ -282,7 +335,7 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 }
 
 func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes.Event) {
-	if run.claudeSubagents != nil && run.claudeSubagents.Handle(context.Background(), update) {
+	if update.Type == agenttypes.EventTypeTurnStart {
 		return
 	}
 	flushThought := func() {
@@ -436,7 +489,32 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 	ctx := context.Background()
 	if run.claudeSubagents != nil {
-		run.claudeSubagents.FinishAll()
+		run.claudeSubagents.FinishExcept(activeBackgroundSubagentIDs(o.cfg.Runtime))
+	}
+
+	hasContent := strings.TrimSpace(run.responseText) != "" || len(run.auxBuffer) > 0 || run.turnTokenUsage != nil
+	if !hasContent {
+		log.Printf("[session/out_of_turn] silent_done root=%s session=%s agent=%s", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent)
+		o.cfg.Manager.ClearPendingExchangeAux(ctx, o.cfg.SessionKey)
+		if run.finishUse != nil {
+			run.finishUse()
+		}
+		unregisterActiveTurn(o.cfg.RootID, o.cfg.SessionKey)
+
+		o.mu.Lock()
+		done := o.runDone
+		o.run = nil
+		o.runDone = nil
+		o.mu.Unlock()
+		if done != nil {
+			close(done)
+		}
+		if o.cfg.OnSilentDone != nil {
+			o.cfg.OnSilentDone()
+		} else if o.cfg.OnDone != nil {
+			o.cfg.OnDone(nil)
+		}
+		return
 	}
 
 	resolvedModel := resolveRuntimeModel(run.session, o.cfg.Runtime, o.cfg.Model)

@@ -407,19 +407,68 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 			}
 			s.BroadcastSessionDone(exec.RootID, sessionKey, "")
 		},
+		OnOutOfTurnSilentDone: func() {
+			s.BroadcastSessionDoneSilent(exec.RootID, sessionKey, "")
+		},
+		OnOutOfTurnSubSessionCreate: func(created *session.Session) {
+			if created != nil {
+				hub := s.GetSessionStreamHub()
+				hub.SetPendingReply(exec.RootID, created.Key, created.Name)
+				hub.BroadcastSessionPending(exec.RootID, created.Key, true)
+			}
+			s.BroadcastSessionMetaUpdated(exec.RootID, created)
+		},
+		OnOutOfTurnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
+			hub := s.GetSessionStreamHub()
+			if update.Type == agenttypes.EventTypeTurnStart {
+				if hub.EnsurePendingReply(exec.RootID, sessionKey, "") {
+					hub.BroadcastSessionPending(exec.RootID, sessionKey, true)
+				}
+				return
+			}
+			if updateToEvent(update) == nil {
+				return
+			}
+			if update.Type != agenttypes.EventTypeMessageDone && update.Type != agenttypes.EventTypeContextUpdate {
+				if hub.EnsurePendingReply(exec.RootID, sessionKey, "") {
+					hub.BroadcastSessionPending(exec.RootID, sessionKey, true)
+				}
+			}
+			s.BroadcastSessionUpdate(exec.RootID, sessionKey, update)
+			if update.Type == agenttypes.EventTypeMessageDone {
+				s.BroadcastSubSessionDone(exec.RootID, sessionKey)
+			}
+		},
 		DeferOutOfTurnStart: true,
 		OnAgentDefaultsChanged: func(agentName string) {
 			s.BroadcastAgentStatusChanged(agentName)
 		},
 		OnSubSessionCreated: func(created *session.Session) {
 			if created != nil {
-				s.SetSessionPendingReply(exec.RootID, created.Key, created.Name)
+				hub := s.GetSessionStreamHub()
+				hub.SetPendingReply(exec.RootID, created.Key, created.Name)
+				hub.BroadcastSessionPending(exec.RootID, created.Key, true)
 			}
 			s.BroadcastSessionMetaUpdated(exec.RootID, created)
 		},
 		OnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
 			updateTracker.Begin()
 			defer updateTracker.End()
+			hub := s.GetSessionStreamHub()
+			if update.Type == agenttypes.EventTypeTurnStart {
+				if hub.EnsurePendingReply(exec.RootID, sessionKey, "") {
+					hub.BroadcastSessionPending(exec.RootID, sessionKey, true)
+				}
+				return
+			}
+			if updateToEvent(update) == nil {
+				return
+			}
+			if update.Type != agenttypes.EventTypeMessageDone && update.Type != agenttypes.EventTypeContextUpdate {
+				if hub.EnsurePendingReply(exec.RootID, sessionKey, "") {
+					hub.BroadcastSessionPending(exec.RootID, sessionKey, true)
+				}
+			}
 			s.BroadcastSessionUpdate(exec.RootID, sessionKey, update)
 			if update.Type == agenttypes.EventTypeMessageDone {
 				s.BroadcastSubSessionDone(exec.RootID, sessionKey)
@@ -627,7 +676,7 @@ func (s *AppContext) GetExternalSessionImporter(agentName string) (agenttypes.Ex
 	if !ok {
 		return nil, errors.New("agent not configured: " + trimmed)
 	}
-	importer, err := agent.NewExternalSessionImporter(def)
+	importer, err := s.Agents.NewExternalSessionImporter(def)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,7 +1057,17 @@ func (s *AppContext) UpdateTaskSessionErrorForSession(rootID, sessionKey, messag
 }
 
 func (s *AppContext) BroadcastSessionDone(rootID, sessionKey, requestID string) {
-	s.completeSession(rootID, sessionKey, requestID, true)
+	notifyDone := true
+	if hub := s.GetSessionStreamHub(); hub != nil && len(hub.SessionBackgroundTasks(sessionKey)) > 0 {
+		notifyDone = false
+	}
+	s.completeSession(rootID, sessionKey, requestID, notifyDone)
+}
+
+// BroadcastSessionDoneSilent clears pending state without firing completion
+// notifications or client sound chimes (used for empty/aborted out-of-turn runs).
+func (s *AppContext) BroadcastSessionDoneSilent(rootID, sessionKey, requestID string) {
+	s.completeSession(rootID, sessionKey, requestID, false)
 }
 
 // BroadcastSubSessionDone finishes a child (subagent) session. The done event
@@ -1039,7 +1098,11 @@ func (s *AppContext) completeSession(rootID, sessionKey, requestID string, notif
 		sendSessionDoneNotification(s, rootID, sessionKey, requestID, pending)
 	}
 	hub.ClearSessionPending(sessionKey)
-	hub.BroadcastSessionDone(rootID, sessionKey, requestID)
+	if notifyDone {
+		hub.BroadcastSessionDone(rootID, sessionKey, requestID)
+	} else {
+		hub.BroadcastSessionDoneSilent(rootID, sessionKey, requestID)
+	}
 	// Bound clients learn the reply ended from session.done. Everyone else only
 	// holds a session list, so the pending flag has to be broadcast globally.
 	hub.BroadcastSessionPending(rootID, sessionKey, false)
@@ -1068,6 +1131,11 @@ func (s *AppContext) notifySessionDone(rootID, sessionKey, requestID string, pen
 	}
 	if strings.HasPrefix(strings.TrimSpace(requestID), "scheduled:") {
 		return
+	}
+	if manager, err := s.GetSessionManager(rootID); err == nil && manager != nil {
+		if sess, err := manager.Get(context.Background(), sessionKey, 0); err == nil && sess != nil && strings.TrimSpace(sess.ParentSessionKey) != "" {
+			return
+		}
 	}
 	rootTitle := s.rootTitle(rootID)
 	sessionTitle := strings.TrimSpace(pending.SessionTitle)

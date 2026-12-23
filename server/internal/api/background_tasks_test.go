@@ -47,3 +47,23 @@ func TestStreamHubTracksAndListsBackgroundTaskSessions(t *testing.T) {
 		t.Fatal("expected background tasks to be empty after clear")
 	}
 }
+
+func TestStreamHubEnsurePendingReplyTransitionsOnce(t *testing.T) {
+	hub := NewStreamHub(nil)
+	if !hub.EnsurePendingReply("root-1", "child-1", "Subagent") {
+		t.Fatal("expected idle -> active transition to return true")
+	}
+	if !hub.SessionPending("child-1") {
+		t.Fatal("expected SessionPending to be true")
+	}
+	if hub.EnsurePendingReply("root-1", "child-1", "") {
+		t.Fatal("expected repeated EnsurePendingReply while active to return false")
+	}
+	hub.ClearSessionPending("child-1")
+	if hub.SessionPending("child-1") {
+		t.Fatal("expected SessionPending to be false after clear")
+	}
+	if !hub.EnsurePendingReply("root-1", "child-1", "") {
+		t.Fatal("expected idle -> active transition after clear to return true")
+	}
+}

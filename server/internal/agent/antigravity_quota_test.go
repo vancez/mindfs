@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mindfs/server/internal/agent/acp"
+	"mindfs/server/internal/agent/antigravity"
 )
 
 const sampleAntigravityUsageJSON = `{
@@ -302,5 +303,56 @@ func TestPoolAntigravityQuotaCachingAndSingleflight(t *testing.T) {
 	}
 	if got := calls.Load(); got != 4 {
 		t.Fatalf("calls after TTL expiry = %d, want 4", got)
+	}
+}
+
+func TestPoolAntigravityQuotaPrefersConnectRPC(t *testing.T) {
+	pool := NewPool(Config{
+		Agents: []Definition{
+			{
+				Name:     "antigravity",
+				Command:  "agy",
+				Protocol: ProtocolAntigravityRPC,
+			},
+		},
+	})
+	defer pool.CloseAll()
+
+	var rpcCalls atomic.Int32
+	pool.antigravityQuota.runRPCQuota = func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error) {
+		rpcCalls.Add(1)
+		return antigravity.QuotaStatus{
+			Available: true,
+			FetchedAt: 1700000000,
+			Groups: []antigravity.QuotaGroup{
+				{
+					Name: "Gemini Models",
+					Buckets: []antigravity.QuotaBucket{
+						{
+							ID:                "gemini-5h",
+							Name:              "Five Hour Limit Remaining",
+							Window:            "5h",
+							RemainingFraction: 0.88,
+							RemainingPercent:  88,
+						},
+					},
+				},
+			},
+		}, nil
+	}
+	pool.antigravityQuota.runCmd = func(ctx context.Context, command string, args []string, env map[string]string) ([]byte, []byte, error) {
+		t.Fatalf("unexpected CLI fallback when ConnectRPC quota succeeded")
+		return nil, nil, nil
+	}
+
+	status, err := pool.AntigravityQuota(context.Background(), "antigravity", false)
+	if err != nil {
+		t.Fatalf("AntigravityQuota err: %v", err)
+	}
+	if !status.Available || len(status.Groups) != 1 || status.Groups[0].Buckets[0].RemainingPercent != 88 {
+		t.Fatalf("unexpected quota status: %#v", status)
+	}
+	if got := rpcCalls.Load(); got != 1 {
+		t.Fatalf("rpcCalls = %d, want 1", got)
 	}
 }

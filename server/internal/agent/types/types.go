@@ -70,6 +70,7 @@ type ForkPointKind string
 const (
 	ForkPointClaudeMessageUUID ForkPointKind = "claude_message_uuid"
 	ForkPointCodexUserOrdinal  ForkPointKind = "codex_user_ordinal"
+	ForkPointAntigravityStep   ForkPointKind = "antigravity_step"
 )
 
 type ResolveForkPointInput struct {
@@ -79,10 +80,11 @@ type ResolveForkPointInput struct {
 }
 
 type ResolveForkPointOutput struct {
-	Kind              ForkPointKind
-	AgentSessionID    string
-	ClaudeMessageUUID string
-	CodexUserOrdinal  int
+	Kind                 ForkPointKind
+	AgentSessionID       string
+	ClaudeMessageUUID    string
+	CodexUserOrdinal     int
+	AntigravityStepIndex int
 }
 
 type ForkPointResolver interface {
@@ -308,6 +310,7 @@ const (
 	EventTypeCompact       EventType = "compact_notice"
 	EventTypeLogin         EventType = "login_notice"
 	EventTypeMessageDone     EventType = "message_done"
+	EventTypeTurnStart       EventType = "turn_start"
 	EventTypeContextUpdate   EventType = "context_update"
 	EventTypeRecovery        EventType = "recovery"
 	EventTypeBackgroundTasks EventType = "background_tasks"

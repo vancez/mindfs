@@ -166,3 +166,412 @@ func TestSupportsOutOfTurnObserverRequiresBackgroundTaskTracker(t *testing.T) {
 		t.Fatal("sessions implementing BackgroundTaskTracker should support out-of-turn observer")
 	}
 }
+
+func TestOutOfTurnObserverTurnStartTriggersPendingWithoutTimelineNoise(t *testing.T) {
+	root := rootfs.NewRootInfo("root-ts", "root-ts", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "antigravity",
+		Name:  "TurnStart handoff",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(context.Background(), created, "user", "run bg", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(context.Background(), created, "agent", "started bg", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-1"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+
+	var started []OutOfTurnStart
+	var streamed []agenttypes.Event
+	var doneCount int
+
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(start OutOfTurnStart) {
+			started = append(started, start)
+		},
+		OnUpdate: func(ev agenttypes.Event) {
+			streamed = append(streamed, ev)
+		},
+		OnDone: func(err error) {
+			doneCount++
+		},
+	})
+	defer deactivateOutOfTurnObserver(context.Background(), created.Key)
+	obs.Start()
+
+	// TurnStart alone must immediately trigger OnStart (blue breathing dot)
+	// without emitting any timeline stream event.
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeTurnStart})
+	if len(started) != 1 || started[0].BaseExchangeSeq != 2 {
+		t.Fatalf("expected immediate OnStart on TurnStart, got %#v", started)
+	}
+	if len(streamed) != 0 {
+		t.Fatalf("expected no streamed timeline events for TurnStart, got %#v", streamed)
+	}
+
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Background job finished."},
+	})
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{},
+	})
+
+	if len(started) != 1 || doneCount != 1 {
+		t.Fatalf("expected 1 start and 1 done, got starts=%d done=%d", len(started), doneCount)
+	}
+	loaded, err := manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 || loaded.Exchanges[2].Content != "Background job finished." {
+		t.Fatalf("unexpected exchanges: %#v", loaded.Exchanges)
+	}
+}
+
+func TestOutOfTurnObserverEmptyTurnCallsSilentDoneWithoutPersisting(t *testing.T) {
+	root := rootfs.NewRootInfo("root-empty", "root-empty", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "antigravity",
+		Name:  "Silent empty out-of-turn",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(context.Background(), created, "user", "hi", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(context.Background(), created, "agent", "hello", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-empty"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+
+	var doneCount, silentDoneCount int
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnDone: func(err error) {
+			doneCount++
+		},
+		OnSilentDone: func() {
+			silentDoneCount++
+		},
+	})
+	defer deactivateOutOfTurnObserver(context.Background(), created.Key)
+	obs.Start()
+
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeTurnStart})
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+
+	if doneCount != 0 || silentDoneCount != 1 {
+		t.Fatalf("expected done=0 silentDone=1, got done=%d silentDone=%d", doneCount, silentDoneCount)
+	}
+	loaded, err := manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 2 {
+		t.Fatalf("expected no empty exchange persisted, got %d exchanges: %#v", len(loaded.Exchanges), loaded.Exchanges)
+	}
+}
+
+func TestClaudeSubagentRouterReuseEmitsImmediateTurnStart(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-sub", "root-sub", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	var created []*session.Session
+	var subEvents []agenttypes.Event
+	newRouter := func() *claudeSubagentRouter {
+		return newClaudeSubagentRouter(subagentSessionInput{
+			RootID:  root.ID,
+			Parent:  parent,
+			Agent:   "antigravity",
+			Manager: manager,
+			OnCreated: func(child *session.Session) {
+				created = append(created, child)
+			},
+			OnUpdate: func(sessionKey string, update agenttypes.Event) {
+				subEvents = append(subEvents, update)
+			},
+		})
+	}
+
+	// Turn 1: create and finish child subagent.
+	r1 := newRouter()
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call-1",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta:    map[string]any{"taskId": "child-cid-1", "prompt": "Initial task"},
+		},
+	})
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Done 1", ParentToolUseID: "call-1", TaskID: "child-cid-1"},
+	})
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call-1", TaskID: "child-cid-1"},
+	})
+	r1.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created = %d, want 1", len(created))
+	}
+
+	// Turn 2: fresh router dispatches send_message to existing child-cid-1.
+	// TurnStart must fire immediately on send_message before any child tool/text arrives.
+	subEvents = nil
+	r2 := newRouter()
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call-2",
+			Title:   "send_message",
+			Status:  "completed",
+			Kind:    agenttypes.ToolKindOther,
+			RawType: "send_message",
+			Meta:    map[string]any{"taskId": "child-cid-1", "prompt": "Follow-up task"},
+		},
+	})
+	if len(created) != 1 {
+		t.Fatalf("created after reuse = %d, want 1", len(created))
+	}
+	if len(subEvents) != 1 || subEvents[0].Type != agenttypes.EventTypeTurnStart {
+		t.Fatalf("expected immediate TurnStart on send_message reuse, got %#v", subEvents)
+	}
+
+	// Child finishes Turn 2; then a same-turn send_message reopens it with another TurnStart.
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Done 2", ParentToolUseID: "call-2", TaskID: "child-cid-1"},
+	})
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call-2", TaskID: "child-cid-1"},
+	})
+
+	subEvents = nil
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call-3",
+			Title:   "send_message",
+			Status:  "completed",
+			Kind:    agenttypes.ToolKindOther,
+			RawType: "send_message",
+			Meta:    map[string]any{"taskId": "child-cid-1", "prompt": "Third task"},
+		},
+	})
+	if len(subEvents) != 1 || subEvents[0].Type != agenttypes.EventTypeTurnStart {
+		t.Fatalf("expected immediate TurnStart on same-turn reopen, got %#v", subEvents)
+	}
+	r2.FinishAll()
+}
+
+type fakeBgSubagentRuntime struct {
+	fakeUsecaseAgentSession
+	tasks []agenttypes.BackgroundTask
+}
+
+func (f *fakeBgSubagentRuntime) HasBackgroundTasks() bool { return len(f.tasks) > 0 }
+func (f *fakeBgSubagentRuntime) BackgroundTasks() []agenttypes.BackgroundTask {
+	return append([]agenttypes.BackgroundTask(nil), f.tasks...)
+}
+
+func TestBackgroundSubagentSurvivesParentTurnAndDoesNotReopenOnCompletedTaskUpdate(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-sleep-sub", "root-sleep-sub", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, parent, "user", "spawn sleep subagent", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, parent, "agent", "dispatched", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	rt := &fakeBgSubagentRuntime{
+		fakeUsecaseAgentSession: fakeUsecaseAgentSession{id: "agy-parent"},
+		tasks: []agenttypes.BackgroundTask{
+			{
+				TaskID:      "subagent:child-sleep-1",
+				ToolUseID:   "call-sleep-1",
+				TaskType:    "subagent",
+				Description: "Sleep Test Subagent",
+			},
+		},
+	}
+
+	var turn1SubEvents []agenttypes.Event
+	var created []*session.Session
+	router := newClaudeSubagentRouter(subagentSessionInput{
+		RootID:  root.ID,
+		Parent:  parent,
+		Agent:   "antigravity",
+		Manager: manager,
+		OnCreated: func(child *session.Session) {
+			created = append(created, child)
+		},
+		OnUpdate: func(sessionKey string, update agenttypes.Event) {
+			turn1SubEvents = append(turn1SubEvents, update)
+		},
+	})
+
+	// Turn 1: parent spawns subagent and child starts Start-Sleep.
+	router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call-sleep-1",
+			Title:   "Sleep Test Subagent",
+			Status:  "running",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta:    map[string]any{"taskId": "child-sleep-1", "prompt": "Sleep 10s"},
+		},
+	})
+	router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID: "child-cmd-1",
+			Title:  "Start-Sleep 10",
+			Status: "running",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   map[string]any{"parentToolUseId": "call-sleep-1", "taskId": "child-sleep-1"},
+		},
+	})
+	if len(created) != 1 {
+		t.Fatalf("created = %d, want 1", len(created))
+	}
+
+	// Parent Turn 1 finishes while child-sleep-1 is still running in BackgroundTasks.
+	// FinishExcept must keep the child open (no premature MessageDone!).
+	router.FinishExcept(activeBackgroundSubagentIDs(rt))
+	for _, ev := range turn1SubEvents {
+		if ev.Type == agenttypes.EventTypeMessageDone {
+			t.Fatalf("unexpected premature MessageDone on active background subagent during Turn 1 end")
+		}
+	}
+
+	// Hand off router to outOfTurnObserver.
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	var parentStarts int
+	var ootSubEvents []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:           root.ID,
+		SessionKey:       parent.Key,
+		Agent:            "antigravity",
+		RootAbs:          root.RootPath,
+		ManagedRootAbs:   root.RootPath,
+		Root:             root,
+		Manager:          manager,
+		Runtime:          rt,
+		InitialSubagents: router,
+		OnStart: func(OutOfTurnStart) {
+			parentStarts++
+		},
+		OnSubSessionCreated: func(child *session.Session) {
+			created = append(created, child)
+		},
+		OnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
+			ootSubEvents = append(ootSubEvents, update)
+		},
+	})
+	defer deactivateOutOfTurnObserver(ctx, parent.Key)
+	obs.Start()
+
+	// 10s later: child finishes sleep, emits reply + MessageDone, and watchSubagent
+	// emits parent's completed claude_task ToolUpdate.
+	rt.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID: "child-cmd-1",
+			Title:  "Start-Sleep 10",
+			Status: "completed",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   map[string]any{"parentToolUseId": "call-sleep-1", "taskId": "child-sleep-1"},
+		},
+	})
+	rt.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{
+			Content:         "Sleep completed.",
+			ParentToolUseID: "call-sleep-1",
+			TaskID:          "child-sleep-1",
+		},
+	})
+	rt.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{
+			ParentToolUseID: "call-sleep-1",
+			TaskID:          "child-sleep-1",
+		},
+	})
+	rt.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID:  "call-sleep-1",
+			Title:   "Sleep Test Subagent",
+			Status:  "completed",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta:    map[string]any{"parentToolUseId": "call-sleep-1", "taskId": "child-sleep-1"},
+		},
+	})
+
+	if parentStarts != 0 {
+		t.Fatalf("child completion & terminal task update must not start a parent out-of-turn run, got parentStarts=%d", parentStarts)
+	}
+	if len(ootSubEvents) == 0 || ootSubEvents[len(ootSubEvents)-1].Type != agenttypes.EventTypeMessageDone {
+		t.Fatalf("expected child's last event to be MessageDone (never reopened by completed ToolUpdate), got %#v", ootSubEvents)
+	}
+	for _, ev := range ootSubEvents {
+		if ev.Type == agenttypes.EventTypeTurnStart {
+			t.Fatalf("unexpected TurnStart reopening completed child: %#v", ootSubEvents)
+		}
+	}
+
+	loadedChild, err := manager.Get(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("reload child: %v", err)
+	}
+	if len(loadedChild.Exchanges) != 2 || loadedChild.Exchanges[1].Content != "Sleep completed." {
+		t.Fatalf("expected single consolidated child turn (user + agent), got %#v", loadedChild.Exchanges)
+	}
+}

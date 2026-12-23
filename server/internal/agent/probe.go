@@ -354,7 +354,7 @@ func (p *Prober) ProbeOne(ctx context.Context, name string) Status {
 	}
 	status := safeProbeConfiguredAgentWithPool(ctx, trimmed, def, p.pool, p.probeSessions, probePhaseRecovery)
 	p.setStatus(status)
-	return status
+	return normalizeStatus(status)
 }
 
 func (p *Prober) SetAgentEnv(agentName string, env map[string]string) error {

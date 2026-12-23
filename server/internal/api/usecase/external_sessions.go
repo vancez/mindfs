@@ -555,7 +555,7 @@ func appendImportedExchange(
 	); err != nil {
 		return false, err
 	}
-	seq := len(target.Exchanges)
+	seq := session.MaxExchangeSeq(target.Exchanges)
 	for _, importedAux := range exchange.Aux {
 		if importedAux.Plan != nil {
 			plan := *importedAux.Plan

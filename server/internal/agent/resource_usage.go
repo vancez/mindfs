@@ -111,6 +111,11 @@ func (p *Pool) agentProcessRoots() map[string][]int {
 			roots[agentName] = append(roots[agentName], pid)
 		}
 	}
+	if p.antigravity != nil {
+		for agentName, pid := range p.antigravity.ProcessIDs() {
+			roots[agentName] = append(roots[agentName], pid)
+		}
+	}
 	if p.codex != nil {
 		for agentName, pid := range p.codex.ProcessIDs() {
 			roots[agentName] = append(roots[agentName], pid)

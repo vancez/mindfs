@@ -1,0 +1,1469 @@
+package antigravity
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"mindfs/server/internal/agent/logs"
+	types "mindfs/server/internal/agent/types"
+)
+
+const (
+	turnPollInterval       = 1200 * time.Millisecond
+	bgTaskPollInterval     = 2500 * time.Millisecond
+	subagentPollInterval   = 1000 * time.Millisecond
+	subagentIdleGraceDelay = 1200 * time.Millisecond
+)
+
+var (
+	// bgHandoffGrace holds the amber background-task indicator briefly when a
+	// non-daemon background task finishes so the session transitions straight
+	// into the blue replying indicator once the agent resumes out-of-turn.
+	bgHandoffGrace        = 5 * time.Second
+	bgHandoffPollInterval = 400 * time.Millisecond
+)
+
+var (
+	_ types.Session               = (*session)(nil)
+	_ types.EffortSetter          = (*session)(nil)
+	_ types.BackgroundTaskTracker = (*session)(nil)
+)
+
+type session struct {
+	runtime    *Runtime
+	inst       *serverInstance
+	agentName  string
+	sessionKey string
+	rootPath   string
+	cascadeID  string
+	probe      bool
+
+	mu                 sync.Mutex
+	model              string
+	effort             string
+	mode               string
+	planMode           bool
+	lastCascadeConfig  json.RawMessage
+	onUpdate           func(types.Event)
+	contextWindow      types.ContextWindow
+	tracker            *stepTracker
+	stepsCache         []TrajectoryStep
+	trajectoryID       string
+	lastStatus         string
+	pendingAsks        map[string]pendingAskQuestion
+	backgroundTasks    []types.BackgroundTask
+	backgroundDaemons  map[string]bool
+	bgHandoffUntil     time.Time
+	bgTasksUnsupported bool
+	genMetaOffset      int
+	genMetaInit        bool
+	genMetaUnsupported bool
+	subagentGenOffsets map[string]int
+	subagentTrackers    map[string]*stepTracker
+	activeSubagents     map[string]types.BackgroundTask
+	subagentStepsCount  map[string]int
+	activeTurn          *turnWaiter
+	outOfTurnActive     bool
+	outOfTurnSawContent bool
+	lastIdleSteps       int
+	closed              bool
+
+	streamCtx    context.Context
+	streamCancel context.CancelFunc
+	streamDone   chan struct{}
+	streamOnce   sync.Once
+	subagentWG   sync.WaitGroup
+	turnCanceler types.TurnCanceler
+	debugLog     *logs.AgentLogger
+
+	subSeq atomic.Uint64
+}
+
+type turnWaiter struct {
+	sawRunning bool
+	startSteps int
+	done       chan error
+	doneOnce   sync.Once
+}
+
+func (w *turnWaiter) finish(err error) {
+	if w == nil {
+		return
+	}
+	w.doneOnce.Do(func() {
+		w.done <- err
+		close(w.done)
+	})
+}
+
+// OpenSession opens, resumes, or forks a ConnectRPC Antigravity session on the shared server.
+func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Session, error) {
+	if strings.TrimSpace(opts.SessionKey) == "" {
+		return nil, errors.New("session key required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	inst, err := r.EnsureInstance(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Best-effort warm model catalog so StartCascade and CurrentModel have canonical IDs.
+	_ = inst.models.ensureFresh(ctx, inst.client)
+
+	modelID := strings.TrimSpace(opts.Model)
+	effort := strings.TrimSpace(opts.Effort)
+	resolvedEntry, hasModel := inst.models.resolve(modelID, effort)
+	if modelID == "" && hasModel {
+		modelID = resolvedEntry.ID
+	}
+
+	var (
+		cascadeID   string
+		initialStep int
+		initialSteps []TrajectoryStep
+		trajID      string
+		lastCfg     json.RawMessage
+	)
+
+	switch {
+	case strings.TrimSpace(opts.ForkSessionID) != "":
+		forkIdx := -1
+		if opts.ForkAtStepIndex != nil {
+			forkIdx = *opts.ForkAtStepIndex
+		}
+		cascadeID, err = inst.client.ForkConversation(ctx, opts.ForkSessionID, forkIdx)
+		if err != nil {
+			return nil, fmt.Errorf("fork antigravity conversation: %w", err)
+		}
+		if traj, terr := inst.client.GetCascadeTrajectory(ctx, cascadeID); terr == nil && traj != nil {
+			initialSteps = traj.Trajectory.Steps
+			initialStep = len(initialSteps)
+			trajID = strings.TrimSpace(traj.Trajectory.TrajectoryID)
+			lastCfg = extractLastCascadeConfig(traj)
+		}
+
+	case strings.TrimSpace(opts.ResumeSessionID) != "":
+		cascadeID = strings.TrimSpace(opts.ResumeSessionID)
+		_ = inst.client.LoadTrajectory(ctx, cascadeID)
+		traj, terr := inst.client.GetCascadeTrajectory(ctx, cascadeID)
+		if terr != nil {
+			return nil, fmt.Errorf("resume antigravity conversation %s: %w", cascadeID, terr)
+		}
+		if traj != nil {
+			initialSteps = traj.Trajectory.Steps
+			initialStep = len(initialSteps)
+			trajID = strings.TrimSpace(traj.Trajectory.TrajectoryID)
+			lastCfg = extractLastCascadeConfig(traj)
+		}
+
+	default:
+		reqEnum := ""
+		if hasModel {
+			reqEnum = resolvedEntry.Enum
+		}
+		cascadeID, err = inst.client.StartCascade(ctx, opts.RootPath, reqEnum)
+		if err != nil {
+			return nil, fmt.Errorf("start antigravity cascade: %w", err)
+		}
+		annotations := map[string]any{
+			"lastUserViewTime": time.Now().UTC().Format("2006-01-02T15:04:05.999Z"),
+		}
+		if opts.PlanMode {
+			annotations["planExecute"] = true
+		}
+		_ = inst.client.UpdateConversationAnnotations(ctx, cascadeID, annotations)
+	}
+
+	parentCtx := r.processCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	streamCtx, streamCancel := context.WithCancel(parentCtx)
+
+	s := &session{
+		runtime:           r,
+		inst:              inst,
+		agentName:         strings.TrimSpace(opts.AgentName),
+		sessionKey:        opts.SessionKey,
+		rootPath:          strings.TrimSpace(opts.RootPath),
+		cascadeID:         cascadeID,
+		probe:             opts.Probe,
+		model:             modelID,
+		effort:            effort,
+		mode:              strings.TrimSpace(opts.Mode),
+		planMode:          opts.PlanMode,
+		lastCascadeConfig: lastCfg,
+		tracker:           newStepTracker(cascadeID, initialStep, subagentAttribution{}),
+		stepsCache:        initialSteps,
+		lastIdleSteps:     initialStep,
+		trajectoryID:      trajID,
+		pendingAsks:        make(map[string]pendingAskQuestion),
+		backgroundDaemons:  make(map[string]bool),
+		subagentGenOffsets: make(map[string]int),
+		subagentTrackers:   make(map[string]*stepTracker),
+		activeSubagents:    make(map[string]types.BackgroundTask),
+		subagentStepsCount: make(map[string]int),
+		streamCtx:         streamCtx,
+		streamCancel:      streamCancel,
+		streamDone:        make(chan struct{}),
+		debugLog:          logs.NewAgentLogger(opts.RootPath, opts.SessionKey, opts.AgentName),
+	}
+
+	if !opts.Probe {
+		if initialStep == 0 {
+			s.genMetaInit = true
+		} else {
+			seedCtx, seedCancel := context.WithTimeout(ctx, 2*time.Second)
+			s.seedGeneratorMetadataOffset(seedCtx)
+			seedCancel()
+		}
+		s.ensureStreamLoopStarted()
+	} else {
+		close(s.streamDone)
+	}
+	return s, nil
+}
+
+func (s *session) ensureStreamLoopStarted() {
+	s.streamOnce.Do(func() {
+		go func() {
+			defer close(s.streamDone)
+			s.runStreamLoop()
+		}()
+	})
+}
+
+func (s *session) SessionID() string {
+	return s.cascadeID
+}
+
+func (s *session) ProcessID() int {
+	if s == nil || s.inst == nil {
+		return 0
+	}
+	return s.inst.pid
+}
+
+func (s *session) CurrentModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.model != "" {
+		return s.model
+	}
+	if s.inst != nil && s.inst.models != nil {
+		return s.inst.models.defaultModelID()
+	}
+	return ""
+}
+
+func (s *session) SetModel(ctx context.Context, model string) error {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return nil
+	}
+	if s.inst != nil && s.inst.models != nil {
+		_ = s.inst.models.ensureFresh(ctx, s.inst.client)
+	}
+	s.mu.Lock()
+	s.model = trimmed
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *session) SetEffort(ctx context.Context, effort string) error {
+	norm := normalizeEffortName(effort)
+	if s.inst != nil && s.inst.models != nil {
+		_ = s.inst.models.ensureFresh(ctx, s.inst.client)
+	}
+	s.mu.Lock()
+	s.effort = norm
+	if norm != "" && s.inst != nil && s.inst.models != nil {
+		if resolved, ok := s.inst.models.resolve(s.model, norm); ok && resolved.ID != "" {
+			s.model = resolved.ID
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *session) ListModels(ctx context.Context) (types.ModelList, error) {
+	if s.inst == nil || s.inst.client == nil || s.inst.models == nil {
+		return types.ModelList{}, errors.New("antigravity session not initialized")
+	}
+	if err := s.inst.models.ensureFresh(ctx, s.inst.client); err != nil {
+		return types.ModelList{}, err
+	}
+	return s.inst.models.toModelList(s.CurrentModel()), nil
+}
+
+func (s *session) SetMode(_ context.Context, mode string) error {
+	s.mu.Lock()
+	s.mode = strings.TrimSpace(mode)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *session) SetPlanMode(ctx context.Context, enabled bool) error {
+	s.mu.Lock()
+	s.planMode = enabled
+	cid := s.cascadeID
+	client := s.inst.client
+	s.mu.Unlock()
+
+	if client != nil && cid != "" {
+		_ = client.UpdateConversationAnnotations(ctx, cid, map[string]any{
+			"planExecute": enabled,
+		})
+	}
+	return nil
+}
+
+func (s *session) ListModes(_ context.Context) (types.ModeList, error) {
+	s.mu.Lock()
+	cur := s.mode
+	s.mu.Unlock()
+	if cur == "" {
+		cur = "auto"
+	}
+	return types.ModeList{
+		CurrentModeID: cur,
+		Modes: []types.ModeInfo{
+			{ID: "auto", Name: "Auto", Description: "Auto-approve safe workspace actions"},
+			{ID: "accept-edits", Name: "Accept Edits", Description: "Approve file edits automatically"},
+			{ID: "plan", Name: "Plan", Description: "Plan before editing"},
+		},
+	}, nil
+}
+
+func (s *session) ListCommands(ctx context.Context) (types.CommandList, error) {
+	if s.inst == nil || s.inst.client == nil || s.inst.commands == nil {
+		return types.CommandList{}, errors.New("antigravity session not initialized")
+	}
+	if err := s.inst.commands.ensureFresh(ctx, s.inst.client, s.inst.models); err != nil {
+		return types.CommandList{}, err
+	}
+	return s.inst.commands.list(), nil
+}
+
+func (s *session) OnUpdate(onUpdate func(types.Event)) {
+	s.mu.Lock()
+	s.onUpdate = onUpdate
+	s.mu.Unlock()
+}
+
+func (s *session) ContextWindow(_ context.Context) (types.ContextWindow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.contextWindow, nil
+}
+
+func (s *session) HasBackgroundTasks() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.backgroundTasks) > 0
+}
+
+func (s *session) BackgroundTasks() []types.BackgroundTask {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.backgroundTasks) == 0 {
+		return nil
+	}
+	out := make([]types.BackgroundTask, len(s.backgroundTasks))
+	copy(out, s.backgroundTasks)
+	return out
+}
+
+func (s *session) emit(ev types.Event) {
+	s.mu.Lock()
+	cb := s.onUpdate
+	s.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
+}
+
+func (s *session) SendMessage(ctx context.Context, content string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.ensureStreamLoopStarted()
+
+	turnCtx, turnID := s.turnCanceler.Begin(ctx)
+	defer s.turnCanceler.End(turnID)
+
+	// Warm slash commands when user invokes a /command.
+	if strings.HasPrefix(strings.TrimSpace(content), "/") && s.inst.commands != nil {
+		_ = s.inst.commands.ensureFresh(turnCtx, s.inst.client, s.inst.models)
+	}
+	if s.inst.models != nil {
+		_ = s.inst.models.ensureFresh(turnCtx, s.inst.client)
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("antigravity session closed")
+	}
+	modelID := s.model
+	effort := s.effort
+	baseCfg := s.lastCascadeConfig
+	startSteps := len(s.stepsCache)
+	waiter := &turnWaiter{
+		startSteps: startSteps,
+		done:       make(chan error, 1),
+	}
+	s.activeTurn = waiter
+	s.outOfTurnActive = false
+	s.outOfTurnSawContent = false
+	s.bgHandoffUntil = time.Time{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if s.activeTurn == waiter {
+			s.activeTurn = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	var cascadeCfg map[string]any
+	if s.inst.models != nil {
+		if entry, ok := s.inst.models.resolve(modelID, effort); ok {
+			cascadeCfg = buildCascadeConfig(entry, baseCfg)
+		}
+	}
+	items := s.inst.commands.buildMessageItems(content)
+
+	if s.debugLog != nil {
+		if raw, merr := json.Marshal(map[string]any{
+			"event":   "send_message",
+			"cascade": s.cascadeID,
+			"model":   modelID,
+			"effort":  effort,
+			"len":     len(content),
+		}); merr == nil {
+			s.debugLog.AppendRaw(raw)
+		}
+	}
+	s.mu.Lock()
+	needSeedGenMeta := !s.genMetaInit && !s.genMetaUnsupported
+	s.mu.Unlock()
+	if needSeedGenMeta {
+		seedCtx, seedCancel := context.WithTimeout(turnCtx, 2*time.Second)
+		s.seedGeneratorMetadataOffset(seedCtx)
+		seedCancel()
+	}
+	if err := s.inst.client.SendUserCascadeMessage(turnCtx, s.cascadeID, items, cascadeCfg); err != nil {
+		waiter.finish(err)
+		return err
+	}
+
+	// Poll once quickly after send in case the response completes faster than stream frames.
+	pollTicker := time.NewTicker(turnPollInterval)
+	defer pollTicker.Stop()
+
+	for {
+		select {
+		case err := <-waiter.done:
+			return err
+		case <-turnCtx.Done():
+			_ = s.cancelUpstreamInvocation()
+			return turnCtx.Err()
+		case <-s.streamCtx.Done():
+			return errors.New("antigravity session closed")
+		case <-pollTicker.C:
+			s.syncTrajectoryAndState(turnCtx, -1, "")
+		}
+	}
+}
+
+func (s *session) CancelCurrentTurn() error {
+	s.turnCanceler.Cancel()
+	return s.cancelUpstreamInvocation()
+}
+
+func (s *session) cancelUpstreamInvocation() error {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		return nil
+	}
+	s.mu.Lock()
+	hasDaemon := false
+	for _, isDaemon := range s.backgroundDaemons {
+		if isDaemon {
+			hasDaemon = true
+			break
+		}
+	}
+	cid := s.cascadeID
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return s.inst.client.CancelCascadeInvocation(ctx, cid, !hasDaemon)
+}
+
+func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	var pending pendingAskQuestion
+	var matchedKey string
+	if key := strings.TrimSpace(answer.ToolUseID); key != "" {
+		if item, ok := s.pendingAsks[key]; ok {
+			pending = item
+			matchedKey = key
+		}
+	}
+	if matchedKey == "" && len(s.pendingAsks) == 1 {
+		for k, item := range s.pendingAsks {
+			pending = item
+			matchedKey = k
+			break
+		}
+	}
+	s.mu.Unlock()
+
+	if matchedKey == "" {
+		return types.ErrAskUserUnsupported
+	}
+
+	interaction := buildAskQuestionInteractionResponse(pending, answer)
+	if err := s.inst.client.HandleCascadeUserInteraction(ctx, s.cascadeID, interaction); err != nil {
+		return fmt.Errorf("submit ask_question interaction: %w", err)
+	}
+
+	s.mu.Lock()
+	delete(s.pendingAsks, matchedKey)
+	s.mu.Unlock()
+
+	s.emit(types.Event{
+		Type:      types.EventTypeToolUpdate,
+		SessionID: s.cascadeID,
+		Data: types.ToolCall{
+			CallID:  pending.CallID,
+			Title:   "Ask User Question",
+			Status:  "completed",
+			Kind:    types.ToolKindAskUser,
+			RawType: "ask_question",
+		},
+	})
+	return nil
+}
+
+func (s *session) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	active := s.activeTurn
+	s.activeTurn = nil
+	s.mu.Unlock()
+
+	if active != nil {
+		active.finish(errors.New("antigravity session closed"))
+	}
+	if s.streamCancel != nil {
+		s.streamCancel()
+	}
+	if s.streamDone != nil {
+		select {
+		case <-s.streamDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	s.subagentWG.Wait()
+	return nil
+}
+
+func (s *session) runStreamLoop() {
+	go func() {
+		for {
+			s.mu.Lock()
+			fastPoll := !s.bgHandoffUntil.IsZero() || s.outOfTurnActive
+			s.mu.Unlock()
+			interval := bgTaskPollInterval
+			if fastPoll {
+				interval = bgHandoffPollInterval
+			}
+			timer := time.NewTimer(interval)
+			select {
+			case <-s.streamCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			s.mu.Lock()
+			shouldPoll := s.activeTurn != nil || s.outOfTurnActive || len(s.backgroundTasks) > 0 || !s.bgHandoffUntil.IsZero() || len(s.activeSubagents) > 0
+			s.mu.Unlock()
+			if shouldPoll {
+				pollCtx, cancel := context.WithTimeout(s.streamCtx, 3*time.Second)
+				s.refreshBackgroundTasksWithHandoff(pollCtx, true)
+				cancel()
+				s.mu.Lock()
+				checkTrajectory := s.activeTurn == nil && (s.outOfTurnActive || len(s.backgroundTasks) > 0 || !s.bgHandoffUntil.IsZero() || len(s.activeSubagents) > 0)
+				s.mu.Unlock()
+				if checkTrajectory {
+					// Catch out-of-turn continuations and completion promptly even if stream reconnects.
+					s.syncTrajectoryAndState(s.streamCtx, -1, "")
+				}
+			}
+		}
+	}()
+
+	backoff := 500 * time.Millisecond
+	for {
+		if s.streamCtx.Err() != nil {
+			return
+		}
+		startedAt := time.Now()
+		frames := s.consumeStateStreamOnce()
+		if s.streamCtx.Err() != nil {
+			return
+		}
+		if frames > 0 && time.Since(startedAt) >= 2*time.Second {
+			backoff = 500 * time.Millisecond
+		} else {
+			backoff *= 2
+			if backoff > 10*time.Second {
+				backoff = 10 * time.Second
+			}
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-s.streamCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *session) consumeStateStreamOnce() int {
+	subID := fmt.Sprintf("mindfs-%s-%d", s.sessionKey, time.Now().UnixNano())
+	resp, err := s.inst.client.StreamAgentStateUpdates(s.streamCtx, s.cascadeID, subID)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+
+	frames := 0
+	for {
+		flag, body, err := readConnectEnvelope(resp.Body)
+		if err != nil {
+			return frames
+		}
+		if flag&0x02 != 0 {
+			return frames
+		}
+		var state UpstreamAgentStateUpdate
+		if err := json.Unmarshal(body, &state); err != nil {
+			continue
+		}
+		frames++
+
+		if cwu := state.Update.ContextWindowUsage; cwu != nil {
+			cw := types.ContextWindow{
+				TotalTokens:        int(cwu.EstimatedTokensUsed),
+				ModelContextWindow: int(cwu.MaxContextTokens),
+			}
+			if cw.TotalTokens > 0 || cw.ModelContextWindow > 0 {
+				s.mu.Lock()
+				changed := cw != s.contextWindow
+				s.contextWindow = cw
+				s.mu.Unlock()
+				if changed {
+					s.emit(types.Event{
+						Type:      types.EventTypeContextUpdate,
+						SessionID: s.cascadeID,
+						Data: types.ContextUpdate{
+							ContextWindow: cw,
+						},
+					})
+				}
+			}
+		}
+
+		liveStatus := strings.TrimSpace(state.Update.Status)
+		dirtyIdx := -1
+		if mtu := state.Update.MainTrajectoryUpdate; mtu != nil && mtu.StepsUpdate != nil {
+			for _, idx := range mtu.StepsUpdate.Indices {
+				iv := int(idx)
+				if dirtyIdx < 0 || iv < dirtyIdx {
+					dirtyIdx = iv
+				}
+			}
+		}
+
+		if frames > 1 || liveStatus != "" {
+			s.syncTrajectoryAndState(s.streamCtx, dirtyIdx, liveStatus)
+		}
+	}
+}
+
+func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hintedStatus string) {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	s.mu.Lock()
+	cachedLen := len(s.stepsCache)
+	prevStatus := s.lastStatus
+	s.mu.Unlock()
+
+	var (
+		steps        []TrajectoryStep
+		trajectoryID string
+		status       string
+		lastCfg      json.RawMessage
+	)
+
+	// Fast incremental tail fetch when we already have a cached trajectory and status didn't change.
+	if dirtyIdx >= 0 && dirtyIdx <= cachedLen && cachedLen > 0 && (hintedStatus == "" || hintedStatus == prevStatus) {
+		tailSteps, err := s.inst.client.GetCascadeTrajectorySteps(fetchCtx, s.cascadeID, dirtyIdx)
+		if err == nil {
+			s.mu.Lock()
+			if dirtyIdx <= len(s.stepsCache) {
+				merged := make([]TrajectoryStep, dirtyIdx+len(tailSteps))
+				copy(merged, s.stepsCache[:dirtyIdx])
+				copy(merged[dirtyIdx:], tailSteps)
+				s.stepsCache = merged
+				steps = merged
+				trajectoryID = s.trajectoryID
+				status = firstNonEmpty(hintedStatus, s.lastStatus)
+			}
+			s.mu.Unlock()
+		}
+	}
+
+	if steps == nil {
+		resp, err := s.inst.client.GetCascadeTrajectory(fetchCtx, s.cascadeID)
+		if err != nil || resp == nil {
+			return
+		}
+		steps = resp.Trajectory.Steps
+		trajectoryID = strings.TrimSpace(resp.Trajectory.TrajectoryID)
+		status = firstNonEmpty(strings.TrimSpace(resp.Status), hintedStatus)
+		lastCfg = extractLastCascadeConfig(resp)
+
+		s.mu.Lock()
+		s.stepsCache = steps
+		if trajectoryID != "" {
+			s.trajectoryID = trajectoryID
+		}
+		if status != "" {
+			s.lastStatus = status
+		}
+		if len(lastCfg) > 0 {
+			s.lastCascadeConfig = lastCfg
+		}
+		s.mu.Unlock()
+	}
+
+	s.mu.Lock()
+	diff := s.tracker.processSteps(s.trajectoryID, steps)
+	for _, ask := range diff.PendingAskQuestions {
+		s.pendingAsks[ask.CallID] = ask
+	}
+	hasPendingAsk := len(s.pendingAsks) > 0
+	waiter := s.activeTurn
+	emitTurnStart := false
+	clearHeldBg := false
+	skipOrphanTerminalEvents := false
+	hasDiffAssistant := len(diff.Events) > 0 && hasAssistantOrToolEvent(diff.Events)
+	if waiter != nil {
+		if status == "CASCADE_RUN_STATUS_RUNNING" || len(steps) > waiter.startSteps {
+			waiter.sawRunning = true
+		}
+	} else if !s.outOfTurnActive {
+		hasContinuationSignal := !s.bgHandoffUntil.IsZero() ||
+			len(s.backgroundTasks) > 0 ||
+			len(steps) > s.lastIdleSteps ||
+			hasDiffAssistant
+		if status == "CASCADE_RUN_STATUS_RUNNING" && hasContinuationSignal {
+			s.outOfTurnActive = true
+			s.outOfTurnSawContent = hasDiffAssistant
+			emitTurnStart = true
+			clearHeldBg = !s.bgHandoffUntil.IsZero() && len(s.backgroundTasks) > 0
+			s.bgHandoffUntil = time.Time{}
+			if clearHeldBg {
+				s.backgroundTasks = nil
+				s.backgroundDaemons = make(map[string]bool)
+			}
+		} else if hasDiffAssistant {
+			if !isTerminalCascadeStatus(status) || hasSubstantiveAssistantEvent(diff.Events) {
+				s.outOfTurnActive = true
+				s.outOfTurnSawContent = true
+				emitTurnStart = true
+				clearHeldBg = !s.bgHandoffUntil.IsZero() && len(s.backgroundTasks) > 0
+				s.bgHandoffUntil = time.Time{}
+				if clearHeldBg {
+					s.backgroundTasks = nil
+					s.backgroundDaemons = make(map[string]bool)
+				}
+			} else {
+				// Terminal cascade status with only a background tool status update:
+				// avoid emitting a spurious empty out-of-turn turn that flashes "completed".
+				skipOrphanTerminalEvents = true
+				if s.hasNonDaemonBackgroundTasksLocked() && s.bgHandoffUntil.IsZero() {
+					s.bgHandoffUntil = time.Now().Add(bgHandoffGrace)
+				}
+			}
+		}
+	} else if hasDiffAssistant {
+		s.outOfTurnSawContent = true
+	}
+	outOfTurn := s.outOfTurnActive
+	cw := s.contextWindow
+	s.mu.Unlock()
+
+	if emitTurnStart {
+		s.emit(types.Event{
+			Type:      types.EventTypeTurnStart,
+			SessionID: s.cascadeID,
+		})
+		if clearHeldBg {
+			s.emit(types.Event{
+				Type:      types.EventTypeBackgroundTasks,
+				SessionID: s.cascadeID,
+				Data: types.BackgroundTasksUpdate{
+					Tasks: []types.BackgroundTask{},
+				},
+			})
+		}
+	}
+	for _, ev := range diff.Events {
+		if skipOrphanTerminalEvents && hasAssistantOrToolEvent([]types.Event{ev}) {
+			continue
+		}
+		s.emit(ev)
+	}
+	for _, approve := range diff.AutoApproveSteps {
+		item := approve
+		go func() {
+			aCtx, aCancel := context.WithTimeout(s.streamCtx, 5*time.Second)
+			defer aCancel()
+			_ = s.inst.client.HandleCascadeUserInteraction(aCtx, s.cascadeID, buildAutoApproveInteraction(item))
+		}()
+	}
+	for _, sub := range diff.NewSubagents {
+		s.startSubagentWatcher(sub)
+	}
+
+	if status != "" && isTerminalCascadeStatus(status) && !hasPendingAsk {
+		if waiter != nil && waiter.sawRunning {
+			s.mu.Lock()
+			s.lastIdleSteps = len(steps)
+			s.mu.Unlock()
+			s.refreshBackgroundTasks(fetchCtx)
+			tokenUsage, metaCW := s.consumeTurnTokenUsage(fetchCtx)
+			doneCW := mergeContextWindow(cw, metaCW)
+			s.emit(types.Event{
+				Type:      types.EventTypeMessageDone,
+				SessionID: s.cascadeID,
+				Data: types.MessageDone{
+					ContextWindow: doneCW,
+					TokenUsage:    tokenUsage,
+				},
+			})
+			waiter.finish(nil)
+		} else if waiter == nil && outOfTurn {
+			s.mu.Lock()
+			stillOutOfTurn := s.outOfTurnActive
+			sawContent := s.outOfTurnSawContent
+			s.outOfTurnActive = false
+			s.outOfTurnSawContent = false
+			s.lastIdleSteps = len(steps)
+			s.mu.Unlock()
+			if stillOutOfTurn {
+				s.refreshBackgroundTasks(fetchCtx)
+				var tokenUsage *types.TokenUsage
+				var metaCW types.ContextWindow
+				if sawContent {
+					tokenUsage, metaCW = s.consumeTurnTokenUsage(fetchCtx)
+				}
+				doneCW := mergeContextWindow(cw, metaCW)
+				s.emit(types.Event{
+					Type:      types.EventTypeMessageDone,
+					SessionID: s.cascadeID,
+					Data: types.MessageDone{
+						ContextWindow: doneCW,
+						TokenUsage:    tokenUsage,
+					},
+				})
+			}
+		} else if waiter == nil {
+			s.mu.Lock()
+			if len(steps) > s.lastIdleSteps {
+				s.lastIdleSteps = len(steps)
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func mergeContextWindow(primary, fallback types.ContextWindow) types.ContextWindow {
+	out := primary
+	if out.TotalTokens <= 0 && fallback.TotalTokens > 0 {
+		out.TotalTokens = fallback.TotalTokens
+	}
+	if out.ModelContextWindow <= 0 && fallback.ModelContextWindow > 0 {
+		out.ModelContextWindow = fallback.ModelContextWindow
+	}
+	return out
+}
+
+func (s *session) seedGeneratorMetadataOffset(ctx context.Context) {
+	if s == nil || s.inst == nil || s.inst.client == nil || s.cascadeID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.genMetaInit || s.genMetaUnsupported {
+		s.mu.Unlock()
+		return
+	}
+	cid := s.cascadeID
+	s.mu.Unlock()
+
+	entries, err := s.inst.client.GetCascadeTrajectoryGeneratorMetadata(ctx, cid, 0)
+	if err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && rpcErr.IsUnimplemented() {
+			s.mu.Lock()
+			s.genMetaUnsupported = true
+			s.mu.Unlock()
+		}
+		return
+	}
+	s.mu.Lock()
+	if !s.genMetaInit {
+		s.genMetaOffset = len(entries)
+		s.genMetaInit = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *session) consumeTurnTokenUsage(ctx context.Context) (*types.TokenUsage, types.ContextWindow) {
+	if s == nil || s.inst == nil || s.inst.client == nil || s.cascadeID == "" {
+		return nil, types.ContextWindow{}
+	}
+	s.mu.Lock()
+	if s.genMetaUnsupported {
+		s.mu.Unlock()
+		return nil, types.ContextWindow{}
+	}
+	cid := s.cascadeID
+	offset := s.genMetaOffset
+	s.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	entries, err := s.inst.client.GetCascadeTrajectoryGeneratorMetadata(callCtx, cid, offset)
+	if err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && rpcErr.IsUnimplemented() {
+			s.mu.Lock()
+			s.genMetaUnsupported = true
+			s.mu.Unlock()
+		}
+		return nil, types.ContextWindow{}
+	}
+	s.mu.Lock()
+	s.genMetaOffset = offset + len(entries)
+	s.genMetaInit = true
+	s.mu.Unlock()
+	return aggregateGeneratorMetadataUsage(entries)
+}
+
+func (s *session) consumeSubagentTokenUsage(ctx context.Context, childCascadeID string) (*types.TokenUsage, types.ContextWindow) {
+	if s == nil || s.inst == nil || s.inst.client == nil || strings.TrimSpace(childCascadeID) == "" {
+		return nil, types.ContextWindow{}
+	}
+	s.mu.Lock()
+	if s.genMetaUnsupported {
+		s.mu.Unlock()
+		return nil, types.ContextWindow{}
+	}
+	offset := s.subagentGenOffsets[childCascadeID]
+	s.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	entries, err := s.inst.client.GetCascadeTrajectoryGeneratorMetadata(callCtx, childCascadeID, offset)
+	if err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && rpcErr.IsUnimplemented() {
+			s.mu.Lock()
+			s.genMetaUnsupported = true
+			s.mu.Unlock()
+		}
+		return nil, types.ContextWindow{}
+	}
+	s.mu.Lock()
+	s.subagentGenOffsets[childCascadeID] = offset + len(entries)
+	s.mu.Unlock()
+	return aggregateGeneratorMetadataUsage(entries)
+}
+
+func (s *session) hasNonDaemonBackgroundTasksLocked() bool {
+	for _, t := range s.backgroundTasks {
+		if !s.backgroundDaemons[t.TaskID] {
+			return true
+		}
+	}
+	return false
+}
+
+// emitOutOfTurnStartIfNeeded transitions an idle session straight into an
+// active out-of-turn reply as soon as the upstream cascade starts running.
+// TurnStart is emitted before clearing any held background-task handoff state
+// so the UI switches atomically from amber (background) to blue (replying).
+func (s *session) emitOutOfTurnStartIfNeeded(status string) {
+	if status != "CASCADE_RUN_STATUS_RUNNING" {
+		return
+	}
+	s.mu.Lock()
+	if s.activeTurn != nil || s.outOfTurnActive {
+		s.mu.Unlock()
+		return
+	}
+	if s.bgHandoffUntil.IsZero() && len(s.backgroundTasks) == 0 && len(s.stepsCache) <= s.lastIdleSteps {
+		s.mu.Unlock()
+		return
+	}
+	s.outOfTurnActive = true
+	clearHeldBg := !s.bgHandoffUntil.IsZero() && len(s.backgroundTasks) > 0
+	s.bgHandoffUntil = time.Time{}
+	if clearHeldBg {
+		s.backgroundTasks = nil
+		s.backgroundDaemons = make(map[string]bool)
+	}
+	s.mu.Unlock()
+
+	s.emit(types.Event{
+		Type:      types.EventTypeTurnStart,
+		SessionID: s.cascadeID,
+	})
+	if clearHeldBg {
+		s.emit(types.Event{
+			Type:      types.EventTypeBackgroundTasks,
+			SessionID: s.cascadeID,
+			Data: types.BackgroundTasksUpdate{
+				Tasks: []types.BackgroundTask{},
+			},
+		})
+	}
+}
+
+func (s *session) refreshBackgroundTasks(ctx context.Context) {
+	s.refreshBackgroundTasksWithHandoff(ctx, false)
+}
+
+func (s *session) mergeActiveSubagentTasksLocked(base []types.BackgroundTask) []types.BackgroundTask {
+	if len(s.activeSubagents) == 0 {
+		return base
+	}
+	subTasks := make([]types.BackgroundTask, 0, len(s.activeSubagents))
+	for _, task := range s.activeSubagents {
+		subTasks = append(subTasks, task)
+	}
+	sort.Slice(subTasks, func(i, j int) bool {
+		return subTasks[i].TaskID < subTasks[j].TaskID
+	})
+	seen := make(map[string]bool, len(base))
+	for _, t := range base {
+		seen[t.TaskID] = true
+	}
+	for _, t := range subTasks {
+		if !seen[t.TaskID] {
+			base = append(base, t)
+		}
+	}
+	return base
+}
+
+func (s *session) refreshBackgroundTasksWithHandoff(ctx context.Context, allowHandoff bool) {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		return
+	}
+	s.mu.Lock()
+	unsupported := s.bgTasksUnsupported
+	cid := s.cascadeID
+	s.mu.Unlock()
+	if cid == "" {
+		return
+	}
+
+	next := make([]types.BackgroundTask, 0)
+	daemons := make(map[string]bool)
+	if !unsupported {
+		rawTasks, err := s.inst.client.ListBackgroundTasks(ctx)
+		if err != nil {
+			var rpcErr *RPCError
+			if errors.As(err, &rpcErr) && rpcErr.IsUnimplemented() {
+				s.mu.Lock()
+				s.bgTasksUnsupported = true
+				s.mu.Unlock()
+			} else {
+				return
+			}
+		} else {
+			for _, t := range rawTasks {
+				if t.ConversationID != cid {
+					continue
+				}
+				desc := firstNonEmpty(t.ToolSummary, t.Description, t.ToolName)
+				next = append(next, types.BackgroundTask{
+					TaskID:      t.TaskID,
+					ToolUseID:   fmt.Sprintf("step-%d", t.StepIndex),
+					TaskType:    t.ToolName,
+					Description: desc,
+				})
+				if t.IsDaemon {
+					daemons[t.TaskID] = true
+				}
+			}
+		}
+	}
+
+	now := time.Now()
+	kickSync := false
+	changed := false
+	s.mu.Lock()
+	next = s.mergeActiveSubagentTasksLocked(next)
+	if allowHandoff && len(next) == 0 && s.activeTurn == nil && !s.outOfTurnActive && s.hasNonDaemonBackgroundTasksLocked() {
+		if s.bgHandoffUntil.IsZero() {
+			s.bgHandoffUntil = now.Add(bgHandoffGrace)
+			kickSync = true
+		} else if !now.Before(s.bgHandoffUntil) {
+			s.bgHandoffUntil = time.Time{}
+			changed = !backgroundTasksSliceEqual(s.backgroundTasks, next)
+			s.backgroundTasks = next
+			s.backgroundDaemons = daemons
+		}
+	} else {
+		s.bgHandoffUntil = time.Time{}
+		changed = !backgroundTasksSliceEqual(s.backgroundTasks, next)
+		s.backgroundTasks = next
+		s.backgroundDaemons = daemons
+	}
+	s.mu.Unlock()
+
+	if kickSync && s.streamCtx != nil && s.streamCtx.Err() == nil {
+		go s.syncTrajectoryAndState(s.streamCtx, -1, "")
+	}
+	if changed {
+		s.emit(types.Event{
+			Type:      types.EventTypeBackgroundTasks,
+			SessionID: s.cascadeID,
+			Data: types.BackgroundTasksUpdate{
+				Tasks: next,
+			},
+		})
+	}
+}
+
+func (s *session) startSubagentWatcher(sub dispatchedSubagent) {
+	if strings.TrimSpace(sub.ConversationID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, exists := s.activeSubagents[sub.ConversationID]; exists {
+		s.mu.Unlock()
+		return
+	}
+	tracker := s.subagentTrackers[sub.ConversationID]
+	prevSteps := s.subagentStepsCount[sub.ConversationID]
+	if tracker == nil {
+		attr := subagentAttribution{
+			ParentToolUseID: sub.CallID,
+			TaskID:          sub.ConversationID,
+			SubagentType:    sub.TypeName,
+			TaskDescription: sub.Role,
+		}
+		tracker = newStepTracker(s.cascadeID, 0, attr)
+		s.subagentTrackers[sub.ConversationID] = tracker
+	} else {
+		// Reusing an existing subagent via send_message: update the invocation
+		// ParentToolUseID while preserving its durable TaskID and step cursors.
+		tracker.attr.ParentToolUseID = sub.CallID
+	}
+	desc := firstNonEmpty(tracker.attr.TaskDescription, sub.Role, sub.TypeName, "Subagent")
+	s.activeSubagents[sub.ConversationID] = types.BackgroundTask{
+		TaskID:      "subagent:" + sub.ConversationID,
+		ToolUseID:   sub.CallID,
+		TaskType:    "subagent",
+		Description: desc,
+	}
+	nextBg := s.mergeActiveSubagentTasksLocked(append([]types.BackgroundTask(nil), s.backgroundTasks...))
+	bgChanged := !backgroundTasksSliceEqual(s.backgroundTasks, nextBg)
+	if bgChanged {
+		s.backgroundTasks = nextBg
+		s.bgHandoffUntil = time.Time{}
+	}
+	s.mu.Unlock()
+
+	if bgChanged {
+		s.emit(types.Event{
+			Type:      types.EventTypeBackgroundTasks,
+			SessionID: s.cascadeID,
+			Data: types.BackgroundTasksUpdate{
+				Tasks: nextBg,
+			},
+		})
+	}
+
+	s.subagentWG.Add(1)
+	go func() {
+		defer s.subagentWG.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.activeSubagents, sub.ConversationID)
+			s.mu.Unlock()
+			if s.streamCtx != nil && s.streamCtx.Err() == nil {
+				rCtx, rCancel := context.WithTimeout(s.streamCtx, 3*time.Second)
+				s.refreshBackgroundTasksWithHandoff(rCtx, true)
+				rCancel()
+			}
+		}()
+		s.watchSubagent(sub, tracker, prevSteps)
+	}()
+}
+
+func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, prevSteps int) {
+	attr := tracker.attr
+	var (
+		cwMu sync.Mutex
+		cw   types.ContextWindow
+	)
+	sawActivity := false
+
+	syncOnce := func() (done bool, failed bool) {
+		ctx, cancel := context.WithTimeout(s.streamCtx, 10*time.Second)
+		defer cancel()
+		resp, err := s.inst.client.GetCascadeTrajectory(ctx, sub.ConversationID)
+		if err != nil || resp == nil {
+			return false, false
+		}
+		diff := tracker.processSteps(resp.Trajectory.TrajectoryID, resp.Trajectory.Steps)
+		status := strings.TrimSpace(resp.Status)
+		if len(diff.Events) > 0 || len(resp.Trajectory.Steps) > prevSteps || status == "CASCADE_RUN_STATUS_RUNNING" {
+			sawActivity = true
+		}
+		if len(resp.Trajectory.Steps) > prevSteps {
+			s.mu.Lock()
+			s.subagentStepsCount[sub.ConversationID] = len(resp.Trajectory.Steps)
+			s.mu.Unlock()
+		}
+		for _, ev := range diff.Events {
+			s.emit(ev)
+		}
+		for _, approve := range diff.AutoApproveSteps {
+			item := approve
+			go func() {
+				aCtx, aCancel := context.WithTimeout(s.streamCtx, 5*time.Second)
+				defer aCancel()
+				_ = s.inst.client.HandleCascadeUserInteraction(aCtx, sub.ConversationID, buildAutoApproveInteraction(item))
+			}()
+		}
+		// Recursively watch nested subagents if the child spawns grandchildren.
+		for _, childSub := range diff.NewSubagents {
+			s.startSubagentWatcher(childSub)
+		}
+
+		if status != "" && isTerminalCascadeStatus(status) && sawActivity {
+			return true, status == "CASCADE_RUN_STATUS_ERROR"
+		}
+		return false, false
+	}
+
+	subCtx, cancelSub := context.WithCancel(s.streamCtx)
+	defer cancelSub()
+
+	// Subscribe to StreamAgentStateUpdates for low-latency child updates, with ticker fallback.
+	wakeCh := make(chan struct{}, 1)
+	go func() {
+		subID := fmt.Sprintf("mindfs-sub-%s-%d", sub.ConversationID, s.subSeq.Add(1))
+		resp, err := s.inst.client.StreamAgentStateUpdates(subCtx, sub.ConversationID, subID)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		for {
+			flag, body, err := readConnectEnvelope(resp.Body)
+			if err != nil || flag&0x02 != 0 {
+				return
+			}
+			var state UpstreamAgentStateUpdate
+			if json.Unmarshal(body, &state) == nil {
+				if cwu := state.Update.ContextWindowUsage; cwu != nil {
+					nextCW := types.ContextWindow{
+						TotalTokens:        int(cwu.EstimatedTokensUsed),
+						ModelContextWindow: int(cwu.MaxContextTokens),
+					}
+					cwMu.Lock()
+					changed := nextCW != cw && (nextCW.TotalTokens > 0 || nextCW.ModelContextWindow > 0)
+					if changed {
+						cw = nextCW
+					}
+					cwMu.Unlock()
+					if changed {
+						s.emit(types.Event{
+							Type:      types.EventTypeContextUpdate,
+							SessionID: s.cascadeID,
+							Data: types.ContextUpdate{
+								ContextWindow:   nextCW,
+								ParentToolUseID: attr.ParentToolUseID,
+								TaskID:          attr.TaskID,
+								SubagentType:    attr.SubagentType,
+								TaskDescription: attr.TaskDescription,
+							},
+						})
+					}
+				}
+			}
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(subagentPollInterval)
+	defer ticker.Stop()
+
+	finishChild := func(failed bool) {
+		cwMu.Lock()
+		finalCW := cw
+		cwMu.Unlock()
+		childUsage, metaCW := s.consumeSubagentTokenUsage(s.streamCtx, sub.ConversationID)
+		finalCW = mergeContextWindow(finalCW, metaCW)
+		s.emit(types.Event{
+			Type:      types.EventTypeMessageDone,
+			SessionID: s.cascadeID,
+			Data: types.MessageDone{
+				ContextWindow:   finalCW,
+				TokenUsage:      childUsage,
+				ParentToolUseID: attr.ParentToolUseID,
+				TaskID:          attr.TaskID,
+				SubagentType:    attr.SubagentType,
+				TaskDescription: attr.TaskDescription,
+			},
+		})
+		if !sub.IsReuse {
+			termStatus := "completed"
+			if failed {
+				termStatus = "failed"
+			}
+			s.emit(types.Event{
+				Type:      types.EventTypeToolUpdate,
+				SessionID: s.cascadeID,
+				Data: types.ToolCall{
+					CallID:  sub.CallID,
+					Title:   sub.Role,
+					Status:  termStatus,
+					Kind:    types.ToolKindTask,
+					RawType: "claude_task",
+					Meta: map[string]any{
+						"parentToolUseId": sub.CallID,
+						"taskId":          sub.ConversationID,
+						"subagentType":    sub.TypeName,
+						"taskDescription": sub.Role,
+					},
+				},
+			})
+		}
+	}
+
+	if done, failed := syncOnce(); done {
+		finishChild(failed)
+		return
+	}
+
+	for {
+		select {
+		case <-s.streamCtx.Done():
+			return
+		case <-wakeCh:
+			if done, failed := syncOnce(); done {
+				finishChild(failed)
+				return
+			}
+		case <-ticker.C:
+			if done, failed := syncOnce(); done {
+				finishChild(failed)
+				return
+			}
+		}
+	}
+}
+
+func extractLastCascadeConfig(resp *UpstreamTrajectoryResp) json.RawMessage {
+	if resp == nil || len(resp.Trajectory.ExecutorMetadatas) == 0 {
+		return nil
+	}
+	for i := len(resp.Trajectory.ExecutorMetadatas) - 1; i >= 0; i-- {
+		cfg := resp.Trajectory.ExecutorMetadatas[i].CascadeConfig
+		if len(cfg) > 0 {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func hasAssistantOrToolEvent(events []types.Event) bool {
+	for _, ev := range events {
+		switch ev.Type {
+		case types.EventTypeMessageChunk,
+			types.EventTypeThoughtChunk,
+			types.EventTypeToolCall,
+			types.EventTypeToolUpdate,
+			types.EventTypeTaskUpdate,
+			types.EventTypePlanUpdate:
+			return true
+		}
+	}
+	return false
+}
+
+func hasSubstantiveAssistantEvent(events []types.Event) bool {
+	for _, ev := range events {
+		switch ev.Type {
+		case types.EventTypeMessageChunk,
+			types.EventTypePlanUpdate:
+			return true
+		}
+	}
+	return false
+}
+
+func backgroundTasksSliceEqual(a, b []types.BackgroundTask) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Log diagnostic helper keeping package imports clean.
+var _ = log.Printf

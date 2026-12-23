@@ -11,6 +11,8 @@ const (
 	ProtocolClaudeSDK Protocol = "claude-sdk"
 	// ProtocolCodexSDK uses codex-go-sdk app-server transport.
 	ProtocolCodexSDK Protocol = "codex-sdk"
+	// ProtocolAntigravityRPC connects directly to the local Antigravity language_server via ConnectRPC.
+	ProtocolAntigravityRPC Protocol = "antigravity-rpc"
 )
 
 // DefaultProtocol returns the default protocol for agents.
@@ -20,6 +22,9 @@ func DefaultProtocol(agentName string) Protocol {
 	}
 	if agentName == "codex" {
 		return ProtocolCodexSDK
+	}
+	if agentName == "antigravity" {
+		return ProtocolAntigravityRPC
 	}
 	return ProtocolACP
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mindfs/server/internal/agent/acp"
+	"mindfs/server/internal/agent/antigravity"
 )
 
 const (
@@ -63,6 +64,7 @@ type antigravityQuotaStore struct {
 	cache       map[string]antigravityQuotaCacheEntry
 	inFlight    map[string]*antigravityQuotaCall
 	now         func() time.Time
+	runRPCQuota func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error)
 	runACPUsage func(ctx context.Context, opts acp.OpenOptions) (string, bool, error)
 	runCmd      func(ctx context.Context, command string, args []string, env map[string]string) ([]byte, []byte, error)
 }
@@ -102,7 +104,7 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 		agentName = "antigravity"
 	}
 
-	opts, err := p.antigravityOpenOptions(agentName)
+	opts, protocol, err := p.antigravityOpenOptions(agentName)
 	if err != nil {
 		return AntigravityQuotaStatus{}, err
 	}
@@ -131,8 +133,12 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 	if !existing {
 		call = &antigravityQuotaCall{done: make(chan struct{})}
 		store.inFlight[key] = call
+		rpcRunner := store.runRPCQuota
+		if rpcRunner == nil && protocol == ProtocolAntigravityRPC && p.antigravity != nil {
+			rpcRunner = p.antigravity.FetchQuota
+		}
 		acpRunner := store.runACPUsage
-		if acpRunner == nil && p.acp != nil {
+		if acpRunner == nil && protocol == ProtocolACP && p.acp != nil {
 			acpRunner = p.acp.RunUsageCommand
 		}
 		cmdRunner := store.runCmd
@@ -144,7 +150,7 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 			runCtx, cancel := context.WithTimeout(parentCtx, antigravityQuotaTimeout)
 			defer cancel()
 
-			status, fetchErr := fetchAntigravityQuota(runCtx, opts, nowFn, acpRunner, cmdRunner)
+			status, fetchErr := fetchAntigravityQuotaWithRPC(runCtx, opts, nowFn, rpcRunner, acpRunner, cmdRunner)
 
 			store.mu.Lock()
 			if fetchErr == nil {
@@ -170,6 +176,60 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 	case <-call.done:
 		return cloneAntigravityQuotaStatus(call.status), call.err
 	}
+}
+
+func fetchAntigravityQuotaWithRPC(
+	ctx context.Context,
+	opts acp.OpenOptions,
+	nowFn func() time.Time,
+	rpcRunner func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error),
+	acpRunner func(ctx context.Context, opts acp.OpenOptions) (string, bool, error),
+	cmdRunner func(ctx context.Context, command string, args []string, env map[string]string) ([]byte, []byte, error),
+) (AntigravityQuotaStatus, error) {
+	if rpcRunner != nil {
+		if q, err := rpcRunner(ctx, antigravity.OpenOptions{
+			AgentName: opts.AgentName,
+			Command:   opts.Command,
+			Args:      append([]string(nil), opts.Args...),
+			Env:       cloneEnv(opts.Env),
+		}); err == nil && q.Available {
+			return convertAntigravityRPCQuota(q), nil
+		}
+	}
+	return fetchAntigravityQuota(ctx, opts, nowFn, acpRunner, cmdRunner)
+}
+
+func convertAntigravityRPCQuota(in antigravity.QuotaStatus) AntigravityQuotaStatus {
+	out := AntigravityQuotaStatus{
+		Available:   in.Available,
+		Description: in.Description,
+		FetchedAt:   in.FetchedAt,
+	}
+	if len(in.Groups) == 0 {
+		return out
+	}
+	out.Groups = make([]AntigravityQuotaGroup, 0, len(in.Groups))
+	for _, g := range in.Groups {
+		buckets := make([]AntigravityQuotaBucket, 0, len(g.Buckets))
+		for _, b := range g.Buckets {
+			buckets = append(buckets, AntigravityQuotaBucket{
+				ID:                b.ID,
+				Name:              b.Name,
+				Description:       b.Description,
+				Window:            b.Window,
+				RemainingFraction: b.RemainingFraction,
+				RemainingPercent:  b.RemainingPercent,
+				ResetTime:         b.ResetTime,
+				ResetsAt:          b.ResetsAt,
+			})
+		}
+		out.Groups = append(out.Groups, AntigravityQuotaGroup{
+			Name:        g.Name,
+			Description: g.Description,
+			Buckets:     buckets,
+		})
+	}
+	return out
 }
 
 func fetchAntigravityQuota(
@@ -198,18 +258,22 @@ func fetchAntigravityQuota(
 	return parseAntigravityQuotaOutput(stdout, nowFn())
 }
 
-func (p *Pool) antigravityOpenOptions(agentName string) (acp.OpenOptions, error) {
+func (p *Pool) antigravityOpenOptions(agentName string) (acp.OpenOptions, Protocol, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return acp.OpenOptions{}, errors.New("agent pool closed")
+		return acp.OpenOptions{}, "", errors.New("agent pool closed")
 	}
 	def, ok := p.cfg.GetAgent(agentName)
 	if !ok {
-		return acp.OpenOptions{}, errors.New("agent not configured: " + agentName)
+		return acp.OpenOptions{}, "", errors.New("agent not configured: " + agentName)
 	}
 	if !isAntigravityAgent(agentName, def) {
-		return acp.OpenOptions{}, errors.New("agent does not support antigravity quota: " + agentName)
+		return acp.OpenOptions{}, "", errors.New("agent does not support antigravity quota: " + agentName)
+	}
+	protocol := def.Protocol
+	if protocol == "" {
+		protocol = DefaultProtocol(agentName)
 	}
 	command := strings.TrimSpace(def.Command)
 	if command == "" {
@@ -225,7 +289,7 @@ func (p *Pool) antigravityOpenOptions(agentName string) (acp.OpenOptions, error)
 		Args:      def.BuildArgs(cwd),
 		Env:       cloneEnv(def.Env),
 		Cwd:       cwd,
-	}, nil
+	}, protocol, nil
 }
 
 func isAntigravityAgent(agentName string, def Definition) bool {
