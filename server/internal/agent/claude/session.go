@@ -754,10 +754,14 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	s.logRawMessage(raw)
 	// On resume, Claude can finish processing an older task notification while
 	// a user prompt is already queued. The notification has its own result.
-	// When no user turn is queued, however, a task-notification result closes
-	// an autonomous background continuation turn and must emit MessageDone so
-	// MindFS can finalize and persist the continuation.
+	// Close out the continuation's buffered output and turn markers so they
+	// cannot bleed into or suppress the queued user turn, but keep that turn
+	// open. When no user turn is queued, however, a task-notification result
+	// closes an autonomous background continuation turn and must emit
+	// MessageDone so MindFS can finalize and persist the continuation.
 	if m.Origin != nil && m.Origin.Kind == claudeagent.MessageOriginKindTaskNotification && s.hasPendingTurn() {
+		s.flushAllDeltas()
+		s.resetTurnOutputState()
 		return
 	}
 
@@ -777,6 +781,11 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	})
 	s.settleAbandonedToolCalls(abandonedToolCallTurnEndedReason)
 	s.completeTurn(resultErr(m))
+	s.resetTurnOutputState()
+}
+
+// resetTurnOutputState clears per-turn streaming markers at a result boundary.
+func (s *session) resetTurnOutputState() {
 	s.sawDelta = false
 	s.sawSubagentText = nil
 	s.sawMessageText = false

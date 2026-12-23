@@ -2073,6 +2073,53 @@ func latestTaskListSnapshot(ctx context.Context, manager *session.Manager, key s
 	return latest
 }
 
+// answeredAskUserToolCallIDs returns call ids of ask_user tool calls already
+// answered in persisted exchange aux. Resumed runtimes are seeded with them so
+// agents that re-emit an old ask cannot resurrect its pending card over the
+// completed state.
+func answeredAskUserToolCallIDs(ctx context.Context, manager *session.Manager, key string) []string {
+	if manager == nil || strings.TrimSpace(key) == "" {
+		return nil
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, key, 0)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
+	for _, items := range auxBySeq {
+		for _, aux := range items {
+			toolCall := aux.ToolCall
+			if toolCall == nil || !isAnsweredAskUserToolCall(*toolCall) {
+				continue
+			}
+			callID := strings.TrimSpace(toolCall.CallID)
+			if callID == "" {
+				continue
+			}
+			if _, ok := seen[callID]; ok {
+				continue
+			}
+			seen[callID] = struct{}{}
+			ids = append(ids, callID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func isAnsweredAskUserToolCall(toolCall agenttypes.ToolCall) bool {
+	if toolCall.Kind != agenttypes.ToolKindAskUser {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(toolCall.Status)) {
+	case "complete", "completed":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) ensureAgentSession(
 	ctx context.Context,
 	pool *agent.Pool,
@@ -2184,6 +2231,10 @@ func (s *Service) ensureAgentSession(
 	if manager != nil && current != nil && len(current.Exchanges) > 0 {
 		initialTaskList = latestTaskListSnapshot(ctx, manager, current.Key)
 	}
+	var initialAnsweredAskIDs []string
+	if manager != nil && current != nil {
+		initialAnsweredAskIDs = answeredAskUserToolCallIDs(ctx, manager, current.Key)
+	}
 
 	openInput := agenttypes.OpenSessionInput{
 		SessionKey:            poolSessionKey,
@@ -2196,6 +2247,7 @@ func (s *Service) ensureAgentSession(
 		RootPath:              rootAbs,
 		DeveloperInstructions: developerInstructions,
 		InitialTaskList:       initialTaskList,
+		InitialAnsweredAskIDs: initialAnsweredAskIDs,
 		AgentSessionID: strings.TrimSpace(func() string {
 			if binding == nil {
 				return ""
@@ -4585,56 +4637,54 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 		ToolUseID: strings.TrimSpace(in.ToolUseID),
 		Answers:   in.Answers,
 	}
-	toolCall, toolErr := manager.GetFullToolCall(ctx, sessionKey, answer.ToolUseID)
-	if toolErr == nil && toolCall != nil {
-		if strings.EqualFold(strings.TrimSpace(toolCall.Status), "complete") {
-			return AnswerQuestionOutput{}, errors.New("question has already been answered")
+	toolCall, err := pendingAskUserToolCall(ctx, manager, sessionKey, answer.ToolUseID)
+	if err != nil {
+		return AnswerQuestionOutput{}, err
+	}
+	if isAsyncAskUserToolCall(*toolCall) {
+		content, err := asyncAskUserAnswerMessage(*toolCall, answer.Answers)
+		if err != nil {
+			return AnswerQuestionOutput{}, err
 		}
-		if isAsyncAskUserToolCall(*toolCall) {
-			content, err := asyncAskUserAnswerMessage(*toolCall, answer.Answers)
+		if in.OnStart != nil || in.OnUpdate != nil {
+			current, err := manager.Get(ctx, sessionKey, 0)
 			if err != nil {
 				return AnswerQuestionOutput{}, err
 			}
-			if in.OnStart != nil || in.OnUpdate != nil {
-				current, err := manager.Get(ctx, sessionKey, 0)
-				if err != nil {
-					return AnswerQuestionOutput{}, err
-				}
-				if current == nil {
-					return AnswerQuestionOutput{}, errors.New("session not found")
-				}
-				mode, effort, fastService := lastSessionRuntimeSettings(current)
-				planMode := current.PlanMode
-				if err := s.SendMessage(ctx, SendMessageInput{
-					RootID:      in.RootID,
-					Key:         sessionKey,
-					Agent:       agentName,
-					Model:       current.Model,
-					Mode:        mode,
-					Effort:      effort,
-					FastService: fastService,
-					PlanMode:    &planMode,
-					Content:     content,
-					OnStart: func(start MessageStart) {
-						if in.OnStart != nil {
-							in.OnStart(content, start)
-						}
-					},
-					OnUpdate: in.OnUpdate,
-				}); err != nil {
-					return AnswerQuestionOutput{}, err
-				}
-				if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answer.Answers, time.Now()); err != nil {
-					return AnswerQuestionOutput{}, err
-				}
-				return AnswerQuestionOutput{}, nil
+			if current == nil {
+				return AnswerQuestionOutput{}, errors.New("session not found")
 			}
-			followUp, err := s.prepareAsyncAskUserFollowUp(ctx, manager, in.RootID, sessionKey, agentName, answer, content)
-			if err != nil {
+			mode, effort, fastService := lastSessionRuntimeSettings(current)
+			planMode := current.PlanMode
+			if err := s.SendMessage(ctx, SendMessageInput{
+				RootID:      in.RootID,
+				Key:         sessionKey,
+				Agent:       agentName,
+				Model:       current.Model,
+				Mode:        mode,
+				Effort:      effort,
+				FastService: fastService,
+				PlanMode:    &planMode,
+				Content:     content,
+				OnStart: func(start MessageStart) {
+					if in.OnStart != nil {
+						in.OnStart(content, start)
+					}
+				},
+				OnUpdate: in.OnUpdate,
+			}); err != nil {
 				return AnswerQuestionOutput{}, err
 			}
-			return AnswerQuestionOutput{FollowUp: followUp}, nil
+			if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answer.Answers, time.Now()); err != nil {
+				return AnswerQuestionOutput{}, err
+			}
+			return AnswerQuestionOutput{}, nil
 		}
+		followUp, err := s.prepareAsyncAskUserFollowUp(ctx, manager, in.RootID, sessionKey, agentName, answer, content)
+		if err != nil {
+			return AnswerQuestionOutput{}, err
+		}
+		return AnswerQuestionOutput{FollowUp: followUp}, nil
 	}
 	pool := s.Registry.GetAgentPool()
 	if pool == nil {
@@ -4711,12 +4761,14 @@ func (s *Service) prepareAskUserFollowUp(ctx context.Context, runtime agenttypes
 	if len(answers) == 0 {
 		return nil, errors.New("answers required")
 	}
+	toolCall, err := pendingAskUserToolCall(ctx, manager, sessionKey, answer.ToolUseID)
+	if err != nil {
+		return nil, err
+	}
 	answeredAt := time.Now().UTC()
-	content := buildAskUserAnswerMessage(askUserQuestionsForCall(ctx, manager, sessionKey, answer.ToolUseID), answers)
+	content := buildAskUserAnswerMessage(agenttypes.AskUserQuestionsFromMeta(toolCall.Meta), answers)
 	if err := manager.MarkPendingAskUserAnswered(ctx, sessionKey, answer.ToolUseID, answers, answeredAt); err != nil {
-		// The pending exchange is cleared when the turn ends; the aux rewrite
-		// below is the durable record in that case.
-		log.Printf("[session.answer_question] pending.mark.skipped root=%s session=%s tool=%s err=%v", strings.TrimSpace(rootID), sessionKey, answer.ToolUseID, err)
+		return nil, err
 	}
 	if err := manager.UpdateExchangeAuxToolCall(ctx, sessionKey, answer.ToolUseID, func(call *agenttypes.ToolCall) {
 		call.Kind = agenttypes.ToolKindAskUser
@@ -4757,15 +4809,37 @@ func (s *Service) prepareAskUserFollowUp(ctx context.Context, runtime agenttypes
 	return followUp, nil
 }
 
-func askUserQuestionsForCall(ctx context.Context, manager *session.Manager, sessionKey, toolUseID string) []agenttypes.AskUserQuestionItem {
+// pendingAskUserToolCall verifies that toolUseID names a pending ask_user card
+// before an answer can mutate the card or go out as a follow-up message.
+func pendingAskUserToolCall(ctx context.Context, manager *session.Manager, sessionKey, toolUseID string) (*agenttypes.ToolCall, error) {
 	if manager == nil {
-		return nil
+		return nil, errors.New("session manager unavailable")
+	}
+	toolUseID = strings.TrimSpace(toolUseID)
+	if toolUseID == "" {
+		return nil, errors.New("tool call id required")
 	}
 	toolCall, err := manager.GetFullToolCall(ctx, sessionKey, toolUseID)
-	if err != nil || toolCall == nil {
-		return nil
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("question is not pending")
+		}
+		return nil, err
 	}
-	return agenttypes.AskUserQuestionsFromMeta(toolCall.Meta)
+	if toolCall == nil {
+		return nil, errors.New("question is not pending")
+	}
+	if toolCall.Kind != agenttypes.ToolKindAskUser {
+		return nil, errors.New("tool call is not ask_user")
+	}
+	switch strings.ToLower(strings.TrimSpace(toolCall.Status)) {
+	case "complete", "completed":
+		return nil, errors.New("question has already been answered")
+	}
+	if isTerminalToolCallStatus(toolCall.Status) {
+		return nil, errors.New("question is not pending")
+	}
+	return toolCall, nil
 }
 
 func isAsyncAskUserToolCall(toolCall agenttypes.ToolCall) bool {

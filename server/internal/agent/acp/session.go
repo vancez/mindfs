@@ -16,18 +16,19 @@ import (
 )
 
 type OpenOptions struct {
-	AgentName       string
-	SessionKey      string
-	Model           string
-	Mode            string
-	Effort          string
-	Probe           bool
-	RootPath        string
-	Command         string
-	Args            []string
-	Env             map[string]string
-	Cwd             string
-	ResumeSessionID string
+	AgentName             string
+	SessionKey            string
+	Model                 string
+	Mode                  string
+	Effort                string
+	Probe                 bool
+	RootPath              string
+	Command               string
+	Args                  []string
+	Env                   map[string]string
+	Cwd                   string
+	ResumeSessionID       string
+	InitialAnsweredAskIDs []string
 }
 
 type Runtime struct {
@@ -82,12 +83,20 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 			return nil, err
 		}
 	}
-	return &session{
+	return newSession(opts, proc), nil
+}
+
+func newSession(opts OpenOptions, proc *Process) *session {
+	s := &session{
 		proc:          proc,
 		sessionKey:    opts.SessionKey,
 		probe:         opts.Probe,
 		agentDebugLog: logs.NewAgentLogger(opts.RootPath, opts.SessionKey, opts.AgentName),
-	}, nil
+	}
+	for _, callID := range opts.InitialAnsweredAskIDs {
+		s.markAskAnswered(callID)
+	}
+	return s
 }
 
 func mapCommandState(commands []acpsdk.AvailableCommand) types.CommandList {

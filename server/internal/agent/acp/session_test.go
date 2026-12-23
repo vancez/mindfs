@@ -796,6 +796,75 @@ func TestSessionAnswerQuestionMarksAnsweredAsk(t *testing.T) {
 	}
 }
 
+func TestReopenedSessionSuppressesAnsweredAskReEmission(t *testing.T) {
+	state := &sessionState{ID: "session-1"}
+	proc := &Process{
+		sessions:     map[string]*sessionState{"agent-session": state},
+		sessionsByID: map[string]*sessionState{"session-1": state},
+	}
+	reopened := newSession(OpenOptions{
+		SessionKey:            "agent-session",
+		InitialAnsweredAskIDs: []string{"call-ask"},
+	}, proc)
+	var events []types.Event
+	reopened.OnUpdate(func(event types.Event) {
+		events = append(events, event)
+	})
+
+	askInput := map[string]any{
+		"questions": []any{map[string]any{"question": "Pick a rule set"}},
+	}
+	state.emit(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-ask",
+				Title:      "Run ask_question",
+				Kind:       acpsdk.ToolKindOther,
+				Status:     acpsdk.ToolCallStatusPending,
+				RawInput:   askInput,
+			},
+		},
+	})
+	state.emit(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-ask",
+				Title:      acpsdk.Ptr("Run ask_question"),
+				Kind:       acpsdk.Ptr(acpsdk.ToolKindOther),
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+			},
+		},
+	})
+	if len(events) != 0 {
+		t.Fatalf("re-emitted answered ask produced events: %#v", events)
+	}
+
+	state.emit(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-new",
+				Title:      "Run ask_question",
+				Kind:       acpsdk.ToolKindOther,
+				Status:     acpsdk.ToolCallStatusPending,
+				RawInput:   askInput,
+			},
+		},
+	})
+	if len(events) != 1 || events[0].Type != types.EventTypeToolCall {
+		t.Fatalf("new ask events = %#v, want one tool call", events)
+	}
+	call, ok := events[0].Data.(types.ToolCall)
+	if !ok || call.CallID != "call-new" || call.Kind != types.ToolKindAskUser {
+		t.Fatalf("new ask call = %#v", events[0].Data)
+	}
+}
+
 func TestMapModelConfigOptionsPopulatesThoughtLevelEfforts(t *testing.T) {
 	modelCategory := acpsdk.SessionConfigOptionCategoryModel
 	thoughtCategory := acpsdk.SessionConfigOptionCategoryThoughtLevel

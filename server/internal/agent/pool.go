@@ -18,23 +18,23 @@ import (
 
 // Pool routes agent session creation to protocol-specific runtimes.
 type Pool struct {
-	cfg             Config
-	processCtx      context.Context
-	cancel          context.CancelFunc
-	mu              sync.Mutex
-	sessions        map[string]*sessionEntry
-	runtimeEnv      map[string]map[string]string
-	closed          bool
+	cfg              Config
+	processCtx       context.Context
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+	sessions         map[string]*sessionEntry
+	runtimeEnv       map[string]map[string]string
+	closed           bool
 	acp              *acp.Runtime
 	antigravity      *antigravity.Runtime
 	claude           *claude.Runtime
 	codex            *codex.Runtime
 	antigravityQuota *antigravityQuotaStore
 	runtimeLocksMu   sync.Mutex
-	runtimeLocks    map[runtimeGroup]*sync.Mutex
-	memoryMu        sync.RWMutex
-	memoryCollectMu sync.Mutex
-	memorySnapshot  MemorySnapshot
+	runtimeLocks     map[runtimeGroup]*sync.Mutex
+	memoryMu         sync.RWMutex
+	memoryCollectMu  sync.Mutex
+	memorySnapshot   MemorySnapshot
 }
 
 type sessionEntry struct {
@@ -52,11 +52,11 @@ type sessionEntry struct {
 func NewPool(cfg Config) *Pool {
 	processCtx, cancel := context.WithCancel(context.Background())
 	return &Pool{
-		cfg:          cfg,
-		processCtx:   processCtx,
-		cancel:       cancel,
-		sessions:     make(map[string]*sessionEntry),
-		runtimeEnv:   make(map[string]map[string]string),
+		cfg:              cfg,
+		processCtx:       processCtx,
+		cancel:           cancel,
+		sessions:         make(map[string]*sessionEntry),
+		runtimeEnv:       make(map[string]map[string]string),
 		acp:              acp.NewRuntime(processCtx),
 		antigravity:      antigravity.NewRuntime(processCtx),
 		claude:           claude.NewRuntime(),
@@ -434,18 +434,19 @@ func (p *Pool) openSession(ctx context.Context, protocol Protocol, def Definitio
 		fallthrough
 	default:
 		return p.acp.OpenSession(ctx, acp.OpenOptions{
-			AgentName:       in.AgentName,
-			SessionKey:      in.SessionKey,
-			Model:           in.Model,
-			Mode:            in.Mode,
-			Effort:          in.Effort,
-			Probe:           in.Probe,
-			RootPath:        in.RootPath,
-			Command:         def.Command,
-			Args:            def.BuildArgs(in.RootPath),
-			Env:             cloneEnv(def.Env),
-			Cwd:             def.ResolveCwd(in.RootPath),
-			ResumeSessionID: in.AgentSessionID,
+			AgentName:             in.AgentName,
+			SessionKey:            in.SessionKey,
+			Model:                 in.Model,
+			Mode:                  in.Mode,
+			Effort:                in.Effort,
+			Probe:                 in.Probe,
+			RootPath:              in.RootPath,
+			Command:               def.Command,
+			Args:                  def.BuildArgs(in.RootPath),
+			Env:                   cloneEnv(def.Env),
+			Cwd:                   def.ResolveCwd(in.RootPath),
+			ResumeSessionID:       in.AgentSessionID,
+			InitialAnsweredAskIDs: in.InitialAnsweredAskIDs,
 		})
 	}
 }

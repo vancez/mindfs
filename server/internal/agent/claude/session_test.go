@@ -260,6 +260,79 @@ func TestClaudeTaskNotificationResultDoesNotCompletePendingPrompt(t *testing.T) 
 	}
 }
 
+func TestClaudeTaskNotificationResultWhilePromptPendingClearsContinuationState(t *testing.T) {
+	var events []types.Event
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+	waiter := make(chan error, 1)
+	s.enqueueTurn(waiter)
+
+	// Stale output from an older task-notification continuation is still
+	// buffered when its result arrives behind a queued user prompt.
+	s.pendingText.WriteString("stale continuation tail")
+	s.pendingThinking.WriteString("stale continuation thought")
+	s.sawDelta = true
+	s.sawMessageText = true
+	s.sawSubagentText = map[string]bool{"task-1": true}
+	s.outOfTurnActive = true
+
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Subtype: "success",
+		Origin:  &claudeagent.MessageOrigin{Kind: claudeagent.MessageOriginKindTaskNotification},
+		Result:  "stale continuation",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 1, OutputTokens: 1},
+	}, nil)
+
+	select {
+	case err := <-waiter:
+		t.Fatalf("task notification result completed the pending prompt: %v", err)
+	default:
+	}
+	if s.pendingText.Len() != 0 || s.pendingThinking.Len() != 0 {
+		t.Fatalf("pending deltas = %q / %q, want flushed", s.pendingText.String(), s.pendingThinking.String())
+	}
+	if s.sawDelta || s.sawMessageText || s.sawSubagentText != nil || s.outOfTurnActive {
+		t.Fatalf("turn output state = sawDelta:%v sawMessageText:%v sawSubagentText:%v outOfTurnActive:%v, want reset",
+			s.sawDelta, s.sawMessageText, s.sawSubagentText, s.outOfTurnActive)
+	}
+	if len(events) != 2 ||
+		events[0].Type != types.EventTypeMessageChunk ||
+		events[1].Type != types.EventTypeThoughtChunk {
+		t.Fatalf("stale continuation events = %#v, want flushed chunk + thought", events)
+	}
+	if chunk := events[0].Data.(types.MessageChunk); chunk.Content != "stale continuation tail" {
+		t.Fatalf("stale continuation chunk = %q", chunk.Content)
+	}
+	if thought := events[1].Data.(types.ThoughtChunk); thought.Content != "stale continuation thought" {
+		t.Fatalf("stale continuation thought = %q", thought.Content)
+	}
+
+	// The queued user turn's fallback result must not be suppressed by the
+	// stale continuation's sawMessageText flag.
+	events = events[:0]
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Subtype: "success",
+		Origin:  &claudeagent.MessageOrigin{Kind: claudeagent.MessageOriginKindHuman},
+		Result:  "Reply to the pending prompt",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 15, OutputTokens: 7},
+	}, nil)
+	select {
+	case err := <-waiter:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("prompt result did not complete the pending prompt")
+	}
+	if len(events) != 2 || events[0].Type != types.EventTypeMessageChunk || events[1].Type != types.EventTypeMessageDone {
+		t.Fatalf("prompt events = %#v, want reply followed by completion", events)
+	}
+	if chunk := events[0].Data.(types.MessageChunk); chunk.Content != "Reply to the pending prompt" {
+		t.Fatalf("unexpected reply: %q", chunk.Content)
+	}
+}
+
 func TestClaudeResultCompletesTurnWhileBackgroundAgentRuns(t *testing.T) {
 	events := make([]types.Event, 0, 6)
 	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
