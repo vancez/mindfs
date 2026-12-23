@@ -1517,7 +1517,11 @@ export function FileTree({
   const [isMenuOpen, setIsMenuOpen] = React.useState(false);
   const [projectSearchOpen, setProjectSearchOpen] = React.useState(false);
   const [projectSearchQuery, setProjectSearchQuery] = React.useState("");
-  const [projectSearchFiles, setProjectSearchFiles] = React.useState<string[]>([]);
+  const [projectSearchResult, setProjectSearchResult] = React.useState<{
+    rootId: string;
+    query: string;
+    files: string[];
+  } | null>(null);
   const [projectSearchLoading, setProjectSearchLoading] = React.useState(false);
   const [projectSearchActiveIndex, setProjectSearchActiveIndex] = React.useState(0);
   const projectSearchInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -1554,8 +1558,9 @@ export function FileTree({
   const trimmedProjectSearch = projectSearchQuery.trim();
   React.useEffect(() => {
     projectSearchAbortRef.current?.abort();
+    setProjectSearchResult(null);
+    setProjectSearchActiveIndex(0);
     if (!projectSearchOpen || !rootId || !trimmedProjectSearch) {
-      setProjectSearchFiles([]);
       setProjectSearchLoading(false);
       return;
     }
@@ -1572,17 +1577,19 @@ export function FileTree({
       })
         .then((items) => {
           if (controller.signal.aborted) return;
-          setProjectSearchFiles(
-            items
+          setProjectSearchResult({
+            rootId,
+            query: trimmedProjectSearch,
+            files: items
               .filter((item) => item.type === "file" && typeof item.name === "string" && item.name.trim())
               .map((item) => item.name),
-          );
+          });
           setProjectSearchActiveIndex(0);
           setProjectSearchLoading(false);
         })
         .catch(() => {
           if (controller.signal.aborted) return;
-          setProjectSearchFiles([]);
+          setProjectSearchResult(null);
           setProjectSearchLoading(false);
         });
     }, 120);
@@ -1592,15 +1599,30 @@ export function FileTree({
     };
   }, [projectSearchOpen, rootId, trimmedProjectSearch]);
   const matchedProjectFiles = React.useMemo(() => {
-    if (!projectSearchOpen || !trimmedProjectSearch) {
+    if (!projectSearchOpen || !rootId || !trimmedProjectSearch) {
       return [];
     }
-    return projectSearchFiles.map((filePath) => {
+    if (
+      !projectSearchResult ||
+      projectSearchResult.rootId !== rootId ||
+      projectSearchResult.query !== trimmedProjectSearch
+    ) {
+      return [];
+    }
+    const matched: Array<{
+      filePath: string;
+      fileName: string;
+      dirPath: string;
+      nameIndices: number[];
+      dirIndices: number[];
+    }> = [];
+    for (const filePath of projectSearchResult.files) {
       const match = fuzzyMatch(filePath, trimmedProjectSearch);
+      if (!match) continue;
       const slashIdx = filePath.lastIndexOf("/");
       const fileName = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
       const dirPath = slashIdx >= 0 ? filePath.slice(0, slashIdx) : "";
-      const allIndices = match ? match.indices : [];
+      const allIndices = match.indices;
       const nameIndices =
         slashIdx >= 0
           ? allIndices
@@ -1609,20 +1631,21 @@ export function FileTree({
           : allIndices;
       const dirIndices =
         slashIdx >= 0 ? allIndices.filter((idx) => idx < slashIdx) : [];
-      return {
+      matched.push({
         filePath,
         fileName,
         dirPath,
         nameIndices,
         dirIndices,
-      };
-    });
-  }, [projectSearchFiles, projectSearchOpen, trimmedProjectSearch]);
+      });
+    }
+    return matched;
+  }, [projectSearchResult, projectSearchOpen, rootId, trimmedProjectSearch]);
   const closeProjectSearch = React.useCallback(() => {
     projectSearchAbortRef.current?.abort();
     setProjectSearchOpen(false);
     setProjectSearchQuery("");
-    setProjectSearchFiles([]);
+    setProjectSearchResult(null);
     setProjectSearchLoading(false);
     setProjectSearchActiveIndex(0);
   }, []);
@@ -4734,6 +4757,9 @@ export function FileTree({
               placeholder={t("fileTree.searchProjectsPlaceholder")}
               onChange={(event) => setProjectSearchQuery(event.target.value)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+                  return;
+                }
                 if (event.key === "Escape") {
                   event.preventDefault();
                   if (projectSearchQuery) {

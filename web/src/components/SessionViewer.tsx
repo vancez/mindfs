@@ -21,6 +21,13 @@ import { ThinkingBlock } from "./stream/ThinkingBlock";
 import { ToolCallCard, renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
 import { AgentIcon } from "./AgentIcon";
 import { InlineTokenText } from "./InlineTokenText";
+import {
+  basename,
+  extractUploadAttachments,
+  stripImageAttachmentTokens,
+  stripUploadAttachmentTokens,
+  type UploadAttachment,
+} from "./inlineTokenModel";
 import { MarkdownViewer } from "./MarkdownViewer";
 import { fetchProofProtectedBlob } from "../services/file";
 import type { ExchangeAux, RelatedFile, RelatedWorktree, TokenUsage, ToolCall } from "../services/session";
@@ -157,12 +164,6 @@ type AskUserQuestionDraft = {
   custom: string;
 };
 
-type UploadAttachment = {
-  path: string;
-  name: string;
-  isImage: boolean;
-};
-
 function AttachmentImage({
   rootId,
   path,
@@ -213,60 +214,6 @@ function AttachmentImage({
       }}
     />
   );
-}
-
-const uploadTokenPattern = /\[(?:read file|file):\s*([^\]]+)\]/g;
-
-function basename(path: string): string {
-  const normalized = (path || "").replace(/\\/g, "/");
-  const parts = normalized.split("/");
-  return parts[parts.length - 1] || path;
-}
-
-function isImagePath(path: string): boolean {
-  return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(path);
-}
-
-function extractUploadAttachments(content: string): UploadAttachment[] {
-  const attachments: UploadAttachment[] = [];
-  uploadTokenPattern.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = uploadTokenPattern.exec(content || "")) !== null) {
-    const path = match[1].trim();
-    attachments.push({
-      path,
-      name: basename(path),
-      isImage: isImagePath(path),
-    });
-  }
-  return attachments;
-}
-
-function stripImageAttachmentTokens(content: string): string {
-  if (!content) {
-    return "";
-  }
-  const stripped = content.replace(
-    uploadTokenPattern,
-    (fullMatch, rawPath: string) => {
-      const path = String(rawPath || "").trim();
-      if (!isImagePath(path)) {
-        return fullMatch;
-      }
-      return "";
-    },
-  );
-  return stripped.replace(/\n{3,}/g, "\n\n").replace(/^[\n\s]+|[\n\s]+$/g, "");
-}
-
-function stripUploadAttachmentTokens(content: string): string {
-  if (!content) {
-    return "";
-  }
-  return content
-    .replace(uploadTokenPattern, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/^[\n\s]+|[\n\s]+$/g, "");
 }
 
 function formatContextWindowPercent(contextWindow?: {

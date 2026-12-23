@@ -166,6 +166,26 @@ test("FileTree searches current project files via fzf and CodeViewer virtualizes
   assert.match(fileTree, /data-project-search-toggle/);
   assert.match(fileTree, /fetchCandidates\(\{[\s\S]*?rootId,[\s\S]*?type:\s*"file",[\s\S]*?query:\s*trimmedProjectSearch,[\s\S]*?limit:\s*50/);
   assert.match(fileTree, /fuzzyMatch\(filePath, trimmedProjectSearch\)/);
+  assert.match(
+    fileTree,
+    /onKeyDown=\{\(event\) => \{\s*if \(event\.nativeEvent\.isComposing \|\| event\.nativeEvent\.keyCode === 229\) \{\s*return;/,
+    "project file search must ignore IME composition Enter/Escape/arrows",
+  );
+  assert.match(
+    fileTree,
+    /projectSearchAbortRef\.current\?\.abort\(\);\s*setProjectSearchResult\(null\);\s*setProjectSearchActiveIndex\(0\);/,
+    "query/root changes must clear stale project search results before refetching",
+  );
+  assert.match(
+    fileTree,
+    /projectSearchResult\.rootId !== rootId \|\|\s*projectSearchResult\.query !== trimmedProjectSearch/,
+    "results from another query or root must never be offered for opening",
+  );
+  assert.match(
+    fileTree,
+    /const match = fuzzyMatch\(filePath, trimmedProjectSearch\);\s*if \(!match\) continue;/,
+    "matched project files must drop entries that no longer match the query",
+  );
   assert.match(codeViewer, /const mode: "add" \| "remove" = alreadySelected \? "remove" : "add";/);
   assert.match(codeViewer, /onMouseDown=\{handleGutterMouseDown\}/);
   assert.match(codeViewer, /onContextMenu=\{handleGutterContextMenu\}/);

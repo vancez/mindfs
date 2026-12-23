@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 let server;
 let searchMod;
 let highlightMod;
+let inlineTokenMod;
+let InlineTokenText;
 
 before(async () => {
   server = await createServer({
@@ -16,6 +20,8 @@ before(async () => {
   });
   searchMod = await server.ssrLoadModule("/src/components/sessionSearch.ts");
   highlightMod = await server.ssrLoadModule("/src/components/SearchHighlight.tsx");
+  inlineTokenMod = await server.ssrLoadModule("/src/components/inlineTokenModel.ts");
+  ({ InlineTokenText } = await server.ssrLoadModule("/src/components/InlineTokenText.tsx"));
 });
 
 after(async () => {
@@ -248,5 +254,78 @@ test("prose occurrence ignores code, math, raw HTML and link destinations", () =
       searchMod.computeProseMatchOccurrence(markdown, "needle", start),
     ),
     [0, -1, -1, 1, -1, 2],
+  );
+});
+
+test("prose occurrence ignores hidden structural Markdown and keeps rendered autolink text", () => {
+  const cases = [
+    { markdown: "1. alpha\n2. beta\nvalue 2 here", query: "2", expected: [-1, 0] },
+    { markdown: "see <https://example.com/a?x=2> end", query: "2", expected: [0] },
+    { markdown: "see <https://example.com/a?x=2> end", query: "example", expected: [0] },
+    { markdown: "math $x 2$ end 2", query: "2", expected: [-1, 0] },
+    { markdown: "para\n\n    code 2\n\nend 2", query: "2", expected: [-1, 0] },
+    { markdown: "> ```\n> code 2\n> ```\nend 2", query: "2", expected: [-1, 0] },
+    { markdown: "<pre>html 2</pre>\n\nend 2", query: "2", expected: [-1, 0] },
+  ];
+  for (const { markdown, query, expected } of cases) {
+    const starts = [];
+    const lower = markdown.toLowerCase();
+    for (let from = 0; ; ) {
+      const at = lower.indexOf(query, from);
+      if (at < 0) break;
+      starts.push(at);
+      from = at + query.length;
+    }
+    assert.deepEqual(
+      starts.map((start) =>
+        searchMod.computeProseMatchOccurrence(markdown, query, start),
+      ),
+      expected,
+      markdown,
+    );
+  }
+});
+
+test("user message search counts only the text rendered by InlineTokenText", () => {
+  const content =
+    "see [file: /workspace/needle/src/Report.md] and [read file: /img/photo.png] [use skill: needle-skill] tail needle";
+  const timeline = [{ id: "u", type: "user_text", content }];
+  const fields = searchMod.collectSessionSearchFields(timeline[0]);
+  const visible = inlineTokenMod.inlineTokenVisibleText(
+    inlineTokenMod.stripImageAttachmentTokens(content),
+  );
+  assert.equal(fields.length, 1);
+  assert.equal(fields[0].text, visible);
+  assert.equal(searchMod.searchSessionTimeline(timeline, "needle").length, 2);
+  assert.equal(searchMod.searchSessionTimeline(timeline, "file").length, 0);
+  assert.equal(searchMod.searchSessionTimeline(timeline, "photo").length, 0);
+  assert.equal(searchMod.searchSessionTimeline(timeline, "workspace").length, 0);
+  assert.equal(searchMod.searchSessionTimeline(timeline, "Report.md").length, 1);
+});
+
+test("user message active occurrence highlights the matching rendered token segment", () => {
+  const content = "alpha [file: /repo/src/Report.md] beta alpha";
+  const timeline = [{ id: "u", type: "user_text", content }];
+  const matches = searchMod.searchSessionTimeline(timeline, "alpha");
+  assert.equal(matches.length, 2);
+  const active = matches[1];
+  const activeOccurrence = matches.filter(
+    (match) => match.field === active.field && match.start < active.start,
+  ).length;
+  const html = renderToStaticMarkup(
+    React.createElement(InlineTokenText, {
+      content: inlineTokenMod.stripImageAttachmentTokens(content),
+      highlightQuery: "alpha",
+      highlightActive: true,
+      highlightActiveOccurrence: activeOccurrence,
+    }),
+  );
+  assert.equal(
+    (html.match(/mindfs-session-search-hit-active/g) || []).length,
+    1,
+  );
+  assert.match(
+    html,
+    /Report\.md[\s\S]*mindfs-session-search-hit-active[^>]*>alpha</,
   );
 });

@@ -604,6 +604,13 @@ function MarkdownViewerInner({
     return "[data-source-line]";
   }, [targetLine]);
   const normalizedContent = useMemo(() => normalizeMarkdownMathDelimiters(content), [content]);
+  const contentLineCount = useMemo(() => {
+    let count = 1;
+    for (let i = 0; i < normalizedContent.length; i += 1) {
+      if (normalizedContent.charCodeAt(i) === 10) count += 1;
+    }
+    return count;
+  }, [normalizedContent]);
   const normalizedSearchQuery = useMemo(() => highlightQuery.trim(), [highlightQuery]);
   const outline = useMemo(
     () => (showOutline ? extractMarkdownOutline(normalizedContent) : EMPTY_OUTLINE),
@@ -670,7 +677,15 @@ function MarkdownViewerInner({
       const didFrame1Scroll = scrollToTarget();
       frame2 = window.requestAnimationFrame(() => {
         const didFrame2Scroll = scrollToTarget();
-        if (!cancelled && (didSyncScroll || didFrame1Scroll || didFrame2Scroll)) {
+        // A truncated preview (or an out-of-range target) falls back to the
+        // last rendered block; leave the key unlocked so the scroll retries
+        // once the full content arrives with the requested line present.
+        const targetAvailable = targetLine <= contentLineCount;
+        if (
+          !cancelled &&
+          targetAvailable &&
+          (didSyncScroll || didFrame1Scroll || didFrame2Scroll)
+        ) {
           lastScrolledKeyRef.current = scrollKey;
         }
       });
@@ -680,7 +695,7 @@ function MarkdownViewerInner({
       window.cancelAnimationFrame(frame1);
       window.cancelAnimationFrame(frame2);
     };
-  }, [content, isVisible, scrollContainerRef, sourceLineSelector, targetLine, targetLineNonce]);
+  }, [content, contentLineCount, isVisible, scrollContainerRef, sourceLineSelector, targetLine, targetLineNonce]);
 
   useEffect(() => {
     if (!isVisible || !showOutline || outline.length === 0 || !containerRef.current) {
