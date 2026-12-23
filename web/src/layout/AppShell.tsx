@@ -1028,6 +1028,7 @@ export function AppShell({
         <aside
           className="mindfs-font-scale-region"
           data-mindfs-font-scale-region="sidebar"
+          data-mindfs-focus-region="left"
           aria-hidden={isMobile && drawerProgress("left") <= 0 ? true : undefined}
           data-drawer-touch={isMobile ? "left" : undefined}
           onPointerDown={isMobile ? drawerPointerDown("left", false) : undefined}
@@ -1059,6 +1060,7 @@ export function AppShell({
       <main
         className="mindfs-font-scale-region"
         data-mindfs-font-scale-region="main"
+        data-mindfs-focus-region="main"
         style={
           isMobile
             ? {
@@ -1080,6 +1082,7 @@ export function AppShell({
         <aside
           className="mindfs-font-scale-region"
           data-mindfs-font-scale-region="sidebar"
+          data-mindfs-focus-region="right"
           aria-hidden={isMobile && drawerProgress("right") <= 0 ? true : undefined}
           data-drawer-touch={isMobile ? "right" : undefined}
           onPointerDown={isMobile ? drawerPointerDown("right", false) : undefined}
@@ -1154,6 +1157,7 @@ export function AppShell({
       <footer
         className="mindfs-font-scale-region"
         data-mindfs-font-scale-region="main"
+        data-mindfs-focus-region="main"
         style={
           isMobile
             ? { ...mobileFooterStyle, ...fontScaleStyle(mainFontScale) }

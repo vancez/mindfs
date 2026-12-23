@@ -2,6 +2,7 @@ import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { bootstrapService } from "../../services/bootstrap";
 import { sessionService, type ToolCall, type ToolCallContentItem, type ToolCallLocation } from "../../services/session";
 import { MarkdownViewer } from "../MarkdownViewer";
+import { SearchHighlightedText } from "../SearchHighlight";
 import { languageForPath } from "../codeHighlight";
 import { useI18n } from "../../i18n";
 
@@ -22,6 +23,8 @@ type ToolCallCardProps = {
   // Bumping this token forces an already-mounted card to expand (used when
   // jumping from a background task row to its tool card).
   revealToken?: number;
+  highlightQuery?: string;
+  highlightActive?: boolean;
   viewCache?: ToolCallViewCache;
   viewCacheKey?: string;
   getFallbackResult?: (toolCall: Partial<ToolCall>) => string;
@@ -382,7 +385,17 @@ const statusColors: Record<string, string> = {
 const terminalFontFamily =
   '"Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "Noto Sans Mono CJK SC", monospace';
 
-function AnsiOutput({ text, onRendered }: { text: string; onRendered?: () => void }) {
+function AnsiOutput({
+  text,
+  onRendered,
+  highlightQuery,
+  highlightActive = false,
+}: {
+  text: string;
+  onRendered?: () => void;
+  highlightQuery?: string;
+  highlightActive?: boolean;
+}) {
   const segments = useMemo(() => parseAnsiSegments(text), [text]);
 
   useLayoutEffect(() => {
@@ -418,7 +431,11 @@ function AnsiOutput({ text, onRendered }: { text: string; onRendered?: () => voi
       >
         {segments.map((segment, index) => (
           <span key={index} style={segment.style}>
-            {segment.text}
+            <SearchHighlightedText
+              text={segment.text}
+              query={highlightQuery}
+              active={highlightActive}
+            />
           </span>
         ))}
       </pre>
@@ -430,10 +447,14 @@ function ExecuteToolDetails({
   command,
   output,
   onOutputRendered,
+  highlightQuery,
+  highlightActive = false,
 }: {
   command: string;
   output: string;
   onOutputRendered?: () => void;
+  highlightQuery?: string;
+  highlightActive?: boolean;
 }) {
   const hasCommand = command.length > 0;
   const hasOutput = output.trim().length > 0;
@@ -461,11 +482,22 @@ function ExecuteToolDetails({
               wordBreak: "break-word",
             }}
           >
-            {command}
+            <SearchHighlightedText
+              text={command}
+              query={highlightQuery}
+              active={highlightActive}
+            />
           </pre>
         </div>
       ) : null}
-      {hasOutput ? <AnsiOutput text={output} onRendered={onOutputRendered} /> : null}
+      {hasOutput ? (
+        <AnsiOutput
+          text={output}
+          onRendered={onOutputRendered}
+          highlightQuery={highlightQuery}
+          highlightActive={highlightActive}
+        />
+      ) : null}
     </div>
   );
 }
@@ -499,6 +531,8 @@ export const ToolCallCard = memo(function ToolCallCard({
   sessionKey,
   defaultExpanded = false,
   revealToken,
+  highlightQuery,
+  highlightActive = false,
   viewCache,
   viewCacheKey,
   getFallbackResult,
@@ -938,7 +972,11 @@ export const ToolCallCard = memo(function ToolCallCard({
           <span>{icon}</span>
           {label ? (
             <span style={{ fontWeight: 500, color: "var(--text-primary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%", minWidth: 0 }}>
-              {label}
+              <SearchHighlightedText
+                text={label}
+                query={highlightQuery}
+                active={highlightActive}
+              />
             </span>
           ) : null}
           {isFileChange && displayFileNames.length > 0 ? (
@@ -1017,13 +1055,23 @@ export const ToolCallCard = memo(function ToolCallCard({
         >
           {isUserShell ? (
             hasUserShellOutput ? (
-              <AnsiOutput text={userShellText} onRendered={scrollUserShellDetailsToBottom} />
+              <AnsiOutput
+                text={userShellText}
+                onRendered={scrollUserShellDetailsToBottom}
+                highlightQuery={highlightQuery}
+                highlightActive={highlightActive}
+              />
             ) : loadingDetails ? (
               <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
             ) : detailLoadFailed ? (
               <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
             ) : isRunning ? (
-              <AnsiOutput text={userShellText} onRendered={scrollUserShellDetailsToBottom} />
+              <AnsiOutput
+                text={userShellText}
+                onRendered={scrollUserShellDetailsToBottom}
+                highlightQuery={highlightQuery}
+                highlightActive={highlightActive}
+              />
             ) : (
               <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.noOutput")}</div>
             )
@@ -1032,6 +1080,8 @@ export const ToolCallCard = memo(function ToolCallCard({
               <ExecuteToolDetails
                 command={executeCommand}
                 output={executeOutputText}
+                highlightQuery={highlightQuery}
+                highlightActive={highlightActive}
               />
               {!hasExecuteOutput && loadingDetails ? (
                 <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
@@ -1044,7 +1094,13 @@ export const ToolCallCard = memo(function ToolCallCard({
           ) : detailLoadFailed && !hasContent && !hasLocations && !hasResult && !hasCollabDetails ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
           ) : isCollabTool ? (
-            <CollabToolDetails meta={effectiveMeta} rootId={rootId} onFileClick={onFileClick} />
+            <CollabToolDetails
+              meta={effectiveMeta}
+              rootId={rootId}
+              onFileClick={onFileClick}
+              highlightQuery={highlightQuery}
+              highlightActive={highlightActive}
+            />
           ) : hasStructuredDetails ? (
             <div style={{ display: "flex", flexDirection: "column", gap: "14px", marginTop: "10px" }}>
               {detailSections.map((section, index) => (
@@ -1062,10 +1118,22 @@ export const ToolCallCard = memo(function ToolCallCard({
                       >
                         {section.path}
                       </div>
-                      <MarkdownViewer content={section.markdown} root={rootId || undefined} onFileClick={onFileClick} />
+                      <MarkdownViewer
+                        content={section.markdown}
+                        root={rootId || undefined}
+                        onFileClick={onFileClick}
+                        highlightQuery={highlightQuery}
+                        highlightActive={highlightActive}
+                      />
                     </>
                   ) : (
-                    <MarkdownViewer content={section.markdown} root={rootId || undefined} onFileClick={onFileClick} />
+                    <MarkdownViewer
+                      content={section.markdown}
+                      root={rootId || undefined}
+                      onFileClick={onFileClick}
+                      highlightQuery={highlightQuery}
+                      highlightActive={highlightActive}
+                    />
                   )}
                 </div>
               ))}
@@ -1087,7 +1155,11 @@ export const ToolCallCard = memo(function ToolCallCard({
                   key={`${loc.path}-${loc.line ?? 0}-${idx}`}
                   style={{ wordBreak: "break-all", whiteSpace: "normal" }}
                 >
-                  {normalizeDisplayPath(loc.path, rootPath)}
+                  <SearchHighlightedText
+                    text={normalizeDisplayPath(loc.path, rootPath)}
+                    query={highlightQuery}
+                    active={highlightActive}
+                  />
                   {typeof loc.line === "number" ? `:${loc.line}` : ""}
                 </div>
               ))}
@@ -1098,7 +1170,13 @@ export const ToolCallCard = memo(function ToolCallCard({
           ) : null}
           {!isUserShell && !isExecute && !loadingDetails && !isCollabTool && !hasStructuredDetails && hasResultText && (
             <div style={{ marginTop: "10px" }}>
-              <MarkdownViewer content={result || ""} root={rootId || undefined} onFileClick={onFileClick} />
+              <MarkdownViewer
+                content={result || ""}
+                root={rootId || undefined}
+                onFileClick={onFileClick}
+                highlightQuery={highlightQuery}
+                highlightActive={highlightActive}
+              />
             </div>
           )}
         </div>
@@ -1155,15 +1233,27 @@ function CollabToolDetails({
   meta,
   rootId,
   onFileClick,
+  highlightQuery,
+  highlightActive,
 }: {
   meta?: Record<string, unknown>;
   rootId?: string | null;
   onFileClick?: (path: string) => void;
+  highlightQuery?: string;
+  highlightActive?: boolean;
 }) {
   const prompt = typeof meta?.prompt === "string" ? meta.prompt.trim() : "";
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "10px", minWidth: 0 }}>
-      {prompt ? <MarkdownViewer content={prompt} root={rootId || undefined} onFileClick={onFileClick} /> : null}
+      {prompt ? (
+        <MarkdownViewer
+          content={prompt}
+          root={rootId || undefined}
+          onFileClick={onFileClick}
+          highlightQuery={highlightQuery}
+          highlightActive={highlightActive}
+        />
+      ) : null}
     </div>
   );
 }

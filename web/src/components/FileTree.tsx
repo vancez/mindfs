@@ -242,6 +242,8 @@ type FileTreeProps = {
   onRestartAgent?: (agentName: string) => void | Promise<void>;
   onGoHome?: () => void;
   footerTopContent?: React.ReactNode;
+  searchRequestToken?: number;
+  searchCloseRequestToken?: number;
 };
 
 type AgentConfigFlow = "backup" | "switch";
@@ -1441,6 +1443,8 @@ export function FileTree({
   rootSessionIndicators = {},
   fileMetas = {},
   activeSessionKey,
+  searchRequestToken = 0,
+  searchCloseRequestToken = 0,
   onSortModeChange,
   onShowHiddenFilesChange,
   onRefresh,
@@ -1525,6 +1529,28 @@ export function FileTree({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [projectSearchOpen]);
+  // Ctrl/Cmd+F while this sidebar owns focus: open the file search and focus
+  // its input; repeated presses just re-focus/select the existing query.
+  React.useEffect(() => {
+    if (!searchRequestToken) return;
+    setProjectSearchOpen(true);
+    let frame = 0;
+    let attempts = 0;
+    const focusInput = () => {
+      const input = projectSearchInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+        return;
+      }
+      if (attempts < 5) {
+        attempts += 1;
+        frame = window.requestAnimationFrame(focusInput);
+      }
+    };
+    frame = window.requestAnimationFrame(focusInput);
+    return () => window.cancelAnimationFrame(frame);
+  }, [searchRequestToken]);
   const trimmedProjectSearch = projectSearchQuery.trim();
   React.useEffect(() => {
     projectSearchAbortRef.current?.abort();
@@ -1600,6 +1626,10 @@ export function FileTree({
     setProjectSearchLoading(false);
     setProjectSearchActiveIndex(0);
   }, []);
+  React.useEffect(() => {
+    if (!searchCloseRequestToken) return;
+    closeProjectSearch();
+  }, [closeProjectSearch, searchCloseRequestToken]);
   const openSearchedProjectFile = React.useCallback(
     (filePath: string, fileName: string) => {
       if (!rootId) return;
@@ -4698,6 +4728,7 @@ export function FileTree({
             )}
             <input
               ref={projectSearchInputRef}
+              data-mindfs-file-search-input="1"
               type="text"
               value={projectSearchQuery}
               placeholder={t("fileTree.searchProjectsPlaceholder")}

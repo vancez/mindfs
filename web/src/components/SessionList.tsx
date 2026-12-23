@@ -55,6 +55,7 @@ type SessionListProps = {
   onSearchQueryChange?: (query: string) => void;
   onSearchSubmit?: () => void;
   onSearchBlur?: () => void;
+  searchFocusToken?: number;
   syncingSessionKeys?: Set<string>;
   onSelect?: (session: SessionItem) => void;
   onSync?: (session: SessionItem) => Promise<void> | void;
@@ -315,6 +316,7 @@ export function SessionList({
   onSearchQueryChange,
   onSearchSubmit,
   onSearchBlur,
+  searchFocusToken = 0,
   syncingSessionKeys,
   onSelect,
   onSync,
@@ -420,6 +422,20 @@ export function SessionList({
     searchInputRef.current?.focus();
     searchInputRef.current?.select();
   }, [searchOpen]);
+
+  useEffect(() => {
+    if (!searchFocusToken) return;
+    const focusInput = () => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    if (searchInputRef.current) {
+      focusInput();
+      return;
+    }
+    const frame = window.requestAnimationFrame(focusInput);
+    return () => window.cancelAnimationFrame(frame);
+  }, [searchFocusToken]);
 
   useEffect(() => {
     return () => {
@@ -575,6 +591,7 @@ export function SessionList({
             )}
             <input
               ref={searchInputRef}
+              data-mindfs-session-list-search-input="1"
               type="text"
               value={searchQuery}
               placeholder={t("sessionList.searchPlaceholder")}
@@ -591,6 +608,16 @@ export function SessionList({
                 }, 120);
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (searchResultsMode && onSearchBack) onSearchBack();
+                  else onSearchToggle?.();
+                  return;
+                }
                 if (e.key === "Enter") {
                   e.preventDefault();
                   onSearchSubmit?.();

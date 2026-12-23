@@ -1,4 +1,8 @@
 import React from "react";
+import {
+  countHighlightOccurrences,
+  SearchHighlightedText,
+} from "./SearchHighlight";
 
 type TokenPart =
   | { type: "text"; value: string }
@@ -34,17 +38,43 @@ export function InlineTokenText({
   content,
   isDark = false,
   variant = "default",
+  highlightQuery,
+  highlightActive = false,
+  highlightActiveOccurrence,
 }: {
   content: string;
   isDark?: boolean;
   variant?: "default" | "inverse";
+  highlightQuery?: string;
+  highlightActive?: boolean;
+  highlightActiveOccurrence?: number;
 }) {
   const parts = parseTokenText(content || "");
+  let remainingActive = highlightActiveOccurrence;
   return (
     <>
       {parts.map((part, index) => {
+        const displayText =
+          part.type === "text"
+            ? part.value
+            : part.type === "file"
+              ? basename(part.value)
+              : part.value;
+        const localActiveOccurrence = remainingActive;
+        if (remainingActive !== undefined) {
+          remainingActive -= countHighlightOccurrences(displayText, highlightQuery);
+        }
         if (part.type === "text") {
-          return <React.Fragment key={`text-${index}`}>{part.value}</React.Fragment>;
+          return (
+            <React.Fragment key={`text-${index}`}>
+              <SearchHighlightedText
+                text={displayText}
+                query={highlightQuery}
+                active={highlightActive}
+                activeOccurrence={localActiveOccurrence}
+              />
+            </React.Fragment>
+          );
         }
         const isFile = part.type === "file";
         return (
@@ -74,7 +104,12 @@ export function InlineTokenText({
                 : "none",
             }}
           >
-            {isFile ? basename(part.value) : part.value}
+            <SearchHighlightedText
+              text={displayText}
+              query={highlightQuery}
+              active={highlightActive}
+              activeOccurrence={localActiveOccurrence}
+            />
           </span>
         );
       })}

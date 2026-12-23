@@ -24,13 +24,15 @@ type Props = SessionHeaderActions & {
   pending?: boolean;
   backgroundTasks?: BackgroundTask[];
   chat?: boolean;
+  searchOpen?: boolean;
+  onSearchToggle?: () => void;
   onRootClick?: (root: string) => void;
   onWorktreeClick?: (worktreePath: string) => void;
 };
 
 const itemStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "7px 9px", borderRadius: 7, border: 0, background: "transparent", color: "var(--text-primary)", cursor: "pointer", fontSize: 13, textAlign: "left", whiteSpace: "nowrap" };
 
-export function SessionHeader({ title, sessionKey, rootId, worktree, pending, backgroundTasks, chat = true, onRootClick, onWorktreeClick, onRenameSession, onDeleteSession, onDetachSession, onHandoffPack, onScheduledTask }: Props) {
+export function SessionHeader({ title, sessionKey, rootId, worktree, pending, backgroundTasks, chat = true, searchOpen = false, onSearchToggle, onRootClick, onWorktreeClick, onRenameSession, onDeleteSession, onDetachSession, onHandoffPack, onScheduledTask }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -145,6 +147,33 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ba
         );
       })() : null}
     </h1>
+    {onSearchToggle ? <button
+      type="button"
+      data-mindfs-session-search-toggle="1"
+      onClick={onSearchToggle}
+      aria-label={t(searchOpen ? "session.closeSearch" : "session.search")}
+      title={t(searchOpen ? "session.closeSearch" : "session.search")}
+      aria-expanded={searchOpen}
+      style={{
+        width: "28px",
+        height: "28px",
+        borderRadius: "8px",
+        border: "none",
+        background: searchOpen ? "rgba(0, 0, 0, 0.06)" : "transparent",
+        color: searchOpen ? "var(--accent-color)" : "var(--text-secondary)",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: "pointer",
+        outline: "none",
+        flexShrink: 0,
+      }}
+    >
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7" />
+        <path d="m20 20-3.2-3.2" />
+      </svg>
+    </button> : null}
     <div ref={menu} style={{ position: "relative", flexShrink: 0, display: "flex", alignItems: "center" }}>
       <MoreMenuButton open={open} label={t("sessionList.menu")} onClick={() => setOpen(!open)} />
       {copied ? <span role="status" style={{ position: "absolute", right: 0, top: "100%", whiteSpace: "nowrap", padding: "4px 8px", borderRadius: 6, background: "var(--menu-bg)", color: "var(--text-primary)", fontSize: 12 }}>{t("session.copied")}</span> : null}

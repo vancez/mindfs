@@ -23,6 +23,7 @@ import { scrollElementIntoCenter } from "../services/fileNavigation";
 const EMPTY_OUTLINE: ReturnType<typeof extractMarkdownOutline> = [];
 import { DiagramPreview } from "./DiagramPreview";
 import { highlightCodeToHtml } from "./codeHighlight";
+import { rehypeHighlightSessionSearch } from "./SearchHighlight";
 import "katex/dist/katex.min.css";
 
 const monoFontFamily = [
@@ -575,6 +576,9 @@ function MarkdownViewerInner({
   isVisible = true,
   compactOutline = false,
   showOutline = false,
+  highlightQuery = "",
+  highlightActive = false,
+  highlightActiveOccurrence,
 }: {
   content: string;
   currentPath?: string;
@@ -587,6 +591,9 @@ function MarkdownViewerInner({
   isVisible?: boolean;
   compactOutline?: boolean;
   showOutline?: boolean;
+  highlightQuery?: string;
+  highlightActive?: boolean;
+  highlightActiveOccurrence?: number;
 }) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -597,6 +604,7 @@ function MarkdownViewerInner({
     return "[data-source-line]";
   }, [targetLine]);
   const normalizedContent = useMemo(() => normalizeMarkdownMathDelimiters(content), [content]);
+  const normalizedSearchQuery = useMemo(() => highlightQuery.trim(), [highlightQuery]);
   const outline = useMemo(
     () => (showOutline ? extractMarkdownOutline(normalizedContent) : EMPTY_OUTLINE),
     [normalizedContent, showOutline],
@@ -961,13 +969,13 @@ function MarkdownViewerInner({
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
         remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkTrimQuotedAutolinks]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
-        rehypePlugins={[rehypeRaw, rehypeNormalizeLocalLinks, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex]}
+        rehypePlugins={[rehypeRaw, rehypeNormalizeLocalLinks, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex, [rehypeHighlightSessionSearch, { query: normalizedSearchQuery, active: highlightActive, activeOccurrence: highlightActiveOccurrence }]]}
         urlTransform={transformMarkdownUrl}
         components={markdownComponents}
       >
         {normalizedContent}
     </ReactMarkdown>
-  ), [markdownComponents, normalizedContent]);
+  ), [markdownComponents, normalizedContent, normalizedSearchQuery, highlightActive, highlightActiveOccurrence]);
 
   const viewer = (
     <div
@@ -1062,5 +1070,8 @@ export const MarkdownViewer = memo(MarkdownViewerInner, (prev, next) => (
   prev.targetLineNonce === next.targetLineNonce &&
   prev.isVisible === next.isVisible &&
   prev.compactOutline === next.compactOutline &&
-  prev.showOutline === next.showOutline
+  prev.showOutline === next.showOutline &&
+  prev.highlightQuery === next.highlightQuery &&
+  Boolean(prev.highlightActive) === Boolean(next.highlightActive) &&
+  prev.highlightActiveOccurrence === next.highlightActiveOccurrence
 ));

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { SessionViewer } from '../src/components/SessionViewer';
 import { I18nProvider } from '../src/i18n';
 import { sessionService } from '../src/services/session';
+import { installFocusRegionTracking, setLastFocusRegion } from '../src/services/focusRegion';
 // SessionViewer uses a flex-direction: column-reverse scroller (bottom = 0,
 // top = -(scrollHeight - clientHeight)). These helpers express test gestures
 // and assertions in those coordinates.
@@ -3607,4 +3608,236 @@ Object.assign(window, { runTopAnchorCollapseChecks: async () => {
     collapseAnchorShift: +collapseAnchorShift.toFixed(2),
     reExpandAnchorShift: +reExpandAnchorShift.toFixed(2),
   };
+}});
+
+// In-session content search: the header toggle opens the bar, typing jumps to
+// matches outside the mounted tail window and highlights them, Enter and
+// Shift+Enter cycle with wrap-around, a match inside a collapsed tool output
+// expands the card, and Escape closes and clears the highlights.
+Object.assign(window, {
+  focusRegionTest: {
+    install: installFocusRegionTracking,
+    set: setLastFocusRegion,
+  },
+});
+
+Object.assign(window, { runInSessionSearchChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const waitFor = async (predicate: () => boolean, message: string, timeout = 2000) => {
+    const started = performance.now();
+    while (performance.now() - started < timeout) {
+      if (predicate()) return;
+      await settle(50);
+    }
+    throw new Error(message);
+  };
+  const setInputValue = (input: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const pressKey = (target: EventTarget, key: string, init: KeyboardEventInit = {}) => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }));
+  };
+  const countText = () => document.querySelector<HTMLElement>('[data-mindfs-session-search-count="1"]')?.textContent?.trim() || "";
+  const activeSeq = () => document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]')?.getAttribute("data-session-seq") || "";
+
+  await settle(300);
+  const focusRegionTest = (window as any).focusRegionTest as {
+    install: () => () => void;
+    set: (region: "left" | "right" | "main" | null) => void;
+  };
+  focusRegionTest.install();
+  focusRegionTest.set("main");
+  const toggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!toggle, "missing session search toggle");
+  toggle!.click();
+  await settle(120);
+  const bar = document.querySelector<HTMLElement>('[data-mindfs-session-search="1"]');
+  assert(!!bar, "search bar did not open from header toggle");
+  const input = bar!.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!input, "missing search input");
+  assert(document.activeElement === input, "search input was not focused");
+
+  // A unique match far above the mounted tail window: the jump must remount
+  // the window around the old message and highlight it.
+  setInputValue(input!, "User question 0");
+  await waitFor(() => countText() === "1/1", `expected 1/1 for unique match, got "${countText()}"`);
+  await waitFor(() => activeSeq() === "1", "active search row was not mounted after jump");
+  await settle(200);
+  const firstActive = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]')!;
+  assert(!!firstActive.querySelector("mark.mindfs-session-search-hit"), "active row has no <mark> highlight");
+  const scroller = [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === "auto" && node.querySelector("[data-timeline-index]"),
+  ) as HTMLElement | undefined;
+  assert(!!scroller, "missing transcript scroller");
+  const viewportTop = scroller!.getBoundingClientRect().top;
+  const viewportBottom = scroller!.getBoundingClientRect().bottom;
+  const activeRect = firstActive.getBoundingClientRect();
+  assert(
+    activeRect.bottom > viewportTop && activeRect.top < viewportBottom,
+    "active search row is outside the scroll viewport",
+  );
+
+  // Multiple matches across the session: Enter moves to the next, Shift+Enter
+  // goes back, and navigation wraps.
+  setInputValue(input!, "Agent answer 1");
+  await waitFor(() => countText() === "1/11", `expected 1/11 for Agent answer 1, got "${countText()}"`);
+  await waitFor(() => activeSeq() === "4", "first Agent answer 1 match should be active");
+  assert(
+    !!document.querySelector('[data-mindfs-search-active="1"] .markdown-viewer mark.mindfs-session-search-hit'),
+    "assistant markdown match has no <mark> highlight",
+  );
+  pressKey(input!, "Enter");
+  await waitFor(() => countText() === "2/11", `Enter did not advance to 2/11 (got "${countText()}")`);
+  await waitFor(() => activeSeq() === "22", "second match should be Agent answer 10");
+  pressKey(input!, "Enter", { shiftKey: true });
+  await waitFor(() => countText() === "1/11", `Shift+Enter did not return to 1/11 (got "${countText()}")`);
+  await waitFor(() => activeSeq() === "4", "Shift+Enter did not restore Agent answer 1");
+  pressKey(input!, "Enter", { shiftKey: true });
+  await waitFor(() => countText() === "11/11", `Shift+Enter did not wrap to 11/11 (got "${countText()}")`);
+  await waitFor(() => activeSeq() === "40", "wrapped match should be Agent answer 19");
+
+  // F3 / Shift+F3 step through matches without moving focus out of the input.
+  pressKey(window, "F3");
+  await waitFor(() => countText() === "1/11", `F3 did not wrap to 1/11 (got "${countText()}")`);
+  await waitFor(() => activeSeq() === "4", "F3 should wrap to Agent answer 1");
+  pressKey(window, "F3", { shiftKey: true });
+  await waitFor(() => countText() === "11/11", `Shift+F3 did not wrap back to 11/11 (got "${countText()}")`);
+  await waitFor(() => activeSeq() === "40", "Shift+F3 should wrap back to Agent answer 19");
+
+  // No matches disables navigation and clears the highlight marks.
+  setInputValue(input!, "zzzz-no-such-content");
+  await waitFor(
+    () => countText().length > 0 && !/^\d+\/\d+$/.test(countText()),
+    `expected no-match label, got "${countText()}"`,
+  );
+  assert((document.querySelector('[data-mindfs-session-search-prev="1"]') as HTMLButtonElement).disabled, "prev should be disabled with no matches");
+  assert((document.querySelector('[data-mindfs-session-search-next="1"]') as HTMLButtonElement).disabled, "next should be disabled with no matches");
+  assert(!document.querySelector("mark.mindfs-session-search-hit"), "highlights remained after clearing matches");
+
+  // Escape closes the bar and clears marks.
+  setInputValue(input!, "Agent answer 7");
+  await waitFor(() => countText() === "1/1", `expected 1/1 for Agent answer 7, got "${countText()}"`);
+  pressKey(input!, "Escape");
+  await settle(150);
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "Escape did not close search bar");
+  assert(!document.querySelector("mark.mindfs-session-search-hit"), "closing search left highlight marks");
+
+  // While our search bar is closed, F3 belongs to the browser's native find
+  // (or other handlers): it must not be intercepted or reopen the bar.
+  const closedF3 = new KeyboardEvent("keydown", { key: "F3", code: "F3", bubbles: true, cancelable: true });
+  window.dispatchEvent(closedF3);
+  await settle(120);
+  assert(!closedF3.defaultPrevented, "F3 was intercepted while session search was closed");
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "F3 reopened session search while closed");
+
+  // Only the middle region owns Ctrl+F for the session viewer. A sidebar
+  // region or an unrecorded region must leave the event to that region or to
+  // the browser's native find.
+  focusRegionTest.set("right");
+  const rightRegionCtrlF = new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true });
+  window.dispatchEvent(rightRegionCtrlF);
+  assert(!rightRegionCtrlF.defaultPrevented, "Ctrl+F was intercepted while a sidebar region owned focus");
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "Ctrl+F opened session search from a sidebar region");
+  focusRegionTest.set(null);
+  const nullRegionCtrlF = new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true });
+  window.dispatchEvent(nullRegionCtrlF);
+  assert(!nullRegionCtrlF.defaultPrevented, "Ctrl+F was intercepted with no recorded focus region");
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "Ctrl+F opened session search with no recorded focus region");
+  focusRegionTest.set("main");
+
+  // Ctrl+F reopens with the previous query and focuses the input.
+  pressKey(window, "f", { ctrlKey: true });
+  await settle(150);
+  const reopened = document.querySelector<HTMLElement>('[data-mindfs-session-search="1"]');
+  assert(!!reopened, "Ctrl+F did not open session search");
+  const reopenedInput = reopened!.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!reopenedInput, "missing search input after Ctrl+F reopen");
+  assert(reopenedInput!.value === "Agent answer 7", `Ctrl+F reopen lost previous query ("${reopenedInput!.value}")`);
+  assert(document.activeElement === reopenedInput, "Ctrl+F did not focus search input");
+
+  // A second Ctrl+F from inside the focused search input hands over to the
+  // browser's native find (the event is not prevented) and closes our bar;
+  // the same applies when the IME reports key="Process" with code="KeyF".
+  const secondCtrlF = new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true });
+  reopenedInput!.dispatchEvent(secondCtrlF);
+  assert(!secondCtrlF.defaultPrevented, "second Ctrl+F should reach the browser's native find");
+  await waitFor(() => !document.querySelector('[data-mindfs-session-search="1"]'), "second Ctrl+F did not close in-session search bar");
+  pressKey(window, "f", { ctrlKey: true });
+  await settle(150);
+  const reopenedAfterHandover = document.querySelector<HTMLElement>('[data-mindfs-session-search="1"]');
+  assert(!!reopenedAfterHandover, "Ctrl+F did not reopen session search after handover");
+  const handoverInput = reopenedAfterHandover!.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!handoverInput, "missing search input after handover reopen");
+  assert(handoverInput!.value === "Agent answer 7", `handover reopen lost previous query ("${handoverInput!.value}")`);
+  assert(document.activeElement === handoverInput, "reopened search input was not focused");
+  const imeCtrlF = new KeyboardEvent("keydown", { key: "Process", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true });
+  handoverInput!.dispatchEvent(imeCtrlF);
+  assert(!imeCtrlF.defaultPrevented, "IME-style second Ctrl+F should reach the browser's native find");
+  await waitFor(() => !document.querySelector('[data-mindfs-session-search="1"]'), "IME-style second Ctrl+F did not close in-session search bar");
+
+  // The active occurrence inside one message gets the distinct active
+  // highlight and moves as navigation advances.
+  (window as any).check.replaceSession({
+    key: "search-occurrence",
+    exchanges: [{ seq: 1, role: "agent", content: "alpha beta alpha gamma alpha", timestamp: "2026-09-28T00:00:00Z" }],
+    exchange_aux: {},
+  });
+  await settle(300);
+  const occurrenceToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!occurrenceToggle, "missing search toggle for occurrence session");
+  occurrenceToggle!.click();
+  await settle(120);
+  const occurrenceInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!occurrenceInput, "missing search input for occurrence session");
+  setInputValue(occurrenceInput!, "alpha");
+  await waitFor(() => countText() === "1/3", `expected 1/3 for alpha, got "${countText()}"`);
+  const activeMarkFlags = () =>
+    [...document.querySelectorAll('[data-mindfs-search-active="1"] mark.mindfs-session-search-hit')]
+      .map((mark) => mark.classList.contains("mindfs-session-search-hit-active"));
+  await waitFor(() => activeMarkFlags().length === 3, "expected three alpha highlights");
+  assert(
+    JSON.stringify(activeMarkFlags()) === JSON.stringify([true, false, false]),
+    `first occurrence should be active (${JSON.stringify(activeMarkFlags())})`,
+  );
+  pressKey(occurrenceInput!, "Enter");
+  await waitFor(() => countText() === "2/3", `Enter did not reach 2/3 (got "${countText()}")`);
+  await waitFor(
+    () => JSON.stringify(activeMarkFlags()) === JSON.stringify([false, true, false]),
+    `second occurrence should be active (${JSON.stringify(activeMarkFlags())})`,
+  );
+  pressKey(occurrenceInput!, "Enter");
+  await waitFor(() => countText() === "3/3", `Enter did not reach 3/3 (got "${countText()}")`);
+  await waitFor(
+    () => JSON.stringify(activeMarkFlags()) === JSON.stringify([false, false, true]),
+    `third occurrence should be active (${JSON.stringify(activeMarkFlags())})`,
+  );
+  pressKey(occurrenceInput!, "Escape");
+  await settle(120);
+
+  // A match inside collapsed tool output expands the card and highlights the
+  // terminal output.
+  (window as any).check.short();
+  await settle(350);
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "session switch should close search");
+  const shortToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!shortToggle, "missing search toggle after session switch");
+  shortToggle!.click();
+  await settle(120);
+  const shortInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!shortInput, "missing search input after session switch");
+  setInputValue(shortInput!, "SHELL READY");
+  await waitFor(() => countText() === "1/1", `expected 1/1 for SHELL READY, got "${countText()}"`);
+  await waitFor(() => {
+    const active = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]');
+    return !!active && (active.textContent || "").includes("SHELL READY");
+  }, "tool output match did not expand the card");
+  const activeToolRow = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]')!;
+  await waitFor(
+    () => !!activeToolRow.querySelector("mark.mindfs-session-search-hit"),
+    "expanded tool output has no highlight mark",
+  );
+  return { passed: true };
 }});

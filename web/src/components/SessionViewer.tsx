@@ -33,7 +33,19 @@ import { DEFAULT_REPLY_INFO_PREFERENCES, useReplyInfoPreferences } from "../serv
 import { ReplyInfoMenu } from "./ReplyInfoMenu";
 import { ForkSessionButton } from "./ForkSessionButton";
 import { SessionHeader, type SessionHeaderActions } from "./SessionHeader";
+import { SessionContentSearchBar } from "./SessionContentSearchBar";
+import { SearchHighlightedText } from "./SearchHighlight";
+import {
+  computeProseMatchOccurrence,
+  searchSessionTimeline,
+  sessionSearchMatchKey,
+  type SessionSearchMatch,
+} from "./sessionSearch";
 import { resolveSessionWorktreeBadge, type WorktreeLookupItem } from "../services/sessionWorktree";
+import {
+  getLastFocusRegion,
+  isFocusRegionTrackingInstalled,
+} from "../services/focusRegion";
 
 type SessionItem = {
   key?: string;
@@ -519,10 +531,16 @@ function PlanUpdateCard({
   content,
   rootId,
   onFileClick,
+  highlightQuery,
+  highlightActive,
+  highlightActiveOccurrence,
 }: {
   content: string;
   rootId?: string | null;
   onFileClick?: (path: string) => void;
+  highlightQuery?: string;
+  highlightActive?: boolean;
+  highlightActiveOccurrence?: number;
 }) {
   return (
     <div
@@ -547,7 +565,14 @@ function PlanUpdateCard({
         Plan
       </div>
       <div style={{ padding: "10px" }}>
-        <MarkdownViewer content={content || ""} root={rootId || undefined} onFileClick={onFileClick} />
+        <MarkdownViewer
+          content={content || ""}
+          root={rootId || undefined}
+          onFileClick={onFileClick}
+          highlightQuery={highlightQuery}
+          highlightActive={highlightActive}
+          highlightActiveOccurrence={highlightActiveOccurrence}
+        />
       </div>
     </div>
   );
@@ -655,7 +680,15 @@ function CompactNoticeCard({
   );
 }
 
-function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
+function TodoUpdateCard({
+  todoUpdate,
+  highlightQuery,
+  highlightActive,
+}: {
+  todoUpdate: TodoUpdate;
+  highlightQuery?: string;
+  highlightActive?: boolean;
+}) {
   const items = Array.isArray(todoUpdate?.items) ? todoUpdate.items : [];
   return (
     <div
@@ -718,7 +751,12 @@ function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
                 textDecoration: checked || skipped ? "line-through" : "none",
               }}
             >
-              {marker} {label}
+              {marker}{" "}
+              <SearchHighlightedText
+                text={label}
+                query={highlightQuery}
+                active={highlightActive}
+              />
               {suffix}
             </div>
           );
@@ -728,7 +766,15 @@ function TodoUpdateCard({ todoUpdate }: { todoUpdate: TodoUpdate }) {
   );
 }
 
-function TaskListCard({ tasksUpdate }: { tasksUpdate: TaskListUpdate }) {
+function TaskListCard({
+  tasksUpdate,
+  highlightQuery,
+  highlightActive,
+}: {
+  tasksUpdate: TaskListUpdate;
+  highlightQuery?: string;
+  highlightActive?: boolean;
+}) {
   const { t } = useI18n();
   const items = Array.isArray(tasksUpdate?.items) ? tasksUpdate.items : [];
   if (!items.length) {
@@ -762,13 +808,25 @@ function TaskListCard({ tasksUpdate }: { tasksUpdate: TaskListUpdate }) {
         {t("taskList.title")}
       </div>
       <div style={{ padding: "10px" }}>
-        <TaskListRows items={items} />
+        <TaskListRows
+          items={items}
+          highlightQuery={highlightQuery}
+          highlightActive={highlightActive}
+        />
       </div>
     </div>
   );
 }
 
-function TaskListRows({ items }: { items: TaskItem[] }) {
+function TaskListRows({
+  items,
+  highlightQuery,
+  highlightActive,
+}: {
+  items: TaskItem[];
+  highlightQuery?: string;
+  highlightActive?: boolean;
+}) {
   const { t } = useI18n();
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
@@ -829,7 +887,11 @@ function TaskListRows({ items }: { items: TaskItem[] }) {
               {completed ? "☑" : failed ? "✕" : skipped ? "–" : running ? "◐" : "☐"}
             </span>
             <span style={{ minWidth: 0 }}>
-              {label}
+              <SearchHighlightedText
+                text={label}
+                query={highlightQuery}
+                active={highlightActive}
+              />
               {statusSuffix ? (
                 <span
                   style={{ color: failed ? "#ef4444" : "var(--text-secondary)", fontSize: "11px" }}
@@ -1733,6 +1795,7 @@ type WindowState = {
 
 const EMPTY_EXCHANGES: NonNullable<SessionItem["exchanges"]> = [];
 const EMPTY_EXCHANGE_AUX: Record<string, ExchangeAux[]> = {};
+const EMPTY_SESSION_SEARCH_MATCHES: SessionSearchMatch[] = [];
 
 function SessionViewerInner({
   session,
@@ -1846,11 +1909,22 @@ function SessionViewerInner({
     Record<string, ToolCall>
   >({});
   const reconciledCheckRef = useRef<Set<string>>(new Set());
+  const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
+  const [sessionSearchQuery, setSessionSearchQuery] = useState("");
+  const [sessionSearchActive, setSessionSearchActive] = useState(0);
+  const [sessionSearchRevealToken, setSessionSearchRevealToken] = useState(0);
+  const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionSearchRootRef = useRef<HTMLDivElement | null>(null);
+  const lastSessionSearchJumpKeyRef = useRef("");
   useEffect(() => {
     setBackgroundTasksExpanded(false);
     setLocatedToolCall(null);
     setReconciledToolCalls({});
     reconciledCheckRef.current = new Set();
+    setSessionSearchOpen(false);
+    setSessionSearchQuery("");
+    setSessionSearchActive(0);
+    lastSessionSearchJumpKeyRef.current = "";
   }, [rootId, sessionKey]);
   useEffect(
     () => () => {
@@ -1973,6 +2047,59 @@ function SessionViewerInner({
   turnModelRef.current = turnModel;
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
+
+  // In-session content search over the loaded transcript timeline.
+  const sessionSearchMatches: SessionSearchMatch[] = useMemo(
+    () =>
+      sessionSearchOpen ? searchSessionTimeline(timeline, sessionSearchQuery) : [],
+    [sessionSearchOpen, timeline, sessionSearchQuery],
+  );
+  const sessionSearchMatchCount = sessionSearchMatches.length;
+  const activeSessionSearchIndex =
+    sessionSearchMatchCount > 0
+      ? Math.min(Math.max(sessionSearchActive, 0), sessionSearchMatchCount - 1)
+      : -1;
+  const activeSessionSearchMatch =
+    activeSessionSearchIndex >= 0
+      ? sessionSearchMatches[activeSessionSearchIndex]
+      : null;
+  const sessionSearchHighlightQuery = sessionSearchQuery.trim();
+  const sessionSearchMatchesByItem = useMemo(() => {
+    const byItem = new Map<number, SessionSearchMatch[]>();
+    for (const match of sessionSearchMatches) {
+      const list = byItem.get(match.itemIndex);
+      if (list) list.push(match);
+      else byItem.set(match.itemIndex, [match]);
+    }
+    return byItem;
+  }, [sessionSearchMatches]);
+  const openSessionSearch = useCallback(() => {
+    setSessionSearchOpen(true);
+  }, []);
+  const closeSessionSearch = useCallback(() => {
+    // Keep the query so reopening the bar (or pressing F3) continues from the
+    // previous search; matches/highlights are only computed while open.
+    setSessionSearchOpen(false);
+    setSessionSearchActive(0);
+  }, []);
+  const toggleSessionSearch = useCallback(() => {
+    if (sessionSearchOpen) closeSessionSearch();
+    else openSessionSearch();
+  }, [closeSessionSearch, openSessionSearch, sessionSearchOpen]);
+  const handleSessionSearchQueryChange = useCallback((value: string) => {
+    setSessionSearchQuery(value);
+    setSessionSearchActive(0);
+  }, []);
+  const stepSessionSearch = useCallback(
+    (delta: number) => {
+      if (sessionSearchMatchCount === 0) return;
+      setSessionSearchActive((prev) => {
+        const current = Math.min(Math.max(prev, 0), sessionSearchMatchCount - 1);
+        return (current + delta + sessionSearchMatchCount) % sessionSearchMatchCount;
+      });
+    },
+    [sessionSearchMatchCount],
+  );
 
   const appliedRestoreNonceRef = useRef<number>(0);
   const appliedRestoreWindowNonceRef = useRef<number>(0);
@@ -2976,6 +3103,120 @@ function SessionViewerInner({
     },
     [endTopBounceAbsorb, scrollNodeToCenter, stopScrollMomentum],
   );
+
+  // Scroll to the active in-session search match whenever it changes and
+  // re-arm card expansion so collapsed matches reveal their detail.
+  useEffect(() => {
+    if (!sessionSearchOpen) {
+      lastSessionSearchJumpKeyRef.current = "";
+      return;
+    }
+    if (!activeSessionSearchMatch) {
+      return;
+    }
+    const key = sessionSearchMatchKey(activeSessionSearchMatch);
+    if (lastSessionSearchJumpKeyRef.current === key) {
+      return;
+    }
+    lastSessionSearchJumpKeyRef.current = key;
+    setSessionSearchRevealToken((token) => token + 1);
+    jumpToTimelineIndex(activeSessionSearchMatch.itemIndex);
+  }, [activeSessionSearchMatch, jumpToTimelineIndex, sessionSearchOpen]);
+
+  // Ctrl/Cmd+F opens the in-session search instead of the browser find bar;
+  // F3 / Shift+F3 step through matches only while our search bar is open so
+  // the browser's own find (or other handlers) keeps F3/Enter when it is
+  // active. Drawer viewers only claim shortcuts while focus is inside them.
+  useEffect(() => {
+    if (!sessionKey) return;
+    const viewerOwnsShortcut = (event: KeyboardEvent) => {
+      if (interactionMode !== "drawer") return true;
+      const root = sessionSearchRootRef.current;
+      const target = event.target as Node | null;
+      const active = document.activeElement;
+      return (
+        !!root &&
+        !!((target && root.contains(target)) || (active && root.contains(active)))
+      );
+    };
+    const focusSearchInput = () => {
+      const focus = () => {
+        sessionSearchInputRef.current?.focus();
+        sessionSearchInputRef.current?.select();
+      };
+      if (sessionSearchInputRef.current) {
+        focus();
+      } else {
+        window.requestAnimationFrame(focus);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const key = `${event.key || ""}`;
+      const code = `${event.code || ""}`;
+      if (key === "Escape" && sessionSearchOpen) {
+        if (event.isComposing || event.keyCode === 229) return;
+        const target = event.target as HTMLElement | null;
+        const tag = `${target?.tagName || ""}`.toLowerCase();
+        if (tag !== "input" && tag !== "textarea" && !target?.isContentEditable) {
+          closeSessionSearch();
+        }
+        return;
+      }
+      if (sessionSearchOpen && (code === "F3" || key === "F3")) {
+        if (!viewerOwnsShortcut(event)) return;
+        event.preventDefault();
+        if (sessionSearchMatchCount === 0) return;
+        stepSessionSearch(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (event.shiftKey || event.altKey || !(event.ctrlKey || event.metaKey)) {
+        return;
+      }
+      if (code !== "KeyF" && key.toLowerCase() !== "f") {
+        return;
+      }
+      // Only the middle region owns in-session search. When the last click or
+      // focus was in a sidebar or no region was recorded yet, other handlers
+      // (or the browser's native find) handle Ctrl/Cmd+F. Standalone viewers
+      // (stories/tests without the app shell tracker) keep the shortcut.
+      if (
+        isFocusRegionTrackingInstalled() &&
+        getLastFocusRegion() !== "main"
+      ) {
+        return;
+      }
+      if (!viewerOwnsShortcut(event)) {
+        return;
+      }
+      const input = sessionSearchInputRef.current;
+      const inputFocused =
+        !!input && (event.target === input || document.activeElement === input);
+      if (sessionSearchOpen && inputFocused) {
+        // A second Ctrl/Cmd+F from inside our search input hands over to the
+        // browser's native find bar: close our search and do not prevent the
+        // default action.
+        closeSessionSearch();
+        return;
+      }
+      event.preventDefault();
+      setSessionSearchOpen(true);
+      if (input && document.activeElement === input) {
+        if (!event.isComposing) input.select();
+      } else {
+        focusSearchInput();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    closeSessionSearch,
+    interactionMode,
+    sessionKey,
+    sessionSearchMatchCount,
+    sessionSearchOpen,
+    stepSessionSearch,
+  ]);
 
   const locateToolCallInTimeline = useCallback(
     (target: { callId?: string; taskId?: string }): boolean => {
@@ -4572,10 +4813,39 @@ function SessionViewerInner({
     const entry = turnModel.entries[idx];
     const renderKey = entry?.renderKey || item.id || `${item.type}-${idx}`;
     const timelineItemKey = `${rootId}:${sessionKey}:${renderKey}`;
+    const itemSearchMatches =
+      sessionSearchMatchesByItem.get(idx) || EMPTY_SESSION_SEARCH_MATCHES;
+    const hasSessionSearchMatch = itemSearchMatches.length > 0;
+    const isActiveSessionSearchMatch =
+      activeSessionSearchMatch?.itemIndex === idx;
+    const activeSearchFieldOccurrence =
+      isActiveSessionSearchMatch && activeSessionSearchMatch
+        ? itemSearchMatches.filter(
+            (match) =>
+              match.field === activeSessionSearchMatch.field &&
+              match.start < activeSessionSearchMatch.start,
+          ).length
+        : undefined;
+    const itemSearchQuery = hasSessionSearchMatch
+      ? sessionSearchHighlightQuery
+      : "";
+    const itemSearchRevealToken =
+      isActiveSessionSearchMatch && activeSessionSearchMatch?.requiresExpand
+        ? sessionSearchRevealToken
+        : undefined;
+    const searchRowStyle: React.CSSProperties | null = isActiveSessionSearchMatch
+      ? {
+          borderRadius: 10,
+          boxShadow:
+            "0 0 0 2px rgba(217, 119, 6, 0.55), 0 0 0 6px rgba(245, 158, 11, 0.16)",
+        }
+      : null;
     const rowAttrs = {
       "data-timeline-index": idx,
       "data-anchor-key": renderKey,
       "data-item-type": item.type,
+      "data-mindfs-search-match": hasSessionSearchMatch ? "1" : undefined,
+      "data-mindfs-search-active": isActiveSessionSearchMatch ? "1" : undefined,
     };
     if (item.type === "thought") {
       const thoughtCacheKey =
@@ -4587,11 +4857,15 @@ function SessionViewerInner({
           key={timelineItemKey}
           {...rowAttrs}
           data-thought-id={item.thoughtId || undefined}
-          style={{ marginTop: spacing }}
+          style={{ marginTop: spacing, ...(searchRowStyle || {}) }}
         >
           <ThinkingBlock
             content={item.content || ""}
             defaultExpanded={toolViewCache.expanded.get(thoughtCacheKey) ?? false}
+            revealToken={itemSearchRevealToken}
+            highlightQuery={itemSearchQuery}
+            highlightActive={isActiveSessionSearchMatch}
+            highlightActiveOccurrence={activeSearchFieldOccurrence}
             onExpandedChange={(expanded) => {
               toolViewCache.expanded.set(thoughtCacheKey, expanded);
               if (expanded) pauseSessionFollowing();
@@ -4634,6 +4908,7 @@ function SessionViewerInner({
                     "0 0 0 2px rgba(217, 119, 6, 0.55), 0 0 0 6px rgba(245, 158, 11, 0.16)",
                 }
               : null),
+            ...(searchRowStyle || {}),
           }}
         >
           {isAskUser ? (
@@ -4671,7 +4946,11 @@ function SessionViewerInner({
               rootId={rootId}
               sessionKey={sessionKey}
               defaultExpanded={shouldDefaultExpandTool}
-              revealToken={isLocatedToolCard ? locatedToolCall?.token : undefined}
+              revealToken={
+                isLocatedToolCard ? locatedToolCall?.token : itemSearchRevealToken
+              }
+              highlightQuery={itemSearchQuery}
+              highlightActive={isActiveSessionSearchMatch}
               onExpand={pauseSessionFollowing}
               onCollapse={prepareCollapseAnchor}
               onLayoutAdjust={reconcileReadingAnchor}
@@ -4683,25 +4962,57 @@ function SessionViewerInner({
     }
     if (item.type === "todo") {
       return (
-        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
-          <TodoUpdateCard todoUpdate={item.todoUpdate} />
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          style={{ marginTop: spacing, ...(searchRowStyle || {}) }}
+        >
+          <TodoUpdateCard
+            todoUpdate={item.todoUpdate}
+            highlightQuery={itemSearchQuery}
+            highlightActive={isActiveSessionSearchMatch}
+          />
         </div>
       );
     }
     if (item.type === "tasks") {
       return (
-        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
-          <TaskListCard tasksUpdate={item.tasksUpdate} />
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          style={{ marginTop: spacing, ...(searchRowStyle || {}) }}
+        >
+          <TaskListCard
+            tasksUpdate={item.tasksUpdate}
+            highlightQuery={itemSearchQuery}
+            highlightActive={isActiveSessionSearchMatch}
+          />
         </div>
       );
     }
     if (item.type === "plan") {
+      const planProseOccurrence =
+        isActiveSessionSearchMatch &&
+        activeSessionSearchMatch?.field === "content"
+          ? computeProseMatchOccurrence(
+              item.planUpdate?.content || "",
+              sessionSearchHighlightQuery,
+              activeSessionSearchMatch.start,
+            )
+          : undefined;
       return (
-        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          style={{ marginTop: spacing, ...(searchRowStyle || {}) }}
+        >
           <PlanUpdateCard
             content={item.planUpdate?.content || ""}
             rootId={rootId}
             onFileClick={handleMarkdownFileClick}
+            highlightQuery={itemSearchQuery}
+            highlightActive={isActiveSessionSearchMatch}
+            highlightActiveOccurrence={planProseOccurrence}
           />
         </div>
       );
@@ -4719,6 +5030,16 @@ function SessionViewerInner({
       );
     }
     const isUser = item.type === "user_text";
+    const assistantHighlightOccurrence =
+      !isUser &&
+      isActiveSessionSearchMatch &&
+      activeSessionSearchMatch?.field === "content"
+        ? computeProseMatchOccurrence(
+            item.content || "",
+            sessionSearchHighlightQuery,
+            activeSessionSearchMatch.start,
+          )
+        : undefined;
     const userMessageIndex = isUser
       ? entry?.userIndex
       : undefined;
@@ -4811,6 +5132,7 @@ function SessionViewerInner({
           position: "relative",
           display: "flex",
           flexDirection: "column",
+          ...(searchRowStyle || {}),
         }}
       >
         {isUser ? (
@@ -4954,6 +5276,9 @@ function SessionViewerInner({
                       content={displayContent}
                       isDark={false}
                       variant="inverse"
+                      highlightQuery={itemSearchQuery}
+                      highlightActive={isActiveSessionSearchMatch}
+                      highlightActiveOccurrence={activeSearchFieldOccurrence}
                     />
                   </div>
                 ) : null}
@@ -4981,6 +5306,9 @@ function SessionViewerInner({
                   content={displayContent}
                   isDark={false}
                   variant="inverse"
+                  highlightQuery={itemSearchQuery}
+                  highlightActive={isActiveSessionSearchMatch}
+                  highlightActiveOccurrence={activeSearchFieldOccurrence}
                 />
               </div>
             ) : null}
@@ -5190,6 +5518,9 @@ function SessionViewerInner({
                 content={item.content || ""}
                 root={rootId || undefined}
                 onFileClick={handleMarkdownFileClick}
+                highlightQuery={itemSearchQuery}
+                highlightActive={isActiveSessionSearchMatch}
+                highlightActiveOccurrence={assistantHighlightOccurrence}
               />
             </div>
             {!hideAssistantMeta && (
@@ -5583,6 +5914,7 @@ function SessionViewerInner({
 
   return (
     <div
+      ref={sessionSearchRootRef}
       style={{
         flex: 1,
         minHeight: 0,
@@ -5605,6 +5937,8 @@ function SessionViewerInner({
           pending={isAwaiting}
           backgroundTasks={backgroundTasks}
           chat={!session.type || session.type === "chat"}
+          searchOpen={sessionSearchOpen}
+          onSearchToggle={toggleSessionSearch}
           onRootClick={onRootClick}
           onWorktreeClick={onWorktreeClick}
           onRenameSession={onRenameSession}
@@ -5614,6 +5948,18 @@ function SessionViewerInner({
           onScheduledTask={onScheduledTask}
         />
       )}
+      {sessionSearchOpen ? (
+        <SessionContentSearchBar
+          query={sessionSearchQuery}
+          onQueryChange={handleSessionSearchQueryChange}
+          activeIndex={activeSessionSearchIndex}
+          totalMatches={sessionSearchMatchCount}
+          onPrevious={() => stepSessionSearch(-1)}
+          onNext={() => stepSessionSearch(1)}
+          onClose={closeSessionSearch}
+          inputRef={sessionSearchInputRef}
+        />
+      ) : null}
 
       {/* 滚动容器 */}
       <div style={{ flex: 1, minHeight: 0, minWidth: 0, position: "relative" }}>

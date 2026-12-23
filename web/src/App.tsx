@@ -160,6 +160,10 @@ import {
 import { appPath, appURL, isRelayNodePage } from "./services/base";
 import { useRefreshSpin } from "./hooks";
 import { copyText } from "./services/clipboard";
+import {
+  getLastFocusRegion,
+  installFocusRegionTracking,
+} from "./services/focusRegion";
 import { triggerUpdate, type UpdateState } from "./services/update";
 import {
   cancelScheduledWebViewCacheClear,
@@ -1719,6 +1723,9 @@ export function App({ onGoHome }: AppProps) {
   const [sessionSearchAppliedQuery, setSessionSearchAppliedQuery] = useState("");
   const [sessionSearchResults, setSessionSearchResults] = useState<SessionItem[]>([]);
   const [sessionSearchLoading, setSessionSearchLoading] = useState(false);
+  const [sessionSearchFocusToken, setSessionSearchFocusToken] = useState(0);
+  const [fileSearchRequestToken, setFileSearchRequestToken] = useState(0);
+  const [fileSearchCloseToken, setFileSearchCloseToken] = useState(0);
   const [syncingSessionKeys, setSyncingSessionKeys] = useState<Set<string>>(
     () => new Set(),
   );
@@ -3046,6 +3053,82 @@ export function App({ onGoHome }: AppProps) {
   useEffect(() => {
     selectedSessionRef.current = selectedSession;
   }, [selectedSession]);
+  // Track which shell region (left sidebar, right sidebar, middle content) was
+  // last clicked or focused; Ctrl/Cmd+F routes to that region's own search.
+  useEffect(() => installFocusRegionTracking(), []);
+  // Ctrl/Cmd+F in either sidebar opens that sidebar's search. A second
+  // Ctrl/Cmd+F from inside that search input closes our search and lets the
+  // browser's native find take over. Middle content is handled by
+  // SessionViewer when a session is open; with no recalled focus region or no
+  // session in the middle, native find runs.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const closeSessionListSearch = () => {
+      setSessionSearchOpen(false);
+      setSessionSearchResultsMode(false);
+      setSessionSearchQuery("");
+      setSessionSearchAppliedQuery("");
+      setSessionSearchResults([]);
+      setSessionSearchLoading(false);
+    };
+    const handleFindShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.shiftKey || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+      const code = `${event.code || ""}`;
+      const key = `${event.key || ""}`.toLowerCase();
+      if (code !== "KeyF" && key !== "f") return;
+      const region = getLastFocusRegion();
+      if (!region || region === "main") return;
+      if (interactionModeRef.current === "drawer") return;
+      const focusedMatches = (selector: string) => {
+        const matches = (node: EventTarget | Node | null) =>
+          node instanceof Element && !!node.closest(selector);
+        return matches(event.target) || matches(document.activeElement);
+      };
+      const sideContent =
+        region === "left"
+          ? sidebarsSwapped
+            ? "session"
+            : "file"
+          : sidebarsSwapped
+            ? "file"
+            : "session";
+      if (sideContent === "file") {
+        if (focusedMatches("[data-mindfs-file-search-input='1']")) {
+          // Second Ctrl/Cmd+F inside our file search: hand over to native find.
+          setFileSearchCloseToken((token) => token + 1);
+          return;
+        }
+        event.preventDefault();
+        setIsLeftOpen(true);
+        setFileSearchRequestToken((token) => token + 1);
+        return;
+      }
+      if (sessionListModeRef.current !== "local") return;
+      if (
+        sessionSearchOpen &&
+        focusedMatches("[data-mindfs-session-list-search-input='1']")
+      ) {
+        // Second Ctrl/Cmd+F inside our session list search: hand over to
+        // native find and close the in-sidebar search.
+        closeSessionListSearch();
+        return;
+      }
+      event.preventDefault();
+      setIsRightOpen(true);
+      if (!sessionSearchOpen) {
+        setSessionSearchResultsMode(false);
+        setSessionSearchQuery("");
+        setSessionSearchAppliedQuery("");
+        setSessionSearchResults([]);
+        setSessionSearchLoading(false);
+        setSessionSearchOpen(true);
+      }
+      setSessionSearchFocusToken((token) => token + 1);
+    };
+    window.addEventListener("keydown", handleFindShortcut);
+    return () => window.removeEventListener("keydown", handleFindShortcut);
+  }, [sessionSearchOpen, sidebarsSwapped]);
   useEffect(() => {
     if (selectedSession || activeBoundSessionKey || interactionMode !== "main") {
       setPendingPlanMode(false);
@@ -16052,6 +16135,7 @@ export function App({ onGoHome }: AppProps) {
       />
     ) : (
       <SessionList
+        searchFocusToken={sessionSearchFocusToken}
         sessions={
           sessionSearchOpen && sessionSearchResultsMode
             ? sessionSearchResults
@@ -16328,6 +16412,8 @@ export function App({ onGoHome }: AppProps) {
         onOpenRight={() => setIsRightOpen(true)}
         sidebar={
           <FileTree
+            searchRequestToken={fileSearchRequestToken}
+            searchCloseRequestToken={fileSearchCloseToken}
             entries={rootEntries}
             childrenByPath={entriesByPath}
             expanded={expanded}

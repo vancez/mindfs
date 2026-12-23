@@ -1473,3 +1473,38 @@ body[data-plugin-theme="1"] [data-slot="drawer-content"] {
   padding: 0 10px 10px;
   max-height: 200px;
 }
+
+/* In-session search match highlights (<mark> nodes; fixed dark text keeps
+   them readable on both light and dark transcript backgrounds). */
+.mindfs-session-search-hit {
+  background: #fde68a;
+  color: #1f2937;
+  border-radius: 2px;
+  padding: 0 1px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.mindfs-session-search-hit.mindfs-session-search-hit-active {
+  background: #f97316;
+  color: #111827;
+  box-shadow: 0 0 0 2px rgba(154, 52, 18, 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .mindfs-session-search-hit {
+    background: #facc15;
+  }
+
+  :root:not([data-theme]) .mindfs-session-search-hit.mindfs-session-search-hit-active {
+    background: #f97316;
+  }
+}
+
+:root[data-theme="dark"] .mindfs-session-search-hit {
+  background: #facc15;
+}
+
+:root[data-theme="dark"] .mindfs-session-search-hit.mindfs-session-search-hit-active {
+  background: #f97316;
+}

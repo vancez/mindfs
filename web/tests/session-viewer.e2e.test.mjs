@@ -572,4 +572,13 @@ registerSessionViewerChecks([
       );
     },
   },
+  // In-session content search: header toggle and Ctrl+F open the find bar,
+  // matches outside the mounted tail window jump into view with <mark>
+  // highlights, Enter/Shift+Enter cycle with wrap-around, no-match disables
+  // navigation, Escape closes and clears, and a match inside collapsed tool
+  // output expands the card to show the highlighted terminal output.
+  {
+    run: "runInSessionSearchChecks",
+    label: "in-session search jumps, highlights, cycles, and reveals collapsed matches",
+  },
 ]);

@@ -1,9 +1,14 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
+import { SearchHighlightedText } from "../SearchHighlight";
 
 type ThinkingBlockProps = {
   content: string;
   defaultExpanded?: boolean;
+  revealToken?: number;
+  highlightQuery?: string;
+  highlightActive?: boolean;
+  highlightActiveOccurrence?: number;
   onExpandedChange?: (expanded: boolean) => void;
   onLayoutAdjust?: () => void;
 };
@@ -25,6 +30,10 @@ function snapThinkingBodyHeightToInteger(el: HTMLElement | null) {
 export const ThinkingBlock = memo(function ThinkingBlock({
   content,
   defaultExpanded = false,
+  revealToken,
+  highlightQuery,
+  highlightActive = false,
+  highlightActiveOccurrence,
   onExpandedChange,
   onLayoutAdjust,
 }: ThinkingBlockProps) {
@@ -35,11 +44,22 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   layoutAdjustRef.current = onLayoutAdjust;
   const didMountRef = useRef(false);
   const prevExpandedRef = useRef(expanded);
+  const lastRevealTokenRef = useRef(0);
   useEffect(() => {
     if (!defaultExpanded) {
       setExpanded(false);
     }
   }, [defaultExpanded]);
+  useEffect(() => {
+    if (!revealToken || revealToken === lastRevealTokenRef.current) {
+      return;
+    }
+    lastRevealTokenRef.current = revealToken;
+    if (!expanded) {
+      onExpandedChange?.(true);
+      setExpanded(true);
+    }
+  }, [revealToken, expanded, onExpandedChange]);
   useLayoutEffect(() => {
     const wasExpanded = prevExpandedRef.current;
     prevExpandedRef.current = expanded;
@@ -124,7 +144,12 @@ export const ThinkingBlock = memo(function ThinkingBlock({
             overflow: "auto",
           }}
         >
-          {content}
+          <SearchHighlightedText
+            text={content}
+            query={highlightQuery}
+            active={highlightActive}
+            activeOccurrence={highlightActiveOccurrence}
+          />
         </div>
       )}
     </div>
