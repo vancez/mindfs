@@ -3,7 +3,9 @@ package usecase
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	agenttypes "mindfs/server/internal/agent/types"
 	rootfs "mindfs/server/internal/fs"
@@ -790,5 +792,342 @@ func TestBackgroundSubagentSurvivesParentTurnAndDoesNotReopenOnCompletedTaskUpda
 	}
 	if len(loadedChild.Exchanges) != 2 || loadedChild.Exchanges[1].Content != "Sleep completed." {
 		t.Fatalf("expected single consolidated child turn (user + agent), got %#v", loadedChild.Exchanges)
+	}
+}
+
+func seedOutOfTurnRaceSession(t *testing.T, rootID string) (rootfs.RootInfo, *session.Manager, *session.Session) {
+	t.Helper()
+	ctx := context.Background()
+	root := rootfs.NewRootInfo(rootID, rootID, t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "claude",
+		Model: "sonnet",
+		Name:  "Concurrency session",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "user", "run in background", "claude", "", "", ""); err != nil {
+		t.Fatalf("seed user exchange: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "agent", "Started in background.", "claude", "", "", ""); err != nil {
+		t.Fatalf("seed agent exchange: %v", err)
+	}
+	return root, manager, created
+}
+
+func waitObserverDeactivated(t *testing.T, sessionKey string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		deactivateOutOfTurnObserver(context.Background(), sessionKey)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deactivateOutOfTurnObserver hung waiting for run completion")
+	}
+}
+
+func TestOutOfTurnObserverSerializesReplayAndLiveEvents(t *testing.T) {
+	ctx := context.Background()
+	root, manager, created := seedOutOfTurnRaceSession(t, "root-oot-replay")
+	runtimeSess := &fakeUsecaseAgentSession{id: "claude-oot-replay"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+
+	emitEntered := make(chan struct{})
+	releaseEmit := make(chan struct{})
+	var blockOnce sync.Once
+	var mu sync.Mutex
+	var started int
+	var doneCount int
+	var streamed []string
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "claude",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			mu.Lock()
+			started++
+			mu.Unlock()
+		},
+		OnUpdate: func(ev agenttypes.Event) {
+			if chunk, ok := ev.Data.(agenttypes.MessageChunk); ok {
+				mu.Lock()
+				streamed = append(streamed, chunk.Content)
+				mu.Unlock()
+			}
+			blockOnce.Do(func() {
+				close(emitEntered)
+				<-releaseEmit
+			})
+		},
+		OnDone: func(error) {
+			mu.Lock()
+			doneCount++
+			mu.Unlock()
+		},
+	})
+
+	// Buffered while paused: replay must process these in emission order.
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "A"}})
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "B"}})
+
+	startDone := make(chan struct{})
+	go func() {
+		obs.Start()
+		close(startDone)
+	}()
+	select {
+	case <-emitEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start replay did not reach the first event")
+	}
+
+	// Live MessageDone arrives while replay is blocked inside the first chunk's
+	// client emit. It must queue behind B and finish the same run exactly once.
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+	close(releaseEmit)
+	select {
+	case <-startDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start replay did not finish")
+	}
+
+	mu.Lock()
+	startedCount, doneTotal := started, doneCount
+	chunks := append([]string(nil), streamed...)
+	mu.Unlock()
+	if startedCount != 1 || doneTotal != 1 {
+		t.Fatalf("expected exactly 1 run/done, got started=%d done=%d", startedCount, doneTotal)
+	}
+	if strings.Join(chunks, "") != "AB" {
+		t.Fatalf("streamed chunks = %#v, want A then B on the same run", chunks)
+	}
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 || loaded.Exchanges[2].Content != "AB" {
+		t.Fatalf("unexpected continuation exchanges: %#v", loaded.Exchanges)
+	}
+	waitObserverDeactivated(t, created.Key)
+}
+
+func TestOutOfTurnObserverFinishRunIdempotent(t *testing.T) {
+	ctx := context.Background()
+	root, manager, created := seedOutOfTurnRaceSession(t, "root-oot-idempotent")
+	runtimeSess := &fakeUsecaseAgentSession{id: "claude-oot-idempotent"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+
+	var mu sync.Mutex
+	var started, doneCount int
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "claude",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			mu.Lock()
+			started++
+			mu.Unlock()
+		},
+		OnDone: func(error) {
+			mu.Lock()
+			doneCount++
+			mu.Unlock()
+		},
+	})
+	obs.Start()
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "hello"}})
+
+	obs.mu.Lock()
+	run := obs.run
+	obs.mu.Unlock()
+	if run == nil {
+		t.Fatal("expected active run")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			obs.finishRun(run)
+		}()
+	}
+	wg.Wait()
+	select {
+	case <-run.done:
+	default:
+		t.Fatal("run completion channel was not closed")
+	}
+
+	// Duplicate MessageDone deliveries after completion must be ignored.
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+
+	mu.Lock()
+	startedCount, doneTotal := started, doneCount
+	mu.Unlock()
+	if startedCount != 1 || doneTotal != 1 {
+		t.Fatalf("expected single start/done, got started=%d done=%d", startedCount, doneTotal)
+	}
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 || loaded.Exchanges[2].Content != "hello" {
+		t.Fatalf("run must persist exactly once, got %#v", loaded.Exchanges)
+	}
+	waitObserverDeactivated(t, created.Key)
+}
+
+func TestOutOfTurnObserverConcurrentDuplicateMessageDone(t *testing.T) {
+	ctx := context.Background()
+	root, manager, created := seedOutOfTurnRaceSession(t, "root-oot-dup-done")
+	runtimeSess := &fakeUsecaseAgentSession{id: "claude-oot-dup-done"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+
+	var mu sync.Mutex
+	var started, doneCount int
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "claude",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			mu.Lock()
+			started++
+			mu.Unlock()
+		},
+		OnDone: func(error) {
+			mu.Lock()
+			doneCount++
+			mu.Unlock()
+		},
+	})
+	obs.Start()
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "payload"}})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	mu.Lock()
+	startedCount, doneTotal := started, doneCount
+	mu.Unlock()
+	if startedCount != 1 || doneTotal != 1 {
+		t.Fatalf("expected single start/done, got started=%d done=%d", startedCount, doneTotal)
+	}
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 || loaded.Exchanges[2].Content != "payload" {
+		t.Fatalf("duplicate MessageDone persisted extra exchanges: %#v", loaded.Exchanges)
+	}
+	waitObserverDeactivated(t, created.Key)
+}
+
+func TestOutOfTurnObserverDeactivateWaitsForActiveRunAndDropsTrailingEvents(t *testing.T) {
+	ctx := context.Background()
+	root, manager, created := seedOutOfTurnRaceSession(t, "root-oot-deactivate")
+	runtimeSess := &fakeUsecaseAgentSession{id: "claude-oot-deactivate"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+
+	var mu sync.Mutex
+	var started, doneCount int
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "claude",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			mu.Lock()
+			started++
+			mu.Unlock()
+		},
+		OnDone: func(error) {
+			mu.Lock()
+			doneCount++
+			mu.Unlock()
+		},
+	})
+	obs.Start()
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "partial"}})
+
+	deactivated := make(chan struct{})
+	go func() {
+		deactivateOutOfTurnObserver(context.Background(), created.Key)
+		close(deactivated)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		obs.mu.Lock()
+		marked := obs.deactivated
+		obs.mu.Unlock()
+		if marked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deactivate did not mark observer")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-deactivated:
+		t.Fatal("deactivate returned while the out-of-turn run was still active")
+	default:
+	}
+
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+	select {
+	case <-deactivated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deactivate did not return after active run completed")
+	}
+
+	// A trailing event delivered after deactivation must not open a phantom run.
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "late"}})
+	mu.Lock()
+	startedCount, doneTotal := started, doneCount
+	mu.Unlock()
+	if startedCount != 1 || doneTotal != 1 {
+		t.Fatalf("trailing event opened a phantom run: started=%d done=%d", startedCount, doneTotal)
+	}
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 || loaded.Exchanges[2].Content != "partial" {
+		t.Fatalf("unexpected exchanges after trailing event: %#v", loaded.Exchanges)
 	}
 }

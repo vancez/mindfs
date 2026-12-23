@@ -63,18 +63,27 @@ type outOfTurnRun struct {
 	turnTokenUsage      *agenttypes.TokenUsage
 	claudeSubagents     *claudeSubagentRouter
 	finishUse           func()
+	// done is closed exactly once when finishRun completes; deactivate waits
+	// on it to avoid interleaving a user turn with a mid-flight run.
+	done chan struct{}
+	// finished is guarded by the observer mu and makes finishRun idempotent.
+	finished bool
 }
 
 type outOfTurnObserver struct {
-	service         *Service
-	cfg             outOfTurnConfig
-	mu              sync.Mutex
-	paused          bool
-	deactivated     bool
-	buffered        []agenttypes.Event
+	service     *Service
+	cfg         outOfTurnConfig
+	mu          sync.Mutex
+	paused      bool
+	deactivated bool
+	buffered    []agenttypes.Event
+	// queue holds unpaused events waiting to be processed by the active
+	// drainer. A single drainer at a time owns all run state, so replayed and
+	// live events are both serialized and processed in arrival order.
+	queue           []agenttypes.Event
+	draining        bool
 	claudeSubagents *claudeSubagentRouter
 	run             *outOfTurnRun
-	runDone         chan struct{}
 }
 
 // supportsOutOfTurnObserver reports whether a runtime session emits explicit
@@ -161,9 +170,11 @@ func (o *outOfTurnObserver) deactivate() <-chan struct{} {
 	defer o.mu.Unlock()
 	o.deactivated = true
 	o.buffered = nil
-	if o.run != nil && o.runDone != nil {
-		return o.runDone
+	if o.run != nil {
+		// Keep the queue so a queued MessageDone can still finish the run.
+		return o.run.done
 	}
+	o.queue = nil
 	return nil
 }
 
@@ -174,13 +185,19 @@ func (o *outOfTurnObserver) Start() {
 		return
 	}
 	o.paused = false
-	pending := o.buffered
-	o.buffered = nil
-	o.mu.Unlock()
-
-	for _, event := range pending {
-		o.Handle(event)
+	if len(o.buffered) > 0 {
+		// Replay buffered events ahead of any live event appended after
+		// unpausing so emission order is preserved.
+		o.queue = append(o.queue, o.buffered...)
+		o.buffered = nil
 	}
+	if o.draining {
+		o.mu.Unlock()
+		return
+	}
+	o.draining = true
+	o.mu.Unlock()
+	o.drain()
 }
 
 func (o *outOfTurnObserver) subagentRouter() *claudeSubagentRouter {
@@ -218,6 +235,11 @@ func (o *outOfTurnObserver) subagentRouter() *claudeSubagentRouter {
 	return o.claudeSubagents
 }
 
+// Handle buffers events while paused and otherwise appends them to the
+// observer's FIFO queue. If no goroutine is draining the queue the caller
+// becomes the drainer, keeping a single event stream synchronous while
+// concurrent callers (Start replay plus live stream events) are serialized in
+// arrival order.
 func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 	o.mu.Lock()
 	if o.deactivated && o.run == nil {
@@ -226,6 +248,41 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 	}
 	if o.paused {
 		o.buffered = append(o.buffered, update)
+		o.mu.Unlock()
+		return
+	}
+	o.queue = append(o.queue, update)
+	if o.draining {
+		o.mu.Unlock()
+		return
+	}
+	o.draining = true
+	o.mu.Unlock()
+	o.drain()
+}
+
+// drain processes queued events one at a time until the queue is empty. Only
+// the drainer mutates run state, so per-run buffers never race between replay
+// and live delivery.
+func (o *outOfTurnObserver) drain() {
+	for {
+		o.mu.Lock()
+		if len(o.queue) == 0 {
+			o.draining = false
+			o.mu.Unlock()
+			return
+		}
+		update := o.queue[0]
+		o.queue[0] = agenttypes.Event{}
+		o.queue = o.queue[1:]
+		o.mu.Unlock()
+		o.processEvent(update)
+	}
+}
+
+func (o *outOfTurnObserver) processEvent(update agenttypes.Event) {
+	o.mu.Lock()
+	if o.deactivated && o.run == nil {
 		o.mu.Unlock()
 		return
 	}
@@ -247,6 +304,10 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 	}
 
 	o.mu.Lock()
+	if o.deactivated && o.run == nil {
+		o.mu.Unlock()
+		return
+	}
 	run := o.run
 	if run == nil && !o.deactivated && update.Type == agenttypes.EventTypeToolUpdate {
 		o.mu.Unlock()
@@ -254,6 +315,10 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 			return
 		}
 		o.mu.Lock()
+		if o.deactivated && o.run == nil {
+			o.mu.Unlock()
+			return
+		}
 		run = o.run
 	}
 	if run == nil {
@@ -416,9 +481,9 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		seenToolCalls:       make(map[string]bool),
 		finishUse:           finishUse,
 		claudeSubagents:     o.claudeSubagents,
+		done:                make(chan struct{}),
 	}
 	o.run = run
-	o.runDone = make(chan struct{})
 
 	if o.cfg.OnStart != nil {
 		o.cfg.OnStart(OutOfTurnStart{
@@ -431,6 +496,15 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 }
 
 func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes.Event) {
+	// Never mutate a run that already finished (for example an event delivered
+	// late through a stale run reference); resolving runs happens under the
+	// observer queue so this can only be stale in defensive cases.
+	o.mu.Lock()
+	stale := run == nil || o.run != run || run.finished
+	o.mu.Unlock()
+	if stale {
+		return
+	}
 	if update.Type == agenttypes.EventTypeTurnStart {
 		return
 	}
@@ -601,6 +675,17 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 }
 
 func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
+	if run == nil {
+		return
+	}
+	o.mu.Lock()
+	if run.finished || o.run != run {
+		o.mu.Unlock()
+		return
+	}
+	run.finished = true
+	o.mu.Unlock()
+
 	ctx := context.Background()
 	if run.claudeSubagents != nil {
 		run.claudeSubagents.FinishExcept(activeBackgroundSubagentIDs(o.cfg.Runtime))
@@ -614,15 +699,7 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 			run.finishUse()
 		}
 		unregisterActiveTurn(o.cfg.RootID, o.cfg.SessionKey)
-
-		o.mu.Lock()
-		done := o.runDone
-		o.run = nil
-		o.runDone = nil
-		o.mu.Unlock()
-		if done != nil {
-			close(done)
-		}
+		o.completeRun(run)
 		if o.cfg.OnSilentDone != nil {
 			o.cfg.OnSilentDone()
 		} else if o.cfg.OnDone != nil {
@@ -671,16 +748,25 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 	}
 	unregisterActiveTurn(o.cfg.RootID, o.cfg.SessionKey)
 
-	o.mu.Lock()
-	done := o.runDone
-	o.run = nil
-	o.runDone = nil
-	o.mu.Unlock()
-	if done != nil {
-		close(done)
-	}
+	o.completeRun(run)
 
 	if o.cfg.OnDone != nil {
 		o.cfg.OnDone(persistErr)
+	}
+}
+
+// completeRun detaches run from the observer and closes its completion
+// channel. It is called exactly once by the goroutine that marked run
+// finished, so late/stale finish attempts can never close a newer run's
+// completion channel.
+func (o *outOfTurnObserver) completeRun(run *outOfTurnRun) {
+	o.mu.Lock()
+	if o.run == run {
+		o.run = nil
+	}
+	done := run.done
+	o.mu.Unlock()
+	if done != nil {
+		close(done)
 	}
 }
