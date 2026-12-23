@@ -53,6 +53,7 @@ func newStateTestSession(client *Client, cascadeID string, streamCtx context.Con
 		subagentToolTasks:  make(map[string]types.BackgroundTask),
 		streamCtx:          streamCtx,
 		streamCancel:       streamCancel,
+		streamDone:         make(chan struct{}),
 	}
 }
 
@@ -1147,10 +1148,10 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 				default:
 				}
 				<-releaseFirstFetch
-				resp.Trajectory.Steps = []TrajectoryStep{askStep}
+				resp.Trajectory.Steps = []TrajectoryStep{userStep, askStep}
 				resp.Status = "CASCADE_RUN_STATUS_RUNNING"
 			} else {
-				resp.Trajectory.Steps = []TrajectoryStep{askStep, userStep, plannerStep}
+				resp.Trajectory.Steps = []TrajectoryStep{userStep, askStep, userStep, plannerStep}
 				resp.Status = "CASCADE_RUN_STATUS_IDLE"
 			}
 			payload, _ := json.Marshal(resp)
@@ -1229,7 +1230,7 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 	mu.Lock()
 	phase = "terminal"
 	mu.Unlock()
-	waiter := &turnWaiter{startSteps: 1, done: make(chan error, 1)}
+	waiter := &turnWaiter{startSteps: 2, done: make(chan error, 1)}
 	s.mu.Lock()
 	s.activeTurn = waiter
 	s.mu.Unlock()
