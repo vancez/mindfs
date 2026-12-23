@@ -94,6 +94,10 @@ type session struct {
 	// need post-boundary USER_INPUT evidence before registering (planner output
 	// from the canceled turn is not evidence).
 	cancelBoundaryUnconfirmed bool
+	// cancelTurnGen records turnGen at the cancel generation that left the
+	// boundary unconfirmed; syncs with an unchanged turnGen treat USER_INPUT as
+	// belonging to the canceled turn, not as post-cancel evidence.
+	cancelTurnGen uint64
 	// turnGen advances on every new SendMessage and cancel so snapshots fetched
 	// before a lifecycle transition cannot complete a newer waiter.
 	turnGen uint64
@@ -166,14 +170,15 @@ type queuedEvent struct {
 }
 
 type turnWaiter struct {
-	sawRunning    bool
-	completing    bool
-	canceled      bool
-	startSteps    int
-	startBoundary int
-	turnGen       uint64
-	done          chan error
-	doneOnce      sync.Once
+	sawRunning        bool
+	completing        bool
+	canceled          bool
+	startSteps        int
+	startBoundary     int
+	cancelUnconfirmed bool
+	turnGen           uint64
+	done              chan error
+	doneOnce          sync.Once
 }
 
 func (w *turnWaiter) finish(err error) {
@@ -591,6 +596,37 @@ func (s *session) waitForCancelFinalize(ctx context.Context) error {
 	}
 }
 
+// resolveCancelBaseline performs a bounded best-effort offline snapshot when a
+// previous cancel boundary could not be confirmed, so a new SendMessage turn
+// starts from a trustworthy boundary instead of treating lagging canceled-turn
+// USER_INPUT steps as new-turn activity.
+func (s *session) resolveCancelBaseline(ctx context.Context) {
+	if s == nil || ctx == nil {
+		return
+	}
+	s.mu.Lock()
+	unconfirmed := s.cancelBoundaryUnconfirmed && !s.cancelFinalizePending
+	baseBoundary := s.canceledStepBoundary
+	cancelGen := s.cancelGen
+	turnGen := s.turnGen
+	s.mu.Unlock()
+	if !unconfirmed {
+		return
+	}
+	steps, ok := s.fetchCancelTrajectorySnapshot(ctx)
+	if !ok {
+		return
+	}
+	s.syncMu.Lock()
+	s.mu.Lock()
+	if s.cancelBoundaryUnconfirmed && s.cancelGen == cancelGen && s.turnGen == turnGen {
+		s.mergeCancelSnapshotLocked(steps, baseBoundary, turnGen)
+		s.cancelBoundaryUnconfirmed = false
+	}
+	s.mu.Unlock()
+	s.syncMu.Unlock()
+}
+
 func (s *session) SendMessage(ctx context.Context, content string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -602,6 +638,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	if err := s.waitForCancelFinalize(turnCtx); err != nil {
 		return err
 	}
+	s.resolveCancelBaseline(turnCtx)
 
 	// Warm slash commands when user invokes a /command.
 	if strings.HasPrefix(strings.TrimSpace(content), "/") && s.inst.commands != nil {
@@ -629,11 +666,12 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	}
 	s.turnGen++
 	waiter := &turnWaiter{
-		startSteps:    startSteps,
-		startBoundary: startBoundary,
-		canceled:      turnCtx.Err() != nil,
-		turnGen:       s.turnGen,
-		done:          make(chan error, 1),
+		startSteps:        startSteps,
+		startBoundary:     startBoundary,
+		cancelUnconfirmed: s.cancelBoundaryUnconfirmed,
+		canceled:          turnCtx.Err() != nil,
+		turnGen:           s.turnGen,
+		done:              make(chan error, 1),
 	}
 	s.activeTurn = waiter
 	s.outOfTurnActive = false
@@ -715,6 +753,7 @@ func (s *session) CancelCurrentTurn() error {
 	s.cancelGen++
 	s.turnGen++
 	cancelTurnGen := s.turnGen
+	s.cancelTurnGen = cancelTurnGen
 	if s.activeTurn != nil {
 		s.activeTurn.canceled = true
 	}
@@ -1227,6 +1266,24 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	if len(lastCfg) > 0 {
 		s.lastCascadeConfig = lastCfg
 	}
+	if s.cancelBoundaryUnconfirmed && s.turnGen == s.cancelTurnGen {
+		// No new SendMessage turn started after the unconfirmed cancel: this
+		// snapshot can only contain canceled-turn steps (including its lagging
+		// USER_INPUT), so extend the boundary over it and tombstone its WAITING
+		// asks instead of treating its input as post-cancel evidence.
+		oldBoundary := s.canceledStepBoundary
+		if len(steps) > s.canceledStepBoundary {
+			s.canceledStepBoundary = len(steps)
+		}
+		if oldBoundary < 0 {
+			oldBoundary = 0
+		}
+		for idx := oldBoundary; idx < len(steps); idx++ {
+			if stepIsWaitingAskQuestion(steps[idx]) {
+				s.markCanceledAskLocked(stepCallID(steps[idx], idx))
+			}
+		}
+	}
 	diff := s.tracker.processSteps(s.trajectoryID, steps)
 	unconfirmedCancel := s.cancelBoundaryUnconfirmed
 	for _, ask := range diff.PendingAskQuestions {
@@ -1265,7 +1322,14 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		}
 		newInputSeen := firstUserInputStepIndexAtOrAfter(steps, inputFloor) >= 0
 		legacyWait := waiter.turnGen == 0
-		if genMatches && (status == "CASCADE_RUN_STATUS_RUNNING" || newInputSeen || (legacyWait && len(steps) > waiter.startSteps)) {
+		if waiter.cancelUnconfirmed {
+			// Baseline cancel snapshot failed: require an explicitly observed
+			// RUNNING status from the new turn instead of trusting USER_INPUT
+			// that may belong to the lagging canceled turn.
+			if genMatches && status == "CASCADE_RUN_STATUS_RUNNING" {
+				waiter.sawRunning = true
+			}
+		} else if genMatches && (status == "CASCADE_RUN_STATUS_RUNNING" || newInputSeen || (legacyWait && len(steps) > waiter.startSteps)) {
 			waiter.sawRunning = true
 		}
 	} else if !s.outOfTurnActive {
