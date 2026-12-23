@@ -273,6 +273,15 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 	lock.Lock()
 	defer lock.Unlock()
 
+	// A live turn (user send, out-of-turn continuation, or live subagent child)
+	// owns the session transcript until it persists its final exchanges.
+	// Importing external transcript deltas mid-turn would persist a partial
+	// trajectory that the turn then persists again, duplicating replies and
+	// tool cards and shifting aux sequence numbers away from their exchange.
+	if SessionTurnActive(in.RootID, in.Key) {
+		return out, nil
+	}
+
 	root, err := s.Registry.GetRoot(in.RootID)
 	if err != nil {
 		return out, err
