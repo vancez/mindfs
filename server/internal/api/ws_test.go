@@ -179,6 +179,159 @@ func TestCoalescedToolStreamAdvancesCursor(t *testing.T) {
 	}
 }
 
+func TestFreshReplayFoldsPendingTurnIntoBlockSnapshots(t *testing.T) {
+	hub := NewStreamHub(nil)
+	hub.SetPendingUserAt("root", "sess-1", "title", "codex", "", "", "", "", false, "prompt", time.Now(), 8)
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "Hel"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "lo"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "thought_chunk", Data: agenttypes.ThoughtChunk{ID: "t1", Content: "thi"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "thought_chunk", Data: agenttypes.ThoughtChunk{ID: "t1", Content: "nking"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "tool_call", Data: agenttypes.ToolCall{
+		CallID:  "c1",
+		Title:   "run",
+		Status:  "running",
+		Kind:    agenttypes.ToolKindExecute,
+		Content: []agenttypes.ToolCallContentItem{{Type: "text", Text: "out"}},
+	}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "tool_call_update", Data: agenttypes.ToolCall{
+		CallID:  "c1",
+		Status:  "complete",
+		Content: []agenttypes.ToolCallContentItem{{Type: "text", Text: "final"}},
+		Meta:    map[string]any{"exitCode": 0},
+	}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "done"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "todo_update", Data: agenttypes.TodoUpdate{Items: []agenttypes.TodoItem{{Content: "a", Status: "pending"}}}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "todo_update", Data: agenttypes.TodoUpdate{Items: []agenttypes.TodoItem{{Content: "b", Status: "complete"}}}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "plan_update", Data: agenttypes.PlanUpdate{ID: "p1", Content: "step 1", Delta: true}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "plan_update", Data: agenttypes.PlanUpdate{ID: "p1", Content: "\nstep 2", Delta: true}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "context_update", Data: agenttypes.ContextUpdate{ContextWindow: agenttypes.ContextWindow{TotalTokens: 10, ModelContextWindow: 100}}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_done", Data: agenttypes.MessageDone{ContextWindow: agenttypes.ContextWindow{TotalTokens: 20, ModelContextWindow: 100}}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "context_update", Data: agenttypes.ContextUpdate{ContextWindow: agenttypes.ContextWindow{TotalTokens: 30, ModelContextWindow: 100}}})
+
+	hub.replayStates[pendingClientKey("client", "sess-1")] = &ClientReplayState{
+		Status: ClientStreamStatusReplay,
+	}
+	step := hub.collectReplayStep("client", "sess-1")
+	if len(step.events) != 9 {
+		t.Fatalf("fresh replay emitted %d events, want 9 folded block snapshots: %#v", len(step.events), step.events)
+	}
+	wantCursors := []string{"8:2", "8:4", "8:6", "8:7", "8:9", "8:11", "8:12", "8:13", "8:14"}
+	for i, want := range wantCursors {
+		if step.events[i].EventCursor != want {
+			t.Fatalf("event %d cursor = %q, want %q", i, step.events[i].EventCursor, want)
+		}
+	}
+	text, ok := step.events[0].Data.(agenttypes.MessageChunk)
+	if !ok || text.Content != "Hello" {
+		t.Fatalf("folded text = %#v, want Hello", step.events[0].Data)
+	}
+	thought, ok := step.events[1].Data.(agenttypes.ThoughtChunk)
+	if !ok || thought.ID != "t1" || thought.Content != "thinking" {
+		t.Fatalf("folded thought = %#v, want thinking", step.events[1].Data)
+	}
+	tool, ok := step.events[2].Data.(agenttypes.ToolCall)
+	if !ok || tool.Status != "complete" || tool.Title != "run" || tool.Kind != agenttypes.ToolKindExecute {
+		t.Fatalf("folded tool = %#v, want completed card with merged fields", step.events[2].Data)
+	}
+	if len(tool.Content) != 1 || tool.Content[0].Text != "final" || tool.Meta["exitCode"] != 0 {
+		t.Fatalf("folded tool content/meta = %#v, want latest content and merged meta", tool)
+	}
+	if todo, ok := step.events[4].Data.(agenttypes.TodoUpdate); !ok || len(todo.Items) != 1 || todo.Items[0].Content != "b" {
+		t.Fatalf("folded todo = %#v, want latest snapshot", step.events[4].Data)
+	}
+	if plan, ok := step.events[5].Data.(agenttypes.PlanUpdate); !ok || !plan.Delta || plan.Content != "step 1\nstep 2" {
+		t.Fatalf("folded plan = %#v, want accumulated delta", step.events[5].Data)
+	}
+	if done, ok := step.events[7].Data.(agenttypes.MessageDone); !ok || done.ContextWindow.TotalTokens != 20 {
+		t.Fatalf("message_done = %#v, want preserved", step.events[7].Data)
+	}
+	if ctx, ok := step.events[8].Data.(agenttypes.ContextUpdate); !ok || ctx.ContextWindow.TotalTokens != 30 {
+		t.Fatalf("folded context_update = %#v, want latest window", step.events[8].Data)
+	}
+	if next := hub.collectReplayStep("client", "sess-1"); !next.live {
+		t.Fatalf("fresh replay did not switch to live after snapshot: %#v", next)
+	}
+}
+
+func TestReplayAfterCursorKeepsRawDeltas(t *testing.T) {
+	hub := NewStreamHub(nil)
+	hub.SetPendingUserAt("root", "sess-1", "title", "codex", "", "", "", "", false, "prompt", time.Now(), 8)
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "first"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "second"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "third"}})
+	hub.replayStates[pendingClientKey("client", "sess-1")] = &ClientReplayState{
+		Status:       ClientStreamStatusReplay,
+		LastEventSeq: 1,
+	}
+
+	step := hub.collectReplayStep("client", "sess-1")
+	if len(step.events) != 2 {
+		t.Fatalf("cursor replay emitted %d events, want raw deltas: %#v", len(step.events), step.events)
+	}
+	if chunk, ok := step.events[0].Data.(agenttypes.MessageChunk); !ok || chunk.Content != "second" || step.events[0].EventCursor != "8:2" {
+		t.Fatalf("first cursor delta = %#v, want second chunk", step.events[0])
+	}
+	if chunk, ok := step.events[1].Data.(agenttypes.MessageChunk); !ok || chunk.Content != "third" || step.events[1].EventCursor != "8:3" {
+		t.Fatalf("second cursor delta = %#v, want third chunk", step.events[1])
+	}
+}
+
+func TestFoldReplayEventsMirrorsClientMergeRules(t *testing.T) {
+	raw := []StreamEvent{
+		{Type: "tool_call", EventCursor: "1:1", Data: agenttypes.ToolCall{
+			CallID: "c1", Title: "run", Status: "running", Kind: agenttypes.ToolKindExecute,
+		}},
+		{Type: "tool_call_update", EventCursor: "1:2", Data: agenttypes.ToolCall{
+			CallID:  "c1",
+			Status:  "complete",
+			Content: []agenttypes.ToolCallContentItem{{Type: "text", Text: "out"}},
+			Meta:    map[string]any{"a": 1},
+		}},
+		{Type: "tool_call_update", EventCursor: "1:3", Data: agenttypes.ToolCall{
+			CallID: "c1", Status: "running", Meta: map[string]any{"b": 2},
+		}},
+		{Type: "message_chunk", EventCursor: "1:4", Data: agenttypes.MessageChunk{Content: "x", TaskID: "task-a"}},
+		{Type: "message_chunk", EventCursor: "1:5", Data: agenttypes.MessageChunk{Content: "y", TaskID: "task-b"}},
+		{Type: "thought_chunk", EventCursor: "1:6", Data: agenttypes.ThoughtChunk{ID: "t", Content: "abc"}},
+		{Type: "thought_chunk", EventCursor: "1:7", Data: agenttypes.ThoughtChunk{ID: "t", Content: "abcd"}},
+		{Type: "plan_update", EventCursor: "1:8", Data: agenttypes.PlanUpdate{ID: "p", Content: "a", Delta: true}},
+		{Type: "plan_update", EventCursor: "1:9", Data: agenttypes.PlanUpdate{ID: "p", Content: "b"}},
+	}
+
+	folded := foldReplayEvents(raw)
+	if len(folded) != 5 {
+		t.Fatalf("folded %d events, want 5: %#v", len(folded), folded)
+	}
+	tool, ok := folded[0].Data.(agenttypes.ToolCall)
+	if !ok {
+		t.Fatalf("folded tool = %#v", folded[0].Data)
+	}
+	if tool.Status != "complete" {
+		t.Fatalf("terminal tool status = %q, want complete to survive a late running update", tool.Status)
+	}
+	if tool.Title != "run" || tool.Kind != agenttypes.ToolKindExecute {
+		t.Fatalf("tool title/kind = %q/%q, want preserved", tool.Title, tool.Kind)
+	}
+	if len(tool.Content) != 1 || tool.Content[0].Text != "out" || tool.Meta["a"] != 1 || tool.Meta["b"] != 2 {
+		t.Fatalf("tool content/meta = %#v, want latest content and merged meta", tool)
+	}
+	if folded[0].EventCursor != "1:3" {
+		t.Fatalf("folded tool cursor = %q, want 1:3", folded[0].EventCursor)
+	}
+	if first, ok := folded[1].Data.(agenttypes.MessageChunk); !ok || first.Content != "x" || first.TaskID != "task-a" {
+		t.Fatalf("attribution boundary chunk = %#v", folded[1].Data)
+	}
+	if second, ok := folded[2].Data.(agenttypes.MessageChunk); !ok || second.Content != "y" || second.TaskID != "task-b" {
+		t.Fatalf("attribution boundary chunk = %#v", folded[2].Data)
+	}
+	if thought, ok := folded[3].Data.(agenttypes.ThoughtChunk); !ok || thought.Content != "abcd" {
+		t.Fatalf("cumulative thought = %#v, want abcd without duplication", folded[3].Data)
+	}
+	if plan, ok := folded[4].Data.(agenttypes.PlanUpdate); !ok || plan.Content != "b" || plan.Delta {
+		t.Fatalf("plan replace after delta = %#v, want content b with delta cleared", folded[4].Data)
+	}
+}
+
 func TestSessionMessageContextHasNoDeadlineWithoutAppContext(t *testing.T) {
 	handler := &WSHandler{}
 

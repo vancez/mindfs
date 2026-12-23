@@ -1351,6 +1351,12 @@ func (h *StreamHub) nextReplayStepLocked(clientID, sessionKey string) replayStep
 		replay.Status = ClientStreamStatusLive
 		return replayStep{live: true}
 	}
+	// A client that subscribes without a usable cursor (a new device opening a
+	// running session) has none of this turn's events yet. Hand it the current
+	// state of each timeline block instead of every accumulated delta, so the
+	// viewer renders the latest transcript at once rather than fast-forwarding
+	// through the whole turn.
+	freshSubscribe := replay.LastEventSeq == 0
 	events := make([]StreamEvent, 0, len(state.ReplyingList))
 	maxEventSeq := replay.LastEventSeq
 	for _, event := range state.ReplyingList {
@@ -1372,8 +1378,228 @@ func (h *StreamHub) nextReplayStepLocked(clientID, sessionKey string) replayStep
 		_, right, _ := parseEventCursor(events[j].EventCursor)
 		return left < right
 	})
+	if freshSubscribe {
+		events = foldReplayEvents(events)
+	}
 	replay.LastEventSeq = maxEventSeq
 	return replayStep{events: events}
+}
+
+// foldReplayEvents collapses the deltas accumulated for an in-flight turn into
+// the current state of each timeline block. Consecutive events of the same
+// block are merged with the same rules the web client applies per event, so a
+// fresh subscriber ends up with the same transcript as replaying every raw
+// delta. Block boundaries, ordering, and non-timeline events (message_done,
+// context_update, recovery, error) are preserved.
+func foldReplayEvents(events []StreamEvent) []StreamEvent {
+	out := make([]StreamEvent, 0, len(events))
+	for _, event := range events {
+		if n := len(out); n > 0 && foldReplayEvent(&out[n-1], event) {
+			// Keep the cursor of the last folded delta so the client's cursor
+			// and the replay watermark still cover every merged event.
+			out[n-1].EventCursor = event.EventCursor
+			continue
+		}
+		out = append(out, cloneEvent(event))
+	}
+	return out
+}
+
+func foldReplayEvent(tail *StreamEvent, next StreamEvent) bool {
+	switch next.Type {
+	case "message_chunk":
+		prev, prevOK := tail.Data.(agenttypes.MessageChunk)
+		cur, curOK := next.Data.(agenttypes.MessageChunk)
+		if tail.Type != next.Type || !prevOK || !curOK {
+			return false
+		}
+		if prev.ParentToolUseID != cur.ParentToolUseID ||
+			prev.TaskID != cur.TaskID ||
+			prev.SubagentType != cur.SubagentType ||
+			prev.TaskDescription != cur.TaskDescription {
+			return false
+		}
+		// Matches appendAgentChunkForSession: chunks are plain deltas.
+		prev.Content += cur.Content
+		tail.Data = prev
+		return true
+	case "thought_chunk":
+		prev, prevOK := tail.Data.(agenttypes.ThoughtChunk)
+		cur, curOK := next.Data.(agenttypes.ThoughtChunk)
+		if tail.Type != next.Type || !prevOK || !curOK || prev.ID != cur.ID {
+			return false
+		}
+		if prev.ParentToolUseID != cur.ParentToolUseID ||
+			prev.TaskID != cur.TaskID ||
+			prev.SubagentType != cur.SubagentType ||
+			prev.TaskDescription != cur.TaskDescription {
+			return false
+		}
+		prev.Content = mergeThoughtChunkContent(prev.Content, cur.Content)
+		tail.Data = prev
+		return true
+	case "tool_call", "tool_call_update":
+		if tail.Type != "tool_call" && tail.Type != "tool_call_update" {
+			return false
+		}
+		prev, prevOK := tail.Data.(agenttypes.ToolCall)
+		cur, curOK := next.Data.(agenttypes.ToolCall)
+		if !prevOK || !curOK || prev.CallID == "" || prev.CallID != cur.CallID {
+			return false
+		}
+		tail.Type = next.Type
+		tail.Data = mergeReplayToolCall(prev, cur)
+		return true
+	case "todo_update":
+		if tail.Type != next.Type {
+			return false
+		}
+		// Every update replaces the last todo card in place.
+		tail.Data = next.Data
+		return true
+	case "task_update":
+		if tail.Type != next.Type {
+			return false
+		}
+		// Every update replaces the last task-list card in place.
+		tail.Data = next.Data
+		return true
+	case "plan_update":
+		prev, prevOK := tail.Data.(agenttypes.PlanUpdate)
+		cur, curOK := next.Data.(agenttypes.PlanUpdate)
+		if tail.Type != next.Type || !prevOK || !curOK || prev.ID != cur.ID {
+			return false
+		}
+		if cur.Delta {
+			prev.Content += cur.Content
+		} else {
+			prev.Content = cur.Content
+			prev.Delta = false
+		}
+		tail.Data = prev
+		return true
+	case "compact_notice":
+		prev, prevOK := tail.Data.(agenttypes.CompactNotice)
+		cur, curOK := next.Data.(agenttypes.CompactNotice)
+		if tail.Type != next.Type || !prevOK || !curOK || prev.ID == "" || prev.ID != cur.ID {
+			return false
+		}
+		// The client merges notices with the same id; omitted fields keep the
+		// existing value.
+		if cur.Status != "" {
+			prev.Status = cur.Status
+		}
+		if cur.Summary != "" {
+			prev.Summary = cur.Summary
+		}
+		tail.Data = prev
+		return true
+	case "context_update":
+		if tail.Type != next.Type {
+			return false
+		}
+		// Only the latest context window matters to the status badge.
+		tail.Data = next.Data
+		return true
+	}
+	return false
+}
+
+// mergeThoughtChunkContent mirrors appendThoughtChunkForSession: a chunk that
+// already contains the accumulated text is treated as a cumulative snapshot.
+func mergeThoughtChunkContent(accumulated, chunk string) string {
+	if chunk == "" {
+		return accumulated
+	}
+	if accumulated == "" {
+		return chunk
+	}
+	if strings.Contains(chunk, accumulated) {
+		return chunk
+	}
+	if strings.Contains(accumulated, chunk) {
+		return accumulated
+	}
+	return accumulated + chunk
+}
+
+// mergeReplayToolCall mirrors the web client's mergeToolCallForSession so the
+// folded tool card has the same fields as one updated by every raw delta.
+func mergeReplayToolCall(prev, cur agenttypes.ToolCall) agenttypes.ToolCall {
+	merged := prev
+	merged.CallID = cur.CallID
+	if cur.Title != "" {
+		merged.Title = cur.Title
+	}
+	merged.Status = cur.Status
+	if cur.Kind != "" {
+		merged.Kind = cur.Kind
+	}
+	if cur.RawType != "" {
+		merged.RawType = cur.RawType
+	}
+	if len(cur.Locations) > 0 {
+		merged.Locations = cur.Locations
+	}
+	if prev.Meta != nil || cur.Meta != nil {
+		meta := make(map[string]any, len(prev.Meta)+len(cur.Meta))
+		for key, value := range prev.Meta {
+			meta[key] = value
+		}
+		for key, value := range cur.Meta {
+			meta[key] = value
+		}
+		merged.Meta = meta
+	}
+	if isUserShellStreamToolCall(cur) {
+		// The client appends userShell stream output unless the event is a
+		// replay snapshot, keeping only the trailing 256 KiB.
+		var content []agenttypes.ToolCallContentItem
+		snapshot, _ := cur.Meta["replaySnapshot"].(bool)
+		if snapshot {
+			content = append([]agenttypes.ToolCallContentItem(nil), cur.Content...)
+		} else {
+			content = make([]agenttypes.ToolCallContentItem, 0, len(prev.Content)+len(cur.Content))
+			content = append(content, prev.Content...)
+			content = append(content, cur.Content...)
+		}
+		if text := toolCallText(content); len(text) > maxReplayUserShellStreamBytes {
+			merged.Content = []agenttypes.ToolCallContentItem{{Type: "text", Text: text[len(text)-maxReplayUserShellStreamBytes:]}}
+			if merged.Meta == nil {
+				merged.Meta = map[string]any{}
+			}
+			merged.Meta["replayTruncated"] = true
+			merged.Meta["replayTruncation"] = "tail"
+		} else {
+			merged.Content = content
+		}
+	} else if len(cur.Content) > 0 {
+		merged.Content = cur.Content
+	}
+	if isTerminalToolCallStatus(prev.Status) && isRunningToolCallStatus(cur.Status) {
+		merged.Status = prev.Status
+	}
+	return merged
+}
+
+func isUserShellStreamToolCall(call agenttypes.ToolCall) bool {
+	return call.Meta != nil && call.Meta["source"] == "userShell" && call.Meta["phase"] == "stream"
+}
+
+func isTerminalToolCallStatus(status string) bool {
+	switch strings.ToLower(status) {
+	case "failed", "error", "complete", "success":
+		return true
+	}
+	return false
+}
+
+func isRunningToolCallStatus(status string) bool {
+	switch strings.ToLower(status) {
+	case "running", "pending", "in_progress":
+		return true
+	}
+	return false
 }
 
 func (h *StreamHub) replayStepToClient(rootID, clientID, sessionKey string, events []StreamEvent) {
