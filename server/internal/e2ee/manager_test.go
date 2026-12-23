@@ -66,6 +66,32 @@ func TestCleanupExpiredZeroesExpiredSessionKey(t *testing.T) {
 	}
 }
 
+func TestOpenSessionRecordsNegotiatedFrameProtocol(t *testing.T) {
+	manager := newTestManager()
+	key := DerivedKey{Transport: []byte("0123456789abcdef0123456789abcdef")}
+	legacy, err := manager.OpenSessionForClientWithProtocol("client", key, WSFrameProtocolVersionV1)
+	if err != nil {
+		t.Fatalf("OpenSessionForClientWithProtocol: %v", err)
+	}
+	if legacy.ProtoVersion != WSFrameProtocolVersionV1 {
+		t.Fatalf("legacy session proto = %d, want %d", legacy.ProtoVersion, WSFrameProtocolVersionV1)
+	}
+	loaded, err := manager.SessionForClient("client")
+	if err != nil {
+		t.Fatalf("SessionForClient: %v", err)
+	}
+	if loaded.ProtoVersion != WSFrameProtocolVersionV1 {
+		t.Fatalf("loaded session proto = %d, want %d", loaded.ProtoVersion, WSFrameProtocolVersionV1)
+	}
+	current, err := manager.OpenSessionForClient("client", key)
+	if err != nil {
+		t.Fatalf("OpenSessionForClient: %v", err)
+	}
+	if current.ProtoVersion != WSFrameProtocolVersion {
+		t.Fatalf("default session proto = %d, want %d", current.ProtoVersion, WSFrameProtocolVersion)
+	}
+}
+
 func newTestManager() *Manager {
 	return NewManager(Config{
 		Enabled:       true,

@@ -10,7 +10,32 @@ import (
 const (
 	WSFrameClientToServer = "c2s"
 	WSFrameServerToClient = "s2c"
+
+	// WSFrameProtocolVersionV1 binds frames to their direction and sequence
+	// only. It is kept for older clients that still negotiate v1.
+	WSFrameProtocolVersionV1 = 1
+	// WSFrameProtocolVersionV2 additionally binds every frame to the unique
+	// random nonce of its WebSocket connection, so frames captured from an
+	// earlier connection cannot be replayed on a reconnect.
+	WSFrameProtocolVersionV2 = 2
+	// WSFrameProtocolVersion is the latest frame protocol version.
+	WSFrameProtocolVersion = WSFrameProtocolVersionV2
 )
+
+// WSConnectionContext carries the negotiated transport parameters bound to a
+// single WebSocket connection.
+type WSConnectionContext struct {
+	ProtoVersion    int
+	ConnectionNonce string
+}
+
+// NegotiateWSFrameProtocol picks the frame protocol supported by both ends.
+func NegotiateWSFrameProtocol(requested int) int {
+	if requested >= WSFrameProtocolVersionV2 {
+		return WSFrameProtocolVersionV2
+	}
+	return WSFrameProtocolVersionV1
+}
 
 func buildTransportProof(key []byte, label string, parts ...string) string {
 	h := hmac.New(sha256.New, key)
@@ -31,8 +56,25 @@ func ResponseEnvelopeAAD(method, path, nonce string) []byte {
 }
 
 // WSAAD binds a WebSocket frame to its direction and position in the stream.
+// It is the legacy protocol v1 AAD, which is not bound to the connection.
 func WSAAD(direction string, sequence uint64) []byte {
 	return []byte(joinParts("mindfs-ws-frame-v1", direction, strconv.FormatUint(sequence, 10)))
+}
+
+// WSAADForConnection binds a WebSocket frame to its direction, the unique random
+// nonce of the WebSocket connection, and its position in the stream. Replaying
+// frames captured from a previous connection fails authentication because that
+// connection used a different nonce.
+func WSAADForConnection(direction, connectionNonce string, sequence uint64) []byte {
+	return []byte(joinParts("mindfs-ws-frame-v2", direction, connectionNonce, strconv.FormatUint(sequence, 10)))
+}
+
+// WSAADForProtocol returns the frame AAD for the negotiated protocol version.
+func WSAADForProtocol(version int, direction, connectionNonce string, sequence uint64) []byte {
+	if version >= WSFrameProtocolVersionV2 {
+		return WSAADForConnection(direction, connectionNonce, sequence)
+	}
+	return WSAAD(direction, sequence)
 }
 
 // BuildStreamMetadataProof authenticates the HTTP metadata served alongside an

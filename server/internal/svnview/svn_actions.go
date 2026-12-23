@@ -100,7 +100,7 @@ func CommitPaths(ctx context.Context, rootPath, message string, paths []string) 
 		if err != nil {
 			return ActionResult{}, err
 		}
-		key := strings.ToLower(cleanPath)
+		key := commitPathKey(cleanPath)
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -252,6 +252,18 @@ func CommitPaths(ctx context.Context, rootPath, message string, paths []string) 
 		Output: strings.Join(outputParts, "\n"),
 		Status: status,
 	}, nil
+}
+
+// commitPathKey returns the deduplication key for a selected commit path.
+// Working copies on case-sensitive filesystems can contain Foo.txt and
+// foo.txt side by side, so folding case there would silently drop one of the
+// selected files. Windows working copies are case-insensitive, matching
+// statusForPath and lockWorkingCopy.
+func commitPathKey(cleanPath string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleanPath)
+	}
+	return cleanPath
 }
 
 func statusMapForRoot(ctx context.Context, rootPath string) (map[string]StatusItem, error) {

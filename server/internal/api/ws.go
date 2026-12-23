@@ -170,7 +170,8 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "client_id required", http.StatusBadRequest)
 		return
 	}
-	if err := h.requireWSProof(r, clientID); err != nil {
+	wsCtx, err := h.verifyWSProof(r, clientID)
+	if err != nil {
 		respondError(w, http.StatusUnauthorized, err)
 		return
 	}
@@ -180,7 +181,7 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[ws] connected client=%s remote=%s path=%s", clientID, r.RemoteAddr, r.URL.Path)
 	if h.AppContext != nil {
-		previous := h.AppContext.GetSessionStreamHub().RegisterClient(clientID, conn)
+		previous := h.AppContext.GetSessionStreamHub().RegisterClient(clientID, conn, wsCtx)
 		if previous != nil {
 			log.Printf("[ws] superseded client=%s remote=%s path=%s", clientID, r.RemoteAddr, r.URL.Path)
 			_ = previous.WriteControl(
@@ -263,42 +264,54 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *WSHandler) requireWSProof(r *http.Request, clientID string) error {
+	_, err := h.verifyWSProof(r, clientID)
+	return err
+}
+
+// verifyWSProof validates the authenticated WebSocket handshake and returns the
+// transport context bound to the connection. The single-use handshake nonce
+// becomes the connection nonce that protocol v2 frame AADs are bound to.
+func (h *WSHandler) verifyWSProof(r *http.Request, clientID string) (e2ee.WSConnectionContext, error) {
 	if h == nil || h.AppContext == nil {
-		return nil
+		return e2ee.WSConnectionContext{}, nil
 	}
 	manager := h.AppContext.GetE2EEManager()
 	if manager == nil || !manager.Enabled() {
-		return nil
+		return e2ee.WSConnectionContext{}, nil
 	}
 	ts := strings.TrimSpace(r.URL.Query().Get(wsTSQuery))
 	proof := strings.TrimSpace(r.URL.Query().Get(wsProofQuery))
 	nonce := strings.TrimSpace(r.URL.Query().Get(wsNonceQuery))
 	if clientID == "" || ts == "" || proof == "" {
-		return errInvalidRequest("e2ee_proof_required")
+		return e2ee.WSConnectionContext{}, errInvalidRequest("e2ee_proof_required")
 	}
 	if !e2ee.ValidRequestNonce(nonce) {
-		return errInvalidRequest("e2ee_nonce_required")
+		return e2ee.WSConnectionContext{}, errInvalidRequest("e2ee_nonce_required")
 	}
 	sess, err := manager.SessionForClient(clientID)
 	if err != nil {
-		return errInvalidRequest(err.Error())
+		return e2ee.WSConnectionContext{}, errInvalidRequest(err.Error())
 	}
 	timestamp, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
-		return errInvalidRequest("invalid_e2ee_ts")
+		return e2ee.WSConnectionContext{}, errInvalidRequest("invalid_e2ee_ts")
 	}
 	now := time.Now().UTC()
 	if timestamp.Before(now.Add(-requestProofMaxSkew)) || timestamp.After(now.Add(requestProofMaxSkew)) {
-		return errInvalidRequest("e2ee_proof_expired")
+		return e2ee.WSConnectionContext{}, errInvalidRequest("e2ee_proof_expired")
 	}
 	expected := e2ee.BuildRequestProof(sess.Key, r.Method, wsProofPath(r), ts, nonce, clientID)
 	if !e2ee.VerifyProof(expected, proof) {
-		return errInvalidRequest("e2ee_proof_invalid")
+		return e2ee.WSConnectionContext{}, errInvalidRequest("e2ee_proof_invalid")
 	}
 	if !manager.ConsumeRequestNonce(sess.ID, nonce) {
-		return errInvalidRequest("e2ee_proof_replayed")
+		return e2ee.WSConnectionContext{}, errInvalidRequest("e2ee_proof_replayed")
 	}
-	return nil
+	ctx := e2ee.WSConnectionContext{ProtoVersion: sess.ProtoVersion}
+	if ctx.ProtoVersion >= e2ee.WSFrameProtocolVersionV2 {
+		ctx.ConnectionNonce = nonce
+	}
+	return ctx, nil
 }
 
 func wsProofPath(r *http.Request) string {
@@ -541,6 +554,10 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "answers required")
 		return
 	}
+	if !h.reserveRequest(req) {
+		h.sendAnswerQuestionAccepted(conn, clientID, req.ID, rootID, key, toolUseID)
+		return
+	}
 	manager, err := h.AppContext.GetSessionManager(rootID)
 	if err != nil {
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
@@ -583,14 +600,18 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 	if result.FollowUp != nil {
 		h.submitAskUserFollowUp(rootID, key, *result.FollowUp)
 	}
+	h.sendAnswerQuestionAccepted(conn, clientID, req.ID, rootID, key, toolUseID)
+}
+
+func (h *WSHandler) sendAnswerQuestionAccepted(conn *websocket.Conn, clientID, requestID, rootID, key, toolUseID string) {
 	_ = h.writeWSJSON(clientID, conn, WSResponse{
-		ID:   req.ID,
+		ID:   requestID,
 		Type: "session.answer_question.accepted",
 		Payload: map[string]any{
 			"root_id":     rootID,
 			"session_key": key,
 			"tool_use_id": toolUseID,
-			"request_id":  req.ID,
+			"request_id":  requestID,
 		},
 	})
 }
@@ -927,6 +948,11 @@ func (h *WSHandler) handleSessionPlanModeSet(ctx context.Context, conn *websocke
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id and session_key required")
 		return
 	}
+	if !h.reserveRequest(req) {
+		h.sendWSAccepted(conn, clientID, requestID, rootID, key)
+		_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false))
+		return
+	}
 	manager, err := h.AppContext.GetSessionManager(rootID)
 	if err != nil {
 		h.sendWSError(conn, clientID, req.ID, "session.plan_mode_failed", err.Error())
@@ -1205,6 +1231,9 @@ func (h *WSHandler) handleSessionReady(clientID string, req WSRequest) {
 	if rootID == "" || key == "" {
 		return
 	}
+	if !h.reserveRequest(req) {
+		return
+	}
 	streamHub := h.AppContext.GetSessionStreamHub()
 	streamHub.BindSessionClient(key, clientID)
 	streamHub.ReplayPending(rootID, clientID, key, eventCursor)
@@ -1225,6 +1254,10 @@ func (h *WSHandler) handleSessionCancel(ctx context.Context, conn *websocket.Con
 	key := getString(req.Payload, "session_key")
 	if rootID == "" || key == "" {
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id and session_key required")
+		return
+	}
+	if !h.reserveRequest(req) {
+		log.Printf("[ws] session.cancel.duplicate root=%s session=%s request=%s", rootID, key, req.ID)
 		return
 	}
 	log.Printf("[ws] session.cancel root=%s session=%s request=%s", rootID, key, req.ID)
@@ -1257,6 +1290,12 @@ func (h *WSHandler) handleSessionQueueRemove(_ context.Context, conn *websocket.
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key and queue_id required")
 		return
 	}
+	if !h.reserveRequest(req) {
+		if req.ID != "" {
+			h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
+		}
+		return
+	}
 	streamHub := h.AppContext.GetSessionStreamHub()
 	queue := streamHub.RemoveQueuedSessionMessage(key, queueID)
 	streamHub.BroadcastSessionQueueUpdated(rootID, key, queue)
@@ -1274,6 +1313,12 @@ func (h *WSHandler) handleSessionQueueUpdate(_ context.Context, conn *websocket.
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key, queue_id and content required")
 		return
 	}
+	if !h.reserveRequest(req) {
+		if req.ID != "" {
+			h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
+		}
+		return
+	}
 	streamHub := h.AppContext.GetSessionStreamHub()
 	queue := streamHub.UpdateQueuedSessionMessage(key, queueID, content)
 	streamHub.BroadcastSessionQueueUpdated(rootID, key, queue)
@@ -1288,6 +1333,12 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 	queueID := strings.TrimSpace(getString(req.Payload, "queue_id"))
 	if rootID == "" || key == "" || queueID == "" {
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key and queue_id required")
+		return
+	}
+	if !h.reserveRequest(req) {
+		if req.ID != "" {
+			h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
+		}
 		return
 	}
 	streamHub := h.AppContext.GetSessionStreamHub()
@@ -1354,6 +1405,17 @@ func (h *WSHandler) sendWSAcceptedAt(conn *websocket.Conn, clientID, requestID, 
 		Payload: payload,
 	}
 	_ = h.writeWSJSON(clientID, conn, resp)
+}
+
+// reserveRequest deduplicates client requests that carry an id. Requests
+// without an id are never deduplicated.
+func (h *WSHandler) reserveRequest(req WSRequest) bool {
+	requestID := strings.TrimSpace(req.ID)
+	if requestID == "" {
+		return true
+	}
+	_, reserved := h.reserveClientRequest(requestID)
+	return reserved
 }
 
 func (h *WSHandler) reserveClientRequest(requestID string) (time.Time, bool) {

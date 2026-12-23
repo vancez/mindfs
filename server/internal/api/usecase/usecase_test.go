@@ -371,6 +371,26 @@ func TestSvnUsecases(t *testing.T) {
 	}
 }
 
+func TestGetSvnRelatedFileDiffRejectsSymlinkEscape(t *testing.T) {
+	root := rootfs.NewRootInfo("test", "test", t.TempDir())
+	outside := t.TempDir()
+	link := filepath.Join(root.RootPath, "external")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	service := Service{Registry: uploadTestRegistry{root: root}}
+
+	_, err := service.GetSvnRelatedFileDiff(context.Background(), SvnRelatedFileDiffInput{
+		RootID:   root.ID,
+		RepoPath: link,
+		Revision: "1",
+		Path:     "note.txt",
+	})
+	if err == nil || !strings.Contains(err.Error(), "inside the managed root") {
+		t.Fatalf("GetSvnRelatedFileDiff error = %v, want symlink escape rejection", err)
+	}
+}
+
 func TestGetGitDiffUsesRepoPath(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found")
