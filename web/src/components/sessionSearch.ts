@@ -1120,8 +1120,12 @@ function maskMarkdownSource(source: string): string {
       }
       const prevLine = lineIndex > 0 ? lines[lineIndex - 1] : null;
       if (prevLine) {
+        const lazyListMarker =
+          line.quoteCount < prevLine.quoteCount &&
+          /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$))/.test(line.rest);
         if (
           line.quoteCount > prevLine.quoteCount ||
+          lazyListMarker ||
           isBracketMathBreakLine(
             line.rest,
             nextLine ? nextLine.rest : null,

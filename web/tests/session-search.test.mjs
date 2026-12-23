@@ -919,3 +919,49 @@ test("blockquote lazy continuation keeps multiline image alt while deeper quotes
     },
   ]);
 });
+
+
+test("blockquote lazy list markers end the quote instead of forming multiline images", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "> ![alt\n2. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n0. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n10. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n00. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n2) x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n1. x](url) and x",
+      query: "x",
+      expected: [0, 1],
+    },
+    {
+      markdown: "> ![alt\n2. needle](url) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "![alt\n2. x](url) and x",
+      query: "x",
+      expected: [-1, 0],
+    },
+  ]);
+});
