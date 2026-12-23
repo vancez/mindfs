@@ -5,6 +5,7 @@ import { after, before, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { shouldScrollMarkdownTarget } from "../src/components/markdownTargetScroll.ts";
 
 let server;
 let MarkdownViewer;
@@ -178,9 +179,26 @@ test("CodeViewer and MarkdownViewer wait for visibility and honor targetLineNonc
   assert.match(codeViewer, /scrollElementIntoCenter\(target, scrollContainerRef\?\.current\)/);
   assert.match(markdownViewer, /if \(!isVisible \|\| !targetLine \|\| targetLine < 1/);
   assert.match(markdownViewer, /prev\.targetLineNonce === next\.targetLineNonce/);
+  assert.match(markdownViewer, /!shouldScrollMarkdownTarget\(/);
   assert.match(
     markdownViewer,
-    /const targetAvailable = targetLine <= contentLineCount;[\s\S]*?!cancelled &&[\s\S]*?targetAvailable &&[\s\S]*?lastScrolledKeyRef\.current = scrollKey;/,
-    "truncated previews must not lock the target-line scroll key before the full content arrives",
+    /lastScrolledTargetAvailableRef\.current = targetAvailable;/,
   );
+});
+
+test("markdown target scroll locks repeated out-of-range fallbacks and retries once the target line exists", () => {
+  const key = "20000:7";
+  // First attempt on a truncated preview scrolls to the fallback block.
+  assert.equal(shouldScrollMarkdownTarget("", key, false, false), true);
+  // Repeated visibility/content refreshes while the line is still out of
+  // range must not keep jumping back to the fallback block.
+  assert.equal(shouldScrollMarkdownTarget(key, key, false, false), false);
+  // Full content arrives with the requested line: scroll again and lock it.
+  assert.equal(shouldScrollMarkdownTarget(key, key, false, true), true);
+  // Already scrolled to an available target: do not re-scroll on refreshes.
+  assert.equal(shouldScrollMarkdownTarget(key, key, true, true), false);
+  // A new navigation nonce always retries.
+  assert.equal(shouldScrollMarkdownTarget(key, "20000:8", true, true), true);
+  // Content shrinking so the target is out of range again allows one fallback.
+  assert.equal(shouldScrollMarkdownTarget(key, key, true, false), true);
 });

@@ -21,7 +21,11 @@ import {
 import { useI18n, type I18nContextValue, type Locale, type MessageKey } from "../i18n";
 import { useRefreshSpin } from "../hooks";
 import { fetchCandidates } from "../services/candidates";
-import { fuzzyMatch, splitFuzzyHighlightSegments } from "../services/fuzzyMatch";
+import {
+  buildMatchedProjectFiles,
+  isCurrentProjectSearchResult,
+  splitFuzzyHighlightSegments,
+} from "../services/fuzzyMatch";
 import { AgentMenuList } from "./AgentMenuList";
 import { AgentIcon } from "./AgentIcon";
 import { AgentSelector } from "./AgentSelector";
@@ -1599,47 +1603,20 @@ export function FileTree({
     };
   }, [projectSearchOpen, rootId, trimmedProjectSearch]);
   const matchedProjectFiles = React.useMemo(() => {
-    if (!projectSearchOpen || !rootId || !trimmedProjectSearch) {
-      return [];
-    }
     if (
-      !projectSearchResult ||
-      projectSearchResult.rootId !== rootId ||
-      projectSearchResult.query !== trimmedProjectSearch
+      !projectSearchOpen ||
+      !isCurrentProjectSearchResult(
+        projectSearchResult,
+        rootId,
+        trimmedProjectSearch,
+      )
     ) {
       return [];
     }
-    const matched: Array<{
-      filePath: string;
-      fileName: string;
-      dirPath: string;
-      nameIndices: number[];
-      dirIndices: number[];
-    }> = [];
-    for (const filePath of projectSearchResult.files) {
-      const match = fuzzyMatch(filePath, trimmedProjectSearch);
-      if (!match) continue;
-      const slashIdx = filePath.lastIndexOf("/");
-      const fileName = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
-      const dirPath = slashIdx >= 0 ? filePath.slice(0, slashIdx) : "";
-      const allIndices = match.indices;
-      const nameIndices =
-        slashIdx >= 0
-          ? allIndices
-              .filter((idx) => idx > slashIdx)
-              .map((idx) => idx - (slashIdx + 1))
-          : allIndices;
-      const dirIndices =
-        slashIdx >= 0 ? allIndices.filter((idx) => idx < slashIdx) : [];
-      matched.push({
-        filePath,
-        fileName,
-        dirPath,
-        nameIndices,
-        dirIndices,
-      });
-    }
-    return matched;
+    return buildMatchedProjectFiles(
+      projectSearchResult!.files,
+      trimmedProjectSearch,
+    );
   }, [projectSearchResult, projectSearchOpen, rootId, trimmedProjectSearch]);
   const closeProjectSearch = React.useCallback(() => {
     projectSearchAbortRef.current?.abort();

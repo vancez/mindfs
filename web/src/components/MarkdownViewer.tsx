@@ -24,6 +24,8 @@ const EMPTY_OUTLINE: ReturnType<typeof extractMarkdownOutline> = [];
 import { DiagramPreview } from "./DiagramPreview";
 import { highlightCodeToHtml } from "./codeHighlight";
 import { rehypeHighlightSessionSearch } from "./SearchHighlight";
+import { normalizeMarkdownMathDelimiters } from "./markdownMathDelimiters";
+import { shouldScrollMarkdownTarget } from "./markdownTargetScroll";
 import "katex/dist/katex.min.css";
 
 const monoFontFamily = [
@@ -450,38 +452,6 @@ const markdownSanitizeSchema = {
   },
 };
 
-function normalizeMarkdownMathDelimiters(content: string): string {
-  const lines = content.split("\n");
-  let fenced = false;
-  let fenceMarker = "";
-
-  return lines
-    .map((line) => {
-      const fenceMatch = /^(\s*)(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        const marker = fenceMatch[2][0];
-        if (!fenced) {
-          fenced = true;
-          fenceMarker = marker;
-        } else if (marker === fenceMarker) {
-          fenced = false;
-          fenceMarker = "";
-        }
-        return line;
-      }
-
-      if (fenced) return line;
-
-      const trimmed = line.trim();
-      if (trimmed === "\\[" || trimmed === "\\]") {
-        return `${line.slice(0, line.indexOf(trimmed))}$$`;
-      }
-
-      return line.replace(/\\\((.+?)\\\)/g, (_match, formula: string) => `$${formula}$`);
-    })
-    .join("\n");
-}
-
 function MarkdownImage({
   src = "",
   alt = "",
@@ -599,6 +569,7 @@ function MarkdownViewerInner({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onFileClickRef = useRef(onFileClick);
   const lastScrolledKeyRef = useRef("");
+  const lastScrolledTargetAvailableRef = useRef(false);
   const sourceLineSelector = useMemo(() => {
     if (!targetLine || targetLine < 1) return "";
     return "[data-source-line]";
@@ -652,7 +623,17 @@ function MarkdownViewerInner({
       return;
     }
     const scrollKey = `${targetLine}:${targetLineNonce ?? ""}`;
-    if (lastScrolledKeyRef.current === scrollKey) return;
+    const targetAvailable = targetLine <= contentLineCount;
+    if (
+      !shouldScrollMarkdownTarget(
+        lastScrolledKeyRef.current,
+        scrollKey,
+        lastScrolledTargetAvailableRef.current,
+        targetAvailable,
+      )
+    ) {
+      return;
+    }
     let cancelled = false;
     let frame1 = 0;
     let frame2 = 0;
@@ -677,16 +658,9 @@ function MarkdownViewerInner({
       const didFrame1Scroll = scrollToTarget();
       frame2 = window.requestAnimationFrame(() => {
         const didFrame2Scroll = scrollToTarget();
-        // A truncated preview (or an out-of-range target) falls back to the
-        // last rendered block; leave the key unlocked so the scroll retries
-        // once the full content arrives with the requested line present.
-        const targetAvailable = targetLine <= contentLineCount;
-        if (
-          !cancelled &&
-          targetAvailable &&
-          (didSyncScroll || didFrame1Scroll || didFrame2Scroll)
-        ) {
+        if (!cancelled && (didSyncScroll || didFrame1Scroll || didFrame2Scroll)) {
           lastScrolledKeyRef.current = scrollKey;
+          lastScrolledTargetAvailableRef.current = targetAvailable;
         }
       });
     });

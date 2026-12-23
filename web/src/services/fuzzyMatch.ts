@@ -14,6 +14,65 @@ export type FuzzyMatchResult = {
   indices: number[];
 };
 
+export type ProjectSearchResult = {
+  rootId: string;
+  query: string;
+  files: string[];
+};
+
+export type MatchedProjectFile = {
+  filePath: string;
+  fileName: string;
+  dirPath: string;
+  nameIndices: number[];
+  dirIndices: number[];
+};
+
+export function isCurrentProjectSearchResult(
+  result: ProjectSearchResult | null,
+  rootId: string | null | undefined,
+  query: string,
+): boolean {
+  return (
+    !!result &&
+    !!rootId &&
+    !!query &&
+    result.rootId === rootId &&
+    result.query === query
+  );
+}
+
+export function buildMatchedProjectFiles(
+  files: readonly string[],
+  query: string,
+): MatchedProjectFile[] {
+  const matched: MatchedProjectFile[] = [];
+  for (const filePath of files) {
+    const match = fuzzyMatch(filePath, query);
+    if (!match) continue;
+    const slashIdx = filePath.lastIndexOf("/");
+    const fileName = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+    const dirPath = slashIdx >= 0 ? filePath.slice(0, slashIdx) : "";
+    const allIndices = match.indices;
+    const nameIndices =
+      slashIdx >= 0
+        ? allIndices
+            .filter((idx) => idx > slashIdx)
+            .map((idx) => idx - (slashIdx + 1))
+        : allIndices;
+    const dirIndices =
+      slashIdx >= 0 ? allIndices.filter((idx) => idx < slashIdx) : [];
+    matched.push({
+      filePath,
+      fileName,
+      dirPath,
+      nameIndices,
+      dirIndices,
+    });
+  }
+  return matched;
+}
+
 function isLowerChar(ch: string): boolean {
   const lower = ch.toLowerCase();
   const upper = ch.toUpperCase();

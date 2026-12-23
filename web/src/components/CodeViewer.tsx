@@ -3,7 +3,11 @@ import {
   highlightCodeToHtml,
   languageForExtension,
 } from "./codeHighlight";
-import { splitHighlightedHtmlLines } from "./codeHighlightLines";
+import {
+  canHighlightCodeWholeFile,
+  sliceEscapedCodeWindow,
+  splitHighlightedHtmlLines,
+} from "./codeHighlightLines";
 import { scrollElementIntoCenter } from "../services/fileNavigation";
 import {
   applyLineRangeOperation,
@@ -259,14 +263,22 @@ export const CodeViewer = memo(function CodeViewer({
   // Highlight the whole file once so multi-line tokens (block comments,
   // template strings, raw strings) keep their state when the virtualized
   // window moves, then slice pre-rendered lines for the visible window.
+  // Oversized files skip tokenization and render an escaped plain-text window.
+  const highlightAllowed = canHighlightCodeWholeFile(content, lineCount);
+  const wholeFileHighlight = virtualized && highlightAllowed;
   const highlightedLines = useMemo(() => {
-    if (!virtualized) return null;
+    if (!wholeFileHighlight) return null;
     return splitHighlightedHtmlLines(highlightCodeToHtml(content, language));
-  }, [content, language, virtualized]);
+  }, [content, language, wholeFileHighlight]);
 
   const html = useMemo(() => {
     if (!virtualized) {
-      return highlightCodeToHtml(content, language);
+      return highlightAllowed
+        ? highlightCodeToHtml(content, language)
+        : sliceEscapedCodeWindow(lines, 1, lineCount);
+    }
+    if (!highlightAllowed) {
+      return sliceEscapedCodeWindow(lines, windowStartLine, windowEndLine);
     }
     if (!highlightedLines) return "";
     return highlightedLines
@@ -274,8 +286,11 @@ export const CodeViewer = memo(function CodeViewer({
       .join("\n");
   }, [
     content,
+    highlightAllowed,
     highlightedLines,
     language,
+    lineCount,
+    lines,
     virtualized,
     windowEndLine,
     windowStartLine,
