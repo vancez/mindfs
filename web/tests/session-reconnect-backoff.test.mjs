@@ -54,5 +54,20 @@ assert.match(service, /proofParams\.get\("e2ee_nonce"\)/, "frames must bind to t
 assert.match(service, /this\.wsConnectionNonce = connectionNonce;/, "each socket must use its own handshake nonce");
 assert.match(service, /decodeWSMessage<any>\(raw, sequence, connectionNonce\)/, "inbound frames must use the expected sequence and connection nonce");
 assert.match(service, /encodeWSMessage\(message, sequence, connectionNonce\)/, "outbound frames must use the next sequence and connection nonce");
+
+// Request ids sent concurrently must be unique; timestamp-only ids collide in
+// the same millisecond across sessions and are deduplicated server-side.
+for (const prefix of ["cancel", "queue-remove", "queue-update", "queue-send-now", "ready"]) {
+  assert.match(
+    service,
+    new RegExp(`id: this\\.createRequestId\\("${prefix}"\\)`),
+    `${prefix} requests must use a unique request id`,
+  );
+}
+assert.doesNotMatch(
+  service,
+  /id: `(?:cancel|queue-remove|queue-update|queue-send-now|ready)-\$\{/,
+  "timestamp-based request ids must not be used for cancel/queue/ready",
+);
 assert.match(service, /const next = this\.wsSendChain\.then\(send, send\);/, "outbound sends must stay ordered");
 assert.match(service, /this\.wsReceiveChain = this\.wsReceiveChain/, "inbound frames must be processed in order");

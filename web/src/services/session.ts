@@ -1310,7 +1310,7 @@ class SessionService {
     }
 
     const msg = {
-      id: `cancel-${Date.now()}`,
+      id: this.createRequestId("cancel"),
       type: "session.cancel",
       payload: {
         root_id: rootId,
@@ -1326,7 +1326,7 @@ class SessionService {
       return false;
     }
     return this.sendWSMessage({
-      id: `queue-remove-${Date.now()}`,
+      id: this.createRequestId("queue-remove"),
       type: "session.queue.remove",
       payload: {
         root_id: rootId,
@@ -1341,7 +1341,7 @@ class SessionService {
       return false;
     }
     return this.sendWSMessage({
-      id: `queue-update-${Date.now()}`,
+      id: this.createRequestId("queue-update"),
       type: "session.queue.update",
       payload: {
         root_id: rootId,
@@ -1357,7 +1357,7 @@ class SessionService {
       return false;
     }
     return this.sendWSMessage({
-      id: `queue-send-now-${Date.now()}`,
+      id: this.createRequestId("queue-send-now"),
       type: "session.queue.send_now",
       payload: {
         root_id: rootId,
@@ -1437,7 +1437,6 @@ class SessionService {
     if (!rootId || !sessionKey) {
       return false;
     }
-    const now = Date.now();
     if (e2eeService.isRequired()) {
       await e2eeService.ensureSession();
     }
@@ -1445,7 +1444,7 @@ class SessionService {
       this.eventCursorKey(rootId, sessionKey),
     );
     return this.sendWSMessage({
-      id: `ready-${now}`,
+      id: this.createRequestId("ready"),
       type: "session.ready",
       payload: {
         root_id: rootId,

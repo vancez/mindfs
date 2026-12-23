@@ -560,12 +560,17 @@ func TestStreamHubSetPendingUserAtUsesProvidedTimestamp(t *testing.T) {
 	}
 }
 
-func TestReserveClientRequestKeepsOriginalTimestamp(t *testing.T) {
+func TestReserveRequestKeepsOriginalTimestamp(t *testing.T) {
 	handler := &WSHandler{}
+	req := WSRequest{
+		ID:      "request-1",
+		Type:    "session.message",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-1"},
+	}
 
-	firstTimestamp, firstReserved := handler.reserveClientRequest("request-1")
+	first, firstReserved := handler.reserveRequest("client-1", req)
 	time.Sleep(time.Millisecond)
-	secondTimestamp, secondReserved := handler.reserveClientRequest("request-1")
+	second, secondReserved := handler.reserveRequest("client-1", req)
 
 	if !firstReserved {
 		t.Fatal("first request was not reserved")
@@ -573,8 +578,214 @@ func TestReserveClientRequestKeepsOriginalTimestamp(t *testing.T) {
 	if secondReserved {
 		t.Fatal("duplicate request was reserved again")
 	}
-	if !secondTimestamp.Equal(firstTimestamp) {
-		t.Fatalf("duplicate timestamp = %s, want %s", secondTimestamp.Format(time.RFC3339Nano), firstTimestamp.Format(time.RFC3339Nano))
+	if !second.at.Equal(first.at) {
+		t.Fatalf("duplicate timestamp = %s, want %s", second.at.Format(time.RFC3339Nano), first.at.Format(time.RFC3339Nano))
+	}
+}
+
+func TestReserveRequestScopesDedupByClientTypeAndSession(t *testing.T) {
+	handler := &WSHandler{}
+	base := WSRequest{
+		ID:      "same-id",
+		Type:    "session.cancel",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-a"},
+	}
+	if _, reserved := handler.reserveRequest("client-1", base); !reserved {
+		t.Fatal("first request was not reserved")
+	}
+	if _, reserved := handler.reserveRequest("client-1", base); reserved {
+		t.Fatal("identical replay was reserved twice")
+	}
+	otherSession := WSRequest{
+		ID:      "same-id",
+		Type:    "session.cancel",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-b"},
+	}
+	if _, reserved := handler.reserveRequest("client-1", otherSession); !reserved {
+		t.Fatal("same id for another session must be allowed")
+	}
+	if _, reserved := handler.reserveRequest("client-2", base); !reserved {
+		t.Fatal("same id for another client must be allowed")
+	}
+	otherType := WSRequest{
+		ID:      "same-id",
+		Type:    "session.queue.remove",
+		Payload: base.Payload,
+	}
+	if _, reserved := handler.reserveRequest("client-1", otherType); !reserved {
+		t.Fatal("same id for another request type must be allowed")
+	}
+}
+
+func TestReleaseRequestAllowsRetryAndKeepsWinner(t *testing.T) {
+	handler := &WSHandler{}
+	req := WSRequest{
+		ID:      "retry-1",
+		Type:    "session.cancel",
+		Payload: map[string]any{"root_id": "root-1", "session_key": "sess-a"},
+	}
+	reservation, reserved := handler.reserveRequest("client-1", req)
+	if !reserved {
+		t.Fatal("first request was not reserved")
+	}
+	handler.releaseRequest(reservation)
+	if _, retryReserved := handler.reserveRequest("client-1", req); !retryReserved {
+		t.Fatal("released request was not retryable")
+	}
+	duplicate, duplicateReserved := handler.reserveRequest("client-1", req)
+	if duplicateReserved {
+		t.Fatal("identical request after retry was reserved twice")
+	}
+	handler.releaseRequest(duplicate)
+	if _, stillReserved := handler.reserveRequest("client-1", req); stillReserved {
+		t.Fatal("releasing a duplicate reservation removed the winner")
+	}
+}
+
+func requestReserved(handler *WSHandler, clientID string, req WSRequest) bool {
+	handler.requestMu.Lock()
+	defer handler.requestMu.Unlock()
+	_, exists := handler.requests[clientRequestKey(clientID, req)]
+	return exists
+}
+
+func TestWSHandlerFailedRequestsReleaseReservation(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(*WSHandler, WSRequest)
+		req  WSRequest
+	}{
+		{
+			name: "cancel",
+			req: WSRequest{
+				ID:      "fail-cancel",
+				Type:    "session.cancel",
+				Payload: map[string]any{"root_id": "missing-root", "session_key": "missing-session"},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionCancel(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "answer_question",
+			req: WSRequest{
+				ID:   "fail-answer",
+				Type: "session.answer_question",
+				Payload: map[string]any{
+					"root_id":     "missing-root",
+					"session_key": "missing-session",
+					"tool_use_id": "tool-1",
+					"answers":     map[string]any{"q": "a"},
+				},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionAnswerQuestion(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "plan_mode",
+			req: WSRequest{
+				ID:      "fail-plan",
+				Type:    "session.plan_mode.set",
+				Payload: map[string]any{"root_id": "missing-root", "session_key": "missing-session", "enabled": true},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionPlanModeSet(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "queue_send_now",
+			req: WSRequest{
+				ID:      "fail-send-now",
+				Type:    "session.queue.send_now",
+				Payload: map[string]any{"root_id": "missing-root", "session_key": "missing-session", "queue_id": "missing-queue"},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionQueueSendNow(context.Background(), nil, "client-1", req)
+			},
+		},
+		{
+			name: "message",
+			req: WSRequest{
+				ID:   "fail-message",
+				Type: "session.message",
+				Payload: map[string]any{
+					"root_id": "missing-root",
+					"content": "hello",
+					"type":    "chat",
+					"agent":   "codex",
+				},
+			},
+			call: func(h *WSHandler, req WSRequest) {
+				h.handleSessionMessage(context.Background(), nil, "client-1", req)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &WSHandler{AppContext: &AppContext{}}
+			tc.call(handler, tc.req)
+			if requestReserved(handler, "client-1", tc.req) {
+				t.Fatal("failed request left a reservation behind")
+			}
+			if _, reserved := handler.reserveRequest("client-1", tc.req); !reserved {
+				t.Fatal("retry after failure was treated as a duplicate")
+			}
+		})
+	}
+}
+
+func TestWSHandlerCancelSameRequestIDDifferentSessions(t *testing.T) {
+	app, rootID, _, _ := newE2EETestApp(t)
+	handler := &WSHandler{AppContext: app}
+	hub := app.GetSessionStreamHub()
+	sessions := []string{"transient-a", "transient-b"}
+	for _, key := range sessions {
+		hub.EnqueueSessionMessage(rootID, key, "title", QueuedUserMessage{
+			ID:                 "queued-" + key,
+			PendingUserMessage: PendingUserMessage{Content: "queued"},
+		})
+	}
+	const requestID = "cancel-same-millisecond"
+	for _, key := range sessions {
+		handler.handleSessionCancel(context.Background(), nil, "client-1", WSRequest{
+			ID:      requestID,
+			Type:    "session.cancel",
+			Payload: map[string]any{"root_id": rootID, "session_key": key},
+		})
+	}
+	for _, key := range sessions {
+		_, queue, frozen := hub.queueSnapshot(key)
+		if len(queue) != 1 || !frozen {
+			t.Fatalf("session %s cancel was skipped: queue=%#v frozen=%v", key, queue, frozen)
+		}
+	}
+}
+
+func TestWSHandlerSessionReadySameRequestIDBindsAndReplaysEachSession(t *testing.T) {
+	app := &AppContext{}
+	handler := &WSHandler{AppContext: app}
+	hub := app.GetSessionStreamHub()
+	hub.RegisterClient("client-1", &websocket.Conn{})
+	const requestID = "ready-same-millisecond"
+	sessions := []string{"sess-a", "sess-b"}
+	for _, key := range sessions {
+		handler.handleSessionReady("client-1", WSRequest{
+			ID:      requestID,
+			Type:    "session.ready",
+			Payload: map[string]any{"root_id": "root-1", "session_key": key},
+		})
+	}
+	for _, key := range sessions {
+		if ids := hub.GetSessionClientIDs(key, false); len(ids) != 1 || ids[0] != "client-1" {
+			t.Fatalf("session %s was not bound to client: %#v", key, ids)
+		}
+		hub.mu.Lock()
+		replay := hub.replayStates[pendingClientKey("client-1", key)]
+		hub.mu.Unlock()
+		if replay == nil {
+			t.Fatalf("session %s did not start replay", key)
+		}
 	}
 }
 

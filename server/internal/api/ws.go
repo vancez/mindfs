@@ -48,7 +48,19 @@ type WSHandler struct {
 	updateOnce      sync.Once
 	githubOnce      sync.Once
 	requestMu       sync.Mutex
-	requests        map[string]time.Time
+	requests        map[string]requestReservationEntry
+	requestToken    uint64
+}
+
+type requestReservation struct {
+	key   string
+	token uint64
+	at    time.Time
+}
+
+type requestReservationEntry struct {
+	at    time.Time
+	token uint64
 }
 
 type StreamEvent struct {
@@ -554,17 +566,20 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "answers required")
 		return
 	}
-	if !h.reserveRequest(req) {
+	reservation, reserved := h.reserveRequest(clientID, req)
+	if !reserved {
 		h.sendAnswerQuestionAccepted(conn, clientID, req.ID, rootID, key, toolUseID)
 		return
 	}
 	manager, err := h.AppContext.GetSessionManager(rootID)
 	if err != nil {
+		h.releaseRequest(reservation)
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
 	}
 	current, err := manager.Get(ctx, key, 0)
 	if err != nil {
+		h.releaseRequest(reservation)
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
 	}
@@ -580,6 +595,7 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		Answers:    answers,
 	})
 	if err != nil {
+		h.releaseRequest(reservation)
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
 	}
@@ -703,15 +719,18 @@ func (h *WSHandler) handleSessionMessage(ctx context.Context, conn *websocket.Co
 
 	uc := &usecase.Service{Registry: h.AppContext}
 	streamHub := h.AppContext.GetSessionStreamHub()
-	userTimestamp := time.Now().UTC()
-	if requestID != "" {
-		reservedAt, reserved := h.reserveClientRequest(requestID)
-		userTimestamp = reservedAt
-		if !reserved {
-			h.sendWSAcceptedAt(conn, clientID, requestID, rootID, key, userTimestamp)
-			return
-		}
+	reservation, reserved := h.reserveRequest(clientID, req)
+	userTimestamp := reservation.at
+	if !reserved {
+		h.sendWSAcceptedAt(conn, clientID, requestID, rootID, key, userTimestamp)
+		return
 	}
+	requestSucceeded := false
+	defer func() {
+		if !requestSucceeded {
+			h.releaseRequest(reservation)
+		}
+	}()
 	sessionName := ""
 	runtimeRootPath := ""
 	if key == "" {
@@ -842,6 +861,7 @@ func (h *WSHandler) handleSessionMessage(ctx context.Context, conn *websocket.Co
 		ExcludeClientID: clientID,
 	}
 	h.submitSessionMessage(job)
+	requestSucceeded = true
 }
 
 // Both transports use the same queue and execution lifecycle. The HTTP request
@@ -890,12 +910,18 @@ func (h *WSHandler) handleSessionSlashCommandRun(ctx context.Context, conn *webs
 		h.sendWSError(conn, clientID, req.ID, "unsupported_slash_command", "only codex /status and /login are supported")
 		return
 	}
-	if requestID != "" {
-		_, reserved := h.reserveClientRequest(requestID)
-		if !reserved {
-			h.sendWSAccepted(conn, clientID, requestID, rootID, key)
-			return
+	reservation, reserved := h.reserveRequest(clientID, req)
+	if !reserved {
+		h.sendWSAccepted(conn, clientID, requestID, rootID, key)
+		return
+	}
+	requestSucceeded := false
+	defer func() {
+		if !requestSucceeded {
+			h.releaseRequest(reservation)
 		}
+	}()
+	if requestID != "" {
 		h.sendWSAccepted(conn, clientID, requestID, rootID, key)
 	}
 	if h.AppContext != nil {
@@ -932,6 +958,8 @@ func (h *WSHandler) handleSessionSlashCommandRun(ctx context.Context, conn *webs
 			Data: map[string]string{"message": normalizeAgentErrorMessage(err)},
 		}
 		_ = h.writeWSJSON(clientID, conn, buildSlashCommandStreamResponse(rootID, key, normalizedCommand, requestID, event))
+	} else {
+		requestSucceeded = true
 	}
 	if ok := updateTracker.WaitIdle(msgCtx, sessionDoneSettleWindow, sessionDoneMaxWait); !ok {
 		log.Printf("[ws] session.slash_command.done.wait_timeout root=%s session=%s command=%s request=%s", rootID, key, normalizedCommand, requestID)
@@ -948,11 +976,18 @@ func (h *WSHandler) handleSessionPlanModeSet(ctx context.Context, conn *websocke
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id and session_key required")
 		return
 	}
-	if !h.reserveRequest(req) {
+	reservation, reserved := h.reserveRequest(clientID, req)
+	if !reserved {
 		h.sendWSAccepted(conn, clientID, requestID, rootID, key)
 		_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false))
 		return
 	}
+	requestSucceeded := false
+	defer func() {
+		if !requestSucceeded {
+			h.releaseRequest(reservation)
+		}
+	}()
 	manager, err := h.AppContext.GetSessionManager(rootID)
 	if err != nil {
 		h.sendWSError(conn, clientID, req.ID, "session.plan_mode_failed", err.Error())
@@ -979,6 +1014,7 @@ func (h *WSHandler) handleSessionPlanModeSet(ctx context.Context, conn *websocke
 	h.sendWSAccepted(conn, clientID, requestID, rootID, key)
 	h.broadcastSessionMetaUpdated(rootID, updated)
 	_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false))
+	requestSucceeded = true
 }
 
 func wsAgentPoolSessionKey(sessionKey, agentName string) string {
@@ -1231,9 +1267,9 @@ func (h *WSHandler) handleSessionReady(clientID string, req WSRequest) {
 	if rootID == "" || key == "" {
 		return
 	}
-	if !h.reserveRequest(req) {
-		return
-	}
+	// session.ready is a rebind + replay request. Replaying it is harmless and
+	// each call may target a different session, so it is not deduplicated by
+	// request id.
 	streamHub := h.AppContext.GetSessionStreamHub()
 	streamHub.BindSessionClient(key, clientID)
 	streamHub.ReplayPending(rootID, clientID, key, eventCursor)
@@ -1256,10 +1292,17 @@ func (h *WSHandler) handleSessionCancel(ctx context.Context, conn *websocket.Con
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id and session_key required")
 		return
 	}
-	if !h.reserveRequest(req) {
+	reservation, reserved := h.reserveRequest(clientID, req)
+	if !reserved {
 		log.Printf("[ws] session.cancel.duplicate root=%s session=%s request=%s", rootID, key, req.ID)
 		return
 	}
+	requestSucceeded := false
+	defer func() {
+		if !requestSucceeded {
+			h.releaseRequest(reservation)
+		}
+	}()
 	log.Printf("[ws] session.cancel root=%s session=%s request=%s", rootID, key, req.ID)
 
 	streamHub := h.AppContext.GetSessionStreamHub()
@@ -1280,6 +1323,7 @@ func (h *WSHandler) handleSessionCancel(ctx context.Context, conn *websocket.Con
 		h.sendWSError(conn, clientID, req.ID, "session.cancel_failed", err.Error())
 		return
 	}
+	requestSucceeded = true
 }
 
 func (h *WSHandler) handleSessionQueueRemove(_ context.Context, conn *websocket.Conn, clientID string, req WSRequest) {
@@ -1290,7 +1334,7 @@ func (h *WSHandler) handleSessionQueueRemove(_ context.Context, conn *websocket.
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key and queue_id required")
 		return
 	}
-	if !h.reserveRequest(req) {
+	if _, reserved := h.reserveRequest(clientID, req); !reserved {
 		if req.ID != "" {
 			h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
 		}
@@ -1313,7 +1357,7 @@ func (h *WSHandler) handleSessionQueueUpdate(_ context.Context, conn *websocket.
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key, queue_id and content required")
 		return
 	}
-	if !h.reserveRequest(req) {
+	if _, reserved := h.reserveRequest(clientID, req); !reserved {
 		if req.ID != "" {
 			h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
 		}
@@ -1335,7 +1379,8 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key and queue_id required")
 		return
 	}
-	if !h.reserveRequest(req) {
+	reservation, reserved := h.reserveRequest(clientID, req)
+	if !reserved {
 		if req.ID != "" {
 			h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
 		}
@@ -1345,6 +1390,7 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 	streamHub.BindSessionClient(key, clientID)
 	queue, ok := streamHub.PromoteQueuedSessionMessage(key, queueID)
 	if !ok {
+		h.releaseRequest(reservation)
 		h.sendWSError(conn, clientID, req.ID, "not_found", "queued message not found")
 		return
 	}
@@ -1407,39 +1453,63 @@ func (h *WSHandler) sendWSAcceptedAt(conn *websocket.Conn, clientID, requestID, 
 	_ = h.writeWSJSON(clientID, conn, resp)
 }
 
-// reserveRequest deduplicates client requests that carry an id. Requests
-// without an id are never deduplicated.
-func (h *WSHandler) reserveRequest(req WSRequest) bool {
-	requestID := strings.TrimSpace(req.ID)
-	if requestID == "" {
-		return true
-	}
-	_, reserved := h.reserveClientRequest(requestID)
-	return reserved
+// clientRequestKey scopes a client request id to the client, request type and
+// target root/session. Client-generated ids such as cancel-<timestamp> can
+// collide across sessions or clients; only an identical request for the same
+// scope is treated as a replay.
+func clientRequestKey(clientID string, req WSRequest) string {
+	rootID := getString(req.Payload, "root_id")
+	sessionKey := getString(req.Payload, "session_key")
+	return strings.TrimSpace(clientID) + "\x1f" +
+		strings.TrimSpace(req.Type) + "\x1f" +
+		rootID + "\x1f" + sessionKey + "\x1f" +
+		strings.TrimSpace(req.ID)
 }
 
-func (h *WSHandler) reserveClientRequest(requestID string) (time.Time, bool) {
-	requestID = strings.TrimSpace(requestID)
+// reserveRequest deduplicates client requests that carry an id. Requests
+// without an id are never deduplicated. The returned reservation must be
+// released via releaseRequest when the request fails so the client can retry
+// with the same id; successful requests stay reserved for the dedup TTL.
+func (h *WSHandler) reserveRequest(clientID string, req WSRequest) (requestReservation, bool) {
+	requestID := strings.TrimSpace(req.ID)
 	now := time.Now().UTC()
 	if requestID == "" {
-		return now, true
+		return requestReservation{at: now}, true
 	}
+	key := clientRequestKey(clientID, req)
 	h.requestMu.Lock()
 	defer h.requestMu.Unlock()
 	if h.requests == nil {
-		h.requests = make(map[string]time.Time)
+		h.requests = make(map[string]requestReservationEntry)
 	}
-	cutoff := time.Now().Add(-24 * time.Hour)
-	for id, seenAt := range h.requests {
-		if seenAt.Before(cutoff) {
-			delete(h.requests, id)
+	cutoff := now.Add(-24 * time.Hour)
+	for existingKey, entry := range h.requests {
+		if entry.at.Before(cutoff) {
+			delete(h.requests, existingKey)
 		}
 	}
-	if seenAt, exists := h.requests[requestID]; exists {
-		return seenAt, false
+	if entry, exists := h.requests[key]; exists {
+		return requestReservation{at: entry.at}, false
 	}
-	h.requests[requestID] = now
-	return now, true
+	h.requestToken++
+	reservation := requestReservation{key: key, token: h.requestToken, at: now}
+	h.requests[key] = requestReservationEntry{at: now, token: reservation.token}
+	return reservation, true
+}
+
+// releaseRequest removes a failed request's reservation so a retry with the
+// same id executes instead of being treated as a completed duplicate.
+func (h *WSHandler) releaseRequest(reservation requestReservation) {
+	if reservation.key == "" {
+		return
+	}
+	h.requestMu.Lock()
+	defer h.requestMu.Unlock()
+	entry, exists := h.requests[reservation.key]
+	if !exists || entry.token != reservation.token {
+		return
+	}
+	delete(h.requests, reservation.key)
 }
 
 func (h *WSHandler) writeWSJSON(clientID string, conn *websocket.Conn, resp WSResponse) error {
