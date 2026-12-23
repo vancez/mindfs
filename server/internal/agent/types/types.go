@@ -144,6 +144,10 @@ type OpenSessionInput struct {
 	// InitialTaskList seeds session task-list state after a resume so snapshot
 	// events do not lose tasks created before the agent process restarted.
 	InitialTaskList *TaskListUpdate
+	// InitialAnsweredAskIDs seeds already-answered ask_user calls after a
+	// runtime reopen so an agent re-emitting an old call cannot resurrect the
+	// question card over its completed state.
+	InitialAnsweredAskIDs []string
 }
 
 type RuntimeDefaults struct {
