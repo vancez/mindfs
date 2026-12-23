@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -4064,5 +4065,294 @@ func TestAttachBackgroundSessionUpdatesPersistsMultipleTurns(t *testing.T) {
 	}
 	if loaded.Exchanges[0].Content != "Turn 1 reply" || loaded.Exchanges[1].Content != "Turn 2 reply" {
 		t.Fatalf("unexpected exchanges: %#v", loaded.Exchanges)
+	}
+}
+
+func TestAttachBackgroundSessionUpdatesSerializesConcurrentStreamEvents(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	child, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "concurrent child"})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+
+	rt := &syntheticAgentSession{id: "claude-thread-concurrent"}
+	var callbacksMu sync.Mutex
+	callbacks := 0
+	markDone := attachBackgroundSessionUpdates(ctx, subagentSessionInput{
+		RootID:  root.ID,
+		Agent:   "claude",
+		Manager: manager,
+		OnUpdate: func(_ string, _ agenttypes.Event) {
+			callbacksMu.Lock()
+			callbacks++
+			callbacksMu.Unlock()
+		},
+	}, child, rt)
+
+	const workers = 6
+	const perWorker = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < perWorker; i++ {
+				marker := fmt.Sprintf("m%d-%d|", w, i)
+				if w%2 == 0 {
+					rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: marker}})
+				} else {
+					rt.emit(agenttypes.Event{Type: agenttypes.EventTypeThoughtChunk, Data: agenttypes.ThoughtChunk{Content: marker}})
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	markDone()
+
+	loaded, err := manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 1 {
+		t.Fatalf("expected single exchange, got %d: %#v", len(loaded.Exchanges), loaded.Exchanges)
+	}
+	content := loaded.Exchanges[0].Content
+	auxBySeq, err := manager.GetExchangeAux(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatalf("get aux: %v", err)
+	}
+	var thoughts strings.Builder
+	for _, seq := range []int{1} {
+		for _, item := range auxBySeq[seq] {
+			thoughts.WriteString(item.Thought)
+		}
+	}
+	for w := 0; w < workers; w++ {
+		for i := 0; i < perWorker; i++ {
+			marker := fmt.Sprintf("m%d-%d|", w, i)
+			haystack := content
+			if w%2 != 0 {
+				haystack = thoughts.String()
+			}
+			if !strings.Contains(haystack, marker) {
+				t.Fatalf("missing marker %q in persisted output (w=%d i=%d)", marker, w, i)
+			}
+		}
+	}
+	callbacksMu.Lock()
+	callbackTotal := callbacks
+	callbacksMu.Unlock()
+	if callbackTotal == 0 {
+		t.Fatal("expected stream callbacks to be delivered")
+	}
+}
+
+func TestAttachBackgroundSessionUpdatesFinishDoesNotBlockOnPendingEmit(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	child, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "blocking emit child"})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+
+	rt := &syntheticAgentSession{id: "claude-thread-blocking"}
+	emitEntered := make(chan struct{})
+	releaseEmit := make(chan struct{})
+	var mu sync.Mutex
+	blockedFirst := false
+	doneEvents := 0
+	delivered := make([]string, 0, 4)
+	markDone := attachBackgroundSessionUpdates(ctx, subagentSessionInput{
+		RootID:  root.ID,
+		Agent:   "claude",
+		Manager: manager,
+		OnUpdate: func(_ string, update agenttypes.Event) {
+			mu.Lock()
+			switch update.Type {
+			case agenttypes.EventTypeMessageChunk:
+				if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
+					delivered = append(delivered, chunk.Content)
+				}
+			case agenttypes.EventTypeMessageDone:
+				doneEvents++
+			}
+			shouldBlock := false
+			if update.Type == agenttypes.EventTypeMessageChunk && !blockedFirst {
+				blockedFirst = true
+				shouldBlock = true
+			}
+			mu.Unlock()
+			if shouldBlock {
+				close(emitEntered)
+				<-releaseEmit
+			}
+		},
+	}, child, rt)
+
+	emitADone := make(chan struct{})
+	go func() {
+		rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "A"}})
+		close(emitADone)
+	}()
+	select {
+	case <-emitEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first chunk emit was not delivered")
+	}
+
+	// The state lock must not be held across the blocked client emit: another
+	// stream event and the terminal finish must still proceed.
+	rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "B"}})
+	finishDone := make(chan struct{})
+	go func() {
+		markDone()
+		close(finishDone)
+	}()
+	select {
+	case <-finishDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("markDone blocked on an in-flight client emit")
+	}
+
+	// Late events after the terminal finish are dropped atomically.
+	rt.emit(agenttypes.Event{Type: agenttypes.EventTypeMessageChunk, Data: agenttypes.MessageChunk{Content: "C"}})
+	close(releaseEmit)
+	select {
+	case <-emitADone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first chunk emit did not return")
+	}
+
+	loaded, err := manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 1 || loaded.Exchanges[0].Content != "AB" {
+		t.Fatalf("exchanges = %#v, want single AB exchange", loaded.Exchanges)
+	}
+	mu.Lock()
+	doneTotal := doneEvents
+	deliveredCopy := append([]string(nil), delivered...)
+	mu.Unlock()
+	if doneTotal != 1 {
+		t.Fatalf("doneEvents = %d, want 1", doneTotal)
+	}
+	if strings.Join(deliveredCopy, "") != "AB" {
+		t.Fatalf("delivered chunks = %#v, want A and B only", deliveredCopy)
+	}
+}
+
+func TestAttachBackgroundSessionUpdatesConcurrentFinishMatchesDeliveredEvents(t *testing.T) {
+	for iteration := 0; iteration < 5; iteration++ {
+		ctx := context.Background()
+		root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+		manager := session.NewManager(root)
+		child, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "race child"})
+		if err != nil {
+			t.Fatalf("create child: %v", err)
+		}
+		rt := &syntheticAgentSession{id: fmt.Sprintf("claude-thread-race-%d", iteration)}
+		var mu sync.Mutex
+		deliveredChunks := map[string]bool{}
+		deliveredThoughts := map[string]bool{}
+		markDone := attachBackgroundSessionUpdates(ctx, subagentSessionInput{
+			RootID:  root.ID,
+			Agent:   "claude",
+			Manager: manager,
+			OnUpdate: func(_ string, update agenttypes.Event) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch update.Type {
+				case agenttypes.EventTypeMessageChunk:
+					if chunk, ok := update.Data.(agenttypes.MessageChunk); ok && strings.HasPrefix(chunk.Content, "chunk-") {
+						deliveredChunks[chunk.Content] = true
+					}
+				case agenttypes.EventTypeThoughtChunk:
+					if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && strings.HasPrefix(chunk.Content, "thought-") {
+						deliveredThoughts[chunk.Content] = true
+					}
+				}
+			},
+		}, child, rt)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 10; i++ {
+					if (w+i)%2 == 0 {
+						rt.emit(agenttypes.Event{
+							Type: agenttypes.EventTypeMessageChunk,
+							Data: agenttypes.MessageChunk{Content: fmt.Sprintf("chunk-%d-%d|", w, i)},
+						})
+					} else {
+						rt.emit(agenttypes.Event{
+							Type: agenttypes.EventTypeThoughtChunk,
+							Data: agenttypes.ThoughtChunk{Content: fmt.Sprintf("thought-%d-%d|", w, i)},
+						})
+					}
+				}
+			}(w)
+		}
+		close(start)
+		finishDone := make(chan struct{})
+		go func() {
+			markDone()
+			close(finishDone)
+		}()
+		wg.Wait()
+		select {
+		case <-finishDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: finish did not complete", iteration)
+		}
+
+		loaded, err := manager.Get(ctx, child.Key, 0)
+		if err != nil {
+			t.Fatalf("iteration %d: get child: %v", iteration, err)
+		}
+		var persistedText strings.Builder
+		for _, exchange := range loaded.Exchanges {
+			persistedText.WriteString(exchange.Content)
+		}
+		auxBySeq, err := manager.GetExchangeAux(ctx, child.Key, 0)
+		if err != nil {
+			t.Fatalf("iteration %d: get aux: %v", iteration, err)
+		}
+		var persistedThoughts strings.Builder
+		for _, items := range auxBySeq {
+			for _, item := range items {
+				persistedThoughts.WriteString(item.Thought)
+			}
+		}
+		mu.Lock()
+		chunks := make([]string, 0, len(deliveredChunks))
+		for marker := range deliveredChunks {
+			chunks = append(chunks, marker)
+		}
+		thoughts := make([]string, 0, len(deliveredThoughts))
+		for marker := range deliveredThoughts {
+			thoughts = append(thoughts, marker)
+		}
+		mu.Unlock()
+		for _, marker := range chunks {
+			if !strings.Contains(persistedText.String(), marker) {
+				t.Fatalf("iteration %d: delivered chunk %q missing from persisted %q", iteration, marker, persistedText.String())
+			}
+		}
+		for _, marker := range thoughts {
+			if !strings.Contains(persistedThoughts.String(), marker) {
+				t.Fatalf("iteration %d: delivered thought %q missing from persisted %q", iteration, marker, persistedThoughts.String())
+			}
+		}
 	}
 }

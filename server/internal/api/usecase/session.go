@@ -4008,22 +4008,26 @@ func (s *Service) startSubagentSubscription(in subagentSessionInput, child *sess
 }
 
 func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput, child *session.Session, runtime agenttypes.Session) func() {
-	var responseText string
+	childKey := child.Key
+	// All turn state below is guarded by mu. The child runtime's stream
+	// callback (router.Handle -> emit) and the FinishAll/FinishExcept done
+	// callback run on different goroutines, so every handler mutation happens
+	// in the same critical section that finish() uses to snapshot and reset the
+	// buffers. Client emits and manager IO happen after unlocking so a blocking
+	// emit never blocks other handlers or finish().
+	var mu sync.Mutex
+	var finishMu sync.Mutex
+	responseText := ""
 	plannedAssistantSeq := session.MaxExchangeSeq(child.Exchanges) + 1
 	auxBuffer := make([]session.ExchangeAux, 0, 8)
 	var thoughtBuffer strings.Builder
 	lastResponseUpdateType := ""
-	var doneMu sync.Mutex
 	turnDirty := false
 	persistedTurns := 0
-	// Usage arrives from the child runtime's stream while finish() may run on
-	// the subscription/caller goroutine, so the latest values are guarded.
-	var usageMu sync.Mutex
+	closed := false
 	var lastContextWindow agenttypes.ContextWindow
 	var lastTokenUsage *agenttypes.TokenUsage
-	recordUsage := func(contextWindow agenttypes.ContextWindow, usage *agenttypes.TokenUsage) {
-		usageMu.Lock()
-		defer usageMu.Unlock()
+	recordUsageLocked := func(contextWindow agenttypes.ContextWindow, usage *agenttypes.TokenUsage) {
 		if contextWindow.TotalTokens > 0 {
 			lastContextWindow = contextWindow
 		}
@@ -4032,9 +4036,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			lastTokenUsage = &copy
 		}
 	}
-	takeUsage := func() (agenttypes.ContextWindow, *agenttypes.TokenUsage) {
-		usageMu.Lock()
-		defer usageMu.Unlock()
+	takeUsageLocked := func() (agenttypes.ContextWindow, *agenttypes.TokenUsage) {
 		var usageCopy *agenttypes.TokenUsage
 		if lastTokenUsage != nil {
 			copy := *lastTokenUsage
@@ -4044,7 +4046,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	}
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
-	flushThought := func() {
+	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
 		if strings.TrimSpace(thought) == "" {
 			thoughtBuffer.Reset()
@@ -4062,21 +4064,28 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		})
 	}
 	finish := func(emit bool) {
-		doneMu.Lock()
+		finishMu.Lock()
+		defer finishMu.Unlock()
+		mu.Lock()
+		if closed && !emit {
+			// A terminal done() already owns the final snapshot and persistence.
+			mu.Unlock()
+			return
+		}
 		hasContent := turnDirty || responseText != "" || len(auxBuffer) > 0 || thoughtBuffer.Len() > 0
 		if !hasContent && persistedTurns > 0 {
-			doneMu.Unlock()
+			mu.Unlock()
 			return
 		}
 		if emit && !hasContent {
 			// Cleanup call on an already-settled turn: nothing new to persist.
-			cw, tu := takeUsage()
+			cw, tu := takeUsageLocked()
 			if cw.TotalTokens == 0 && tu == nil {
-				doneMu.Unlock()
+				mu.Unlock()
 				return
 			}
 		}
-		flushThought()
+		flushThoughtLocked()
 		textToPersist := responseText
 		auxToPersist := append([]session.ExchangeAux(nil), auxBuffer...)
 		responseText = ""
@@ -4086,59 +4095,65 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		seenToolCalls = make(map[string]bool)
 		turnDirty = false
 		persistedTurns++
-		doneMu.Unlock()
+		contextWindow, tokenUsage := takeUsageLocked()
+		mu.Unlock()
 
-		defer in.Manager.ClearPendingExchangeAux(context.Background(), child.Key)
-		if latest, err := in.Manager.Get(ctx, child.Key, 0); err == nil && latest != nil {
-			child = latest
+		current := child
+		defer in.Manager.ClearPendingExchangeAux(context.Background(), childKey)
+		if latest, err := in.Manager.Get(ctx, childKey, 0); err == nil && latest != nil {
+			current = latest
 		}
-		contextWindow, tokenUsage := takeUsage()
 		exchangeCtx := session.WithExchangeTokenUsage(ctx, tokenUsage)
 		// A reused subagent prompt can be seeded into the child while its turn is
 		// still streaming, advancing MaxExchangeSeq after plannedAssistantSeq was
 		// captured. Anchor this turn's aux to the agent exchange's real seq so
 		// tool cards never attach to the freshly seeded user message.
-		agentSeq := session.MaxExchangeSeq(child.Exchanges) + 1
-		if err := in.Manager.AddExchangeForAgent(exchangeCtx, child, "agent", textToPersist, in.Agent, in.Mode, in.Effort, in.FastService); err != nil {
-			log.Printf("[subagent] persist.agent.error root=%s session=%s err=%v", in.RootID, child.Key, err)
+		agentSeq := session.MaxExchangeSeq(current.Exchanges) + 1
+		if err := in.Manager.AddExchangeForAgent(exchangeCtx, current, "agent", textToPersist, in.Agent, in.Mode, in.Effort, in.FastService); err != nil {
+			log.Printf("[subagent] persist.agent.error root=%s session=%s err=%v", in.RootID, childKey, err)
 			return
 		}
 		for _, aux := range dedupeExchangeAuxBuffer(auxToPersist) {
-			aux = hydratePendingToolCallAux(ctx, in.Manager, child.Key, aux)
+			aux = hydratePendingToolCallAux(ctx, in.Manager, childKey, aux)
 			aux.Seq = agentSeq
-			if err := in.Manager.AddExchangeAux(ctx, child.Key, aux); err != nil {
-				log.Printf("[subagent] persist.aux.error root=%s session=%s err=%v", in.RootID, child.Key, err)
+			if err := in.Manager.AddExchangeAux(ctx, childKey, aux); err != nil {
+				log.Printf("[subagent] persist.aux.error root=%s session=%s err=%v", in.RootID, childKey, err)
 				return
 			}
 		}
-		if refreshed, err := in.Manager.Get(ctx, child.Key, 0); err == nil && refreshed != nil {
-			child = refreshed
+		if refreshed, err := in.Manager.Get(ctx, childKey, 0); err == nil && refreshed != nil {
+			current = refreshed
 		}
 		if contextWindow.TotalTokens > 0 {
-			if err := in.Manager.UpdateLastContextWindow(ctx, child, contextWindow); err != nil {
-				log.Printf("[subagent] persist.context_window.error root=%s session=%s err=%v", in.RootID, child.Key, err)
+			if err := in.Manager.UpdateLastContextWindow(ctx, current, contextWindow); err != nil {
+				log.Printf("[subagent] persist.context_window.error root=%s session=%s err=%v", in.RootID, childKey, err)
 			}
 		}
-		if err := in.Manager.UpdateAgentState(ctx, child, in.Agent, contextLineCount(child.Exchanges), runtime.SessionID()); err != nil {
-			log.Printf("[subagent] persist.agent_state.error root=%s session=%s err=%v", in.RootID, child.Key, err)
+		if err := in.Manager.UpdateAgentState(ctx, current, in.Agent, contextLineCount(current.Exchanges), runtime.SessionID()); err != nil {
+			log.Printf("[subagent] persist.agent_state.error root=%s session=%s err=%v", in.RootID, childKey, err)
 		}
-		doneMu.Lock()
-		plannedAssistantSeq = session.MaxExchangeSeq(child.Exchanges) + 1
-		doneMu.Unlock()
+		mu.Lock()
+		plannedAssistantSeq = session.MaxExchangeSeq(current.Exchanges) + 1
+		mu.Unlock()
 		if emit && in.OnUpdate != nil {
-			in.OnUpdate(child.Key, agenttypes.Event{
+			in.OnUpdate(childKey, agenttypes.Event{
 				Type: agenttypes.EventTypeMessageDone,
 				Data: agenttypes.MessageDone{ContextWindow: contextWindow, TokenUsage: tokenUsage},
 			})
 		}
 	}
 	runtime.OnUpdate(func(update agenttypes.Event) {
+		mu.Lock()
+		if closed {
+			// Events racing with a terminal done() are dropped atomically so
+			// they can never land in a half-reset turn that is never persisted.
+			mu.Unlock()
+			return
+		}
 		switch update.Type {
 		case agenttypes.EventTypeThoughtChunk:
 			if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				if currentThoughtID == "" {
 					currentThoughtID = "thought-" + randomHex(8)
 				}
@@ -4148,18 +4163,18 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			}
 		default:
 			if isThoughtBoundary(update, seenToolCalls) {
-				flushThought()
+				flushThoughtLocked()
 			}
 		}
 		if update.Type == agenttypes.EventTypeContextUpdate {
 			if contextUpdate, ok := update.Data.(agenttypes.ContextUpdate); ok {
-				recordUsage(contextUpdate.ContextWindow, contextUpdate.TokenUsage)
+				recordUsageLocked(contextUpdate.ContextWindow, contextUpdate.TokenUsage)
 			}
 		}
 		if update.Type == agenttypes.EventTypeMessageDone {
 			done, _ := update.Data.(agenttypes.MessageDone)
-			recordUsage(done.ContextWindow, done.TokenUsage)
-			contextWindow, tokenUsage := takeUsage()
+			recordUsageLocked(done.ContextWindow, done.TokenUsage)
+			contextWindow, tokenUsage := takeUsageLocked()
 			if done.ContextWindow.TotalTokens <= 0 {
 				done.ContextWindow = contextWindow
 			}
@@ -4169,11 +4184,10 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			update.Data = done
 		}
 		clientUpdate := compactAgentUpdate(update)
+		var pendingToolCalls []agenttypes.ToolCall
 		if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
 			if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				if shouldPersistToolCallAux(toolCall) {
 					toolCallCopy := toolCall
 					auxBuffer = append(auxBuffer, session.ExchangeAux{
@@ -4181,15 +4195,13 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 						Line:     currentAssistantLine(responseText),
 						ToolCall: &toolCallCopy,
 					})
-					_ = in.Manager.UpsertPendingExchangeAux(context.Background(), child.Key, session.ExchangeAux{ToolCall: &toolCallCopy})
+					pendingToolCalls = append(pendingToolCalls, toolCallCopy)
 				}
 			}
 		}
 		if update.Type == agenttypes.EventTypePlanUpdate {
 			if plan, ok := update.Data.(agenttypes.PlanUpdate); ok && strings.TrimSpace(plan.Content) != "" {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				planCopy := plan
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:  plannedAssistantSeq,
@@ -4200,9 +4212,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeTodoUpdate {
 			if todo, ok := update.Data.(agenttypes.TodoUpdate); ok && len(todo.Items) > 0 {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				todoCopy := todo
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:  plannedAssistantSeq,
@@ -4213,9 +4223,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeTaskUpdate {
 			if tasks, ok := update.Data.(agenttypes.TaskListUpdate); ok {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				tasksCopy := agenttypes.TaskListUpdate{Items: append([]agenttypes.TaskItem(nil), tasks.Items...)}
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:   plannedAssistantSeq,
@@ -4226,9 +4234,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeCompact {
 			if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				compactCopy := compact
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:     plannedAssistantSeq,
@@ -4239,9 +4245,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeMessageChunk {
 			if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
-				doneMu.Lock()
 				turnDirty = true
-				doneMu.Unlock()
 				responseText = appendResponseChunk(responseText, lastResponseUpdateType, chunk.Content)
 				lastResponseUpdateType = string(update.Type)
 			}
@@ -4254,18 +4258,35 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			update.Type == agenttypes.EventTypeCompact {
 			lastResponseUpdateType = string(update.Type)
 		}
+		mu.Unlock()
+
+		for _, toolCall := range pendingToolCalls {
+			toolCallCopy := toolCall
+			_ = in.Manager.UpsertPendingExchangeAux(context.Background(), childKey, session.ExchangeAux{ToolCall: &toolCallCopy})
+		}
 		if update.Type != agenttypes.EventTypeMessageDone {
 			if in.OnUpdate != nil {
-				in.OnUpdate(child.Key, clientUpdate)
+				in.OnUpdate(childKey, clientUpdate)
 			}
 			return
 		}
 		finish(false)
 		if in.OnUpdate != nil {
-			in.OnUpdate(child.Key, clientUpdate)
+			in.OnUpdate(childKey, clientUpdate)
 		}
 	})
-	return func() { finish(true) }
+	var doneOnce sync.Once
+	doneCh := make(chan struct{})
+	return func() {
+		doneOnce.Do(func() {
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+			finish(true)
+			close(doneCh)
+		})
+		<-doneCh
+	}
 }
 
 func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, manager *session.Manager, current *session.Session) error {
