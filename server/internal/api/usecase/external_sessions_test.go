@@ -461,6 +461,7 @@ func TestImportExternalSessionPersistsPlanAux(t *testing.T) {
 
 type syncDeltaTestImporter struct {
 	input     agenttypes.ImportExternalSessionInput
+	calls     int
 	exchanges []agenttypes.ImportedExchange
 	subagents []agenttypes.ImportedSubagentSession
 }
@@ -472,6 +473,7 @@ func (i *syncDeltaTestImporter) ListExternalSessions(context.Context, agenttypes
 }
 
 func (i *syncDeltaTestImporter) ImportExternalSession(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+	i.calls++
 	i.input = in
 	return agenttypes.ImportedExternalSession{
 		Agent:          i.AgentName(),
@@ -530,6 +532,110 @@ func (r *syncDeltaTestRegistry) GetFileWatcher(string, *session.Manager) (*fs.Sh
 }
 
 func (r *syncDeltaTestRegistry) ReleaseFileWatcher(string, string) {}
+
+func TestSyncExternalSessionDeltaSkipsActiveTurn(t *testing.T) {
+	ctx := context.Background()
+	root := fs.NewRootInfo("root", "Root", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "codex",
+		Name:  "Active out-of-turn session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastTimestamp := time.Date(2026, 6, 27, 10, 0, 0, 0, time.UTC)
+	if err := manager.AddExchangeForAgentAt(ctx, created, "user", "existing", "codex", "", "", "", lastTimestamp); err != nil {
+		t.Fatal(err)
+	}
+	current, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.UpdateAgentState(ctx, current, "codex", 1, "external-1"); err != nil {
+		t.Fatal(err)
+	}
+	importer := &syncDeltaTestImporter{
+		exchanges: []agenttypes.ImportedExchange{
+			{Role: "user", Content: "existing", Timestamp: lastTimestamp},
+			{
+				Role:      "agent",
+				Content:   "half streamed reply",
+				Timestamp: lastTimestamp.Add(time.Minute),
+				Aux: []agenttypes.ImportedExchangeAux{{
+					Line: 0,
+					ToolCall: &agenttypes.ToolCall{
+						CallID: "call-partial",
+						Title:  "partial tool",
+						Status: "running",
+						Kind:   agenttypes.ToolKindExecute,
+					},
+				}},
+			},
+		},
+	}
+	svc := &Service{Registry: &syncDeltaTestRegistry{
+		root:     root,
+		manager:  manager,
+		importer: importer,
+	}}
+
+	// Out-of-turn continuations register an active turn without setting a
+	// pending user exchange; neither fast nor full sync may import mid-turn.
+	registerActiveTurn(root.ID, created.Key, func() {})
+	defer unregisterActiveTurn(root.ID, created.Key)
+	for _, full := range []bool{false, true} {
+		out, err := svc.SyncExternalSessionDelta(ctx, SyncExternalSessionDeltaInput{
+			RootID: root.ID,
+			Key:    created.Key,
+			Full:   full,
+		})
+		if err != nil {
+			t.Fatalf("full=%v sync err: %v", full, err)
+		}
+		if out.ImportedCount != 0 {
+			t.Fatalf("full=%v ImportedCount = %d, want 0 during active turn", full, out.ImportedCount)
+		}
+		latest, err := manager.Get(ctx, created.Key, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(latest.Exchanges) != 1 || latest.Exchanges[0].Content != "existing" {
+			t.Fatalf("full=%v mid-turn exchanges = %#v, want only existing", full, latest.Exchanges)
+		}
+	}
+	if importer.calls != 0 {
+		t.Fatalf("importer called %d times during active turn, want 0", importer.calls)
+	}
+
+	unregisterActiveTurn(root.ID, created.Key)
+	out, err := svc.SyncExternalSessionDelta(ctx, SyncExternalSessionDeltaInput{
+		RootID: root.ID,
+		Key:    created.Key,
+		Full:   true,
+	})
+	if err != nil {
+		t.Fatalf("post-turn sync err: %v", err)
+	}
+	if out.ImportedCount != 1 {
+		t.Fatalf("post-turn ImportedCount = %d, want 1", out.ImportedCount)
+	}
+	latest, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest.Exchanges) != 2 || latest.Exchanges[1].Content != "half streamed reply" || latest.Exchanges[1].Seq != 2 {
+		t.Fatalf("post-turn exchanges = %#v, want reply at seq 2", latest.Exchanges)
+	}
+	aux, err := manager.GetExchangeAux(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aux[2]) != 1 || aux[2][0].ToolCall == nil || aux[2][0].ToolCall.CallID != "call-partial" {
+		t.Fatalf("aux = %#v, want tool call attached to seq 2", aux)
+	}
+}
 
 func TestSyncImportedSubagentSessionsSkipsLiveChildMidTurnImports(t *testing.T) {
 	ctx := context.Background()

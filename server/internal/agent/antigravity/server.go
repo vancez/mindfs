@@ -96,14 +96,15 @@ func (d daemonDiscoveryInfo) candidateURLs() []string {
 }
 
 type managedServerProcess struct {
-	cmd      *exec.Cmd
-	tree     managedProcessTree
-	stdin    io.WriteCloser
-	pid      int
-	token    string
-	waitDone chan struct{}
-	waitErr  error
-	output   *tailBuffer
+	cmd       *exec.Cmd
+	tree      managedProcessTree
+	stdin     io.WriteCloser
+	pid       int
+	token     string
+	waitDone  chan struct{}
+	waitErr   error
+	output    *tailBuffer
+	closeOnce sync.Once
 }
 
 func (p *managedServerProcess) exited() bool {
@@ -122,6 +123,10 @@ func (p *managedServerProcess) close() {
 	if p == nil {
 		return
 	}
+	p.closeOnce.Do(p.closeOnceDo)
+}
+
+func (p *managedServerProcess) closeOnceDo() {
 	// If this process uses an ACP stdio host, close stdin first so agy shuts
 	// down cleanly and removes its cli_<port>.json discovery file.
 	if p.stdin != nil {
@@ -206,6 +211,14 @@ type Runtime struct {
 	overrideClientFn func(agentName string) (*Client, bool)
 	daemonDirsFn     func(env map[string]string) []string
 	startManagedFn   func(ctx context.Context, opts OpenOptions, dirs []string) (*serverInstance, error)
+	startProcessFn   func(cmd *exec.Cmd) (managedProcessTree, error)
+}
+
+func (r *Runtime) startProcess(cmd *exec.Cmd) (managedProcessTree, error) {
+	if r != nil && r.startProcessFn != nil {
+		return r.startProcessFn(cmd)
+	}
+	return startManagedProcess(cmd)
 }
 
 // NewRuntime creates a new Antigravity ConnectRPC runtime.
@@ -530,7 +543,31 @@ func scanDaemonDiscoveryCandidates(dirs []string, allowEphemeralPID int) []daemo
 }
 
 func discoverHealthyServer(ctx context.Context, dirs []string, preferPID int, fallbackToken string) (*serverInstance, bool) {
+	return discoverHealthyServerMatching(ctx, dirs, preferPID, false, fallbackToken)
+}
+
+// discoverHealthyServerForPID probes only discovery files owned by pid. The
+// managed ACP host must attach to its own embedded server; probing a healthy
+// unrelated shared server on every poll would build a fresh client (and its
+// HTTP transports) whose connections are leaked when the result is discarded.
+func discoverHealthyServerForPID(ctx context.Context, dirs []string, pid int, fallbackToken string) (*serverInstance, bool) {
+	if pid <= 0 {
+		return nil, false
+	}
+	return discoverHealthyServerMatching(ctx, dirs, pid, true, fallbackToken)
+}
+
+func discoverHealthyServerMatching(ctx context.Context, dirs []string, preferPID int, requirePID bool, fallbackToken string) (*serverInstance, bool) {
 	candidates := scanDaemonDiscoveryCandidates(dirs, preferPID)
+	if requirePID {
+		matches := candidates[:0]
+		for _, cand := range candidates {
+			if cand.info.PID == preferPID {
+				matches = append(matches, cand)
+			}
+		}
+		candidates = matches
+	}
 	if len(candidates) == 0 {
 		return nil, false
 	}
@@ -676,6 +713,7 @@ func (r *Runtime) startManagedServerRun(ctx context.Context, resolvedBin string,
 				return inst, nil
 			}
 			out := sanitizeToken(proc.output.String(), token)
+			proc.close()
 			if out != "" {
 				return nil, fmt.Errorf("antigravity server exited before becoming ready (%v): %s", proc.waitErr, out)
 			}
@@ -730,7 +768,7 @@ func (r *Runtime) startManagedACPHost(ctx context.Context, resolvedBin string, o
 	stderrBuf := newTailBuffer(4096)
 	cmd.Stderr = stderrBuf
 
-	tree, err := startManagedProcess(cmd)
+	tree, err := r.startProcess(cmd)
 	if err != nil {
 		_ = stdinPipe.Close()
 		_ = stdoutPipe.Close()
@@ -796,6 +834,7 @@ func (r *Runtime) startManagedACPHost(ctx context.Context, resolvedBin string, o
 	case <-initRespCh:
 	case <-proc.waitDone:
 		out := proc.output.String()
+		proc.close()
 		if out != "" {
 			return nil, fmt.Errorf("antigravity acp host exited during initialize (%v): %s", proc.waitErr, out)
 		}
@@ -834,7 +873,7 @@ func (r *Runtime) startManagedACPHost(ctx context.Context, resolvedBin string, o
 	var listErrMsg string
 	authPending := false
 	for {
-		if inst, ok := discoverHealthyServer(waitCtx, dirs, proc.pid, ""); ok && inst.pid == proc.pid {
+		if inst, ok := discoverHealthyServerForPID(waitCtx, dirs, proc.pid, ""); ok {
 			if discoveredAuthReady(waitCtx, inst) {
 				inst.managed = proc
 				return inst, nil
@@ -850,11 +889,12 @@ func (r *Runtime) startManagedACPHost(ctx context.Context, resolvedBin string, o
 				// If discovery is already ready and authenticated, allow attaching;
 				// otherwise fail fast when authentication is missing instead of
 				// waiting out the full timeout.
-				if inst, ok := discoverHealthyServer(waitCtx, dirs, proc.pid, ""); ok && inst.pid == proc.pid {
+				if inst, ok := discoverHealthyServerForPID(waitCtx, dirs, proc.pid, ""); ok {
 					if discoveredAuthReady(waitCtx, inst) {
 						inst.managed = proc
 						return inst, nil
 					}
+					inst.client.CloseIdleConnections()
 				}
 				lower := strings.ToLower(msg)
 				if strings.Contains(lower, "auth") || strings.Contains(lower, "login") || strings.Contains(lower, "sign in") {
@@ -867,6 +907,7 @@ func (r *Runtime) startManagedACPHost(ctx context.Context, resolvedBin string, o
 
 		if proc.exited() {
 			out := proc.output.String()
+			proc.close()
 			if out != "" {
 				return nil, fmt.Errorf("antigravity acp host exited before becoming ready (%v): %s", proc.waitErr, out)
 			}
@@ -944,7 +985,7 @@ func (r *Runtime) spawnServerProcess(binaryPath string, args []string, extraEnv 
 	cmd.Stderr = out
 	cmd.Stdin = nil
 
-	tree, err := startManagedProcess(cmd)
+	tree, err := r.startProcess(cmd)
 	if err != nil {
 		return nil, err
 	}

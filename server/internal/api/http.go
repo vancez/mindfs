@@ -929,7 +929,7 @@ func (h *HTTPHandler) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 	if h.AppContext != nil {
 		pendingUser = h.AppContext.GetSessionStreamHub().GetPendingUserExchange(key)
 	}
-	if pendingUser == nil {
+	if !h.sessionExternalSyncBlocked(key) {
 		if _, err := uc.SyncExternalSessionDelta(r.Context(), usecase.SyncExternalSessionDeltaInput{
 			RootID: rootID,
 			Key:    key,
@@ -991,13 +991,15 @@ func (h *HTTPHandler) handleSessionSync(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	uc := h.service()
-	if _, err := uc.SyncExternalSessionDelta(r.Context(), usecase.SyncExternalSessionDeltaInput{
-		RootID: rootID,
-		Key:    key,
-		Full:   true,
-	}); err != nil {
-		respondError(w, http.StatusBadRequest, err)
-		return
+	if !h.sessionExternalSyncBlocked(key) {
+		if _, err := uc.SyncExternalSessionDelta(r.Context(), usecase.SyncExternalSessionDeltaInput{
+			RootID: rootID,
+			Key:    key,
+			Full:   true,
+		}); err != nil {
+			respondError(w, http.StatusBadRequest, err)
+			return
+		}
 	}
 	out, err := uc.GetSession(r.Context(), usecase.GetSessionInput{
 		RootID:          rootID,
@@ -1370,6 +1372,16 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"updated_at":          s.UpdatedAt,
 		"closed_at":           s.ClosedAt,
 	}
+}
+
+// sessionExternalSyncBlocked reports whether an in-flight reply owns the
+// session. Out-of-turn continuations set pending reply state without a pending
+// user exchange, so checking only pending user messages misses them.
+func (h *HTTPHandler) sessionExternalSyncBlocked(sessionKey string) bool {
+	if h == nil || h.AppContext == nil {
+		return false
+	}
+	return h.AppContext.GetSessionStreamHub().SessionPending(sessionKey)
 }
 
 func (h *HTTPHandler) sessionPending(s *session.Session) bool {
