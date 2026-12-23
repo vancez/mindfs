@@ -53,6 +53,7 @@ func newStateTestSession(client *Client, cascadeID string, streamCtx context.Con
 		subagentToolTasks:  make(map[string]types.BackgroundTask),
 		streamCtx:          streamCtx,
 		streamCancel:       streamCancel,
+		streamDone:         make(chan struct{}),
 	}
 }
 
@@ -1128,6 +1129,7 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 		phase             = "ask"
 		firstFetchStarted = make(chan struct{}, 1)
 		releaseFirstFetch = make(chan struct{})
+		getCalls          atomic.Int32
 		cancelCalls       int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1138,19 +1140,19 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 			mu.Lock()
 			p := phase
 			mu.Unlock()
+			n := getCalls.Add(1)
 			resp := UpstreamTrajectoryResp{}
 			resp.Trajectory.CascadeID = "cid-cancel-race"
 			resp.Trajectory.TrajectoryID = "traj-cancel-race"
 			if p == "ask" {
-				select {
-				case firstFetchStarted <- struct{}{}:
-				default:
+				if n == 1 {
+					firstFetchStarted <- struct{}{}
+					<-releaseFirstFetch
 				}
-				<-releaseFirstFetch
-				resp.Trajectory.Steps = []TrajectoryStep{askStep}
+				resp.Trajectory.Steps = []TrajectoryStep{userStep, askStep}
 				resp.Status = "CASCADE_RUN_STATUS_RUNNING"
 			} else {
-				resp.Trajectory.Steps = []TrajectoryStep{askStep, userStep, plannerStep}
+				resp.Trajectory.Steps = []TrajectoryStep{userStep, askStep, userStep, plannerStep}
 				resp.Status = "CASCADE_RUN_STATUS_IDLE"
 			}
 			payload, _ := json.Marshal(resp)
@@ -1173,7 +1175,6 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-cancel-race", streamCtx, streamCancel)
-	s.sentTurns = 1 // the canceled turn was started by a SendMessage
 	var (
 		evMu          sync.Mutex
 		events        []types.Event
@@ -1229,7 +1230,7 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 	mu.Lock()
 	phase = "terminal"
 	mu.Unlock()
-	waiter := &turnWaiter{startSteps: 1, done: make(chan error, 1)}
+	waiter := &turnWaiter{startSteps: 2, done: make(chan error, 1)}
 	s.mu.Lock()
 	s.activeTurn = waiter
 	s.mu.Unlock()
