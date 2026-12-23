@@ -4033,18 +4033,24 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	auxBuffer := make([]session.ExchangeAux, 0, 8)
 	var thoughtBuffer strings.Builder
 	lastResponseUpdateType := ""
-	turnDirty := false
-	persistedTurns := 0
 	closed := false
 	var lastContextWindow agenttypes.ContextWindow
 	var lastTokenUsage *agenttypes.TokenUsage
+	usageSeq := uint64(0)
+	appliedUsageSeq := uint64(0)
 	recordUsageLocked := func(contextWindow agenttypes.ContextWindow, usage *agenttypes.TokenUsage) {
+		changed := false
 		if contextWindow.TotalTokens > 0 {
 			lastContextWindow = contextWindow
+			changed = true
 		}
 		if usage != nil {
 			copy := *usage
 			lastTokenUsage = &copy
+			changed = true
+		}
+		if changed {
+			usageSeq++
 		}
 	}
 	takeUsageLocked := func() (agenttypes.ContextWindow, *agenttypes.TokenUsage) {
@@ -4054,6 +4060,19 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			usageCopy = &copy
 		}
 		return lastContextWindow, usageCopy
+	}
+	consumeUsageLocked := func() (agenttypes.ContextWindow, *agenttypes.TokenUsage) {
+		if usageSeq == appliedUsageSeq {
+			return agenttypes.ContextWindow{}, nil
+		}
+		appliedUsageSeq = usageSeq
+		contextWindow := lastContextWindow
+		var usageCopy *agenttypes.TokenUsage
+		if lastTokenUsage != nil {
+			copy := *lastTokenUsage
+			usageCopy = &copy
+		}
+		return contextWindow, usageCopy
 	}
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
@@ -4083,42 +4102,47 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			mu.Unlock()
 			return
 		}
-		hasContent := turnDirty || responseText != "" || len(auxBuffer) > 0 || thoughtBuffer.Len() > 0
-		if !hasContent && !emit {
-			// MessageDone for a child turn with no streamed content must not
-			// persist an empty assistant exchange.
-			mu.Unlock()
-			return
-		}
-		if !hasContent && persistedTurns > 0 {
-			mu.Unlock()
-			return
-		}
-		if emit && !hasContent {
-			// Cleanup call on an already-settled turn: nothing new to persist.
-			cw, tu := takeUsageLocked()
-			if cw.TotalTokens == 0 && tu == nil {
-				mu.Unlock()
-				return
-			}
-		}
 		flushThoughtLocked()
 		textToPersist := responseText
 		auxToPersist := append([]session.ExchangeAux(nil), auxBuffer...)
+		hasExchange := textToPersist != "" || len(auxToPersist) > 0
 		responseText = ""
 		auxBuffer = auxBuffer[:0]
 		lastResponseUpdateType = ""
 		currentThoughtID = ""
 		seenToolCalls = make(map[string]bool)
-		turnDirty = false
-		persistedTurns++
-		contextWindow, tokenUsage := takeUsageLocked()
+		contextWindow, tokenUsage := consumeUsageLocked()
 		mu.Unlock()
 
 		current := child
 		defer in.Manager.ClearPendingExchangeAux(context.Background(), childKey)
 		if latest, err := in.Manager.Get(ctx, childKey, 0); err == nil && latest != nil {
 			current = latest
+		}
+		if !hasExchange {
+			// No persistable assistant content: never write an empty exchange,
+			// but still record usage/context metadata and advance turn state.
+			if contextWindow.TotalTokens == 0 && tokenUsage == nil {
+				return
+			}
+			if contextWindow.TotalTokens > 0 {
+				if err := in.Manager.UpdateLastContextWindow(ctx, current, contextWindow); err != nil {
+					log.Printf("[subagent] persist.context_window.error root=%s session=%s err=%v", in.RootID, childKey, err)
+				}
+			}
+			if err := in.Manager.UpdateAgentState(ctx, current, in.Agent, contextLineCount(current.Exchanges), runtime.SessionID()); err != nil {
+				log.Printf("[subagent] persist.agent_state.error root=%s session=%s err=%v", in.RootID, childKey, err)
+			}
+			mu.Lock()
+			plannedAssistantSeq = session.MaxExchangeSeq(current.Exchanges) + 1
+			mu.Unlock()
+			if emit && in.OnUpdate != nil {
+				in.OnUpdate(childKey, agenttypes.Event{
+					Type: agenttypes.EventTypeMessageDone,
+					Data: agenttypes.MessageDone{ContextWindow: contextWindow, TokenUsage: tokenUsage},
+				})
+			}
+			return
 		}
 		exchangeCtx := session.WithExchangeTokenUsage(ctx, tokenUsage)
 		// A reused subagent prompt can be seeded into the child while its turn is
@@ -4170,7 +4194,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		switch update.Type {
 		case agenttypes.EventTypeThoughtChunk:
 			if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
-				turnDirty = true
 				if currentThoughtID == "" {
 					currentThoughtID = "thought-" + randomHex(8)
 				}
@@ -4204,7 +4227,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		var pendingToolCalls []agenttypes.ToolCall
 		if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
 			if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
-				turnDirty = true
 				if shouldPersistToolCallAux(toolCall) {
 					toolCallCopy := toolCall
 					auxBuffer = append(auxBuffer, session.ExchangeAux{
@@ -4218,7 +4240,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypePlanUpdate {
 			if plan, ok := update.Data.(agenttypes.PlanUpdate); ok && strings.TrimSpace(plan.Content) != "" {
-				turnDirty = true
 				planCopy := plan
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:  plannedAssistantSeq,
@@ -4229,7 +4250,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeTodoUpdate {
 			if todo, ok := update.Data.(agenttypes.TodoUpdate); ok && len(todo.Items) > 0 {
-				turnDirty = true
 				todoCopy := todo
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:  plannedAssistantSeq,
@@ -4240,7 +4260,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeTaskUpdate {
 			if tasks, ok := update.Data.(agenttypes.TaskListUpdate); ok {
-				turnDirty = true
 				tasksCopy := agenttypes.TaskListUpdate{Items: append([]agenttypes.TaskItem(nil), tasks.Items...)}
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:   plannedAssistantSeq,
@@ -4251,7 +4270,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeCompact {
 			if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
-				turnDirty = true
 				compactCopy := compact
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:     plannedAssistantSeq,
@@ -4262,7 +4280,6 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		if update.Type == agenttypes.EventTypeMessageChunk {
 			if chunk, ok := update.Data.(agenttypes.MessageChunk); ok && chunk.Content != "" {
-				turnDirty = true
 				responseText = appendResponseChunk(responseText, lastResponseUpdateType, chunk.Content)
 				lastResponseUpdateType = string(update.Type)
 			}

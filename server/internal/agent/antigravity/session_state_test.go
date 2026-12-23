@@ -757,8 +757,11 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 	bgHandoffGrace = 40 * time.Millisecond
 	t.Cleanup(func() { bgHandoffGrace = oldGrace })
 	oldIdleGrace := subagentIdleGraceDelay
-	subagentIdleGraceDelay = 120 * time.Millisecond
+	subagentIdleGraceDelay = 200 * time.Millisecond
 	t.Cleanup(func() { subagentIdleGraceDelay = oldIdleGrace })
+	oldSettle := subagentTerminalSettleInterval
+	subagentTerminalSettleInterval = 25 * time.Millisecond
+	t.Cleanup(func() { subagentTerminalSettleInterval = oldSettle })
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
@@ -794,6 +797,7 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 		}
 	})
 
+	startedAt := time.Now()
 	s.startSubagentWatcher(dispatchedSubagent{
 		CallID:         "call-send-reuse",
 		ConversationID: "child-reuse",
@@ -815,6 +819,10 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		s.refreshBackgroundTasksWithHandoff(ctx, true)
 		cancel()
+	}
+	elapsed := time.Since(startedAt)
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("watcher finished in %v, grace delay was not honored", elapsed)
 	}
 	s.mu.Lock()
 	active := len(s.activeSubagents)
@@ -1165,6 +1173,7 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-cancel-race", streamCtx, streamCancel)
+	s.sentTurns = 1 // the canceled turn was started by a SendMessage
 	var (
 		evMu          sync.Mutex
 		events        []types.Event
@@ -1223,7 +1232,6 @@ func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
 	waiter := &turnWaiter{startSteps: 1, done: make(chan error, 1)}
 	s.mu.Lock()
 	s.activeTurn = waiter
-	s.suppressCanceledTurnAsks = false
 	s.mu.Unlock()
 	s.syncTrajectoryAndState(context.Background(), -1, "")
 	select {
@@ -1448,6 +1456,7 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 		"status": "CORTEX_STEP_STATUS_DONE",
 		"plannerResponse": {"response": "Old reply", "thinking": ""}
 	}`)
+	userInputStep := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}`)
 	newStep := mustParseTrajectoryStep(t, `{
 		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 		"status": "CORTEX_STEP_STATUS_DONE",
@@ -1455,7 +1464,7 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 	}`)
 	var (
 		mu          sync.Mutex
-		active      bool
+		phase       int
 		firstCalled = make(chan struct{}, 1)
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1468,16 +1477,20 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 			default:
 			}
 			mu.Lock()
-			started := active
+			p := phase
 			mu.Unlock()
 			resp := UpstreamTrajectoryResp{}
 			resp.Trajectory.CascadeID = "child-slow"
 			resp.Trajectory.TrajectoryID = "traj-child-slow"
 			resp.Status = "CASCADE_RUN_STATUS_IDLE"
-			if started {
-				resp.Trajectory.Steps = []TrajectoryStep{oldStep, newStep}
-			} else {
+			switch p {
+			case 0:
 				resp.Trajectory.Steps = []TrajectoryStep{oldStep}
+			case 1:
+				// USER_INPUT-only step growth is not content/running progress.
+				resp.Trajectory.Steps = []TrajectoryStep{oldStep, userInputStep}
+			default:
+				resp.Trajectory.Steps = []TrajectoryStep{oldStep, userInputStep, newStep}
 			}
 			payload, _ := json.Marshal(resp)
 			_, _ = w.Write(payload)
@@ -1494,8 +1507,11 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
 	oldGrace := subagentIdleGraceDelay
-	subagentIdleGraceDelay = 500 * time.Millisecond
+	subagentIdleGraceDelay = 400 * time.Millisecond
 	t.Cleanup(func() { subagentIdleGraceDelay = oldGrace })
+	oldSettle := subagentTerminalSettleInterval
+	subagentTerminalSettleInterval = 25 * time.Millisecond
+	t.Cleanup(func() { subagentTerminalSettleInterval = oldSettle })
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-slow", streamCtx, streamCancel)
 	tracker := newStepTracker("child-slow", 0, subagentAttribution{
 		ParentToolUseID: "subagent-child-slow",
@@ -1509,7 +1525,7 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 	s.subagentStepsCount["child-slow"] = 1
 
 	var (
-		evMu   sync.Mutex
+		evdMu  sync.Mutex
 		chunks []string
 		done   *types.MessageDone
 	)
@@ -1517,16 +1533,16 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 		switch ev.Type {
 		case types.EventTypeMessageChunk:
 			if c, ok := ev.Data.(types.MessageChunk); ok && c.ParentToolUseID != "" {
-				evMu.Lock()
+				evdMu.Lock()
 				chunks = append(chunks, c.Content)
-				evMu.Unlock()
+				evdMu.Unlock()
 			}
 		case types.EventTypeMessageDone:
 			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID != "" {
 				copy := d
-				evMu.Lock()
+				evdMu.Lock()
 				done = &copy
-				evMu.Unlock()
+				evdMu.Unlock()
 			}
 		}
 	})
@@ -1548,17 +1564,25 @@ func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
 		t.Fatal("watcher did not poll")
 	}
 	mu.Lock()
-	active = true
+	phase = 1
+	mu.Unlock()
+	select {
+	case <-doneCh:
+		t.Fatal("watcher finished during grace after USER_INPUT-only step growth")
+	case <-time.After(120 * time.Millisecond):
+	}
+	mu.Lock()
+	phase = 2
 	mu.Unlock()
 	select {
 	case <-doneCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("watcher dropped slow-starting reuse turn")
+		t.Fatal("watcher dropped slow-starting reuse turn after new activity")
 	}
-	evMu.Lock()
+	evdMu.Lock()
 	gotChunks := strings.Join(chunks, "")
 	gotDone := done
-	evMu.Unlock()
+	evdMu.Unlock()
 	if !strings.Contains(gotChunks, "Slow start reply") {
 		t.Fatalf("slow start reply missing from child chunks: %q", gotChunks)
 	}
