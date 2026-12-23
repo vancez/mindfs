@@ -672,12 +672,16 @@ function maskMarkdownSource(source: string): string {
     const { start: lineStart, end: lineEnd, raw, restStart, rest } = line;
 
     if (rawHtmlBlockTag || inHtmlBlock) {
-      const lineIndent = countLeadingSpaces(rest);
+      const quoteStripped =
+        line.quoteCount >= htmlBlockQuoteCount
+          ? stripQuotePrefixes(raw, htmlBlockQuoteCount)
+          : null;
+      const strippedBlank =
+        quoteStripped !== null && /^[ \t]*$/.test(quoteStripped);
       const containerContinues =
-        line.quoteCount >= htmlBlockQuoteCount &&
-        (line.quoteCount !== htmlBlockQuoteCount ||
-          /^[ \t]*$/.test(rest) ||
-          lineIndent >= htmlBlockContainerIndent);
+        quoteStripped !== null &&
+        (strippedBlank ||
+          countLeadingSpaces(quoteStripped) >= htmlBlockContainerIndent);
       if (!containerContinues) {
         rawHtmlBlockTag = "";
         rawHtmlBlockCloseRe = /$^/;
@@ -689,7 +693,7 @@ function maskMarkdownSource(source: string): string {
           rawHtmlBlockCloseRe = /$^/;
         }
         continue;
-      } else if (/^[ \t]*$/.test(rest)) {
+      } else if (strippedBlank) {
         inHtmlBlock = false;
       } else {
         markVerbatimLine(line);
@@ -1117,7 +1121,7 @@ function maskMarkdownSource(source: string): string {
       const prevLine = lineIndex > 0 ? lines[lineIndex - 1] : null;
       if (prevLine) {
         if (
-          line.quoteCount !== prevLine.quoteCount ||
+          line.quoteCount > prevLine.quoteCount ||
           isBracketMathBreakLine(
             line.rest,
             nextLine ? nextLine.rest : null,

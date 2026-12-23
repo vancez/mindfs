@@ -858,3 +858,64 @@ test("setext underlines interrupt bracket math, empty list markers do not", asyn
     },
   ]);
 });
+
+
+test("raw HTML verbatim container check strips exactly the opening quote depth", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "- item\n  <div>foo</div>\n> `needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n> [a](https://x.com/needle) needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n> - list `needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "<p>\n> `needle` needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<style>\n> `needle` needle\n</style>\nend needle",
+      query: "needle",
+      expected: [0, 1, 2],
+    },
+    {
+      markdown: "> <div>\n> text\n> `needle` needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n  > `needle` needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("blockquote lazy continuation keeps multiline image alt while deeper quotes break it", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "> ![alt\nneedle](url) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> ![needle\nmore](url) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\n> needle](url) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+  ]);
+});
