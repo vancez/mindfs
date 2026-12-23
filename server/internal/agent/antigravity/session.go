@@ -17,10 +17,9 @@ import (
 )
 
 const (
-	turnPollInterval       = 1200 * time.Millisecond
-	bgTaskPollInterval     = 2500 * time.Millisecond
-	subagentPollInterval   = 1000 * time.Millisecond
-	subagentIdleGraceDelay = 1200 * time.Millisecond
+	turnPollInterval     = 1200 * time.Millisecond
+	bgTaskPollInterval   = 2500 * time.Millisecond
+	subagentPollInterval = 1000 * time.Millisecond
 	// subagentTerminalSettleInterval waits briefly after a terminal cascade
 	// status so a trailing planner text step that lands one poll late is
 	// included in the child's final exchange instead of being lost or imported
@@ -32,8 +31,13 @@ var (
 	// bgHandoffGrace holds the amber background-task indicator briefly when a
 	// non-daemon background task finishes so the session transitions straight
 	// into the blue replying indicator once the agent resumes out-of-turn.
-	bgHandoffGrace        = 5 * time.Second
-	bgHandoffPollInterval = 400 * time.Millisecond
+	bgHandoffGrace = 5 * time.Second
+	// subagentIdleGraceDelay gives a reused/previously-active subagent time to
+	// start its new turn (or for a transient missing-conversation response to
+	// clear) before the watcher treats an unchanged terminal/missing snapshot
+	// as final. Any new activity cancels the grace wait.
+	subagentIdleGraceDelay = 3 * time.Second
+	bgHandoffPollInterval  = 400 * time.Millisecond
 )
 
 var (
@@ -51,19 +55,30 @@ type session struct {
 	cascadeID  string
 	probe      bool
 
-	mu                 sync.Mutex
-	model              string
-	effort             string
-	mode               string
-	planMode           bool
-	lastCascadeConfig  json.RawMessage
-	onUpdate           func(types.Event)
-	contextWindow      types.ContextWindow
-	tracker            *stepTracker
-	stepsCache         []TrajectoryStep
-	trajectoryID       string
-	lastStatus         string
-	pendingAsks        map[string]pendingAskQuestion
+	mu                sync.Mutex
+	model             string
+	effort            string
+	mode              string
+	planMode          bool
+	lastCascadeConfig json.RawMessage
+	onUpdate          func(types.Event)
+	contextWindow     types.ContextWindow
+	tracker           *stepTracker
+	stepsCache        []TrajectoryStep
+	trajectoryID      string
+	lastStatus        string
+	pendingAsks       map[string]pendingAskQuestion
+	// cancelGen bumps on every CancelCurrentTurn; syncs that started before
+	// the cancel must not register/emit stale ask_question state.
+	cancelGen uint64
+	// suppressCanceledTurnAsks is set when the current turn is canceled and
+	// cleared when a new SendMessage turn starts. Waiting asks observed while
+	// set are stale snapshots from the canceled turn.
+	suppressCanceledTurnAsks bool
+	// canceledAskCallIDs tombstones ask_question tool calls that were canceled
+	// (or observed only after cancellation). Their late in_progress/completed
+	// tool updates must never overwrite the cancelled card.
+	canceledAskCallIDs map[string]struct{}
 	backgroundTasks    []types.BackgroundTask
 	backgroundDaemons  map[string]bool
 	bgHandoffUntil     time.Time
@@ -72,7 +87,14 @@ type session struct {
 	// watchers and turn boundaries all trigger refreshes; running them
 	// concurrently lets an older upstream snapshot overwrite a newer one,
 	// making dock entries disappear and reappear one by one.
-	bgRefreshMu        sync.Mutex
+	bgRefreshMu sync.Mutex
+	// syncMu serializes trajectory snapshot application. The stream loop,
+	// SendMessage's poll ticker, the out-of-turn poller and background-task
+	// refresh kicks can all call syncTrajectoryAndState concurrently; applying
+	// snapshots under this lock (plus syncSeq ordering) keeps an older fetch
+	// from rolling back stepsCache/lastStatus or emitting regressed events.
+	syncMu             sync.Mutex
+	appliedSyncSeq     uint64
 	genMetaOffset      int
 	genMetaInit        bool
 	genMetaUnsupported bool
@@ -102,7 +124,8 @@ type session struct {
 	turnCanceler types.TurnCanceler
 	debugLog     *logs.AgentLogger
 
-	subSeq atomic.Uint64
+	subSeq  atomic.Uint64
+	syncSeq atomic.Uint64
 }
 
 type turnWaiter struct {
@@ -227,6 +250,7 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		lastIdleSteps:      initialStep,
 		trajectoryID:       trajID,
 		pendingAsks:        make(map[string]pendingAskQuestion),
+		canceledAskCallIDs: make(map[string]struct{}),
 		backgroundDaemons:  make(map[string]bool),
 		subagentGenOffsets: make(map[string]int),
 		subagentTrackers:   make(map[string]*stepTracker),
@@ -447,6 +471,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	s.activeTurn = waiter
 	s.outOfTurnActive = false
 	s.outOfTurnSawContent = false
+	s.suppressCanceledTurnAsks = false
 	s.bgHandoffUntil = time.Time{}
 	s.mu.Unlock()
 
@@ -511,6 +536,37 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 
 func (s *session) CancelCurrentTurn() error {
 	s.turnCanceler.Cancel()
+	// Serialize cancellation with snapshot application/emission so a sync
+	// already in flight either finishes before the cancelled updates (and is
+	// then tombstoned/cleared) or observes the cancel generation and refuses
+	// to register/emit the canceled turn's ask_question.
+	s.syncMu.Lock()
+	s.mu.Lock()
+	s.cancelGen++
+	s.suppressCanceledTurnAsks = true
+	pending := make([]pendingAskQuestion, 0, len(s.pendingAsks))
+	for key, ask := range s.pendingAsks {
+		pending = append(pending, ask)
+		callID := firstNonEmpty(ask.CallID, key)
+		s.markCanceledAskLocked(callID)
+		delete(s.pendingAsks, key)
+	}
+	s.mu.Unlock()
+	sort.Slice(pending, func(i, j int) bool { return pending[i].CallID < pending[j].CallID })
+	for _, ask := range pending {
+		s.emit(types.Event{
+			Type:      types.EventTypeToolUpdate,
+			SessionID: s.cascadeID,
+			Data: types.ToolCall{
+				CallID:  ask.CallID,
+				Title:   "Ask User Question",
+				Status:  "cancelled",
+				Kind:    types.ToolKindAskUser,
+				RawType: "ask_question",
+			},
+		})
+	}
+	s.syncMu.Unlock()
 	return s.cancelUpstreamInvocation()
 }
 
@@ -565,10 +621,17 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 		return fmt.Errorf("submit ask_question interaction: %w", err)
 	}
 
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	s.mu.Lock()
+	canceled := s.isCanceledAskLocked(pending.CallID)
 	delete(s.pendingAsks, matchedKey)
 	s.mu.Unlock()
-
+	if canceled {
+		// CancelCurrentTurn already emitted the cancelled card (or suppressed
+		// this stale ask); never overwrite it with a late completed update.
+		return errors.New("ask_question was cancelled")
+	}
 	s.emit(types.Event{
 		Type:      types.EventTypeToolUpdate,
 		SessionID: s.cascadeID,
@@ -739,40 +802,46 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	if ctx == nil || ctx.Err() != nil {
 		return
 	}
+	seq := s.syncSeq.Add(1)
 	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	hintedStatus = strings.TrimSpace(hintedStatus)
+
 	s.mu.Lock()
 	cachedLen := len(s.stepsCache)
+	cachedTrajID := s.trajectoryID
 	prevStatus := s.lastStatus
+	startCancelGen := s.cancelGen
+	startSuppressAsks := s.suppressCanceledTurnAsks
 	s.mu.Unlock()
 
 	var (
-		steps        []TrajectoryStep
-		trajectoryID string
-		status       string
-		lastCfg      json.RawMessage
+		steps          []TrajectoryStep
+		trajectoryID   string
+		status         string
+		statusObserved bool
+		lastCfg        json.RawMessage
+		fromTail       bool
+		tailSteps      []TrajectoryStep
 	)
 
 	// Fast incremental tail fetch when we already have a cached trajectory and status didn't change.
 	if dirtyIdx >= 0 && dirtyIdx <= cachedLen && cachedLen > 0 && (hintedStatus == "" || hintedStatus == prevStatus) {
-		tailSteps, err := s.inst.client.GetCascadeTrajectorySteps(fetchCtx, s.cascadeID, dirtyIdx)
+		tail, err := s.inst.client.GetCascadeTrajectorySteps(fetchCtx, s.cascadeID, dirtyIdx)
 		if err == nil {
-			s.mu.Lock()
-			if dirtyIdx <= len(s.stepsCache) {
-				merged := make([]TrajectoryStep, dirtyIdx+len(tailSteps))
-				copy(merged, s.stepsCache[:dirtyIdx])
-				copy(merged[dirtyIdx:], tailSteps)
-				s.stepsCache = merged
-				steps = merged
-				trajectoryID = s.trajectoryID
-				status = firstNonEmpty(hintedStatus, s.lastStatus)
-			}
-			s.mu.Unlock()
+			fromTail = true
+			tailSteps = tail
+			trajectoryID = cachedTrajID
+			status = hintedStatus
+			// An empty hint is not an observed status: lastStatus may still be a
+			// terminal status from a previous turn and must not complete the
+			// active turn early.
+			statusObserved = hintedStatus != ""
 		}
 	}
 
-	if steps == nil {
+	if !fromTail {
 		resp, err := s.inst.client.GetCascadeTrajectory(fetchCtx, s.cascadeID)
 		if err != nil || resp == nil {
 			return
@@ -780,33 +849,85 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 		steps = resp.Trajectory.Steps
 		trajectoryID = strings.TrimSpace(resp.Trajectory.TrajectoryID)
 		status = firstNonEmpty(strings.TrimSpace(resp.Status), hintedStatus)
+		statusObserved = status != ""
 		lastCfg = extractLastCascadeConfig(resp)
+	}
 
-		s.mu.Lock()
-		s.stepsCache = steps
-		if trajectoryID != "" {
-			s.trajectoryID = trajectoryID
-		}
-		if status != "" {
-			s.lastStatus = status
-		}
-		if len(lastCfg) > 0 {
-			s.lastCascadeConfig = lastCfg
-		}
-		s.mu.Unlock()
+	// Serialize snapshot application. Concurrent callers can finish out of
+	// order, so drop a result whose sync started before an already-applied
+	// one, and reject snapshots that regress the cached trajectory.
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if seq < s.appliedSyncSeq {
+		return
 	}
 
 	s.mu.Lock()
+	curSteps := s.stepsCache
+	curTrajID := s.trajectoryID
+	curStatus := s.lastStatus
+	s.mu.Unlock()
+
+	if fromTail {
+		if curTrajID != cachedTrajID || dirtyIdx > len(curSteps) {
+			return
+		}
+		merged := make([]TrajectoryStep, dirtyIdx+len(tailSteps))
+		copy(merged, curSteps[:dirtyIdx])
+		copy(merged[dirtyIdx:], tailSteps)
+		steps = merged
+		trajectoryID = curTrajID
+		if status == "" {
+			// Inherited cached status is kept for out-of-turn bookkeeping only;
+			// statusObserved stays false so it cannot trigger MessageDone.
+			status = curStatus
+		}
+	}
+
+	if sameTrajectory(curTrajID, trajectoryID) && trajectorySnapshotRegressed(curSteps, steps) {
+		return
+	}
+	s.appliedSyncSeq = seq
+
+	s.mu.Lock()
+	s.stepsCache = steps
+	if trajectoryID != "" {
+		s.trajectoryID = trajectoryID
+	}
+	if statusObserved && status != "" {
+		s.lastStatus = status
+	}
+	if len(lastCfg) > 0 {
+		s.lastCascadeConfig = lastCfg
+	}
+	s.mu.Unlock()
+
+	s.mu.Lock()
 	diff := s.tracker.processSteps(s.trajectoryID, steps)
+	suppressAsks := startSuppressAsks || s.suppressCanceledTurnAsks || s.cancelGen != startCancelGen
+	latestInputIdx := latestUserInputStepIndex(steps)
 	for _, ask := range diff.PendingAskQuestions {
+		if s.isCanceledAskLocked(ask.CallID) || suppressAsks ||
+			(latestInputIdx >= 0 && ask.StepIndex < latestInputIdx) {
+			s.markCanceledAskLocked(ask.CallID)
+			continue
+		}
 		s.pendingAsks[ask.CallID] = ask
 	}
+	s.prunePendingAsksLocked(steps)
 	hasPendingAsk := len(s.pendingAsks) > 0
+	emitEvents := make([]types.Event, 0, len(diff.Events))
+	for _, ev := range diff.Events {
+		if callID, ok := askToolEventCallID(ev); ok && s.isCanceledAskLocked(callID) {
+			continue
+		}
+		emitEvents = append(emitEvents, ev)
+	}
 	waiter := s.activeTurn
 	emitTurnStart := false
 	clearHeldBg := false
 	skipOrphanTerminalEvents := false
-	hasDiffAssistant := len(diff.Events) > 0 && hasAssistantOrToolEvent(diff.Events)
+	hasDiffAssistant := len(emitEvents) > 0 && hasAssistantOrToolEvent(emitEvents)
 	if waiter != nil {
 		if status == "CASCADE_RUN_STATUS_RUNNING" || len(steps) > waiter.startSteps {
 			waiter.sawRunning = true
@@ -868,7 +989,7 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 			})
 		}
 	}
-	for _, ev := range diff.Events {
+	for _, ev := range emitEvents {
 		if skipOrphanTerminalEvents && hasAssistantOrToolEvent([]types.Event{ev}) {
 			// Let tool-card status updates through: a background command (or
 			// subagent card) that finishes while the cascade is idle must still
@@ -893,7 +1014,7 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 		s.startSubagentWatcher(sub)
 	}
 
-	if status != "" && isTerminalCascadeStatus(status) && !hasPendingAsk {
+	if statusObserved && status != "" && isTerminalCascadeStatus(status) && !hasPendingAsk {
 		if waiter != nil && waiter.sawRunning {
 			s.mu.Lock()
 			s.lastIdleSteps = len(steps)
@@ -943,6 +1064,127 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 			s.mu.Unlock()
 		}
 	}
+}
+
+func sameTrajectory(currentID, incomingID string) bool {
+	return currentID == "" || incomingID == "" || currentID == incomingID
+}
+
+func antigravityStepStatusRank(status string) int {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return 0
+	}
+	if isTerminalStepStatus(status) {
+		return 2
+	}
+	return 1
+}
+
+func stepProgressRegressed(prev, next TrajectoryStep) bool {
+	if prev.Type != "" && next.Type != "" && prev.Type != next.Type {
+		return false
+	}
+	return antigravityStepStatusRank(next.Status) < antigravityStepStatusRank(prev.Status)
+}
+
+// trajectorySnapshotRegressed reports whether incoming is an older/partial
+// snapshot relative to cached (steps are append-only and step status only
+// progresses toward terminal), so stale responses never roll back cached state.
+func trajectorySnapshotRegressed(cached, incoming []TrajectoryStep) bool {
+	if len(incoming) < len(cached) {
+		return true
+	}
+	for i := range cached {
+		if stepProgressRegressed(cached[i], incoming[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func pendingAskStillWaiting(steps []TrajectoryStep, ask pendingAskQuestion) bool {
+	if ask.StepIndex < 0 || ask.StepIndex >= len(steps) {
+		return false
+	}
+	step := steps[ask.StepIndex]
+	if step.Status != "CORTEX_STEP_STATUS_WAITING" {
+		return false
+	}
+	if step.RequestedInteraction == nil || step.RequestedInteraction.AskQuestion == nil || len(step.RequestedInteraction.AskQuestion.Questions) == 0 {
+		return false
+	}
+	if ask.CallID != "" && stepCallID(step, ask.StepIndex) != ask.CallID {
+		return false
+	}
+	return true
+}
+
+func latestUserInputStepIndex(steps []TrajectoryStep) int {
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i].Type == "CORTEX_STEP_TYPE_USER_INPUT" {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *session) prunePendingAsksLocked(steps []TrajectoryStep) {
+	latestInputIdx := latestUserInputStepIndex(steps)
+	for key, ask := range s.pendingAsks {
+		if !pendingAskStillWaiting(steps, ask) || (latestInputIdx >= 0 && ask.StepIndex < latestInputIdx) {
+			delete(s.pendingAsks, key)
+		}
+	}
+}
+
+func (s *session) markCanceledAskLocked(callID string) {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return
+	}
+	if s.canceledAskCallIDs == nil {
+		s.canceledAskCallIDs = make(map[string]struct{})
+	}
+	s.canceledAskCallIDs[callID] = struct{}{}
+}
+
+func (s *session) isCanceledAskLocked(callID string) bool {
+	callID = strings.TrimSpace(callID)
+	if callID == "" || s.canceledAskCallIDs == nil {
+		return false
+	}
+	_, ok := s.canceledAskCallIDs[callID]
+	return ok
+}
+
+// isConclusiveNotFoundError matches only an explicit HTTP 404 / not_found RPC
+// status. Looser "not found" substring checks misclassify transient errors and
+// unrelated failure messages as a permanently missing conversation.
+func isConclusiveNotFoundError(err error) bool {
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr == nil {
+		return false
+	}
+	return rpcErr.StatusCode == 404 || strings.EqualFold(strings.TrimSpace(rpcErr.Code), "not_found")
+}
+
+func askToolEventCallID(ev types.Event) (string, bool) {
+	if ev.Type != types.EventTypeToolCall && ev.Type != types.EventTypeToolUpdate {
+		return "", false
+	}
+	tc, ok := ev.Data.(types.ToolCall)
+	if !ok {
+		return "", false
+	}
+	if tc.Kind != types.ToolKindAskUser && !strings.EqualFold(strings.TrimSpace(tc.RawType), "ask_question") {
+		return "", false
+	}
+	callID := strings.TrimSpace(tc.CallID)
+	if callID == "" {
+		return "", false
+	}
+	return callID, true
 }
 
 func mergeContextWindow(primary, fallback types.ContextWindow) types.ContextWindow {
@@ -1455,9 +1697,17 @@ func (s *session) startSubagentWatcher(sub dispatchedSubagent) {
 	}
 	tracker := s.subagentTrackers[sub.ConversationID]
 	prevSteps := s.subagentStepsCount[sub.ConversationID]
+	durableParentToolUseID := "subagent-" + sub.ConversationID
 	if tracker == nil {
+		parentToolUseID := sub.CallID
+		if sub.IsReuse {
+			// Reopened after the parent session restarted: the child session
+			// was materialized with the durable invoke_subagent call id, not
+			// the send_message call id.
+			parentToolUseID = durableParentToolUseID
+		}
 		attr := subagentAttribution{
-			ParentToolUseID: sub.CallID,
+			ParentToolUseID: parentToolUseID,
 			TaskID:          sub.ConversationID,
 			SubagentType:    sub.TypeName,
 			TaskDescription: sub.Role,
@@ -1465,9 +1715,18 @@ func (s *session) startSubagentWatcher(sub dispatchedSubagent) {
 		tracker = newStepTracker(s.cascadeID, 0, attr)
 		s.subagentTrackers[sub.ConversationID] = tracker
 	} else {
-		// Reusing an existing subagent via send_message: update the invocation
-		// ParentToolUseID while preserving its durable TaskID and step cursors.
-		tracker.attr.ParentToolUseID = sub.CallID
+		// Reusing an existing subagent via send_message: keep the durable
+		// parent tool-call id ("subagent-<cid>") that the child session was
+		// materialized with and that its ParentToolCallID carries. Overwriting
+		// it with the send_message call id broke dock click-to-locate matching
+		// against the child session. Only fill it when missing.
+		if strings.TrimSpace(tracker.attr.ParentToolUseID) == "" {
+			if sub.IsReuse {
+				tracker.attr.ParentToolUseID = durableParentToolUseID
+			} else {
+				tracker.attr.ParentToolUseID = sub.CallID
+			}
+		}
 	}
 	desc := firstNonEmpty(tracker.attr.TaskDescription, sub.Role, sub.TypeName, "Subagent")
 	s.activeSubagents[sub.ConversationID] = types.BackgroundTask{
@@ -1542,7 +1801,17 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		})
 	}
 	defer cleanup()
-	sawActivity := false
+	trackerHadActivity := len(tracker.cursors) > 0 || len(tracker.spawnedSubagents) > 0 || len(tracker.handledWaitSteps) > 0
+	hadPriorActivity := prevSteps > 0 || sub.IsReuse || trackerHadActivity
+	// A child that already had activity before this watch (or a reused
+	// send_message target) is allowed to complete on a terminal snapshot even
+	// if nothing new arrives; a freshly spawned child must produce activity
+	// first so an initial terminal/IDLE snapshot is not misread as completion.
+	sawActivity := hadPriorActivity
+	watchProgressed := false
+	emittedChildContent := false
+	watchStarted := time.Now()
+	missingSince := time.Time{}
 	lastStepsLen := 0
 	stableTerminalPolls := 0
 	pendingBgWait := false
@@ -1552,8 +1821,21 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		defer cancel()
 		resp, err := s.inst.client.GetCascadeTrajectory(ctx, sub.ConversationID)
 		if err != nil || resp == nil {
+			if err != nil && hadPriorActivity && isConclusiveNotFoundError(err) {
+				if missingSince.IsZero() {
+					missingSince = time.Now()
+				}
+				// A transient 404 (or a slow-starting reused turn whose child
+				// is briefly missing) gets the same grace window; any successful
+				// response with activity clears it.
+				if time.Since(missingSince) < subagentIdleGraceDelay {
+					return false, true, true
+				}
+				return true, true, false
+			}
 			return false, false, false
 		}
+		missingSince = time.Time{}
 		stepsLen := len(resp.Trajectory.Steps)
 		stepsGrew := stepsLen > lastStepsLen
 		if stepsGrew {
@@ -1567,8 +1849,12 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		s.mu.Unlock()
 		diff := tracker.processSteps(resp.Trajectory.TrajectoryID, resp.Trajectory.Steps)
 		status := strings.TrimSpace(resp.Status)
+		if len(diff.Events) > 0 {
+			emittedChildContent = true
+		}
 		if len(diff.Events) > 0 || len(resp.Trajectory.Steps) > prevSteps || status == "CASCADE_RUN_STATUS_RUNNING" {
 			sawActivity = true
+			watchProgressed = true
 		}
 		if len(resp.Trajectory.Steps) > prevSteps {
 			s.mu.Lock()
@@ -1614,6 +1900,14 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 			// the final reply stays inside the child's live exchange.
 			if len(diff.Events) > 0 || stepsGrew {
 				stableTerminalPolls = 0
+				return false, failed, true
+			}
+			// A reused/previously-active child can be observed terminal for a
+			// moment before its new send_message turn starts; give it a short
+			// idle grace before treating the unchanged terminal snapshot as the
+			// final state so a reuse to an ended/missing conversation still
+			// exits and cleans up.
+			if !watchProgressed && time.Since(watchStarted) < subagentIdleGraceDelay {
 				return false, failed, true
 			}
 			// After a background-task pause, allow one extra poll for the
@@ -1686,23 +1980,30 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 
 	finishChild := func(failed bool) {
 		cleanup()
-		cwMu.Lock()
-		finalCW := cw
-		cwMu.Unlock()
-		childUsage, metaCW := s.consumeSubagentTokenUsage(s.streamCtx, sub.ConversationID)
-		finalCW = mergeContextWindow(finalCW, metaCW)
-		s.emit(types.Event{
-			Type:      types.EventTypeMessageDone,
-			SessionID: s.cascadeID,
-			Data: types.MessageDone{
-				ContextWindow:   finalCW,
-				TokenUsage:      childUsage,
-				ParentToolUseID: attr.ParentToolUseID,
-				TaskID:          attr.TaskID,
-				SubagentType:    attr.SubagentType,
-				TaskDescription: attr.TaskDescription,
-			},
-		})
+		// A watcher that never emitted any child content (already-terminal
+		// reuse target, missing conversation, or a turn that only flipped
+		// status) must not emit a child MessageDone: downstream would
+		// materialize a ghost child session and persist an empty assistant
+		// exchange.
+		if emittedChildContent {
+			cwMu.Lock()
+			finalCW := cw
+			cwMu.Unlock()
+			childUsage, metaCW := s.consumeSubagentTokenUsage(s.streamCtx, sub.ConversationID)
+			finalCW = mergeContextWindow(finalCW, metaCW)
+			s.emit(types.Event{
+				Type:      types.EventTypeMessageDone,
+				SessionID: s.cascadeID,
+				Data: types.MessageDone{
+					ContextWindow:   finalCW,
+					TokenUsage:      childUsage,
+					ParentToolUseID: attr.ParentToolUseID,
+					TaskID:          attr.TaskID,
+					SubagentType:    attr.SubagentType,
+					TaskDescription: attr.TaskDescription,
+				},
+			})
+		}
 		if !sub.IsReuse {
 			termStatus := "completed"
 			if failed {
