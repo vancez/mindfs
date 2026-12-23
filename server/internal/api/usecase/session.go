@@ -43,6 +43,39 @@ type Selection struct {
 	Text       string               `json:"text,omitempty"`
 }
 
+const maxExchangeSelectionTextRunes = 200
+
+// ExchangeSelectionFrom converts the request selection into the shape that is
+// persisted on the user exchange for transcript display. The selected text is
+// capped because the transcript only shows a short preview and the full text
+// is already included in the agent prompt.
+func ExchangeSelectionFrom(sel *Selection) *session.ExchangeSelection {
+	if sel == nil {
+		return nil
+	}
+	out := &session.ExchangeSelection{
+		FilePath:  strings.TrimSpace(sel.FilePath),
+		StartLine: sel.StartLine,
+		EndLine:   sel.EndLine,
+	}
+	for _, r := range sel.LineRanges {
+		out.LineRanges = append(out.LineRanges, session.ExchangeSelectionRange{
+			StartLine: r.StartLine,
+			EndLine:   r.EndLine,
+		})
+	}
+	if text := []rune(strings.TrimSpace(sel.Text)); len(text) > 0 {
+		if len(text) > maxExchangeSelectionTextRunes {
+			text = text[:maxExchangeSelectionTextRunes]
+		}
+		out.Text = string(text)
+	}
+	if out.FilePath == "" && out.StartLine <= 0 && out.EndLine <= 0 && len(out.LineRanges) == 0 && out.Text == "" {
+		return nil
+	}
+	return out
+}
+
 type ListSessionsInput struct {
 	RootID          string
 	BeforeTime      time.Time
@@ -688,6 +721,7 @@ func copyForkHistory(ctx context.Context, manager *session.Manager, from, to *se
 		}
 		exchangeCtx := session.WithExchangeModelDisplayName(ctx, exchange.ModelDisplayName)
 		exchangeCtx = session.WithExchangeTokenUsage(exchangeCtx, exchange.TokenUsage)
+		exchangeCtx = session.WithExchangeSelection(exchangeCtx, exchange.Selection)
 		if err := manager.AddExchangeForAgentAt(exchangeCtx, to, exchange.Role, exchange.Content, agentName, exchange.Mode, exchange.Effort, exchange.FastService, exchange.Timestamp); err != nil {
 			return copied, err
 		}
@@ -2721,7 +2755,8 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	if err := manager.UpdateModel(ctx, current, resolvedModel); err != nil {
 		return err
 	}
-	if err := manager.AddExchangeForAgentAt(exchangeCtx, current, "user", in.Content, in.Agent, resolvedMode, resolvedEffort, resolvedFastService, userTimestamp); err != nil {
+	userExchangeCtx := session.WithExchangeSelection(exchangeCtx, ExchangeSelectionFrom(in.ClientCtx.Selection))
+	if err := manager.AddExchangeForAgentAt(userExchangeCtx, current, "user", in.Content, in.Agent, resolvedMode, resolvedEffort, resolvedFastService, userTimestamp); err != nil {
 		log.Printf("[session] persist.user.error root=%s session=%s agent=%s err=%v", in.RootID, current.Key, in.Agent, err)
 		return err
 	}

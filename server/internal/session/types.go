@@ -46,8 +46,26 @@ type Exchange struct {
 	Effort           string                 `json:"effort,omitempty"`
 	FastService      string                 `json:"fast_service,omitempty"`
 	Content          string                 `json:"content"`
+	Selection        *ExchangeSelection     `json:"selection,omitempty"`
 	TokenUsage       *agenttypes.TokenUsage `json:"token_usage,omitempty"`
 	Timestamp        time.Time              `json:"timestamp"`
+}
+
+// ExchangeSelectionRange is one selected line range within a file.
+type ExchangeSelectionRange struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+}
+
+// ExchangeSelection records the editor selection that was attached to a user
+// message via ClientContext. It is persisted with the user exchange so clients
+// can show the same file/line chip in the transcript that the agent received.
+type ExchangeSelection struct {
+	FilePath   string                   `json:"file_path"`
+	StartLine  int                      `json:"start_line,omitempty"`
+	EndLine    int                      `json:"end_line,omitempty"`
+	LineRanges []ExchangeSelectionRange `json:"line_ranges,omitempty"`
+	Text       string                   `json:"text,omitempty"`
 }
 
 type ExchangeAux struct {

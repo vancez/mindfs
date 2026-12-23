@@ -523,6 +523,7 @@ func (m *Manager) Search(_ context.Context, opts SearchOptions) ([]SearchHit, er
 
 type exchangeModelDisplayNameContextKey struct{}
 type exchangeTokenUsageContextKey struct{}
+type exchangeSelectionContextKey struct{}
 
 func WithExchangeModelDisplayName(ctx context.Context, displayName string) context.Context {
 	displayName = strings.TrimSpace(displayName)
@@ -530,6 +531,34 @@ func WithExchangeModelDisplayName(ctx context.Context, displayName string) conte
 		return ctx
 	}
 	return context.WithValue(ctx, exchangeModelDisplayNameContextKey{}, displayName)
+}
+
+// WithExchangeSelection attaches the user message's selection context to the
+// exchange record created by AddExchangeForAgent(At).
+func WithExchangeSelection(ctx context.Context, selection *ExchangeSelection) context.Context {
+	if ctx == nil || selection == nil {
+		return ctx
+	}
+	copy := *selection
+	if len(selection.LineRanges) > 0 {
+		copy.LineRanges = append([]ExchangeSelectionRange(nil), selection.LineRanges...)
+	}
+	return context.WithValue(ctx, exchangeSelectionContextKey{}, &copy)
+}
+
+func exchangeSelectionFromContext(ctx context.Context) *ExchangeSelection {
+	if ctx == nil {
+		return nil
+	}
+	selection, _ := ctx.Value(exchangeSelectionContextKey{}).(*ExchangeSelection)
+	if selection == nil {
+		return nil
+	}
+	copy := *selection
+	if len(selection.LineRanges) > 0 {
+		copy.LineRanges = append([]ExchangeSelectionRange(nil), selection.LineRanges...)
+	}
+	return &copy
 }
 
 func exchangeModelDisplayNameFromContext(ctx context.Context) string {
@@ -561,11 +590,11 @@ func exchangeTokenUsageFromContext(ctx context.Context) *agenttypes.TokenUsage {
 }
 
 func (m *Manager) AddExchangeForAgent(ctx context.Context, session *Session, role, content, agent, mode, effort, fastService string) error {
-	return m.addExchangeForAgentAt(session, role, content, agent, exchangeModelDisplayNameFromContext(ctx), exchangeTokenUsageFromContext(ctx), mode, effort, fastService, time.Time{})
+	return m.addExchangeForAgentAt(session, role, content, agent, exchangeModelDisplayNameFromContext(ctx), exchangeTokenUsageFromContext(ctx), exchangeSelectionFromContext(ctx), mode, effort, fastService, time.Time{})
 }
 
 func (m *Manager) AddExchangeForAgentAt(ctx context.Context, session *Session, role, content, agent, mode, effort, fastService string, timestamp time.Time) error {
-	return m.addExchangeForAgentAt(session, role, content, agent, exchangeModelDisplayNameFromContext(ctx), exchangeTokenUsageFromContext(ctx), mode, effort, fastService, timestamp)
+	return m.addExchangeForAgentAt(session, role, content, agent, exchangeModelDisplayNameFromContext(ctx), exchangeTokenUsageFromContext(ctx), exchangeSelectionFromContext(ctx), mode, effort, fastService, timestamp)
 }
 
 // MaxExchangeSeq returns the highest sequence number across exchanges (at least
@@ -581,7 +610,7 @@ func MaxExchangeSeq(exchanges []Exchange) int {
 	return maxSeq
 }
 
-func (m *Manager) addExchangeForAgentAt(session *Session, role, content, agent, modelDisplayName string, tokenUsage *agenttypes.TokenUsage, mode, effort, fastService string, timestamp time.Time) error {
+func (m *Manager) addExchangeForAgentAt(session *Session, role, content, agent, modelDisplayName string, tokenUsage *agenttypes.TokenUsage, selection *ExchangeSelection, mode, effort, fastService string, timestamp time.Time) error {
 	if session == nil || strings.TrimSpace(session.Key) == "" {
 		return errors.New("session required")
 	}
@@ -615,6 +644,7 @@ func (m *Manager) addExchangeForAgentAt(session *Session, role, content, agent, 
 		Effort:           strings.TrimSpace(effort),
 		FastService:      fastService,
 		Content:          content,
+		Selection:        selection,
 		TokenUsage:       tokenUsage,
 		Timestamp:        ts,
 	}

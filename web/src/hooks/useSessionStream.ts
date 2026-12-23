@@ -12,6 +12,14 @@ import {
 } from "../services/session";
 import { translateNow } from "../i18n";
 
+export type ExchangeSelectionLike = {
+  file_path?: string;
+  start_line?: number;
+  end_line?: number;
+  line_ranges?: Array<{ start_line: number; end_line: number }>;
+  text?: string;
+};
+
 type ExchangeLike = {
   seq?: number;
   role?: string;
@@ -21,6 +29,7 @@ type ExchangeLike = {
   effort?: string;
   fast_service?: string;
   content?: string;
+  selection?: ExchangeSelectionLike;
   thought_id?: string;
   context_window?: {
     totalTokens: number;
@@ -44,6 +53,7 @@ export type TimelineItem =
       id: string;
       type: "user_text" | "assistant_text";
       content: string;
+      selection?: ExchangeSelectionLike;
       timestamp?: string;
       agent?: string;
       model?: string;
@@ -393,6 +403,7 @@ function buildBaseTimeline(
         id: stableTimelineID("user", index, content, ex.timestamp, ex.agent),
         type: "user_text",
         content,
+        selection: ex.selection,
         timestamp: ex.timestamp,
         agent: ex.agent,
         pendingAck: ex.pending_ack === true,

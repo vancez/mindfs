@@ -42,7 +42,7 @@ func TestSessionPendingBroadcastReachesUnboundClients(t *testing.T) {
 	defer conn.Close()
 	<-registered
 
-	hub.BroadcastSessionUserMessageAt("root", "chat", session.TypeChat, "Chat", "codex", "", "", "", "", false, "hello", time.Now().UTC(), "", false)
+	hub.BroadcastSessionUserMessageAt("root", "chat", session.TypeChat, "Chat", "codex", "", "", "", "", false, "hello", time.Now().UTC(), "", false, nil)
 	hub.ClearSessionPending("chat")
 	hub.BroadcastSessionPending("root", "chat", false)
 

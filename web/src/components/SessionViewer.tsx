@@ -13,8 +13,9 @@ import {
   type PendingSessionViewportRestore,
   type SessionViewportController,
 } from "../services/sessionReturn";
-import { useSessionStream, type TimelineItem } from "../hooks/useSessionStream";
+import { useSessionStream, type ExchangeSelectionLike, type TimelineItem } from "../hooks/useSessionStream";
 import { sessionService, isSubagentBackgroundTask, isSubagentOwnedBackgroundTask, type BackgroundTask, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
+import { formatLineRanges } from "../services/codeLineSelection";
 import { ThinkingBlock } from "./stream/ThinkingBlock";
 import { ToolCallCard, renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
 import { AgentIcon } from "./AgentIcon";
@@ -56,6 +57,7 @@ type SessionItem = {
     effort?: string;
     fast_service?: string;
     content?: string;
+    selection?: ExchangeSelectionLike;
     timestamp?: string;
     context_window?: {
       totalTokens: number;
@@ -4737,6 +4739,37 @@ function SessionViewerInner({
     const displayContent = isUser
       ? stripImageAttachmentTokens(item.content || "")
       : item.content || "";
+    const userSelection = isUser ? item.selection : undefined;
+    const userSelectionPath = String(userSelection?.file_path || "").trim();
+    const userSelectionRanges =
+      userSelection?.line_ranges && userSelection.line_ranges.length > 0
+        ? userSelection.line_ranges
+            .filter((range) => range.start_line > 0)
+            .map((range) => ({
+              startLine: range.start_line,
+              endLine: range.end_line > 0 ? range.end_line : range.start_line,
+            }))
+        : typeof userSelection?.start_line === "number" && userSelection.start_line > 0
+          ? [
+              {
+                startLine: userSelection.start_line,
+                endLine:
+                  typeof userSelection.end_line === "number" && userSelection.end_line > 0
+                    ? userSelection.end_line
+                    : userSelection.start_line,
+              },
+            ]
+          : [];
+    const userSelectionLabel =
+      userSelectionRanges.length > 0
+        ? formatLineRanges(userSelectionRanges)
+        : String(userSelection?.text || "").trim()
+          ? `${Array.from(String(userSelection?.text || "").trim()).slice(0, 3).join("")}...`
+          : "";
+    const userSelectionTargetLine = userSelectionRanges[0]?.startLine;
+    const userSelectionTitle = userSelectionPath
+      ? [userSelectionPath, userSelectionLabel].filter(Boolean).join(" ")
+      : "";
     const promptSaveContent = isUser
       ? stripUploadAttachmentTokens(item.content || "")
       : "";
@@ -4792,6 +4825,67 @@ function SessionViewerInner({
               minWidth: 0,
             }}
           >
+            {!isEditing && userSelectionPath ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "6px",
+                  justifyContent: "flex-end",
+                  maxWidth: "100%",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleMarkdownFileClick(
+                      userSelectionTargetLine
+                        ? `${userSelectionPath}#L${userSelectionTargetLine}`
+                        : userSelectionPath,
+                    )
+                  }
+                  title={userSelectionTitle}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "8px",
+                    minWidth: 0,
+                    maxWidth: "100%",
+                    padding: "4px 8px",
+                    borderRadius: "999px",
+                    border: "none",
+                    background: "rgba(59,130,246,0.10)",
+                    color: "var(--text-primary)",
+                    fontSize: "12px",
+                    cursor: "pointer",
+                  }}
+                >
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      maxWidth: isMobile ? "96px" : "180px",
+                    }}
+                  >
+                    {basename(userSelectionPath)}
+                  </span>
+                  {userSelectionLabel ? (
+                    <span
+                      style={{
+                        color: "var(--text-secondary)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        maxWidth: isMobile ? "140px" : "240px",
+                      }}
+                    >
+                      {userSelectionLabel}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            ) : null}
             {!isEditing && hasRichUserAttachments ? (
               <div
                 style={{

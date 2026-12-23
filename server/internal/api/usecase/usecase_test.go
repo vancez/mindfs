@@ -2574,6 +2574,35 @@ func TestBuildUserPromptSelectionOnly(t *testing.T) {
 	}
 }
 
+func TestExchangeSelectionFrom(t *testing.T) {
+	if got := ExchangeSelectionFrom(nil); got != nil {
+		t.Fatalf("nil selection = %#v, want nil", got)
+	}
+	if got := ExchangeSelectionFrom(&Selection{}); got != nil {
+		t.Fatalf("empty selection = %#v, want nil", got)
+	}
+	longText := strings.Repeat("字", maxExchangeSelectionTextRunes+5)
+	got := ExchangeSelectionFrom(&Selection{
+		FilePath:   " design/README.md ",
+		StartLine:  2,
+		EndLine:    4,
+		LineRanges: []SelectionLineRange{{StartLine: 2, EndLine: 4}},
+		Text:       longText,
+	})
+	if got == nil {
+		t.Fatal("selection = nil, want persisted selection")
+	}
+	if got.FilePath != "design/README.md" {
+		t.Fatalf("FilePath = %q, want trimmed path", got.FilePath)
+	}
+	if len(got.LineRanges) != 1 || got.LineRanges[0].StartLine != 2 || got.LineRanges[0].EndLine != 4 {
+		t.Fatalf("LineRanges = %#v", got.LineRanges)
+	}
+	if runes := []rune(got.Text); len(runes) != maxExchangeSelectionTextRunes {
+		t.Fatalf("text runes = %d, want %d", len(runes), maxExchangeSelectionTextRunes)
+	}
+}
+
 func TestBuildPromptAddsReplyTipsOnlyWhenUserMessageFallbackIsRequested(t *testing.T) {
 	service := &Service{}
 

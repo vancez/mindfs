@@ -42,14 +42,15 @@ type StreamHub struct {
 }
 
 type PendingUserMessage struct {
-	Agent       string    `json:"agent,omitempty"`
-	Model       string    `json:"model,omitempty"`
-	Mode        string    `json:"mode,omitempty"`
-	Effort      string    `json:"effort,omitempty"`
-	FastService string    `json:"fast_service,omitempty"`
-	PlanMode    bool      `json:"plan_mode,omitempty"`
-	Content     string    `json:"content"`
-	Timestamp   time.Time `json:"timestamp"`
+	Agent       string                     `json:"agent,omitempty"`
+	Model       string                     `json:"model,omitempty"`
+	Mode        string                     `json:"mode,omitempty"`
+	Effort      string                     `json:"effort,omitempty"`
+	FastService string                     `json:"fast_service,omitempty"`
+	PlanMode    bool                       `json:"plan_mode,omitempty"`
+	Content     string                     `json:"content"`
+	Selection   *session.ExchangeSelection `json:"selection,omitempty"`
+	Timestamp   time.Time                  `json:"timestamp"`
 }
 
 type QueuedUserMessage struct {
@@ -162,6 +163,7 @@ func cloneUserExchange(msg *PendingUserMessage) *session.Exchange {
 		Effort:      msg.Effort,
 		FastService: msg.FastService,
 		Content:     msg.Content,
+		Selection:   msg.Selection,
 		Timestamp:   msg.Timestamp,
 	}
 }
@@ -222,7 +224,7 @@ func buildSlashCommandDoneResponse(rootID, sessionKey, command, requestID string
 	}
 }
 
-func buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService string, planMode bool, content string, timestamp time.Time, queued bool) WSResponse {
+func buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService string, planMode bool, content string, timestamp time.Time, queued bool, selection *session.ExchangeSelection) WSResponse {
 	queueState := "active"
 	if queued {
 		queueState = "dequeued"
@@ -242,24 +244,28 @@ func buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionNam
 	if strings.TrimSpace(sessionName) != "" {
 		sessionPayload["name"] = sessionName
 	}
+	exchangePayload := map[string]any{
+		"role":         "user",
+		"agent":        agentName,
+		"model":        model,
+		"mode":         mode,
+		"effort":       effort,
+		"fast_service": fastService,
+		"content":      content,
+		"timestamp":    timestamp,
+		"queued":       queued,
+		"queue_state":  queueState,
+	}
+	if selection != nil {
+		exchangePayload["selection"] = selection
+	}
 	return WSResponse{
 		Type: "session.user_message",
 		Payload: map[string]any{
 			"root_id":     rootID,
 			"session_key": sessionKey,
 			"session":     sessionPayload,
-			"exchange": map[string]any{
-				"role":         "user",
-				"agent":        agentName,
-				"model":        model,
-				"mode":         mode,
-				"effort":       effort,
-				"fast_service": fastService,
-				"content":      content,
-				"timestamp":    timestamp,
-				"queued":       queued,
-				"queue_state":  queueState,
-			},
+			"exchange":    exchangePayload,
 		},
 	}
 }
@@ -472,6 +478,19 @@ func (h *StreamHub) SetPendingUserAt(rootID, sessionKey, sessionTitle, agent, mo
 		PlanMode:    state.User.PlanMode,
 		Content:     state.User.Content,
 		Timestamp:   state.User.Timestamp,
+	}
+}
+
+// SetPendingUserSelection records the selection attached to the in-flight
+// pending user message so session snapshots replayed mid-turn keep it.
+func (h *StreamHub) SetPendingUserSelection(sessionKey string, selection *session.ExchangeSelection) {
+	if selection == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if state := h.pendingSessions[sessionKey]; state != nil && state.User != nil {
+		state.User.Selection = selection
 	}
 }
 
@@ -1033,7 +1052,7 @@ func (h *StreamHub) BroadcastSessionUserMessage(
 	excludeClientID string,
 	queued bool,
 ) {
-	h.BroadcastSessionUserMessageAt(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService, planMode, content, time.Now().UTC(), excludeClientID, queued)
+	h.BroadcastSessionUserMessageAt(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService, planMode, content, time.Now().UTC(), excludeClientID, queued, nil)
 }
 
 func (h *StreamHub) BroadcastSessionUserMessageAt(
@@ -1051,11 +1070,13 @@ func (h *StreamHub) BroadcastSessionUserMessageAt(
 	timestamp time.Time,
 	excludeClientID string,
 	queued bool,
+	selection *session.ExchangeSelection,
 	baseExchangeSeq ...int,
 ) {
 	pendingUser := h.SetPendingUserAt(rootID, sessionKey, sessionName, agentName, model, mode, effort, fastService, planMode, content, timestamp, baseExchangeSeq...)
+	h.SetPendingUserSelection(sessionKey, selection)
 	h.BroadcastSessionPending(rootID, sessionKey, true)
-	resp := buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService, planMode, content, pendingUser.Timestamp, queued)
+	resp := buildSessionUserMessageResponse(rootID, sessionKey, sessionType, sessionName, agentName, model, mode, effort, fastService, planMode, content, pendingUser.Timestamp, queued, selection)
 	for _, clientID := range h.GetSessionClientIDs(sessionKey, false) {
 		if clientID == excludeClientID {
 			continue

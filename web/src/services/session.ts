@@ -417,7 +417,6 @@ class SessionService {
   private readonly lifecycleCheckDelayMs = 750;
   private readonly maxConsecutiveProbeFailures = 2;
   private readonly reconnectWatchdogMs = 3000;
-  private contextCache = new Map<string, { selectionKey: string }>();
 
   constructor() {
     e2eeService.setClientId(this.clientId);
@@ -703,7 +702,6 @@ class SessionService {
     this.openingStartedAt = 0;
     this.socketOpenedAt = 0;
     this.closeSocket();
-    this.contextCache.clear();
   }
 
   private clearReconnectTimer() {
@@ -865,38 +863,6 @@ class SessionService {
       }
       this.probeConnection();
     }, this.probeTimeoutMs);
-  }
-
-  private buildSelectionKey(selection: unknown): string {
-    if (!selection || typeof selection !== "object") return "";
-    const raw = selection as Record<string, unknown>;
-    const filePath = typeof raw.file_path === "string" ? raw.file_path : "";
-    const startLine = typeof raw.start_line === "number" ? raw.start_line : -1;
-    const endLine = typeof raw.end_line === "number" ? raw.end_line : -1;
-    const text = typeof raw.text === "string" ? raw.text : "";
-    return `${filePath}:${startLine}:${endLine}:${text}`;
-  }
-
-  private compactContext(
-    sessionKey: string | undefined,
-    context?: Record<string, unknown>,
-  ): Record<string, unknown> | undefined {
-    if (!context) return undefined;
-    const next = { ...context };
-    const selection =
-      next.selection && typeof next.selection === "object"
-        ? (next.selection as Record<string, unknown>)
-        : undefined;
-    const selectionKey = this.buildSelectionKey(selection);
-
-    if (sessionKey) {
-      const prev = this.contextCache.get(sessionKey);
-      if (prev && prev.selectionKey === selectionKey) {
-        delete next.selection;
-      }
-      this.contextCache.set(sessionKey, { selectionKey });
-    }
-    return next;
   }
 
   private scheduleReconnect() {
@@ -1246,7 +1212,7 @@ class SessionService {
         create_worktree: !sessionKey && newSessionWorktree?.create === true,
         worktree_branch_mode: newSessionWorktree?.branchMode,
         worktree_branch: newSessionWorktree?.branch || "",
-        context: this.compactContext(sessionKey, context),
+        context,
       },
     };
 

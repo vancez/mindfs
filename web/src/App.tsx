@@ -707,6 +707,13 @@ function mergeToolCallForSession(existing: any, incoming: any) {
   }
   return merged;
 }
+type ExchangeSelection = {
+  file_path?: string;
+  start_line?: number;
+  end_line?: number;
+  line_ranges?: Array<{ start_line: number; end_line: number }>;
+  text?: string;
+};
 type Exchange = {
   seq?: number;
   persisted?: boolean;
@@ -718,6 +725,7 @@ type Exchange = {
   effort?: string;
   fast_service?: "" | "on" | "off";
   content?: string;
+  selection?: ExchangeSelection;
   thought_id?: string;
   context_window?: {
     totalTokens: number;
@@ -7410,6 +7418,23 @@ export function App({ onGoHome }: AppProps) {
       const requestId = sessionService.createRequestId("msg");
       const tempKey = sendSessionKey ? "" : session?.key || "";
       const isNewDraft = !sendSessionKey && !!tempKey;
+      const explicitFileContext = hasExplicitFileContext(message);
+      const selection =
+        explicitFileContext || !attachedFileContext?.filePath
+          ? undefined
+          : {
+              filePath: attachedFileContext.filePath,
+              startLine: attachedFileContext.startLine,
+              endLine: attachedFileContext.endLine,
+              lineRanges: attachedFileContext.lineRanges,
+              text: attachedFileContext.text,
+            };
+      const context = buildClientContext({
+        currentRoot: activeRoot,
+        selection,
+        pluginCatalog:
+          effectiveMode === "plugin" ? getViewModeSystemPrompt() : undefined,
+      });
       const userEx: Exchange = {
         role: "user",
         agent: effectiveAgent,
@@ -7418,6 +7443,7 @@ export function App({ onGoHome }: AppProps) {
         effort: effectiveEffort,
         fast_service: effectiveFastService,
         content: message,
+        selection: context.selection,
         timestamp: now,
         pending_ack: true,
       };
@@ -7520,23 +7546,6 @@ export function App({ onGoHome }: AppProps) {
           pending: true,
         } as Session);
       }
-      const explicitFileContext = hasExplicitFileContext(message);
-      const selection =
-        explicitFileContext || !attachedFileContext?.filePath
-          ? undefined
-          : {
-              filePath: attachedFileContext.filePath,
-              startLine: attachedFileContext.startLine,
-              endLine: attachedFileContext.endLine,
-              lineRanges: attachedFileContext.lineRanges,
-              text: attachedFileContext.text,
-            };
-      const context = buildClientContext({
-        currentRoot: activeRoot,
-        selection,
-        pluginCatalog:
-          effectiveMode === "plugin" ? getViewModeSystemPrompt() : undefined,
-      });
       let outgoingMessage = message;
       const applyPendingPlanPrefix = pendingPlanMode && !sendSessionKey;
       const currentFile = fileRef.current;
@@ -11578,6 +11587,7 @@ export function App({ onGoHome }: AppProps) {
 	                      effort: exchange?.effort || "",
 	                      fast_service: exchange?.fast_service || "",
 	                      content: exchange?.content || "",
+                      selection: exchange?.selection,
                       timestamp:
                         exchange?.timestamp || new Date().toISOString(),
                       pending_ack: false,

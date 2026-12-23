@@ -830,3 +830,52 @@ func TestManagerMarkPendingAskUserAnsweredPersistsToolCallUpdate(t *testing.T) {
 		t.Fatalf("persisted answers = %#v", persisted.Meta["answers"])
 	}
 }
+
+func TestManagerPersistsExchangeSelection(t *testing.T) {
+	rootDir := t.TempDir()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+	manager := NewManager(root)
+	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Selection"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	selection := &ExchangeSelection{
+		FilePath:  "web/src/App.tsx",
+		StartLine: 10,
+		EndLine:   12,
+		LineRanges: []ExchangeSelectionRange{
+			{StartLine: 10, EndLine: 12},
+			{StartLine: 20, EndLine: 20},
+		},
+		Text: "const x = 1",
+	}
+	ctx := WithExchangeSelection(context.Background(), selection)
+	if err := manager.AddExchangeForAgentAt(ctx, created, "user", "look at this", "codex", "", "", "", time.Now()); err != nil {
+		t.Fatalf("add exchange: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(context.Background(), created, "agent", "sure", "codex", "", "", ""); err != nil {
+		t.Fatalf("add agent exchange: %v", err)
+	}
+
+	reloaded := NewManager(root)
+	current, err := reloaded.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("get reloaded session: %v", err)
+	}
+	if len(current.Exchanges) != 2 {
+		t.Fatalf("exchanges = %d, want 2", len(current.Exchanges))
+	}
+	got := current.Exchanges[0].Selection
+	if got == nil {
+		t.Fatal("reloaded user exchange selection is nil")
+	}
+	if got.FilePath != selection.FilePath || got.StartLine != 10 || got.EndLine != 12 || got.Text != "const x = 1" {
+		t.Fatalf("reloaded selection = %#v", got)
+	}
+	if len(got.LineRanges) != 2 || got.LineRanges[1].StartLine != 20 || got.LineRanges[1].EndLine != 20 {
+		t.Fatalf("reloaded selection ranges = %#v", got.LineRanges)
+	}
+	if current.Exchanges[1].Selection != nil {
+		t.Fatalf("agent exchange selection = %#v, want nil", current.Exchanges[1].Selection)
+	}
+}
