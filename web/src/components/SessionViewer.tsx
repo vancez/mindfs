@@ -5,6 +5,7 @@ import {
   computeJumpWindow,
   computeNewerWindowEnd,
   computeTailWindow,
+  normalizeTranscriptWindow,
   type TranscriptWindow,
 } from "./sessionTurns";
 import {
@@ -128,6 +129,7 @@ type SessionViewerProps = SessionHeaderActions & {
   composerOverlayInset?: number;
   viewportControllerRef?: React.MutableRefObject<SessionViewportController | null>;
   pendingViewportRestore?: PendingSessionViewportRestore | null;
+  onViewportRestoreApplied?: (nonce: number) => void;
   locateToolCallRequest?: {
     sessionKey?: string;
     callId?: string;
@@ -1723,6 +1725,8 @@ const SESSION_EDGE_LOAD_MIN_PX = 720;
 const SESSION_EDGE_LOAD_COOLDOWN_MS = 200;
 const SESSION_TAIL_KEEP_MAX_ITEMS = 480;
 const MAX_DEFAULT_EXPANDED_USER_SHELL_CARDS = 3;
+const TOOL_RECONCILE_RETRY_BASE_MS = 500;
+const TOOL_RECONCILE_RETRY_MAX_MS = 15000;
 
 // Coordinate helpers for the flex-direction: column-reverse transcript:
 //   scrollTop = 0                              -> bottom (newest messages)
@@ -1824,6 +1828,7 @@ function SessionViewerInner({
   onScheduledTask,
   viewportControllerRef,
   pendingViewportRestore = null,
+  onViewportRestoreApplied,
   locateToolCallRequest = null,
   onLocateToolCallHandled,
   onOpenSubagentBackgroundTask,
@@ -1908,7 +1913,12 @@ function SessionViewerInner({
   const [reconciledToolCalls, setReconciledToolCalls] = useState<
     Record<string, ToolCall>
   >({});
+  const [reconcileRetryToken, setReconcileRetryToken] = useState(0);
   const reconciledCheckRef = useRef<Set<string>>(new Set());
+  const reconcilingCheckRef = useRef<Set<string>>(new Set());
+  const reconcileRetryTimerRef = useRef<number | null>(null);
+  const reconcileRetryAttemptRef = useRef(0);
+  const reconcileSessionTokenRef = useRef(0);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const [sessionSearchQuery, setSessionSearchQuery] = useState("");
   const [sessionSearchActive, setSessionSearchActive] = useState(0);
@@ -1921,10 +1931,22 @@ function SessionViewerInner({
     setLocatedToolCall(null);
     setReconciledToolCalls({});
     reconciledCheckRef.current = new Set();
+    reconcilingCheckRef.current = new Set();
+    reconcileRetryAttemptRef.current = 0;
     setSessionSearchOpen(false);
     setSessionSearchQuery("");
     setSessionSearchActive(0);
     lastSessionSearchJumpKeyRef.current = "";
+    return () => {
+      reconcileSessionTokenRef.current += 1;
+      reconciledCheckRef.current = new Set();
+      reconcilingCheckRef.current = new Set();
+      reconcileRetryAttemptRef.current = 0;
+      if (reconcileRetryTimerRef.current !== null) {
+        window.clearTimeout(reconcileRetryTimerRef.current);
+        reconcileRetryTimerRef.current = null;
+      }
+    };
   }, [rootId, sessionKey]);
   useEffect(
     () => () => {
@@ -1964,7 +1986,13 @@ function SessionViewerInner({
   // and apply the terminal state locally.
   useEffect(() => {
     if (!rootId || !sessionKey || isAwaiting) return;
+    const requestSessionId = currentSessionIdRef.current;
+    const requestSessionToken = reconcileSessionTokenRef.current;
+    const isCurrentSession = () =>
+      reconcileSessionTokenRef.current === requestSessionToken &&
+      currentSessionIdRef.current === requestSessionId;
     const checks: string[] = [];
+    let hasUnreconciledRunning = false;
     for (const item of timeline) {
       if (item.type !== "tool") continue;
       const tc = item.toolCall;
@@ -1975,11 +2003,24 @@ function SessionViewerInner({
       }
       if (`${tc.kind || ""}`.toLowerCase() === "ask_user") continue;
       if (reconciledCheckRef.current.has(tc.callId)) continue;
-      reconciledCheckRef.current.add(tc.callId);
+      hasUnreconciledRunning = true;
+      if (reconcilingCheckRef.current.has(tc.callId)) continue;
+      reconcilingCheckRef.current.add(tc.callId);
       checks.push(tc.callId);
     }
+    if (!hasUnreconciledRunning) {
+      reconcileRetryAttemptRef.current = 0;
+      if (reconcileRetryTimerRef.current !== null) {
+        window.clearTimeout(reconcileRetryTimerRef.current);
+        reconcileRetryTimerRef.current = null;
+      }
+    }
     if (checks.length === 0) return;
-    let cancelled = false;
+    if (reconcileRetryTimerRef.current !== null) {
+      window.clearTimeout(reconcileRetryTimerRef.current);
+      reconcileRetryTimerRef.current = null;
+    }
+    let needsRetry = false;
     void Promise.all(
       checks.map(async (callId) => {
         try {
@@ -1988,16 +2029,23 @@ function SessionViewerInner({
             sessionKey,
             callId,
           );
-          if (!full || cancelled) return;
-          const nextStatus = `${full.status || ""}`.toLowerCase();
+          if (!isCurrentSession()) return;
+          reconcilingCheckRef.current.delete(callId);
+          const nextStatus = `${full?.status || ""}`.toLowerCase();
           if (
+            !full ||
             nextStatus === "" ||
             nextStatus === "running" ||
             nextStatus === "in_progress" ||
             nextStatus === "pending"
           ) {
+            // A transient miss or a still-running server card must stay
+            // retryable instead of leaving the cached card stuck forever.
+            needsRetry = true;
             return;
           }
+          reconcileRetryAttemptRef.current = 0;
+          reconciledCheckRef.current.add(callId);
           const normalized: ToolCall = { ...full, callId };
           setReconciledToolCalls((prev) => {
             const existing = prev[callId];
@@ -2011,14 +2059,27 @@ function SessionViewerInner({
             return { ...prev, [callId]: normalized };
           });
         } catch {
-          // Best-effort reconciliation; keep the cached card on failure.
+          // Best-effort reconciliation; keep the cached card on failure and
+          // retry with backoff while the session stays idle.
+          if (!isCurrentSession()) return;
+          reconcilingCheckRef.current.delete(callId);
+          needsRetry = true;
         }
       }),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [rootId, sessionKey, isAwaiting, timeline]);
+    ).then(() => {
+      if (!needsRetry || !isCurrentSession()) return;
+      if (reconcileRetryTimerRef.current !== null) return;
+      const delay = Math.min(
+        TOOL_RECONCILE_RETRY_MAX_MS,
+        TOOL_RECONCILE_RETRY_BASE_MS * 2 ** reconcileRetryAttemptRef.current,
+      );
+      reconcileRetryAttemptRef.current += 1;
+      reconcileRetryTimerRef.current = window.setTimeout(() => {
+        reconcileRetryTimerRef.current = null;
+        setReconcileRetryToken((token) => token + 1);
+      }, delay);
+    });
+  }, [rootId, sessionKey, isAwaiting, timeline, reconcileRetryToken]);
   const defaultExpandedUserShellIndices = useMemo(() => {
     const expanded = new Set<number>();
     let recentCount = 0;
@@ -2135,16 +2196,15 @@ function SessionViewerInner({
   const isWindowInitialized =
     windowState.sessionId === currentSessionId && windowState.initialized;
   const effectiveWindow: TranscriptWindow = isWindowInitialized
-    ? {
-        start: Math.max(0, Math.min(windowState.start, timeline.length)),
-        end: windowState.attachedToTail
-          ? timeline.length
-          : Math.max(
-              Math.max(0, Math.min(windowState.start, timeline.length)),
-              Math.min(windowState.end, timeline.length),
-            ),
-        attachedToTail: windowState.attachedToTail,
-      }
+    ? normalizeTranscriptWindow(
+        {
+          start: windowState.start,
+          end: windowState.end,
+          attachedToTail: windowState.attachedToTail,
+        },
+        turnModel.turns,
+        timeline.length,
+      )
     : activeRestore && timeline.length > 0
       ? resolveRestoredTranscriptWindow(
           activeRestore.snapshot,
@@ -2186,6 +2246,26 @@ function SessionViewerInner({
       return;
     }
     if (windowState.sessionId === currentSessionId && windowState.initialized) {
+      const normalized = normalizeTranscriptWindow(
+        {
+          start: windowState.start,
+          end: windowState.end,
+          attachedToTail: windowState.attachedToTail,
+        },
+        turnModel.turns,
+        timeline.length,
+      );
+      if (
+        normalized.start !== windowState.start ||
+        normalized.end !== windowState.end ||
+        normalized.attachedToTail !== windowState.attachedToTail
+      ) {
+        setWindowState({
+          sessionId: currentSessionId,
+          initialized: true,
+          ...normalized,
+        });
+      }
       return;
     }
     const initial = computeTailWindow(turnModel.turns, timeline.length);
@@ -2201,6 +2281,9 @@ function SessionViewerInner({
     turnModel,
     windowState.sessionId,
     windowState.initialized,
+    windowState.start,
+    windowState.end,
+    windowState.attachedToTail,
   ]);
 
   // Minimal scroll & tail-following state machine for normal DOM flow.
@@ -2233,6 +2316,7 @@ function SessionViewerInner({
     until: number;
     beforeScrollTop: number;
     deltaHeight: number;
+    userScrollDelta: number;
   } | null>(null);
   const momentumStopRef = useRef<{
     cancel: () => void;
@@ -2632,7 +2716,9 @@ function SessionViewerInner({
       const win = effectiveWindowRef.current;
       const total = timelineRef.current.length;
       const needsWindowReset =
-        !win.attachedToTail || win.end - win.start > SESSION_TAIL_KEEP_MAX_ITEMS;
+        !win.attachedToTail ||
+        win.end <= win.start ||
+        win.end - win.start > SESSION_TAIL_KEEP_MAX_ITEMS;
       if (needsWindowReset) {
         const tail = computeTailWindow(turnModelRef.current.turns, total);
         pendingTailScrollRef.current = true;
@@ -2789,6 +2875,23 @@ function SessionViewerInner({
         (container.clientHeight - anchor.clientHeight);
     const layoutDelta = afterTop - targetTop;
     if (Math.abs(layoutDelta) <= 0.02) {
+      // A browser scrollTop clamp after content below the reader shrank keeps
+      // the anchor row at the same screen offset while its recorded scrollTop
+      // falls out of the new scroll range. Refresh the anchor from the clamped
+      // viewport so the next layout change measures only real layout deltas
+      // instead of treating that earlier clamp as a reader scroll.
+      if (
+        Math.abs(anchor.scrollTop - anchorScrollTop) > 0.02 ||
+        Math.abs(anchor.scrollTop - container.scrollTop) > 0.02 ||
+        Math.abs(anchor.clientHeight - container.clientHeight) > 0.02
+      ) {
+        readingAnchorRef.current = {
+          ...anchor,
+          top: afterTop,
+          scrollTop: container.scrollTop,
+          clientHeight: container.clientHeight,
+        };
+      }
       return;
     }
     const initialScrollTop = container.scrollTop;
@@ -3493,6 +3596,7 @@ function SessionViewerInner({
             until: performance.now() + 250,
             beforeScrollTop: curTop,
             deltaHeight,
+            userScrollDelta: 0,
           };
         }
       }
@@ -3898,6 +4002,7 @@ function SessionViewerInner({
     }
     const snap = activeRestore.snapshot;
     appliedRestoreNonceRef.current = activeRestore.nonce;
+    onViewportRestoreApplied?.(activeRestore.nonce);
     stopScrollMomentum(container);
     endTopBounceAbsorb();
     lastUserScrollAtRef.current = 0;
@@ -3953,6 +4058,7 @@ function SessionViewerInner({
     windowState.end,
     captureReadingAnchor,
     endTopBounceAbsorb,
+    onViewportRestoreApplied,
     resumeFollowing,
     stickSessionToBottom,
     stopScrollMomentum,
@@ -4229,6 +4335,16 @@ function SessionViewerInner({
         return;
       }
       if (event.deltaY < 0) {
+        const guard = topPrependGuardRef.current;
+        if (guard && performance.now() <= guard.until) {
+          const deltaScale =
+            event.deltaMode === 1
+              ? 16
+              : event.deltaMode === 2
+                ? el.clientHeight
+                : 1;
+          guard.userScrollDelta += -event.deltaY * deltaScale;
+        }
         pauseFollowing(false);
         const now = performance.now();
         if (
@@ -4246,6 +4362,7 @@ function SessionViewerInner({
     const onTouchStart = (event: TouchEvent) => {
       clearEdgeLoadTimer();
       cancelMomentumStop();
+      topPrependGuardRef.current = null;
       edgeLoadArmedRef.current = true;
       touchActiveRef.current = true;
       lastTouchAtRef.current = performance.now();
@@ -4342,10 +4459,12 @@ function SessionViewerInner({
           topPrependGuardRef.current = null;
         } else if (
           !overscrolled &&
-          el.scrollTop < guard.beforeScrollTop - guard.deltaHeight * 0.5
+          el.scrollTop <
+            guard.beforeScrollTop - guard.deltaHeight * 0.5 - guard.userScrollDelta
         ) {
           const corrected = clampReverseScrollTop(el, el.scrollTop + guard.deltaHeight);
           guard.beforeScrollTop = corrected;
+          guard.userScrollDelta = 0;
           writeScrollTop(el, corrected, "auto");
           lastScrollTop = el.scrollTop;
           lastScrollHeight = el.scrollHeight;
@@ -4382,6 +4501,16 @@ function SessionViewerInner({
       );
       const layoutCorrection =
         shrinkClamped || isOwnWrite || momentumStopRef.current !== null || overscrolled;
+      if (shrinkClamped && !isFollowingRef.current) {
+        const anchor = readingAnchorRef.current;
+        if (anchor && anchor.sessionId === currentSessionIdRef.current) {
+          readingAnchorRef.current = {
+            ...anchor,
+            scrollTop: el.scrollTop,
+            clientHeight: el.clientHeight,
+          };
+        }
+      }
 
       if (movedDown && !layoutCorrection) {
         lastDownwardScrollAtRef.current = now;
@@ -7071,6 +7200,7 @@ export const SessionViewer = memo(
     prev.onScheduledTask === next.onScheduledTask &&
     prev.viewportControllerRef === next.viewportControllerRef &&
     prev.pendingViewportRestore === next.pendingViewportRestore &&
+    prev.onViewportRestoreApplied === next.onViewportRestoreApplied &&
     prev.locateToolCallRequest === next.locateToolCallRequest &&
     prev.onLocateToolCallHandled === next.onLocateToolCallHandled &&
     prev.onOpenSubagentBackgroundTask === next.onOpenSubagentBackgroundTask,

@@ -123,3 +123,62 @@ test("computeTailWindow keeps targetItems when a tiny new turn follows a huge tu
     `expected ${mod.WINDOW_TARGET_ITEMS} items instead of collapsing to the 4-item new turn (got ${tail.end - tail.start})`,
   );
 });
+
+test("normalizeTranscriptWindow re-anchors a tail window whose start fell past a truncated timeline", () => {
+  const timeline = [];
+  for (let i = 0; i < 60; i += 1) {
+    timeline.push({ id: `u-${i}`, type: "user_text", content: `Q ${i}`, seq: i * 2 + 1 });
+    timeline.push({ id: `a-${i}`, type: "assistant_text", content: `A ${i}`, seq: i * 2 + 2 });
+  }
+  const fullModel = mod.buildTurnTimeline(timeline);
+  const tail = mod.computeTailWindow(fullModel.turns, timeline.length);
+  assert.ok(tail.start > 0, "fixture window should have a non-zero start");
+
+  const truncatedTimeline = timeline.slice(0, 40);
+  const truncatedModel = mod.buildTurnTimeline(truncatedTimeline);
+  const normalized = mod.normalizeTranscriptWindow(
+    { start: tail.start, end: timeline.length, attachedToTail: true },
+    truncatedModel.turns,
+    truncatedTimeline.length,
+  );
+  assert.deepEqual(normalized, mod.computeTailWindow(truncatedModel.turns, truncatedTimeline.length));
+  assert.ok(normalized.start < normalized.end, "normalized window must render a non-empty slice");
+  assert.equal(normalized.end, truncatedTimeline.length);
+});
+
+test("normalizeTranscriptWindow attaches a detached window clamped to the new tail", () => {
+  const timeline = [];
+  for (let i = 0; i < 60; i += 1) {
+    timeline.push({ id: `u-${i}`, type: "user_text", content: `Q ${i}`, seq: i * 2 + 1 });
+    timeline.push({ id: `a-${i}`, type: "assistant_text", content: `A ${i}`, seq: i * 2 + 2 });
+  }
+  const model = mod.buildTurnTimeline(timeline);
+  const shrunk = mod.normalizeTranscriptWindow(
+    { start: 20, end: 90, attachedToTail: false },
+    model.turns,
+    50,
+  );
+  assert.deepEqual(shrunk, { start: 20, end: 50, attachedToTail: true });
+
+  // Regrowing the timeline keeps following the tail instead of exposing a
+  // stuck detached window with load-newer hidden behind end === length.
+  const grown = mod.normalizeTranscriptWindow(shrunk, model.turns, 80);
+  assert.deepEqual(grown, { start: 20, end: 80, attachedToTail: true });
+});
+
+test("normalizeTranscriptWindow recovers a detached window fully past the timeline end", () => {
+  const timeline = [];
+  for (let i = 0; i < 30; i += 1) {
+    timeline.push({ id: `u-${i}`, type: "user_text", content: `Q ${i}`, seq: i * 2 + 1 });
+    timeline.push({ id: `a-${i}`, type: "assistant_text", content: `A ${i}`, seq: i * 2 + 2 });
+  }
+  const model = mod.buildTurnTimeline(timeline);
+  const normalized = mod.normalizeTranscriptWindow(
+    { start: 70, end: 90, attachedToTail: false },
+    model.turns,
+    40,
+  );
+  assert.ok(normalized.start < normalized.end, "window must be non-empty");
+  assert.ok(normalized.end <= 40);
+  assert.equal(normalized.attachedToTail, true);
+});
