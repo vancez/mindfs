@@ -572,6 +572,42 @@ registerSessionViewerChecks([
       );
     },
   },
+  // --- Window invariants, restore, retries and clamp guards ----------------
+  // Truncating a session (message edit) must never leave a tail window whose
+  // start fell past the new length mounted empty, and a detached window whose
+  // end was clamped must reattach instead of stranding load-newer.
+  {
+    run: "runWindowShrinkChecks",
+    label: "truncated sessions never render an empty or stuck detached window",
+    viewports: [DESKTOP],
+  },
+  // A stale running task card must still apply its server verdict when the
+  // timeline rebuilds mid-request, and retry after failures or running replies.
+  {
+    run: "runToolReconcileChecks",
+    label: "running task reconciliation survives rebuilds and retries transient failures",
+    viewports: [DESKTOP],
+  },
+  // A consumed viewport restore is cleared so reopening the drawer/viewer
+  // does not replay the old scroll position on a fresh mount.
+  {
+    run: "runRestoreConsumptionChecks",
+    label: "a consumed viewport restore is not replayed after remount",
+    viewports: [DESKTOP],
+  },
+  // A browser top-edge shrink clamp must refresh the stale reading anchor so
+  // later streamed growth restores the paused reader instead of pushing them up.
+  {
+    run: "runTopShrinkClampGrowthChecks",
+    label: "growth after a top shrink clamp keeps the paused reading row",
+  },
+  // Fast upward wheel scrolling right after a top prepend is user scrolling,
+  // not a stale compositor offset, and must not snap back by the prepended height.
+  {
+    run: "runPrependGuardWheelChecks",
+    label: "fast upward wheel after top prepend is not snapped back",
+    viewports: [DESKTOP],
+  },
   // In-session content search: header toggle and Ctrl+F open the find bar,
   // matches outside the mounted tail window jump into view with <mark>
   // highlights, Enter/Shift+Enter cycle with wrap-around, no-match disables

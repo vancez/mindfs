@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SessionViewer } from '../src/components/SessionViewer';
 import { I18nProvider } from '../src/i18n';
@@ -39,10 +39,28 @@ function Check() {
   const [session,setSession]=useState<any>({key:'virtual-test',exchanges,exchange_aux});
   const [target,setTarget]=useState(0);
   const [shown,setShown]=useState(true);
+  const viewportRef = useRef<any>(null);
+  const pendingRestoreNonceRef = useRef(0);
+  const [pendingRestore, setPendingRestore] = useState<any>(null);
+  const restoreAppliedRef = useRef<number[]>([]);
+  const handleRestoreApplied = useCallback((nonce: number) => {
+    restoreAppliedRef.current.push(nonce);
+    setPendingRestore((current: any) =>
+      current && current.nonce === nonce ? null : current,
+    );
+  }, []);
   Object.assign(window,{check:{requests:()=>requests,jump:(seq:number)=>setTarget(seq),toggle:()=>setShown(x=>!x),append:()=>setSession((s:any)=>({...s,exchanges:[...s.exchanges,{seq:s.exchanges.length+1,role:'agent',content:'APPENDED '+s.exchanges.length,timestamp:'2026-09-28T00:00:02Z'}]}))}});
   Object.assign((window as any).check, {
     replaceSession: (next: any) => { setTarget(0); setSession(next); },
     setDetailDelay: (ms: number) => { detailDelay = ms; },
+    restoreCapture: () => viewportRef.current?.capture() ?? null,
+    setPendingRestore: (snapshot: any) => {
+      const nonce = ++pendingRestoreNonceRef.current;
+      setPendingRestore({ nonce, snapshot });
+      return nonce;
+    },
+    restoreApplied: () => restoreAppliedRef.current.slice(),
+    pendingRestore: () => pendingRestore,
     question: () => setSession((s: any) => ({...s, pending: true, exchanges: [...s.exchanges, {
       role: 'tool', content: '', toolCall: {
         callId: 'question', kind: 'ask_user', status: 'running',
@@ -54,7 +72,7 @@ function Check() {
       {seq:2,line:0,toolcall:{callId:'shell',kind:'execute',status:'complete',title:'Shell',meta:{source:'userShell',command:'echo ready'},content:[{type:'text',text:'SHELL READY'}]}},
     ]}}),
   });
-  return <I18nProvider><div style={{height:'100vh',display:'flex',flexDirection:'column'}}>{shown && <SessionViewer session={session} rootId="test" targetSeq={target}/>}</div></I18nProvider>;
+  return <I18nProvider><div style={{height:'100vh',display:'flex',flexDirection:'column'}}>{shown && <SessionViewer session={session} rootId="test" targetSeq={target} viewportControllerRef={viewportRef} pendingViewportRestore={pendingRestore} onViewportRestoreApplied={handleRestoreApplied}/>}</div></I18nProvider>;
 }
 createRoot(document.getElementById('root')!).render(<Check/>);
 
@@ -3840,4 +3858,289 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
     "expanded tool output has no highlight mark",
   );
   return { passed: true };
+}});
+
+// Editing a message truncates the session; a tail window whose stored start
+// was beyond the new length used to clamp to an empty slice (blank
+// transcript), and a detached window whose end was clamped stayed detached
+// with load-newer hidden/unusable.
+Object.assign(window, { runWindowShrinkChecks: async () => {
+  const settle = (ms = 200) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-24T00:00:00Z';
+  const exchanges: any[] = [];
+  for (let i = 0; i < 100; i += 1) {
+    exchanges.push({ seq: i * 2 + 1, role: 'user', content: `Question ${i}`, timestamp: stamp });
+    exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `Answer ${i}`, timestamp: stamp });
+  }
+  const api = (window as any).check;
+  const scroller = () => [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+  ) as HTMLElement;
+  const rowCount = () => scroller()?.querySelectorAll('[data-timeline-index]').length ?? 0;
+
+  api.replaceSession({ key: 'window-shrink-attached', pending: false, exchanges, exchange_aux: {} });
+  await settle(350);
+  const initialRows = rowCount();
+  assert(initialRows > 0 && initialRows < exchanges.length, `expected bounded tail window, got ${initialRows}`);
+  api.replaceSession({ key: 'window-shrink-attached', pending: false, exchanges: exchanges.slice(0, 50), exchange_aux: {} });
+  await settle(350);
+  assert(rowCount() === 50, `truncated timeline rendered ${rowCount()} rows instead of 50`);
+  assert((scroller().innerText || '').includes('Question 0'), 'truncated timeline left the transcript blank');
+  api.replaceSession({ key: 'window-shrink-attached', pending: false, exchanges: exchanges.slice(0, 130), exchange_aux: {} });
+  await settle(350);
+  assert(rowCount() === 130, `regrown timeline mounted ${rowCount()} rows instead of 130`);
+
+  api.replaceSession({ key: 'window-shrink-detached', pending: false, exchanges, exchange_aux: {} });
+  await settle(350);
+  api.jump(20);
+  await settle(300);
+  const detachedRows = rowCount();
+  assert(detachedRows > 0 && detachedRows < 200, `expected detached jump window, got ${detachedRows}`);
+  api.replaceSession({ key: 'window-shrink-detached', pending: false, exchanges: exchanges.slice(0, 50), exchange_aux: {} });
+  await settle(350);
+  assert(rowCount() === 50, `shrunken detached window rendered ${rowCount()} rows`);
+  api.replaceSession({ key: 'window-shrink-detached', pending: false, exchanges: exchanges.slice(0, 120), exchange_aux: {} });
+  await settle(350);
+  assert(rowCount() === 120, `detached window did not reattach to the grown timeline (${rowCount()}/120 rows)`);
+  assert(!scroller().querySelector('[data-mindfs-load-newer="1"]'), 'load-newer stayed hidden with a detached window');
+  return { passed: true, initialRows, detachedRows };
+}});
+
+// A stale running task card verified against the server must still apply its
+// result across a timeline identity rebuild, and transient failures or a
+// still-running response must retry with backoff instead of sticking.
+Object.assign(window, { runToolReconcileChecks: async () => {
+  const settle = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (predicate: () => boolean, message: string, timeout = 3000) => {
+    const started = performance.now();
+    while (performance.now() - started < timeout) {
+      if (predicate()) return;
+      await settle(20);
+    }
+    throw new Error(message);
+  };
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const originalGetToolCall = sessionService.getToolCall;
+  const api = (window as any).check;
+  const stamp = '2026-12-24T00:00:00Z';
+  const sessionWithTask = (key: string, callId: string, title: string) => ({
+    key,
+    pending: false,
+    exchanges: [
+      { seq: 1, role: 'user', content: 'Run subagent', timestamp: stamp },
+      { seq: 2, role: 'agent', content: 'Launched', timestamp: stamp },
+    ],
+    exchange_aux: {
+      2: [{
+        seq: 2,
+        line: 0,
+        toolcall: { callId, kind: 'task', status: 'running', title, meta: { taskId: `task-${callId}` } },
+      }],
+    },
+  });
+  const cardText = (callId: string) =>
+    document.querySelector<HTMLElement>(`[data-call-id="${callId}"]`)?.innerText || '';
+  try {
+    let churnCalls = 0;
+    sessionService.getToolCall = async (_root, _session, callId) => {
+      churnCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      return { callId, kind: 'task', title: 'Settled after re-render', status: 'complete', meta: {} };
+    };
+    api.replaceSession(sessionWithTask('reconcile-churn', 'recon-churn', 'Churning subagent'));
+    await waitFor(() => churnCalls >= 1, 'reconciliation request did not start');
+    api.replaceSession(sessionWithTask('reconcile-churn', 'recon-churn', 'Churning subagent'));
+    await waitFor(
+      () => cardText('recon-churn').includes('Settled after re-render'),
+      `in-flight reconciliation was dropped across a timeline rebuild: ${cardText('recon-churn')}`,
+      1200,
+    );
+
+    let retryCalls = 0;
+    sessionService.getToolCall = async (_root, _session, callId) => {
+      retryCalls += 1;
+      if (retryCalls === 1) throw new Error('transient failure');
+      if (retryCalls === 2) {
+        return { callId, kind: 'task', title: 'Still running subagent', status: 'running', meta: {} };
+      }
+      return { callId, kind: 'task', title: 'Recovered after retry', status: 'complete', meta: {} };
+    };
+    api.replaceSession(sessionWithTask('reconcile-retry', 'recon-retry', 'Retrying subagent'));
+    await waitFor(
+      () => cardText('recon-retry').includes('Recovered after retry'),
+      `reconciliation did not retry after failure/running: calls=${retryCalls} card=${cardText('recon-retry')}`,
+      4000,
+    );
+    assert(retryCalls === 3, `expected 3 reconciliation attempts, got ${retryCalls}`);
+    return { passed: true, churnCalls, retryCalls };
+  } finally {
+    sessionService.getToolCall = originalGetToolCall;
+  }
+}});
+
+// A consumed viewport restore must be cleared in the parent so a reopened
+// (remounted) viewer does not replay the stale restore a second time.
+Object.assign(window, { runRestoreConsumptionChecks: async () => {
+  const settle = (ms = 100) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-24T00:00:00Z';
+  const line = '恢复关闭后重新打开抽屉时不能重放旧的滚动位置。';
+  const exchanges: any[] = [];
+  for (let i = 0; i < 14; i += 1) {
+    exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}`, timestamp: stamp });
+    exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${line.repeat(4)}`, timestamp: stamp });
+  }
+  const api = (window as any).check;
+  const scroller = () => [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+  ) as HTMLElement;
+  api.replaceSession({ key: 'restore-consume', pending: false, exchanges, exchange_aux: {} });
+  await settle(350);
+  let el = scroller();
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = clampRev(el, el.scrollTop - 600);
+  await settle(250);
+  const snapshot = api.restoreCapture();
+  assert(!!snapshot, 'viewport controller did not capture a snapshot');
+  assert(!snapshot.isFollowing && snapshot.scrollTop < -100, `snapshot should be paused mid-transcript (${snapshot?.scrollTop})`);
+  const savedScrollTop = snapshot.scrollTop;
+
+  api.toggle();
+  await settle(120);
+  const nonce = api.setPendingRestore(snapshot);
+  await settle(80);
+  api.toggle();
+  await settle(400);
+  el = scroller();
+  assert(api.restoreApplied().includes(nonce), 'viewport restore was not applied');
+  assert(api.pendingRestore() === null, 'consumed pending restore was not cleared');
+  assert(
+    Math.abs(el.scrollTop - savedScrollTop) < 40 && bottomGapOf(el) > 100,
+    `restored viewport mismatch (${el.scrollTop} vs ${savedScrollTop})`,
+  );
+
+  api.toggle();
+  await settle(120);
+  api.toggle();
+  await settle(400);
+  el = scroller();
+  assert(api.restoreApplied().length === 1, `restore replayed (${api.restoreApplied().length} applications)`);
+  assert(bottomGapOf(el) < 2, `reopened viewer replayed stale restore (gap ${bottomGapOf(el)}px)`);
+  return { passed: true, savedScrollTop };
+}});
+
+// A paused reader clamped at the top edge when content below shrinks keeps a
+// stale anchor scrollTop; later streamed growth must restore the reading row
+// instead of being mistaken for user scroll and pushing it upward.
+Object.assign(window, { runTopShrinkClampGrowthChecks: async () => {
+  const settle = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-24T00:00:00Z';
+  const line = '顶部收缩钳制后继续流式增长，暂停读者的行不能被往上推。';
+  const paras = (count: number) => Array.from({ length: count }, (_, i) => `${line} ${i}`).join('\n\n');
+  const mkExchanges = (firstAgentContent: string) => {
+    const list: any[] = [
+      { seq: 1, role: 'user', content: 'TOP ANCHOR QUESTION', timestamp: stamp },
+      { seq: 2, role: 'agent', content: firstAgentContent, timestamp: stamp },
+    ];
+    for (let i = 1; i < 4; i += 1) {
+      list.push({ seq: i * 2 + 1, role: 'user', content: `后续问题 ${i}`, timestamp: stamp });
+      list.push({ seq: i * 2 + 2, role: 'agent', content: `后续回答 ${i}\n\n${paras(12)}`, timestamp: stamp });
+    }
+    return list;
+  };
+  const api = (window as any).check;
+  api.replaceSession({
+    key: 'top-shrink-anchor',
+    pending: false,
+    exchanges: mkExchanges(`FIRST ANSWER\n\n${paras(16)}`),
+    exchange_aux: {},
+  });
+  await settle(400);
+  const el = [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+  ) as HTMLElement;
+  el.style.overflowAnchor = 'none';
+  const containerTop = () => el.getBoundingClientRect().top;
+  const anchorTop = () => {
+    const row = el.querySelector<HTMLElement>('[data-timeline-index="0"]');
+    assert(!!row, 'missing top anchor row');
+    return row!.getBoundingClientRect().top - containerTop();
+  };
+  el.scrollTop = 0;
+  await settle(150);
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = -maxScrollOf(el);
+  await settle(300);
+  assert(topGapOf(el) <= 2, `fixture should be at the top edge (${topGapOf(el)}px)`);
+  const beforeTop = anchorTop();
+  api.replaceSession({
+    key: 'top-shrink-anchor',
+    pending: false,
+    exchanges: mkExchanges(`FIRST ANSWER\n\n${paras(2)}`),
+    exchange_aux: {},
+  });
+  await settle(300);
+  assert(topGapOf(el) <= 2, `shrink-clamp should stay at the top edge (${topGapOf(el)}px)`);
+  api.replaceSession({
+    key: 'top-shrink-anchor',
+    pending: false,
+    exchanges: mkExchanges(`FIRST ANSWER\n\n${paras(2)}\n\n${paras(4)}`),
+    exchange_aux: {},
+  });
+  await settle(350);
+  const afterTop = anchorTop();
+  assert(
+    Math.abs(afterTop - beforeTop) <= 4,
+    `top shrink clamp left a stale anchor and growth pushed the reader (${beforeTop.toFixed(1)} -> ${afterTop.toFixed(1)}px)`,
+  );
+  return { passed: true, beforeTop: +beforeTop.toFixed(2), afterTop: +afterTop.toFixed(2) };
+}});
+
+// A fast upward wheel right after a top prepend moves the viewport by more
+// than half the prepended height; that is real reader scrolling, not a stale
+// compositor offset, and must not be snapped back down by deltaHeight.
+Object.assign(window, { runPrependGuardWheelChecks: async () => {
+  const settle = (ms = 200) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-24T00:00:00Z';
+  const exchanges: any[] = [];
+  for (let i = 0; i < 220; i += 1) {
+    exchanges.push({ seq: i * 2 + 1, role: 'user', content: `Prepend question ${i}`, timestamp: stamp });
+    exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `Prepend answer ${i}\n\n${'history text '.repeat(14)}`, timestamp: stamp });
+  }
+  const api = (window as any).check;
+  api.replaceSession({ key: 'prepend-guard-wheel', pending: false, exchanges, exchange_aux: {} });
+  await settle(400);
+  const el = [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+  ) as HTMLElement;
+  el.style.overflowAnchor = 'none';
+  const rowsBefore = el.querySelectorAll('[data-timeline-index]').length;
+  assert(rowsBefore > 0 && rowsBefore < exchanges.length, `expected windowed session, got ${rowsBefore}/${exchanges.length}`);
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = clampRev(el, -(maxScrollOf(el) - 1000));
+  await settle(250);
+  const loadBtn = el.querySelector<HTMLButtonElement>('[data-mindfs-load-earlier="1"]');
+  assert(!!loadBtn, 'missing load-earlier button');
+  const heightBefore = el.scrollHeight;
+  const topBefore = el.scrollTop;
+  loadBtn!.click();
+  await settle(20);
+  const heightAfter = el.scrollHeight;
+  const deltaHeight = heightAfter - heightBefore;
+  const rowsAfter = el.querySelectorAll('[data-timeline-index]').length;
+  assert(rowsAfter > rowsBefore && deltaHeight >= 200, `expected top prepend (rows ${rowsBefore}->${rowsAfter}, delta ${deltaHeight})`);
+  assert(Math.abs(el.scrollTop - topBefore) <= 1, `prepend moved scrollTop (${topBefore} -> ${el.scrollTop})`);
+  const userDelta = Math.round(deltaHeight * 0.65);
+  const expected = clampRev(el, topBefore - userDelta);
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -userDelta }));
+  el.scrollTop = expected;
+  await settle(120);
+  assert(
+    Math.abs(el.scrollTop - expected) <= 12,
+    `fast upward wheel after prepend was snapped back (${topBefore} -> ${expected} expected, got ${el.scrollTop})`,
+  );
+  return { passed: true, rowsBefore, rowsAfter, deltaHeight, userDelta };
 }});

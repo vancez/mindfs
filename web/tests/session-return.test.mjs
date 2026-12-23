@@ -129,3 +129,27 @@ test("in-app session return never uses history.pushState and keeps header layout
   assert.match(gitDiffViewer, /BackToSessionButton/);
   assert.match(defaultListView, /BackToSessionButton/);
 });
+
+test("consumed viewport restores are cleared for both main and drawer viewers", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(
+    app,
+    /setPendingMainSessionRestore\(\(current\) =>\s*current && current\.nonce === nonce \? null : current,?\s*\)/,
+    "applying the main restore should clear pendingMainSessionRestore",
+  );
+  assert.match(
+    app,
+    /setPendingDrawerSessionRestore\(\(current\) =>\s*current && current\.nonce === nonce \? null : current,?\s*\)/,
+    "applying the drawer restore should clear pendingDrawerSessionRestore",
+  );
+  assert.match(
+    app,
+    /pendingViewportRestore=\{pendingMainSessionRestore\}\s*onViewportRestoreApplied=\{handleMainSessionRestoreApplied\}/,
+    "the main SessionViewer must report the applied restore",
+  );
+  assert.match(
+    app,
+    /pendingViewportRestore=\{pendingDrawerSessionRestore\}\s*onViewportRestoreApplied=\{handleDrawerSessionRestoreApplied\}/,
+    "the drawer SessionViewer must report the applied restore",
+  );
+});

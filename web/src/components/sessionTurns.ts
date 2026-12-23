@@ -273,6 +273,32 @@ export function computeNewerWindowEnd(
   return { end: rawEnd, attachedToTail: rawEnd >= totalItems };
 }
 
+export function normalizeTranscriptWindow(
+  window: TranscriptWindow,
+  turns: SessionTurn[],
+  totalItems: number,
+): TranscriptWindow {
+  if (totalItems <= 0) {
+    return { start: 0, end: 0, attachedToTail: window.attachedToTail };
+  }
+  const start = Math.max(0, Math.min(window.start, totalItems));
+  const end = Math.max(start, Math.min(window.end, totalItems));
+  if (start >= end) {
+    // The window fell completely past a shortened timeline (for example after
+    // editing a message truncated the session). Re-anchor it to the new end
+    // instead of leaving an empty slice.
+    return window.attachedToTail
+      ? computeTailWindow(turns, totalItems)
+      : computeJumpWindow(turns, totalItems - 1, totalItems);
+  }
+  const attachedToTail = window.attachedToTail || end >= totalItems;
+  return {
+    start,
+    end: attachedToTail ? totalItems : end,
+    attachedToTail,
+  };
+}
+
 export function computeJumpWindow(
   turns: SessionTurn[],
   targetIndex: number,

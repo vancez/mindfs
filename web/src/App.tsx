@@ -1704,6 +1704,16 @@ export function App({ onGoHome }: AppProps) {
     useState<PendingSessionViewportRestore | null>(null);
   const [pendingDrawerSessionRestore, setPendingDrawerSessionRestore] =
     useState<PendingSessionViewportRestore | null>(null);
+  const handleMainSessionRestoreApplied = useCallback((nonce: number) => {
+    setPendingMainSessionRestore((current) =>
+      current && current.nonce === nonce ? null : current,
+    );
+  }, []);
+  const handleDrawerSessionRestoreApplied = useCallback((nonce: number) => {
+    setPendingDrawerSessionRestore((current) =>
+      current && current.nonce === nonce ? null : current,
+    );
+  }, []);
 
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const sessionsRef = useRef<SessionItem[]>([]);
@@ -13365,6 +13375,7 @@ export function App({ onGoHome }: AppProps) {
       }
       viewportControllerRef={mainSessionViewportRef}
       pendingViewportRestore={pendingMainSessionRestore}
+      onViewportRestoreApplied={handleMainSessionRestoreApplied}
     />
   );
 
@@ -16734,6 +16745,7 @@ export function App({ onGoHome }: AppProps) {
                 onFileLinkClick={handleDrawerSessionFileLinkClick}
                 viewportControllerRef={drawerSessionViewportRef}
                 pendingViewportRestore={pendingDrawerSessionRestore}
+                onViewportRestoreApplied={handleDrawerSessionRestoreApplied}
                 onRootClick={(root) => {
                   void actionHandlers.open_dir({
                     path: root,
