@@ -38,9 +38,12 @@ var (
 	// separately.
 	subagentTerminalSettleInterval = 150 * time.Millisecond
 	bgHandoffPollInterval          = 400 * time.Millisecond
-	// cancelSnapshotTimeout bounds the best-effort GetCascadeTrajectory fetch
-	// during CancelCurrentTurn used to extend the cancel step boundary.
-	cancelSnapshotTimeout = 500 * time.Millisecond
+)
+
+const (
+	// defaultCancelSnapshotTimeout bounds the best-effort post-stop
+	// GetCascadeTrajectory fetch used to finalize the cancel boundary.
+	defaultCancelSnapshotTimeout = 500 * time.Millisecond
 )
 
 var (
@@ -75,10 +78,24 @@ type session struct {
 	// detect that its turn was canceled before emitting MessageDone.
 	cancelGen uint64
 	// canceledStepBoundary is the actual observed/upstream trajectory step
-	// boundary at cancel time (max of applied cache and cancel-time snapshot):
+	// boundary at cancel time (max of applied cache and post-stop snapshot):
 	// asks below it are from the canceled turn, while asks appended after it
 	// (new user messages or out-of-turn continuations) stay answerable.
 	canceledStepBoundary int
+	// cancelFinalizePending is true between the cancel state transaction and
+	// the post-stop boundary snapshot merge. Syncs started in that window are
+	// dropped (and remembered via needPostCancelSync) instead of accepting asks
+	// ahead of the true stopped boundary.
+	cancelFinalizePending bool
+	needPostCancelSync    bool
+	// cancelBoundaryUnconfirmed is set when the post-stop snapshot failed; asks
+	// need post-boundary USER_INPUT/planner activity evidence before registering.
+	cancelBoundaryUnconfirmed bool
+	// turnGen advances on every new SendMessage and cancel so snapshots fetched
+	// before a lifecycle transition cannot complete a newer waiter.
+	turnGen uint64
+	// cancelSnapshotTimeout bounds the post-stop cancel snapshot fetch.
+	cancelSnapshotTimeout time.Duration
 	// canceledAskCallIDs tombstones ask_question tool calls that were canceled
 	// (or observed only after cancellation). Their late in_progress/completed
 	// tool updates must never overwrite the cancelled card.
@@ -146,12 +163,14 @@ type queuedEvent struct {
 }
 
 type turnWaiter struct {
-	sawRunning bool
-	completing bool
-	canceled   bool
-	startSteps int
-	done       chan error
-	doneOnce   sync.Once
+	sawRunning      bool
+	completing      bool
+	canceled        bool
+	startSteps      int
+	startInputCount int
+	turnGen         uint64
+	done            chan error
+	doneOnce        sync.Once
 }
 
 func (w *turnWaiter) finish(err error) {
@@ -518,6 +537,20 @@ func (s *session) emit(ev types.Event) {
 	s.drainEvents()
 }
 
+func (s *session) cancelSnapshotDuration() time.Duration {
+	if s != nil && s.cancelSnapshotTimeout > 0 {
+		return s.cancelSnapshotTimeout
+	}
+	return defaultCancelSnapshotTimeout
+}
+
+func (s *session) scheduleSync() {
+	if s == nil || s.streamCtx == nil || s.streamCtx.Err() != nil {
+		return
+	}
+	go s.syncTrajectoryAndState(s.streamCtx, -1, "")
+}
+
 func (s *session) SendMessage(ctx context.Context, content string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -547,10 +580,13 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	effort := s.effort
 	baseCfg := s.lastCascadeConfig
 	startSteps := len(s.stepsCache)
+	s.turnGen++
 	waiter := &turnWaiter{
-		startSteps: startSteps,
-		canceled:   turnCtx.Err() != nil,
-		done:       make(chan error, 1),
+		startSteps:      startSteps,
+		startInputCount: countUserInputSteps(s.stepsCache),
+		canceled:        turnCtx.Err() != nil,
+		turnGen:         s.turnGen,
+		done:            make(chan error, 1),
 	}
 	s.activeTurn = waiter
 	s.outOfTurnActive = false
@@ -623,9 +659,14 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 
 func (s *session) CancelCurrentTurn() error {
 	s.turnCanceler.Cancel()
+
+	// Phase 1: state transaction only (no RPCs under syncMu). Capture pending
+	// asks, tombstone cached WAITING asks and mark syncs started in the
+	// finalize window so they cannot accept asks ahead of the stopped boundary.
 	s.syncMu.Lock()
 	s.mu.Lock()
 	s.cancelGen++
+	s.turnGen++
 	if s.activeTurn != nil {
 		s.activeTurn.canceled = true
 	}
@@ -644,23 +685,8 @@ func (s *session) CancelCurrentTurn() error {
 			s.markCanceledAskLocked(stepCallID(step, idx))
 		}
 	}
-	s.mu.Unlock()
-
-	// While still holding syncMu, capture the upstream trajectory boundary so
-	// asks that already existed at cancel time (even if not yet synced) are
-	// covered by the boundary/tombstones, and no concurrent sync can accept
-	// them ahead of that boundary.
-	snapLen, snapAskIDs := s.fetchCancelTrajectorySnapshot()
-	s.mu.Lock()
-	if snapLen > s.canceledStepBoundary {
-		s.canceledStepBoundary = snapLen
-	}
-	for _, callID := range snapAskIDs {
-		s.markCanceledAskLocked(callID)
-	}
-	if s.pendingAsks == nil {
-		s.pendingAsks = make(map[string]pendingAskQuestion)
-	}
+	s.cancelFinalizePending = true
+	s.needPostCancelSync = false
 	s.mu.Unlock()
 
 	sort.Slice(pending, func(i, j int) bool { return pending[i].CallID < pending[j].CallID })
@@ -672,22 +698,63 @@ func (s *session) CancelCurrentTurn() error {
 	// events ahead of the cancelled updates; delivery happens outside the lock.
 	s.enqueueEvents(events)
 	s.syncMu.Unlock()
+
+	// Phase 2: surface the cancelled cards immediately, then stop upstream.
 	s.drainEvents()
-	return s.cancelUpstreamInvocation()
+	err := s.cancelUpstreamInvocation()
+
+	// Phase 3: best-effort post-stop snapshot extends the boundary/tombstones
+	// after the upstream invocation has actually stopped. No syncMu is held
+	// across this RPC; syncs during finalize are dropped and re-run afterwards.
+	baseCtx := s.streamCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	snapLen, snapAskIDs, snapOK := s.fetchCancelTrajectorySnapshot(baseCtx)
+
+	s.syncMu.Lock()
+	s.mu.Lock()
+	if snapOK {
+		if snapLen > s.canceledStepBoundary {
+			s.canceledStepBoundary = snapLen
+		}
+		for _, callID := range snapAskIDs {
+			s.markCanceledAskLocked(callID)
+		}
+		s.cancelBoundaryUnconfirmed = false
+	} else {
+		s.cancelBoundaryUnconfirmed = true
+	}
+	if s.pendingAsks == nil {
+		s.pendingAsks = make(map[string]pendingAskQuestion)
+	}
+	needSync := s.needPostCancelSync
+	s.needPostCancelSync = false
+	s.cancelFinalizePending = false
+	s.mu.Unlock()
+	s.syncMu.Unlock()
+	if needSync {
+		s.scheduleSync()
+	}
+	return err
 }
 
 // fetchCancelTrajectorySnapshot captures the upstream trajectory length and
-// WAITING ask call ids at cancel time. Failures fall back to the locally
-// observed boundary (cached/pending state is already tombstoned by caller).
-func (s *session) fetchCancelTrajectorySnapshot() (int, []string) {
+// WAITING ask call ids after cancelUpstreamInvocation. Failures return ok=false
+// so callers can mark the cancel boundary unconfirmed and require post-cancel
+// activity evidence before registering asks.
+func (s *session) fetchCancelTrajectorySnapshot(baseCtx context.Context) (int, []string, bool) {
 	if s == nil || s.inst == nil || s.inst.client == nil || strings.TrimSpace(s.cascadeID) == "" {
-		return 0, nil
+		return 0, nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), cancelSnapshotTimeout)
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, s.cancelSnapshotDuration())
 	defer cancel()
 	resp, err := s.inst.client.GetCascadeTrajectory(ctx, s.cascadeID)
 	if err != nil || resp == nil {
-		return 0, nil
+		return 0, nil, false
 	}
 	steps := resp.Trajectory.Steps
 	var askIDs []string
@@ -696,7 +763,7 @@ func (s *session) fetchCancelTrajectorySnapshot() (int, []string) {
 			askIDs = append(askIDs, stepCallID(step, idx))
 		}
 	}
-	return len(steps), askIDs
+	return len(steps), askIDs, true
 }
 
 func (s *session) cancelUpstreamInvocation() error {
@@ -949,6 +1016,10 @@ func (s *session) consumeStateStreamOnce() int {
 }
 
 func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hintedStatus string) {
+	s.syncTrajectoryAndStateInternal(ctx, dirtyIdx, hintedStatus, true)
+}
+
+func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx int, hintedStatus string, allowRetry bool) {
 	if ctx == nil || ctx.Err() != nil {
 		return
 	}
@@ -958,12 +1029,24 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 
 	hintedStatus = strings.TrimSpace(hintedStatus)
 
+	// Capture lifecycle generations under syncMu before the HTTP fetch so a
+	// snapshot fetched across a cancel or new SendMessage turn is recognised
+	// as stale at application time. No network RPC runs under syncMu.
+	s.syncMu.Lock()
 	s.mu.Lock()
+	if s.cancelFinalizePending {
+		s.needPostCancelSync = true
+		s.mu.Unlock()
+		s.syncMu.Unlock()
+		return
+	}
 	cachedLen := len(s.stepsCache)
 	cachedTrajID := s.trajectoryID
 	prevStatus := s.lastStatus
 	fetchCancelGen := s.cancelGen
+	fetchTurnGen := s.turnGen
 	s.mu.Unlock()
+	s.syncMu.Unlock()
 
 	var (
 		steps          []TrajectoryStep
@@ -1012,6 +1095,22 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	}
 
 	s.mu.Lock()
+	if s.cancelFinalizePending || fetchCancelGen != s.cancelGen || fetchTurnGen != s.turnGen {
+		finalizePending := s.cancelFinalizePending
+		if finalizePending || fetchCancelGen != s.cancelGen {
+			s.needPostCancelSync = true
+		}
+		s.mu.Unlock()
+		s.syncMu.Unlock()
+		if allowRetry {
+			s.syncTrajectoryAndStateInternal(ctx, dirtyIdx, hintedStatus, false)
+			return
+		}
+		if !finalizePending {
+			s.scheduleSync()
+		}
+		return
+	}
 	curSteps := s.stepsCache
 	curTrajID := s.trajectoryID
 	curStatus := s.lastStatus
@@ -1052,12 +1151,17 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 		s.lastCascadeConfig = lastCfg
 	}
 	diff := s.tracker.processSteps(s.trajectoryID, steps)
+	unconfirmedCancel := s.cancelBoundaryUnconfirmed
 	for _, ask := range diff.PendingAskQuestions {
-		if s.askIsStaleLocked(steps, ask) {
+		if s.askIsStaleLocked(steps, ask) ||
+			(unconfirmedCancel && !hasPostCancelActivityEvidenceBefore(steps, s.canceledStepBoundary, ask.StepIndex)) {
 			s.markCanceledAskLocked(ask.CallID)
 			continue
 		}
 		s.pendingAsks[ask.CallID] = ask
+	}
+	if unconfirmedCancel && hasPostCancelActivityEvidenceBefore(steps, s.canceledStepBoundary, len(steps)) {
+		s.cancelBoundaryUnconfirmed = false
 	}
 	var supersededEvents []types.Event
 	for _, ask := range s.prunePendingAsksLocked(steps) {
@@ -1077,7 +1181,10 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	skipOrphanTerminalEvents := false
 	hasDiffAssistant := len(diffEvents) > 0 && hasAssistantOrToolEvent(diffEvents)
 	if waiter != nil {
-		if status == "CASCADE_RUN_STATUS_RUNNING" || len(steps) > waiter.startSteps {
+		genMatches := waiterMatchesSnapshot(waiter, fetchTurnGen, s.turnGen, fetchCancelGen, s.cancelGen)
+		newInputSeen := countUserInputSteps(steps) > waiter.startInputCount
+		legacyWait := waiter.turnGen == 0
+		if genMatches && (status == "CASCADE_RUN_STATUS_RUNNING" || newInputSeen || (legacyWait && len(steps) > waiter.startSteps)) {
 			waiter.sawRunning = true
 		}
 	} else if !s.outOfTurnActive {
@@ -1161,15 +1268,18 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	var completionWaiter *turnWaiter
 	completionCW := cw
 	completionCancelGen := fetchCancelGen
+	completionTurnGen := fetchTurnGen
 	sawContentForCompletion := false
 	if statusObserved && status != "" && isTerminalCascadeStatus(status) && !hasPendingAsk {
-		if waiter != nil && waiter.sawRunning && !waiter.canceled && s.cancelGen == fetchCancelGen {
+		if waiter != nil && waiter.sawRunning &&
+			waiterMatchesSnapshot(waiter, fetchTurnGen, s.turnGen, fetchCancelGen, s.cancelGen) {
 			if !waiter.completing {
 				waiter.completing = true
 				s.lastIdleSteps = len(steps)
 				completionKind = completionKindWaiter
 				completionWaiter = waiter
 				completionCancelGen = fetchCancelGen
+				completionTurnGen = fetchTurnGen
 			}
 		} else if waiter == nil && outOfTurn {
 			stillOutOfTurn := s.outOfTurnActive
@@ -1218,7 +1328,9 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 		doneCW := mergeContextWindow(completionCW, metaCW)
 		s.syncMu.Lock()
 		s.mu.Lock()
-		stillValid := s.activeTurn == completionWaiter && !completionWaiter.canceled && s.cancelGen == completionCancelGen
+		stillValid := s.activeTurn == completionWaiter && !completionWaiter.canceled &&
+			s.cancelGen == completionCancelGen &&
+			(completionWaiter.turnGen == 0 || s.turnGen == completionTurnGen)
 		if stillValid {
 			waiterToFinish := completionWaiter
 			s.enqueueEventWithAfter(types.Event{
@@ -1254,6 +1366,36 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 			},
 		})
 	}
+}
+
+// waiterMatchesSnapshot validates the waiter generation against a snapshot.
+// Real SendMessage waiters carry a non-zero turnGen; manually constructed
+// waiters (turnGen 0, used in tests) only require cancel-generation match.
+func waiterMatchesSnapshot(waiter *turnWaiter, fetchTurnGen, currentTurnGen, fetchCancelGen, currentCancelGen uint64) bool {
+	if waiter == nil || waiter.canceled || currentCancelGen != fetchCancelGen {
+		return false
+	}
+	if waiter.turnGen == 0 {
+		return true
+	}
+	return waiter.turnGen == fetchTurnGen
+}
+
+func hasPostCancelActivityEvidenceBefore(steps []TrajectoryStep, boundary, before int) bool {
+	if before > len(steps) {
+		before = len(steps)
+	}
+	start := boundary
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < before; i++ {
+		switch steps[i].Type {
+		case "CORTEX_STEP_TYPE_USER_INPUT", "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+			return true
+		}
+	}
+	return false
 }
 
 func sameTrajectory(currentID, incomingID string) bool {
@@ -1312,6 +1454,16 @@ func pendingAskStillWaiting(steps []TrajectoryStep, ask pendingAskQuestion) bool
 		return false
 	}
 	return true
+}
+
+func countUserInputSteps(steps []TrajectoryStep) int {
+	count := 0
+	for _, step := range steps {
+		if step.Type == "CORTEX_STEP_TYPE_USER_INPUT" {
+			count++
+		}
+	}
+	return count
 }
 
 func latestUserInputStepIndex(steps []TrajectoryStep) int {
