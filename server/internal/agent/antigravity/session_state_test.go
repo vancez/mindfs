@@ -43,6 +43,7 @@ func newStateTestSession(client *Client, cascadeID string, streamCtx context.Con
 		cascadeID:          cascadeID,
 		tracker:            newStepTracker(cascadeID, 0, subagentAttribution{}),
 		pendingAsks:        make(map[string]pendingAskQuestion),
+		canceledAskCallIDs: make(map[string]struct{}),
 		backgroundDaemons:  make(map[string]bool),
 		subagentGenOffsets: make(map[string]int),
 		subagentTrackers:   make(map[string]*stepTracker),
@@ -479,17 +480,20 @@ func TestSyncTrajectoryRejectsStaleSnapshotRollback(t *testing.T) {
 }
 
 func TestSyncTrajectoryDropsLateOlderSnapshot(t *testing.T) {
+	// Same length and same step status rank as the new snapshot so only the
+	// sync sequence guard (not snapshot regression detection) drops the late
+	// older response.
 	newRunStep := mustParseTrajectoryStep(t, `{
 		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
 		"status": "CORTEX_STEP_STATUS_DONE",
 		"metadata": {"toolCall": {"id": "call-race-1", "name": "run_command"}},
-		"runCommand": {"commandLine": "echo hi", "output": "hi"}
+		"runCommand": {"commandLine": "echo hi", "output": "new!"}
 	}`)
 	oldRunStep := mustParseTrajectoryStep(t, `{
 		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"status": "CORTEX_STEP_STATUS_DONE",
 		"metadata": {"toolCall": {"id": "call-race-1", "name": "run_command"}},
-		"runCommand": {"commandLine": "echo hi"}
+		"runCommand": {"commandLine": "echo hi", "output": "old!"}
 	}`)
 
 	var (
@@ -563,7 +567,8 @@ func TestSyncTrajectoryDropsLateOlderSnapshot(t *testing.T) {
 	// Give the newer sync time to fetch/apply (it has no blocking handler).
 	for time.Now().Before(deadline) {
 		s.mu.Lock()
-		applied := len(s.stepsCache) == 1 && s.stepsCache[0].Status == "CORTEX_STEP_STATUS_DONE"
+		applied := len(s.stepsCache) == 1 && s.stepsCache[0].Status == "CORTEX_STEP_STATUS_DONE" &&
+			s.stepsCache[0].RunCommand != nil && s.stepsCache[0].RunCommand.Output == "new!"
 		s.mu.Unlock()
 		if applied {
 			break
@@ -576,7 +581,8 @@ func TestSyncTrajectoryDropsLateOlderSnapshot(t *testing.T) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.stepsCache) != 1 || s.stepsCache[0].Status != "CORTEX_STEP_STATUS_DONE" {
+	if len(s.stepsCache) != 1 || s.stepsCache[0].Status != "CORTEX_STEP_STATUS_DONE" ||
+		s.stepsCache[0].RunCommand == nil || s.stepsCache[0].RunCommand.Output != "new!" {
 		t.Fatalf("stepsCache rolled back: %#v", s.stepsCache)
 	}
 	if s.lastStatus != "CASCADE_RUN_STATUS_IDLE" {
@@ -720,11 +726,21 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch method {
 		case "GetCascadeTrajectory":
+			var req struct {
+				CascadeID string `json:"cascadeId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			resp := UpstreamTrajectoryResp{}
-			resp.Trajectory.CascadeID = "child-reuse"
-			resp.Trajectory.TrajectoryID = "traj-child-reuse"
-			resp.Trajectory.Steps = []TrajectoryStep{childStep}
-			resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			if req.CascadeID == "child-reuse" {
+				resp.Trajectory.CascadeID = "child-reuse"
+				resp.Trajectory.TrajectoryID = "traj-child-reuse"
+				resp.Trajectory.Steps = []TrajectoryStep{childStep}
+				resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			} else {
+				resp.Trajectory.CascadeID = req.CascadeID
+				resp.Trajectory.TrajectoryID = "traj-parent-reuse"
+				resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			}
 			payload, _ := json.Marshal(resp)
 			_, _ = w.Write(payload)
 		case "ListBackgroundTasks":
@@ -740,6 +756,9 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 	oldGrace := bgHandoffGrace
 	bgHandoffGrace = 40 * time.Millisecond
 	t.Cleanup(func() { bgHandoffGrace = oldGrace })
+	oldIdleGrace := subagentIdleGraceDelay
+	subagentIdleGraceDelay = 120 * time.Millisecond
+	t.Cleanup(func() { subagentIdleGraceDelay = oldIdleGrace })
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
@@ -763,9 +782,11 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 	s.OnUpdate(func(ev types.Event) {
 		switch ev.Type {
 		case types.EventTypeMessageChunk:
-			evMu.Lock()
-			chunkCount++
-			evMu.Unlock()
+			if chunk, ok := ev.Data.(types.MessageChunk); ok && chunk.ParentToolUseID != "" {
+				evMu.Lock()
+				chunkCount++
+				evMu.Unlock()
+			}
 		case types.EventTypeMessageDone:
 			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID != "" {
 				childDone <- d
@@ -780,26 +801,9 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 		Role:           "Reused Worker",
 		IsReuse:        true,
 	})
-	select {
-	case d := <-childDone:
-		if d.ParentToolUseID != "subagent-child-reuse" || d.TaskID != "child-reuse" {
-			t.Fatalf("unexpected child MessageDone attribution: %#v", d)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("watcher did not finish for already-terminal reused subagent")
-	}
-	if tracker.attr.ParentToolUseID != "subagent-child-reuse" {
-		t.Fatalf("reused tracker ParentToolUseID = %q, want durable subagent-child-reuse", tracker.attr.ParentToolUseID)
-	}
-	evMu.Lock()
-	gotChunks := chunkCount
-	evMu.Unlock()
-	if gotChunks != 0 {
-		t.Fatalf("expected no replayed child chunks, got %d", gotChunks)
-	}
 
 	// Wait for cleanup to remove the active subagent and hand off the dock.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		s.mu.Lock()
 		active := len(s.activeSubagents)
@@ -820,6 +824,20 @@ func TestSubagentWatcherExitsWhenReusedTargetAlreadyTerminal(t *testing.T) {
 	}
 	if s.HasBackgroundTasks() {
 		t.Fatalf("background tasks stayed active after watcher exit: %#v", s.BackgroundTasks())
+	}
+	select {
+	case d := <-childDone:
+		t.Fatalf("already-terminal reused target emitted empty child MessageDone: %#v", d)
+	default:
+	}
+	if tracker.attr.ParentToolUseID != "subagent-child-reuse" {
+		t.Fatalf("reused tracker ParentToolUseID = %q, want durable subagent-child-reuse", tracker.attr.ParentToolUseID)
+	}
+	evMu.Lock()
+	gotChunks := chunkCount
+	evMu.Unlock()
+	if gotChunks != 0 {
+		t.Fatalf("expected no replayed child chunks, got %d", gotChunks)
 	}
 }
 
@@ -940,6 +958,9 @@ func TestSubagentWatcherReusedMissingConversationExits(t *testing.T) {
 
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
+	oldGrace := subagentIdleGraceDelay
+	subagentIdleGraceDelay = 120 * time.Millisecond
+	t.Cleanup(func() { subagentIdleGraceDelay = oldGrace })
 	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-missing", streamCtx, streamCancel)
 	sub := dispatchedSubagent{
 		CallID:         "call-send-missing",
@@ -954,6 +975,19 @@ func TestSubagentWatcherReusedMissingConversationExits(t *testing.T) {
 		SubagentType:    sub.TypeName,
 		TaskDescription: sub.Role,
 	})
+	var (
+		evMu    sync.Mutex
+		doneSaw int
+	)
+	s.OnUpdate(func(ev types.Event) {
+		if ev.Type == types.EventTypeMessageDone {
+			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID != "" {
+				evMu.Lock()
+				doneSaw++
+				evMu.Unlock()
+			}
+		}
+	})
 	doneCh := make(chan struct{})
 	go func() {
 		defer close(doneCh)
@@ -963,6 +997,12 @@ func TestSubagentWatcherReusedMissingConversationExits(t *testing.T) {
 	case <-doneCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("watcher did not exit for missing reused subagent conversation")
+	}
+	evMu.Lock()
+	gotDone := doneSaw
+	evMu.Unlock()
+	if gotDone != 0 {
+		t.Fatalf("missing reused target emitted %d empty child MessageDone events, want 0", gotDone)
 	}
 }
 
@@ -1068,5 +1108,630 @@ func TestReusedSubagentWatcherKeepsParentToolCallIDForDockLocate(t *testing.T) {
 	s.mu.Unlock()
 	if active != 0 {
 		t.Fatalf("activeSubagents = %d, want 0 after watcher exit", active)
+	}
+}
+
+func TestCancelDuringInFlightSyncSuppressesStaleWaitingAsk(t *testing.T) {
+	askStep := mustParseTrajectoryStep(t, askQuestionStepJSON)
+	userStep := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}`)
+	plannerStep := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"Done after cancel","thinking":""}}`)
+	var (
+		mu                sync.Mutex
+		phase             = "ask"
+		firstFetchStarted = make(chan struct{}, 1)
+		releaseFirstFetch = make(chan struct{})
+		cancelCalls       int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			p := phase
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-cancel-race"
+			resp.Trajectory.TrajectoryID = "traj-cancel-race"
+			if p == "ask" {
+				select {
+				case firstFetchStarted <- struct{}{}:
+				default:
+				}
+				<-releaseFirstFetch
+				resp.Trajectory.Steps = []TrajectoryStep{askStep}
+				resp.Status = "CASCADE_RUN_STATUS_RUNNING"
+			} else {
+				resp.Trajectory.Steps = []TrajectoryStep{askStep, userStep, plannerStep}
+				resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			}
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "CancelCascadeInvocation":
+			mu.Lock()
+			cancelCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-cancel-race", streamCtx, streamCancel)
+	var (
+		evMu          sync.Mutex
+		events        []types.Event
+		parentDoneSaw bool
+	)
+	s.OnUpdate(func(ev types.Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		if ev.Type == types.EventTypeMessageDone {
+			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID == "" {
+				parentDoneSaw = true
+			}
+		}
+		evMu.Unlock()
+	})
+
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		s.syncTrajectoryAndState(context.Background(), -1, "")
+	}()
+	select {
+	case <-firstFetchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sync fetch did not start")
+	}
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("CancelCurrentTurn err: %v", err)
+	}
+	close(releaseFirstFetch)
+	select {
+	case <-syncDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight sync did not finish after cancel")
+	}
+	s.mu.Lock()
+	pending := len(s.pendingAsks)
+	s.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingAsks = %d, want 0 after cancel + stale snapshot", pending)
+	}
+	evMu.Lock()
+	for _, ev := range events {
+		if callID, ok := askToolEventCallID(ev); ok {
+			evMu.Unlock()
+			t.Fatalf("canceled turn emitted ask event %s for %s", ev.Type, callID)
+		}
+	}
+	evMu.Unlock()
+
+	// Next turn: even if the stale ask step remains WAITING in the trajectory,
+	// the waiter must complete normally.
+	mu.Lock()
+	phase = "terminal"
+	mu.Unlock()
+	waiter := &turnWaiter{startSteps: 1, done: make(chan error, 1)}
+	s.mu.Lock()
+	s.activeTurn = waiter
+	s.suppressCanceledTurnAsks = false
+	s.mu.Unlock()
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	select {
+	case err := <-waiter.done:
+		if err != nil {
+			t.Fatalf("waiter finish err: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter stuck after canceled ask snapshot")
+	}
+	evMu.Lock()
+	gotDone := parentDoneSaw
+	evMu.Unlock()
+	if !gotDone {
+		t.Fatal("expected parent MessageDone after canceled ask snapshot")
+	}
+	mu.Lock()
+	gotCancels := cancelCalls
+	mu.Unlock()
+	if gotCancels == 0 {
+		t.Fatal("expected CancelCascadeInvocation call")
+	}
+}
+
+func TestCancelDuringAnswerQuestionRPCEmitsOnlyCancelled(t *testing.T) {
+	askStep := mustParseTrajectoryStep(t, askQuestionStepJSON)
+	var (
+		mu         sync.Mutex
+		rpcStarted = make(chan struct{}, 1)
+		releaseRPC = make(chan struct{})
+		trajStatus = "CASCADE_RUN_STATUS_RUNNING"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			st := trajStatus
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-answer-race"
+			resp.Trajectory.TrajectoryID = "traj-answer-race"
+			resp.Trajectory.Steps = []TrajectoryStep{askStep}
+			resp.Status = st
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			select {
+			case rpcStarted <- struct{}{}:
+			default:
+			}
+			<-releaseRPC
+			_, _ = w.Write([]byte(`{}`))
+		case "CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-answer-race", streamCtx, streamCancel)
+	var (
+		evMu        sync.Mutex
+		askEvents   []string
+		cancelledAt = -1
+	)
+	s.OnUpdate(func(ev types.Event) {
+		callID, ok := askToolEventCallID(ev)
+		if !ok {
+			return
+		}
+		tc := ev.Data.(types.ToolCall)
+		evMu.Lock()
+		askEvents = append(askEvents, callID+":"+tc.Status)
+		if tc.Status == "cancelled" && cancelledAt < 0 {
+			cancelledAt = len(askEvents) - 1
+		}
+		evMu.Unlock()
+	})
+
+	// Register the pending ask through a normal sync first.
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+
+	answerErr := make(chan error, 1)
+	go func() {
+		answerErr <- s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+			ToolUseID: "ask-cancel-1",
+			Answers:   map[string]string{"Continue?": "Yes"},
+		})
+	}()
+	select {
+	case <-rpcStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("AnswerQuestion RPC did not start")
+	}
+	if err := s.CancelCurrentTurn(); err != nil {
+		t.Fatalf("CancelCurrentTurn err: %v", err)
+	}
+	close(releaseRPC)
+	select {
+	case err := <-answerErr:
+		if err == nil || !strings.Contains(err.Error(), "cancelled") {
+			t.Fatalf("AnswerQuestion err = %v, want cancelled error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AnswerQuestion did not return")
+	}
+	s.mu.Lock()
+	pending := len(s.pendingAsks)
+	s.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingAsks = %d, want 0", pending)
+	}
+	evMu.Lock()
+	defer evMu.Unlock()
+	if cancelledAt < 0 {
+		t.Fatalf("expected cancelled ask event, got %#v", askEvents)
+	}
+	for i, entry := range askEvents {
+		if i > cancelledAt {
+			t.Fatalf("ask event %q emitted after cancelled: %#v", entry, askEvents)
+		}
+		if i < cancelledAt && strings.HasSuffix(entry, ":completed") {
+			t.Fatalf("unexpected completed event before cancel: %#v", askEvents)
+		}
+	}
+}
+
+func TestCancelBeforeAskSyncedSuppressesStaleAskAfterNewInput(t *testing.T) {
+	userA := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}`)
+	askStep := mustParseTrajectoryStep(t, askQuestionStepJSON)
+	userB := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}`)
+	plannerStep := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"Next turn done","thinking":""}}`)
+	var (
+		mu    sync.Mutex
+		steps = []TrajectoryStep{userA, askStep, userB, plannerStep}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			snapshot := append([]TrajectoryStep(nil), steps...)
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-cancel-unsynced"
+			resp.Trajectory.TrajectoryID = "traj-cancel-unsynced"
+			resp.Trajectory.Steps = snapshot
+			resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-cancel-unsynced", streamCtx, streamCancel)
+	waiter := &turnWaiter{startSteps: 0, done: make(chan error, 1)}
+	s.activeTurn = waiter
+	var (
+		evMu      sync.Mutex
+		askEvents []string
+	)
+	s.OnUpdate(func(ev types.Event) {
+		if callID, ok := askToolEventCallID(ev); ok {
+			tc := ev.Data.(types.ToolCall)
+			evMu.Lock()
+			askEvents = append(askEvents, callID+":"+tc.Status)
+			evMu.Unlock()
+		}
+	})
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	s.mu.Lock()
+	pending := len(s.pendingAsks)
+	s.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingAsks = %d, want stale pre-turn ask suppressed", pending)
+	}
+	select {
+	case err := <-waiter.done:
+		if err != nil {
+			t.Fatalf("waiter err: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not complete after suppressing stale ask")
+	}
+
+	// Late step completion for the tombstoned ask must not emit a tool update.
+	mu.Lock()
+	doneAsk := steps[1]
+	doneAsk.Status = "CORTEX_STEP_STATUS_DONE"
+	steps = []TrajectoryStep{userA, doneAsk, userB, plannerStep}
+	mu.Unlock()
+	s.syncTrajectoryAndState(context.Background(), -1, "")
+	evMu.Lock()
+	got := append([]string(nil), askEvents...)
+	evMu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("suppressed stale ask emitted events: %#v", got)
+	}
+}
+
+func TestSubagentWatcherGraceCanceledByNewActivity(t *testing.T) {
+	oldStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": {"response": "Old reply", "thinking": ""}
+	}`)
+	newStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": {"response": "Slow start reply", "thinking": ""}
+	}`)
+	var (
+		mu          sync.Mutex
+		active      bool
+		firstCalled = make(chan struct{}, 1)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			select {
+			case firstCalled <- struct{}{}:
+			default:
+			}
+			mu.Lock()
+			started := active
+			mu.Unlock()
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "child-slow"
+			resp.Trajectory.TrajectoryID = "traj-child-slow"
+			resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			if started {
+				resp.Trajectory.Steps = []TrajectoryStep{oldStep, newStep}
+			} else {
+				resp.Trajectory.Steps = []TrajectoryStep{oldStep}
+			}
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	oldGrace := subagentIdleGraceDelay
+	subagentIdleGraceDelay = 500 * time.Millisecond
+	t.Cleanup(func() { subagentIdleGraceDelay = oldGrace })
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-slow", streamCtx, streamCancel)
+	tracker := newStepTracker("child-slow", 0, subagentAttribution{
+		ParentToolUseID: "subagent-child-slow",
+		TaskID:          "child-slow",
+		SubagentType:    "self",
+		TaskDescription: "Slow Worker",
+	})
+	tracker.processSteps("traj-child-slow", []TrajectoryStep{oldStep})
+	s.subagentTrackers["child-slow"] = tracker
+	s.subagentSteps["child-slow"] = []TrajectoryStep{oldStep}
+	s.subagentStepsCount["child-slow"] = 1
+
+	var (
+		evMu   sync.Mutex
+		chunks []string
+		done   *types.MessageDone
+	)
+	s.OnUpdate(func(ev types.Event) {
+		switch ev.Type {
+		case types.EventTypeMessageChunk:
+			if c, ok := ev.Data.(types.MessageChunk); ok && c.ParentToolUseID != "" {
+				evMu.Lock()
+				chunks = append(chunks, c.Content)
+				evMu.Unlock()
+			}
+		case types.EventTypeMessageDone:
+			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID != "" {
+				copy := d
+				evMu.Lock()
+				done = &copy
+				evMu.Unlock()
+			}
+		}
+	})
+	doneCh := make(chan struct{})
+	sub := dispatchedSubagent{
+		CallID:         "call-send-slow",
+		ConversationID: "child-slow",
+		TypeName:       "self",
+		Role:           "Slow Worker",
+		IsReuse:        true,
+	}
+	go func() {
+		defer close(doneCh)
+		s.watchSubagent(sub, tracker, 1)
+	}()
+	select {
+	case <-firstCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not poll")
+	}
+	mu.Lock()
+	active = true
+	mu.Unlock()
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher dropped slow-starting reuse turn")
+	}
+	evMu.Lock()
+	gotChunks := strings.Join(chunks, "")
+	gotDone := done
+	evMu.Unlock()
+	if !strings.Contains(gotChunks, "Slow start reply") {
+		t.Fatalf("slow start reply missing from child chunks: %q", gotChunks)
+	}
+	if gotDone == nil {
+		t.Fatal("expected child MessageDone for slow-starting reused turn with content")
+	}
+}
+
+func TestReusedSubagentWatcherUsesDurableParentToolCallIDWhenTrackerMissing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			var req struct {
+				CascadeID string `json:"cascadeId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = req.CascadeID
+			resp.Trajectory.TrajectoryID = "traj-child-restart"
+			resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-restart", streamCtx, streamCancel)
+	s.startSubagentWatcher(dispatchedSubagent{
+		CallID:         "call-send-restart",
+		ConversationID: "child-restart",
+		TypeName:       "self",
+		Role:           "Restart Worker",
+		IsReuse:        true,
+	})
+	s.mu.Lock()
+	tracker := s.subagentTrackers["child-restart"]
+	s.mu.Unlock()
+	if tracker == nil {
+		t.Fatal("expected tracker for reused subagent")
+	}
+	if tracker.attr.ParentToolUseID != "subagent-child-restart" {
+		t.Fatalf("ParentToolUseID = %q, want durable subagent-child-restart", tracker.attr.ParentToolUseID)
+	}
+	_, owner, ok := s.subagentBackgroundOwner("child-restart")
+	if !ok {
+		t.Fatal("subagentBackgroundOwner did not resolve child-restart")
+	}
+	if owner.ParentToolUseID != "subagent-child-restart" || owner.TaskID != "child-restart" {
+		t.Fatalf("owner attribution = %#v", owner)
+	}
+	streamCancel()
+	waitDone := make(chan struct{})
+	go func() {
+		s.subagentWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not exit after cancel")
+	}
+}
+
+func TestSubagentWatcherTransientMissingRecovers(t *testing.T) {
+	oldStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": {"response": "Old", "thinking": ""}
+	}`)
+	newStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": {"response": "Recovered reply", "thinking": ""}
+	}`)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		if method == "GetCascadeTrajectory" {
+			if calls.Add(1) == 1 {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "child-transient"
+			resp.Trajectory.TrajectoryID = "traj-child-transient"
+			resp.Trajectory.Steps = []TrajectoryStep{oldStep, newStep}
+			resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	oldGrace := subagentIdleGraceDelay
+	subagentIdleGraceDelay = 500 * time.Millisecond
+	t.Cleanup(func() { subagentIdleGraceDelay = oldGrace })
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-transient", streamCtx, streamCancel)
+	tracker := newStepTracker("child-transient", 0, subagentAttribution{
+		ParentToolUseID: "subagent-child-transient",
+		TaskID:          "child-transient",
+		SubagentType:    "self",
+		TaskDescription: "Transient Worker",
+	})
+	tracker.processSteps("traj-child-transient", []TrajectoryStep{oldStep})
+	s.subagentTrackers["child-transient"] = tracker
+	s.subagentSteps["child-transient"] = []TrajectoryStep{oldStep}
+	s.subagentStepsCount["child-transient"] = 1
+
+	var (
+		evMu   sync.Mutex
+		chunks strings.Builder
+		done   bool
+	)
+	s.OnUpdate(func(ev types.Event) {
+		switch ev.Type {
+		case types.EventTypeMessageChunk:
+			if c, ok := ev.Data.(types.MessageChunk); ok && c.ParentToolUseID != "" {
+				evMu.Lock()
+				chunks.WriteString(c.Content)
+				evMu.Unlock()
+			}
+		case types.EventTypeMessageDone:
+			if d, ok := ev.Data.(types.MessageDone); ok && d.ParentToolUseID != "" {
+				evMu.Lock()
+				done = true
+				evMu.Unlock()
+			}
+		}
+	})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		s.watchSubagent(dispatchedSubagent{
+			CallID:         "call-send-transient",
+			ConversationID: "child-transient",
+			TypeName:       "self",
+			Role:           "Transient Worker",
+			IsReuse:        true,
+		}, tracker, 1)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher did not recover from transient 404")
+	}
+	evMu.Lock()
+	gotText := chunks.String()
+	gotDone := done
+	evMu.Unlock()
+	if !strings.Contains(gotText, "Recovered reply") {
+		t.Fatalf("recovered reply missing: %q", gotText)
+	}
+	if !gotDone {
+		t.Fatal("expected child MessageDone after recovered content")
 	}
 }

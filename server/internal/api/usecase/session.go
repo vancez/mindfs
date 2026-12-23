@@ -3038,6 +3038,17 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 	if isParentSendMessageCall(update) {
 		return false
 	}
+	if update.Type == agenttypes.EventTypeMessageDone && r.find(ref) == nil {
+		// A bare child completion without any child chunk/tool events in this
+		// router must not materialize a ghost child session or reopen/seed an
+		// existing one for an empty turn.
+		return true
+	}
+	if update.Type == agenttypes.EventTypeMessageChunk {
+		if chunk, ok := update.Data.(agenttypes.MessageChunk); ok && chunk.Content == "" && r.find(ref) == nil {
+			return true
+		}
+	}
 	if strings.TrimSpace(ref.ParentToolUseID) == "" && r.find(ref) == nil {
 		if !r.hasExistingBinding(ctx, ref) {
 			return false
@@ -4012,6 +4023,12 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	finish := func(emit bool) {
 		doneMu.Lock()
 		hasContent := turnDirty || responseText != "" || len(auxBuffer) > 0 || thoughtBuffer.Len() > 0
+		if !hasContent && !emit {
+			// MessageDone for a child turn with no streamed content must not
+			// persist an empty assistant exchange.
+			doneMu.Unlock()
+			return
+		}
 		if !hasContent && persistedTurns > 0 {
 			doneMu.Unlock()
 			return
@@ -4186,7 +4203,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			}
 		}
 		if update.Type == agenttypes.EventTypeMessageChunk {
-			if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
+			if chunk, ok := update.Data.(agenttypes.MessageChunk); ok && chunk.Content != "" {
 				doneMu.Lock()
 				turnDirty = true
 				doneMu.Unlock()
