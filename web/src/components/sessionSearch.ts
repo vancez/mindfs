@@ -269,11 +269,13 @@ function decodeHtmlEntity(raw: string): string {
       codePoint > 0x10ffff ||
       (codePoint >= 0xd800 && codePoint <= 0xdfff)
     ) {
-      return "";
+      return "�";
     }
     return String.fromCodePoint(codePoint);
   }
-  return characterEntities[body] || "";
+  return Object.prototype.hasOwnProperty.call(characterEntities, body)
+    ? characterEntities[body]
+    : "";
 }
 
 function isAsciiPunctuation(code: number): boolean {
@@ -355,17 +357,118 @@ function isTableDelimiterRow(text: string): boolean {
   return cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
-function isBracketMathBreakLine(raw: string): boolean {
+const BLOCK_HTML_TAGS = new Set([
+  "address",
+  "article",
+  "aside",
+  "base",
+  "basefont",
+  "blockquote",
+  "body",
+  "caption",
+  "center",
+  "col",
+  "colgroup",
+  "dd",
+  "details",
+  "dialog",
+  "dir",
+  "div",
+  "dl",
+  "dt",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "frame",
+  "frameset",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "header",
+  "hr",
+  "html",
+  "iframe",
+  "legend",
+  "li",
+  "link",
+  "main",
+  "menu",
+  "menuitem",
+  "nav",
+  "noframes",
+  "ol",
+  "optgroup",
+  "option",
+  "p",
+  "param",
+  "search",
+  "section",
+  "summary",
+  "table",
+  "tbody",
+  "td",
+  "tfoot",
+  "th",
+  "thead",
+  "title",
+  "tr",
+  "track",
+  "ul",
+]);
+
+function isBracketMathBreakLine(raw: string, nextRaw: string | null): boolean {
   if (/^[ \t]*$/.test(raw)) return true;
   if (/^ {0,3}>/.test(raw)) return true;
   if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(raw)) return true;
-  if (/^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.test(raw)) return true;
+  const listMatch = /^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+(.*)$/.exec(raw);
+  if (listMatch) {
+    const ordered = /\d/.test(listMatch[1]);
+    const startNumber = ordered ? Number.parseInt(listMatch[1], 10) : 0;
+    if (
+      listMatch[2].trim().length > 0 &&
+      (!ordered || startNumber === 1)
+    ) {
+      return true;
+    }
+  }
   if (
     /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(raw)
   ) {
     return true;
   }
-  return /^ {0,3}<(?:pre|script|style|textarea|!--|\/)/i.test(raw);
+  if (/^ {0,3}<!--/.test(raw)) return true;
+  if (/^ {0,3}<(?:pre|script|style|textarea)(?=[\s/>])/i.test(raw)) {
+    return true;
+  }
+  const blockTagMatch = /^ {0,3}<\/?([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/.exec(
+    raw,
+  );
+  if (
+    blockTagMatch &&
+    BLOCK_HTML_TAGS.has(blockTagMatch[1].toLowerCase())
+  ) {
+    return true;
+  }
+  if (/^ {0,3}<[!?]/.test(raw)) return true;
+  if (nextRaw !== null && nextRaw.trim().includes("|")) {
+    if (isTableDelimiterRow(nextRaw)) {
+      const headerCells = splitTableRowCells(raw);
+      const delimiterCells = splitTableRowCells(nextRaw);
+      if (
+        delimiterCells.length > 0 &&
+        delimiterCells.length === headerCells.length
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Blank out Markdown source regions that never become highlighted text nodes
@@ -376,6 +479,7 @@ function maskMarkdownSource(source: string): string {
   const length = source.length;
   const hidden = new Uint8Array(length);
   const escaped = new Uint8Array(length);
+  const verbatim = new Uint8Array(length);
   const replacements: { start: number; end: number; value: string }[] = [];
 
   const hideRange = (start: number, end: number) => {
@@ -428,6 +532,11 @@ function maskMarkdownSource(source: string): string {
   // Mirror MarkdownViewer's math delimiter normalization: only standalone
   // \[ / \] lines convert to $, and they form math only when paired within the
   // same paragraph. Unpaired standalone lines render as literal $ text.
+  const markVerbatimLine = (line: LineInfo) => {
+    const end = line.start + line.raw.length;
+    for (let i = line.start; i < end; i += 1) verbatim[i] = 1;
+  };
+
   const skipLine = new Uint8Array(lines.length);
   let preFenced = false;
   let preFenceMarker = "";
@@ -493,7 +602,13 @@ function maskMarkdownSource(source: string): string {
       }
       continue;
     }
-    if (pendingBracket && isBracketMathBreakLine(raw)) {
+    if (
+      pendingBracket &&
+      isBracketMathBreakLine(
+        raw,
+        lineIndex + 1 < lines.length ? lines[lineIndex + 1].raw : null,
+      )
+    ) {
       flushBracketLiteral(pendingBracket);
       pendingBracket = null;
     }
@@ -539,6 +654,9 @@ function maskMarkdownSource(source: string): string {
   let fenceContainerIndent = 0;
   let inHtmlSkip = false;
   let htmlSkipCloseRe = /$^/;
+  let rawHtmlBlockTag = "";
+  let rawHtmlBlockCloseRe = /$^/;
+  let inHtmlBlock = false;
   let inIndentedCode = false;
   let inParagraph = false;
   let inTable = false;
@@ -548,6 +666,23 @@ function maskMarkdownSource(source: string): string {
     const line = lines[lineIndex];
     if (skipLine[lineIndex]) continue;
     const { start: lineStart, end: lineEnd, raw, restStart, rest } = line;
+
+    if (rawHtmlBlockTag) {
+      markVerbatimLine(line);
+      if (rawHtmlBlockCloseRe.test(rest)) {
+        rawHtmlBlockTag = "";
+        rawHtmlBlockCloseRe = /$^/;
+      }
+      continue;
+    }
+    if (inHtmlBlock) {
+      if (/^[ \t]*$/.test(rest)) {
+        inHtmlBlock = false;
+      } else {
+        markVerbatimLine(line);
+        continue;
+      }
+    }
 
     if (inFence) {
       hideRange(lineStart, lineEnd);
@@ -578,7 +713,7 @@ function maskMarkdownSource(source: string): string {
       }
       continue;
     }
-    if (/^[ \t]*$/.test(raw)) {
+    if (/^[ \t]*$/.test(rest)) {
       inParagraph = false;
       inIndentedCode = false;
       if (inTable) {
@@ -665,6 +800,33 @@ function maskMarkdownSource(source: string): string {
         inParagraph = false;
         continue;
       }
+    }
+
+    const rawHtmlOpen = /^ {0,3}<(style|textarea)(?=[\s/>])/i.exec(
+      relativeRest,
+    );
+    if (rawHtmlOpen) {
+      const tag = rawHtmlOpen[1].toLowerCase();
+      const closeRe = new RegExp(`</${tag}\\s*>`, "i");
+      markVerbatimLine(line);
+      inParagraph = false;
+      if (!closeRe.test(rest)) {
+        rawHtmlBlockTag = tag;
+        rawHtmlBlockCloseRe = closeRe;
+      }
+      continue;
+    }
+    const blockTagOpen = /^ {0,3}<\/?([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/.exec(
+      relativeRest,
+    );
+    if (
+      blockTagOpen &&
+      BLOCK_HTML_TAGS.has(blockTagOpen[1].toLowerCase())
+    ) {
+      markVerbatimLine(line);
+      inParagraph = false;
+      inHtmlBlock = true;
+      continue;
     }
 
     if (
@@ -765,14 +927,16 @@ function maskMarkdownSource(source: string): string {
       if (
         source.charCodeAt(i) === charCode &&
         !hidden[i] &&
-        !escaped[i]
+        !escaped[i] &&
+        !verbatim[i]
       ) {
         let end = i + 1;
         while (
           end < length &&
           source.charCodeAt(end) === charCode &&
           !hidden[end] &&
-          !escaped[end]
+          !escaped[end] &&
+          !verbatim[end]
         ) {
           end += 1;
         }
@@ -898,19 +1062,30 @@ function maskMarkdownSource(source: string): string {
   // Inline math: matching dollar runs (`$x$`, `$$x$$`, including line breaks).
   hidePairedRuns(buildRuns(36));
 
-  // Precompute line-local matching for image/link brackets and parentheses so
-  // unmatched markdown syntax stays linear instead of rescanning the line.
+  // Precompute bracket/parenthesis matching for images and links. Closing
+  // brackets may cross soft line breaks inside alt/link text, but not blank
+  // lines (block boundaries). Unmatched syntax stays linear.
   const nextBracketClose = new Int32Array(length).fill(-1);
   {
     let nextClose = -1;
-    for (let i = length - 1; i >= 0; i -= 1) {
-      const code = source.charCodeAt(i);
-      if (code === 10 || code === 13) {
+    for (let lineIndex = lines.length - 1; lineIndex >= 0; lineIndex -= 1) {
+      const line = lines[lineIndex];
+      if (/^[ \t]*$/.test(line.rest)) {
         nextClose = -1;
         continue;
       }
-      nextBracketClose[i] = nextClose;
-      if (code === 93 && !hidden[i] && !escaped[i]) nextClose = i;
+      const to = line.start + line.raw.length;
+      for (let i = to - 1; i >= line.start; i -= 1) {
+        nextBracketClose[i] = nextClose;
+        if (
+          source.charCodeAt(i) === 93 &&
+          !hidden[i] &&
+          !escaped[i] &&
+          !verbatim[i]
+        ) {
+          nextClose = i;
+        }
+      }
     }
   }
   const parenClose = new Int32Array(length).fill(-1);
@@ -922,7 +1097,7 @@ function maskMarkdownSource(source: string): string {
         stack.length = 0;
         continue;
       }
-      if (hidden[i] || escaped[i]) continue;
+      if (hidden[i] || escaped[i] || verbatim[i]) continue;
       if (code === 40) {
         stack.push(i);
       } else if (code === 41 && stack.length > 0) {
@@ -939,7 +1114,9 @@ function maskMarkdownSource(source: string): string {
       source.charCodeAt(i + 1) !== 91 ||
       hidden[i] ||
       escaped[i] ||
-      hidden[i + 1]
+      hidden[i + 1] ||
+      verbatim[i] ||
+      verbatim[i + 1]
     ) {
       continue;
     }
@@ -974,7 +1151,7 @@ function maskMarkdownSource(source: string): string {
   // Inline links keep their text but hide the brackets/destination.
   const bracketStack: number[] = [];
   for (let i = 0; i < length; i += 1) {
-    if (hidden[i] || escaped[i]) continue;
+    if (hidden[i] || escaped[i] || verbatim[i]) continue;
     const ch = source.charCodeAt(i);
     if (ch === 91) {
       bracketStack.push(i);
@@ -984,14 +1161,21 @@ function maskMarkdownSource(source: string): string {
     let open = -1;
     while (bracketStack.length > 0) {
       const candidate = bracketStack.pop()!;
-      if (!hidden[candidate]) {
+      if (!hidden[candidate] && !verbatim[candidate]) {
         open = candidate;
         break;
       }
     }
     if (open < 0) continue;
     const next = i + 1;
-    if (next >= length || hidden[next] || escaped[next]) continue;
+    if (
+      next >= length ||
+      hidden[next] ||
+      escaped[next] ||
+      verbatim[next]
+    ) {
+      continue;
+    }
     const nextCh = source.charCodeAt(next);
     if (nextCh === 40) {
       const close = parenClose[next];

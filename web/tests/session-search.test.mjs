@@ -614,3 +614,136 @@ test("numeric HTML entities count as rendered occurrences before later raw match
   const active = summarizeMarks(await renderMarkedTree(markdown, "2", 1));
   assert.equal(active.active, 1);
 });
+
+
+test("prototype-named entities stay literal without throwing", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "a &constructor; and constructor",
+      query: "constructor",
+      expected: [0, 1],
+    },
+    {
+      markdown: "a &toString; and toString",
+      query: "toString",
+      expected: [0, 1],
+    },
+    {
+      markdown: "a &hasOwnProperty; and hasOwnProperty",
+      query: "hasOwnProperty",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("blockquote blank marker lines reset paragraph/list/code state", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "> para\n>\n> 2. item 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> para\n>\n>     code 2\n> end 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> - a\n>\n>   2. b 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: ">\n>     code 2\n> end 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+test("multiline image alt and reference image alt are hidden like rendered images", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "![alt\nneedle](img.png) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![needle\nmore](img.png) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\nneedle][ref] and needle\n\n[ref]: img.png",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\n\nneedle](img.png) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("bracket math interrupt rules follow paragraph interrupt semantics", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "\\[\n2. x 2\n\\]\nend 2",
+      query: "2",
+      expected: [-1, -1, 0],
+    },
+    {
+      markdown: "\\[\nx 2\n</span>\n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "\\[\n1. x 2\n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("raw HTML blocks keep visible text without markdown parsing", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "<style>\n`code`\n</style>\nend code",
+      query: "code",
+      expected: [0, 1],
+    },
+    {
+      markdown: "<style>\n    code 2\n* item 2\n</style>\nend 2",
+      query: "2",
+      expected: [0, 1, 2],
+    },
+    {
+      markdown: "<div>\n- code 2\n</div>\n\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+  ]);
+});
+
+test("invalid numeric entities render as replacement characters", async () => {
+  const markdown = "&#0; then 0";
+  const rawStart = markdown.lastIndexOf("0");
+  assert.equal(
+    searchMod.computeProseMatchOccurrence(markdown, "0", rawStart),
+    0,
+  );
+  const active = summarizeMarks(await renderMarkedTree(markdown, "0", 0));
+  assert.equal(active.active, 1);
+});
+
+test("blockquote blank marker lines reset state for CRLF content", async () => {
+  const crlf = String.fromCharCode(13, 10);
+  await assertMarkOrdinalParity([
+    {
+      markdown: `> para${crlf}>${crlf}>     code 2${crlf}> end 2`,
+      query: "2",
+      expected: [-1, 0],
+    },
+  ]);
+});

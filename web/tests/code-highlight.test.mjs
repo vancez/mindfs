@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   canHighlightCodeWholeFile,
+  canHighlightCodeWindow,
   escapeCodeHtml,
   sliceEscapedCodeWindow,
   splitHighlightedHtmlLines,
@@ -38,6 +39,12 @@ import {
     canHighlightCodeWholeFile(hugeContent, hugeLines),
     false,
     "20k-line multi-MB files must not trigger a whole-file Prism pass",
+  );
+  assert.equal(canHighlightCodeWindow("const value = 1;"), true);
+  assert.equal(
+    canHighlightCodeWindow("x".repeat(WHOLE_FILE_HIGHLIGHT_MAX_CHARS + 1)),
+    false,
+    "a window containing a giant line must fall back to escaped plain text",
   );
   assert.equal(
     sliceEscapedCodeWindow(["a < b", "c & d", "e"], 2, 3),
@@ -128,6 +135,15 @@ assert.match(
   codeViewer,
   /sliceEscapedCodeWindow\(lines, windowStartLine, windowEndLine\)/,
   "oversized files should fall back to an aligned escaped plain-text window",
+);
+assert.match(
+  codeViewer,
+  /canHighlightCodeWindow\(windowText\)/,
+  "oversized files should keep syntax highlighting per visible window when possible",
+);
+assert.match(
+  codeViewer,
+  /highlightCodeToHtml\(windowText, language\)/,
 );
 assert.doesNotMatch(
   codeViewer,
