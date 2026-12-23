@@ -747,3 +747,114 @@ test("blockquote blank marker lines reset state for CRLF content", async () => {
     },
   ]);
 });
+
+
+test("raw HTML verbatim state ends with blockquote and list containers", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "- item\n  <div>foo</div>\n- next `needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n- next [docs](https://example.com/needle) needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n- next **needle** needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n2. next 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "- item\n  <div>foo</div>\n- next - flag",
+      query: "-",
+      expected: [-1, -1, 0],
+    },
+    {
+      markdown: "> <div>\n> t\n`needle` needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "> <div>\n> text\n- item 2",
+      query: "-",
+      expected: [-1],
+    },
+    {
+      markdown: "- item\n  <style>\n  `needle`\n- next `needle` needle",
+      query: "needle",
+      expected: [0, -1, 1],
+    },
+  ]);
+});
+
+test("multiline image alt stops at block boundaries, not soft line breaks", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "![alt\n- item](url)",
+      query: "item",
+      expected: [0],
+    },
+    {
+      markdown: "![alt\n# needle](url) needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "![alt\n```\nneedle\n```\nend needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "![alt\n> needle](url) and needle",
+      query: "needle",
+      expected: [0, 1],
+    },
+    {
+      markdown: "![alt\n| a |\n| - |\n| needle |",
+      query: "needle",
+      expected: [0],
+    },
+    {
+      markdown: "![alt\n<div>\n](url) needle",
+      query: "needle",
+      expected: [0],
+    },
+    {
+      markdown: "![needle\n  more](url) and needle",
+      query: "needle",
+      expected: [-1, 0],
+    },
+  ]);
+});
+
+test("setext underlines interrupt bracket math, empty list markers do not", async () => {
+  await assertMarkOrdinalParity([
+    {
+      markdown: "\\[\nx 2\n-\n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "\\[\nx 2\n- \n\\]\nend 2",
+      query: "2",
+      expected: [0, 1],
+    },
+    {
+      markdown: "\\[\nx 2\n+ \n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+    {
+      markdown: "\\[\nx 2\n* \n\\]\nend 2",
+      query: "2",
+      expected: [-1, 0],
+    },
+  ]);
+});

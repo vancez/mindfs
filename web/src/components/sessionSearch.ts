@@ -426,6 +426,7 @@ function isBracketMathBreakLine(raw: string, nextRaw: string | null): boolean {
   if (/^[ \t]*$/.test(raw)) return true;
   if (/^ {0,3}>/.test(raw)) return true;
   if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(raw)) return true;
+  if (/^ {0,3}(`{3,}|~{3,})/.test(raw)) return true;
   const listMatch = /^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+(.*)$/.exec(raw);
   if (listMatch) {
     const ordered = /\d/.test(listMatch[1]);
@@ -437,6 +438,7 @@ function isBracketMathBreakLine(raw: string, nextRaw: string | null): boolean {
       return true;
     }
   }
+  if (/^ {0,3}(?:=+|-+)[ \t]*$/.test(raw)) return true;
   if (
     /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(raw)
   ) {
@@ -656,6 +658,8 @@ function maskMarkdownSource(source: string): string {
   let htmlSkipCloseRe = /$^/;
   let rawHtmlBlockTag = "";
   let rawHtmlBlockCloseRe = /$^/;
+  let htmlBlockQuoteCount = 0;
+  let htmlBlockContainerIndent = 0;
   let inHtmlBlock = false;
   let inIndentedCode = false;
   let inParagraph = false;
@@ -667,16 +671,25 @@ function maskMarkdownSource(source: string): string {
     if (skipLine[lineIndex]) continue;
     const { start: lineStart, end: lineEnd, raw, restStart, rest } = line;
 
-    if (rawHtmlBlockTag) {
-      markVerbatimLine(line);
-      if (rawHtmlBlockCloseRe.test(rest)) {
+    if (rawHtmlBlockTag || inHtmlBlock) {
+      const lineIndent = countLeadingSpaces(rest);
+      const containerContinues =
+        line.quoteCount >= htmlBlockQuoteCount &&
+        (line.quoteCount !== htmlBlockQuoteCount ||
+          /^[ \t]*$/.test(rest) ||
+          lineIndent >= htmlBlockContainerIndent);
+      if (!containerContinues) {
         rawHtmlBlockTag = "";
         rawHtmlBlockCloseRe = /$^/;
-      }
-      continue;
-    }
-    if (inHtmlBlock) {
-      if (/^[ \t]*$/.test(rest)) {
+        inHtmlBlock = false;
+      } else if (rawHtmlBlockTag) {
+        markVerbatimLine(line);
+        if (rawHtmlBlockCloseRe.test(rest)) {
+          rawHtmlBlockTag = "";
+          rawHtmlBlockCloseRe = /$^/;
+        }
+        continue;
+      } else if (/^[ \t]*$/.test(rest)) {
         inHtmlBlock = false;
       } else {
         markVerbatimLine(line);
@@ -813,6 +826,8 @@ function maskMarkdownSource(source: string): string {
       if (!closeRe.test(rest)) {
         rawHtmlBlockTag = tag;
         rawHtmlBlockCloseRe = closeRe;
+        htmlBlockQuoteCount = line.quoteCount;
+        htmlBlockContainerIndent = containerIndent;
       }
       continue;
     }
@@ -826,6 +841,8 @@ function maskMarkdownSource(source: string): string {
       markVerbatimLine(line);
       inParagraph = false;
       inHtmlBlock = true;
+      htmlBlockQuoteCount = line.quoteCount;
+      htmlBlockContainerIndent = containerIndent;
       continue;
     }
 
@@ -1063,13 +1080,24 @@ function maskMarkdownSource(source: string): string {
   hidePairedRuns(buildRuns(36));
 
   // Precompute bracket/parenthesis matching for images and links. Closing
-  // brackets may cross soft line breaks inside alt/link text, but not blank
-  // lines (block boundaries). Unmatched syntax stays linear.
+  // brackets may cross soft line breaks inside alt/link text, but not block
+  // boundaries (blank lines, container/indent changes, fence/heading/list/
+  // table/HTML block starts). Unmatched syntax stays linear.
   const nextBracketClose = new Int32Array(length).fill(-1);
   {
     let nextClose = -1;
+    const isSingleLineBlock = (rest: string): boolean =>
+      /^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) ||
+      /^ {0,3}(`{3,}|~{3,})/.test(rest) ||
+      /^ {0,3}(?:=+|-+)[ \t]*$/.test(rest) ||
+      /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(
+        rest,
+      );
     for (let lineIndex = lines.length - 1; lineIndex >= 0; lineIndex -= 1) {
       const line = lines[lineIndex];
+      const nextLine =
+        lineIndex + 1 < lines.length ? lines[lineIndex + 1] : null;
+      if (isSingleLineBlock(line.rest)) nextClose = -1;
       if (/^[ \t]*$/.test(line.rest)) {
         nextClose = -1;
         continue;
@@ -1084,6 +1112,18 @@ function maskMarkdownSource(source: string): string {
           !verbatim[i]
         ) {
           nextClose = i;
+        }
+      }
+      const prevLine = lineIndex > 0 ? lines[lineIndex - 1] : null;
+      if (prevLine) {
+        if (
+          line.quoteCount !== prevLine.quoteCount ||
+          isBracketMathBreakLine(
+            line.rest,
+            nextLine ? nextLine.rest : null,
+          )
+        ) {
+          nextClose = -1;
         }
       }
     }
