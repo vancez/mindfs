@@ -1,20 +1,59 @@
-import React, { memo, useEffect, useState } from "react";
+import React, { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 
 type ThinkingBlockProps = {
   content: string;
   defaultExpanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
+  onLayoutAdjust?: () => void;
 };
 
-export const ThinkingBlock = memo(function ThinkingBlock({ content, defaultExpanded = false, onExpandedChange }: ThinkingBlockProps) {
+const THINKING_BODY_BASE_PADDING_BOTTOM = 10;
+
+function snapThinkingBodyHeightToInteger(el: HTMLElement | null) {
+  if (!el) return;
+  el.style.paddingBottom = `${THINKING_BODY_BASE_PADDING_BOTTOM}px`;
+  const rectHeight = el.getBoundingClientRect().height;
+  if (!Number.isFinite(rectHeight) || rectHeight <= 0) return;
+  const fractional = rectHeight - Math.floor(rectHeight);
+  if (fractional <= 0.01 || fractional >= 0.99) return;
+  if (el.scrollHeight > el.clientHeight + 1) return;
+  const adjust = Math.round((1 - fractional) * 1000) / 1000;
+  el.style.paddingBottom = `${THINKING_BODY_BASE_PADDING_BOTTOM + adjust}px`;
+}
+
+export const ThinkingBlock = memo(function ThinkingBlock({
+  content,
+  defaultExpanded = false,
+  onExpandedChange,
+  onLayoutAdjust,
+}: ThinkingBlockProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const layoutAdjustRef = useRef(onLayoutAdjust);
+  layoutAdjustRef.current = onLayoutAdjust;
+  const didMountRef = useRef(false);
+  const prevExpandedRef = useRef(expanded);
   useEffect(() => {
     if (!defaultExpanded) {
       setExpanded(false);
     }
   }, [defaultExpanded]);
+  useLayoutEffect(() => {
+    const wasExpanded = prevExpandedRef.current;
+    prevExpandedRef.current = expanded;
+    if (expanded) {
+      snapThinkingBodyHeightToInteger(bodyRef.current);
+    }
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    if (expanded || wasExpanded) {
+      layoutAdjustRef.current?.();
+    }
+  }, [expanded, content]);
 
   if (!content) return null;
 
@@ -74,14 +113,14 @@ export const ThinkingBlock = memo(function ThinkingBlock({ content, defaultExpan
 
       {expanded && (
         <div
+          ref={bodyRef}
+          className="mindfs-thinking-body"
           style={{
-            padding: "0 10px 10px",
             fontSize: "12px",
             lineHeight: 1.5,
             color: "var(--text-secondary)",
             whiteSpace: "pre-wrap",
             wordBreak: "break-word",
-            maxHeight: "200px",
             overflow: "auto",
           }}
         >

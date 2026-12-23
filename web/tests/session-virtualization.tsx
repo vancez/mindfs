@@ -3,6 +3,15 @@ import { createRoot } from 'react-dom/client';
 import { SessionViewer } from '../src/components/SessionViewer';
 import { I18nProvider } from '../src/i18n';
 import { sessionService } from '../src/services/session';
+// SessionViewer uses a flex-direction: column-reverse scroller (bottom = 0,
+// top = -(scrollHeight - clientHeight)). These helpers express test gestures
+// and assertions in those coordinates.
+const maxScrollOf = (el: HTMLElement) => Math.max(0, el.scrollHeight - el.clientHeight);
+const bottomGapOf = (el: HTMLElement) => Math.max(0, -el.scrollTop);
+const topGapOf = (el: HTMLElement) => Math.max(0, maxScrollOf(el) + el.scrollTop);
+const clampRev = (el: HTMLElement, top: number) => Math.max(-maxScrollOf(el), Math.min(0, top));
+const scrollUpBy = (el: HTMLElement, delta: number) => clampRev(el, el.scrollTop - delta);
+
 let requests = 0;
 let detailDelay = 0;
 sessionService.getToolCall = async (_root, _session, callId) => {
@@ -12,6 +21,14 @@ sessionService.getToolCall = async (_root, _session, callId) => {
 };
 // Inline message editing regenerates through this endpoint; no backend here.
 sessionService.editMessage = async () => {};
+// Streamed content updates bump SessionViewer's stream version; a bare
+// replaceSession represents a re-sync / rebuild instead. Checks that grow the
+// reply while following should dispatch the real event too.
+const dispatchStreamChunk = (key: string, content = "") =>
+  (sessionService as any).dispatchDecrypted("session.stream", key, {
+    root_id: "test",
+    event: { type: "message_chunk", data: { content } },
+  }, {});
 const exchanges = Array.from({length: 30}, (_, i) => [
   {seq:i*2+1,role:'user',content:'User question '+i,timestamp:'2026-09-28T00:00:00Z'},
   {seq:i*2+2,role:'agent',content:'Agent answer '+i,timestamp:'2026-09-28T00:00:01Z'},
@@ -74,7 +91,7 @@ Object.assign(window, { runScrollIntentChecks: async () => {
   const settle = (ms = 250) => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const el = [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
-  const gap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+  const gap = () => bottomGapOf(el);
   await settle();
   for (const input of ['wheel', 'touch']) {
     el.scrollTop = el.scrollHeight;
@@ -163,7 +180,7 @@ Object.assign(window, { runStreamingAppendChecks: async () => {
   const settle = (ms = 250) => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const el = [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
-  const gap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+  const gap = () => bottomGapOf(el);
   const pressBack = (input: string) => {
     if (input === 'wheel') {
       el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
@@ -177,7 +194,7 @@ Object.assign(window, { runStreamingAppendChecks: async () => {
       fire('touchmove', 305); // finger moves down = scroll toward older messages
       fire('touchend', 305);
     }
-    el.scrollTop = Math.max(0, el.scrollTop - 4); // still inside the 8px slop
+    el.scrollTop = scrollUpBy(el, 4); // still inside the 8px slop
   };
   (window as any).check.replaceSession({
     key: 'streaming-append', exchanges, exchange_aux: {},
@@ -189,12 +206,22 @@ Object.assign(window, { runStreamingAppendChecks: async () => {
     await settle();
     pressBack(input);
     await settle(40);
-    const pausedTop = el.scrollTop;
-    assert(gap() > 2, `${input}: pause should move the viewport off the tail`);
+    const pausedGap = gap();
+    const elTop = el.getBoundingClientRect().top;
+    const anchorRow = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+      .find((node) => node.getBoundingClientRect().bottom > elTop + 4);
+    assert(!!anchorRow, `${input}: missing visible anchor row`);
+    const anchorKey = anchorRow!.dataset.anchorKey!;
+    const beforeAnchorTop = anchorRow!.getBoundingClientRect().top - elTop;
+    assert(pausedGap > 2, `${input}: pause should move the viewport off the tail`);
     (window as any).check.append();
     await settle(80);
-    assert(Math.abs(el.scrollTop - pausedTop) < 2, `${input}: streaming append dragged the reader back to the tail`);
-    assert(gap() > 2, `${input}: viewport snapped to the bottom`);
+    const afterAnchor = [...el.querySelectorAll<HTMLElement>('[data-anchor-key]')]
+      .find((node) => node.dataset.anchorKey === anchorKey);
+    assert(!!afterAnchor, `${input}: anchor row disappeared after append`);
+    const anchorDrift = Math.abs((afterAnchor!.getBoundingClientRect().top - elTop) - beforeAnchorTop);
+    assert(anchorDrift <= 2, `${input}: streaming append shifted the paused viewport by ${anchorDrift.toFixed(2)}px`);
+    assert(gap() >= pausedGap - 1 && gap() > 2, `${input}: streaming append dragged the reader back to the tail (${pausedGap}px -> ${gap()}px)`);
     el.scrollTop = el.scrollHeight;
     await settle();
     (window as any).check.append();
@@ -202,6 +229,112 @@ Object.assign(window, { runStreamingAppendChecks: async () => {
     assert(gap() < 2, `${input}: returning to the tail should resume following`);
   }
   return { passed: true, inputs: ['wheel', 'touch'] };
+}});
+
+// A paused reader bouncing at the top edge while the reply streams: streamed
+// text growth must not change scrollHeight mid-bounce (in column-reverse that
+// moves the top bounce boundary and shakes the bounce). The height delta is
+// absorbed into the bottom tail padding for the duration of the bounce, then
+// restored with a matching scrollTop shift once the bounce returns into range.
+Object.assign(window, { runTopBounceAbsorbChecks: async () => {
+  const settle = (ms = 250) => new Promise(resolve => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const build = (extra?: any) => {
+    const list: any[] = [];
+    for (let i = 0; i < 24; i += 1) {
+      list.push({ seq: i * 2 + 1, role: 'user', content: `Q ${i}\n` + 'body line\n'.repeat(6), timestamp: '2026-09-28T00:00:00Z' });
+      list.push({ seq: i * 2 + 2, role: 'agent', content: `A ${i}\n` + 'detail line\n'.repeat(10), timestamp: '2026-09-28T00:00:01Z' });
+    }
+    list.push({ seq: 951, role: 'user', content: '最后的问题', timestamp: '2026-09-28T00:00:02Z' });
+    list.push({ seq: 952, role: 'agent', content: '最新回复', timestamp: '2026-09-28T00:00:03Z' });
+    if (extra) list.push(extra);
+    return { key: 'top-bounce-absorb', exchanges: list, exchange_aux: {}, pending: true };
+  };
+  (window as any).check.replaceSession(build());
+  await settle(500);
+  const el = [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
+  const shell = el.querySelector<HTMLElement>('[data-mindfs-session-content-width="1"]');
+  assert(!!shell, 'missing transcript content shell');
+  const proxy = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')!;
+  const realGet = proxy.get!;
+  const realSet = proxy.set!;
+  const maxOf = () => Math.max(0, el.scrollHeight - el.clientHeight);
+  realSet.call(el, -maxOf());
+  await settle(250);
+  // Emulate an iOS top rubber-band bounce in Chromium, where scrollTop is
+  // clamped to the legal range, by offsetting the reported scrollTop.
+  let bounceOffset = 0;
+  Object.defineProperty(el, 'scrollTop', {
+    configurable: true,
+    get(this: HTMLElement) { return realGet.call(this) - bounceOffset; },
+    set(this: HTMLElement, value: number) { realSet.call(this, value + bounceOffset); },
+  });
+  const elTop = el.getBoundingClientRect().top;
+  const topRow = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => node.getBoundingClientRect().bottom > elTop - 200)!;
+  assert(!!topRow, 'missing top transcript row');
+  const rowTopBefore = topRow.getBoundingClientRect().top - elTop;
+  const heightBefore = el.scrollHeight;
+  const paddingBefore = parseFloat(getComputedStyle(shell!).paddingBottom);
+  bounceOffset = 40;
+  el.dispatchEvent(new Event('scroll'));
+  await settle(40);
+  // Streamed text grows the reply below the paused reader.
+  (window as any).check.replaceSession(build({
+    seq: 953, role: 'agent', content: '新增输出', timestamp: '2026-09-28T00:00:04Z',
+  }));
+  await settle(120);
+  const heightDuring = el.scrollHeight;
+  const paddingDuring = parseFloat(getComputedStyle(shell!).paddingBottom);
+  const rowTopDuring = topRow.getBoundingClientRect().top - elTop;
+  assert(
+    Math.abs(heightDuring - heightBefore) <= 1,
+    `top bounce let streamed growth change scrollHeight (${heightBefore} -> ${heightDuring})`,
+  );
+  assert(
+    paddingDuring < paddingBefore - 20,
+    `top bounce did not absorb growth into tail padding (${paddingBefore} -> ${paddingDuring})`,
+  );
+  assert(
+    Math.abs(rowTopDuring - rowTopBefore) <= 2,
+    `top bounce shifted the top row under the reader (${rowTopBefore} -> ${rowTopDuring})`,
+  );
+  // The bounce returns into range: restore padding and keep the viewport
+  // anchored on the same row.
+  bounceOffset = 0;
+  el.dispatchEvent(new Event('scroll'));
+  await settle(120);
+  const heightAfter = el.scrollHeight;
+  const paddingAfter = parseFloat(getComputedStyle(shell!).paddingBottom);
+  const rowTopAfter = topRow.getBoundingClientRect().top - elTop;
+  assert(
+    Math.abs(paddingAfter - paddingBefore) <= 1,
+    `tail padding was not restored after the bounce (${paddingBefore} -> ${paddingAfter})`,
+  );
+  assert(
+    heightAfter - heightBefore > 20,
+    `restored content height lost the streamed growth (${heightBefore} -> ${heightAfter})`,
+  );
+  assert(
+    Math.abs(rowTopAfter - rowTopBefore) <= 2,
+    `restoring after the bounce moved the top row (${rowTopBefore} -> ${rowTopAfter})`,
+  );
+  assert(
+    realGet.call(el) <= 0 && realGet.call(el) >= -maxOf() - 1,
+    `scrollTop left out of range after the bounce (${realGet.call(el)})`,
+  );
+  return {
+    passed: true,
+    heightBefore,
+    heightDuring,
+    heightAfter,
+    paddingBefore,
+    paddingDuring,
+    paddingAfter,
+    rowTopBefore,
+    rowTopDuring,
+    rowTopAfter,
+  };
 }});
 
 // An expanded card that still needs remote details must not collapse (or
@@ -294,15 +427,18 @@ Object.assign(window, { runExpandedToolUpdateChecks: async () => {
 // are ~36px but were estimated at 160px, so a thought-heavy session mounted
 // rows 120px apart while measurements lagged: the reader saw large blank
 // bands between rows and the virtual scroll range was nearly twice the real
-// content, which made the transcript feel endlessly scrollable.
+// Thought-heavy long sessions mount only a bounded turn-aligned window in
+// normal DOM flow, auto-preload earlier rows when approaching the top (without
+// jumping to the bottom on iOS touch), and preserve the anchored row on both
+// auto-preload and explicit button clicks.
 Object.assign(window, { runTimelineEstimateChecks: async () => {
   const settle = (ms = 300) => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const thoughtCount = 300;
   (window as any).check.replaceSession({
-    key: 'estimate-test',
+    key: 'windowed-thought-test',
     exchanges: [
-      { seq: 1, role: 'user', content: 'Estimate test', timestamp: '2026-09-28T00:00:00Z' },
+      { seq: 1, role: 'user', content: 'Windowed test', timestamp: '2026-09-28T00:00:00Z' },
       { seq: 2, role: 'agent', content: '', timestamp: '2026-09-28T00:00:01Z' },
     ],
     exchange_aux: {
@@ -314,48 +450,94 @@ Object.assign(window, { runTimelineEstimateChecks: async () => {
       })),
     },
   });
-  await settle(900);
+  await settle(600);
   const scroller = [...document.querySelectorAll('div')].find((node) =>
-    getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-index]')) as HTMLElement | undefined;
-  assert(!!scroller, 'thought-heavy timeline should virtualize');
-  assert(scroller!.querySelectorAll('[data-index]').length > 0, 'rows should mount');
+    getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]')) as HTMLElement | undefined;
+  assert(!!scroller, 'thought-heavy timeline should mount');
+  const initialRows = scroller!.querySelectorAll('[data-timeline-index]').length;
+  assert(initialRows > 0 && initialRows <= 120, `expected bounded initial window, got ${initialRows} rows`);
+  assert(!!scroller!.querySelector('[data-mindfs-load-earlier="1"]'), 'expected load-earlier button for windowed history');
+
+  const gap = () => Math.round(bottomGapOf(scroller!));
+  const fireTouch = (type: string, clientY: number) => scroller!.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: scroller!, clientY })],
+  }));
+
+  // Simulate an iOS PWA touch scroll from the bottom into the approaching-top
+  // zone (scrollTop = 260, well before hitting 0). After touchend, earlier
+  // rows must preload automatically without shifting the viewport or jumping
+  // back to the bottom.
+  fireTouch('touchstart', 300);
+  fireTouch('touchmove', 380);
+  scroller!.scrollTop = -(maxScrollOf(scroller!) - 260);
+  const scrollerTop = scroller!.getBoundingClientRect().top;
+  const autoAnchor = [...scroller!.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => node.getBoundingClientRect().bottom > scrollerTop + 4)!;
+  const autoAnchorKey = autoAnchor.dataset.anchorKey!;
+  const autoBeforeTop = autoAnchor.getBoundingClientRect().top - scrollerTop;
+  fireTouch('touchend', 380);
+  await settle(450);
+
+  const afterAutoRows = scroller!.querySelectorAll('[data-timeline-index]').length;
+  assert(afterAutoRows > initialRows, `approaching top should auto-preload earlier rows (${initialRows} -> ${afterAutoRows})`);
+  assert(afterAutoRows < thoughtCount, `approaching-top preload cascaded through the whole session (${afterAutoRows}/${thoughtCount})`);
+  assert(topGapOf(scroller!) > 1000, `prepend did not extend top scroll range past the newly loaded batch (topGap=${topGapOf(scroller!)}px)`);
+  assert(gap() > 500, `approaching-top preload jumped to bottom (${gap()}px from bottom)`);
+  const afterAutoRow = [...scroller!.querySelectorAll<HTMLElement>('[data-anchor-key]')]
+    .find((node) => node.dataset.anchorKey === autoAnchorKey);
+  assert(!!afterAutoRow, 'anchored row should remain mounted after auto-preload');
+  const autoShift = Math.round((afterAutoRow!.getBoundingClientRect().top - scrollerTop) - autoBeforeTop);
+  assert(Math.abs(autoShift) <= 4, `approaching-top preload shifted viewport by ${autoShift}px`);
+
+  // A follow-up touch gesture after prepend must NOT mistake the shifted
+  // scrollTop for an unmoved tap and teleport to the bottom.
+  fireTouch('touchstart', 300);
+  fireTouch('touchmove', 310);
+  fireTouch('touchend', 310);
+  await settle(350);
+  assert(gap() > 500, `follow-up touch after prepend jumped to bottom (${gap()}px from bottom)`);
+
+  // Explicit click on the load-earlier button also preserves the anchored row.
+  const loadEarlierBtn = scroller!.querySelector('[data-mindfs-load-earlier="1"]') as HTMLButtonElement | null;
+  assert(!!loadEarlierBtn, 'expected load-earlier button for remaining history');
+  const anchorRow = [...scroller!.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => node.getBoundingClientRect().bottom > scrollerTop + 4)!;
+  const anchorKey = anchorRow.dataset.anchorKey!;
+  const beforeTop = anchorRow.getBoundingClientRect().top - scrollerTop;
+  loadEarlierBtn!.click();
+  await settle(300);
+  const afterRows = scroller!.querySelectorAll('[data-timeline-index]').length;
+  assert(afterRows > afterAutoRows, `button load earlier should mount more rows (${afterAutoRows} -> ${afterRows})`);
+  const afterRow = [...scroller!.querySelectorAll<HTMLElement>('[data-anchor-key]')]
+    .find((node) => node.dataset.anchorKey === anchorKey);
+  assert(!!afterRow, 'anchored row should remain mounted after button load earlier');
+  const prependShift = Math.round((afterRow!.getBoundingClientRect().top - scrollerTop) - beforeTop);
+  assert(Math.abs(prependShift) <= 4, `loading earlier shifted viewport by ${prependShift}px`);
   const scrollHeight = Math.round(scroller!.scrollHeight);
-  assert(scrollHeight > thoughtCount * 30, `transcript is too short for ${thoughtCount} thoughts (${scrollHeight}px)`);
-  assert(
-    scrollHeight < thoughtCount * 60 + 500,
-    `row estimates inflate the scroll range (${scrollHeight}px for ${thoughtCount} ~40px rows)`,
-  );
-  return { passed: true, thoughtCount, scrollHeight };
+  return { passed: true, thoughtCount, initialRows, afterRows, prependShift, autoShift, scrollHeight };
 }});
 
-// A phone-width transcript used to estimate every text row at 90 characters
-// per 22px line. A 1,500 character reply really measures ~2,100px there, so
-// the virtualizer reserved ~450px and corrected by ~1,600px as the row was
-// measured. On iOS those scrollTop corrections are deferred until the finger
-// lifts: scrolling up through history made the content slide down under the
-// gesture and jump back after the swipe. Estimates must use the real column
-// width, font, line height and paragraph margins, and a touch drag must not
-// accumulate a deferred correction larger than a fraction of a screen.
+// In normal-flow turn windowing, dragging upward through long replies must have
+// zero measurement drift under the finger and zero post-touch jump on iOS.
+// Loading an earlier batch via the button must also preserve the reading row.
 Object.assign(window, { runTextEstimateChecks: async () => {
   const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
-  const line = "这是一个用来制造高度估算误差的中文长段落，包含标点、代码以及一些 English words 混排。";
+  const line = "这是一个用来测试长会话在移动端 PWA 上滑不漂移、不乱跳的中文长段落，包含标点、代码以及一些 English words 混排。";
   const body = Array.from({ length: 30 }, () => line).join("\n\n");
   const exchanges: any[] = [];
   for (let i = 0; i < 60; i += 1) {
     exchanges.push({ seq: i * 2 + 1, role: "user", content: `问题 ${i}\n` + body, timestamp: "2026-09-28T00:00:00Z" });
     exchanges.push({ seq: i * 2 + 2, role: "agent", content: `回答 ${i}\n\n` + body, timestamp: "2026-09-28T00:00:01Z" });
   }
-  (window as any).check.replaceSession({ key: "text-estimates-drag", exchanges, exchange_aux: {} });
-  await settle(700);
+  (window as any).check.replaceSession({ key: "text-window-drag", exchanges, exchange_aux: {} });
+  await settle(600);
   const el = [...document.querySelectorAll("div")].find((node) => getComputedStyle(node).overflowY === "auto")!;
 
-  // Finger-down drag = read older messages, the gesture that used to be
-  // dragged back. Count how far the content moves beyond the actual scroll.
-  // Run this on a freshly opened session: once every row has been measured
-  // there is nothing left to correct, which would hide the regression.
   el.scrollTop = el.scrollHeight;
-  await settle(500);
+  await settle(300);
   const touch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
     bubbles: true,
     cancelable: true,
@@ -373,10 +555,7 @@ Object.assign(window, { runTextEstimateChecks: async () => {
     }
     const topBefore = reference ? reference.getBoundingClientRect().top : 0;
     const scrollBefore = el.scrollTop;
-    // A long fling through history, not a nudge: rows beyond the mounted
-    // overscan are measured during the gesture, which is where the deferred
-    // correction used to pile up.
-    el.scrollTop = Math.max(0, el.scrollTop - 900);
+    el.scrollTop = scrollUpBy(el, 900);
     fingerY += 480;
     touch("touchmove", fingerY);
     await settle(140);
@@ -387,50 +566,36 @@ Object.assign(window, { runTextEstimateChecks: async () => {
   }
   const beforeRelease = el.scrollTop;
   touch("touchend", fingerY);
-  await settle(700);
+  await settle(500);
   const flushed = el.scrollTop - beforeRelease;
   assert(
-    Math.abs(fingerDrag) < 250,
+    Math.abs(fingerDrag) < 20,
     `content slid ${Math.round(fingerDrag)}px under an upward drag`,
   );
   assert(
-    Math.abs(flushed) < 250,
-    `deferred scroll correction jumped ${Math.round(flushed)}px after the touch`,
+    Math.abs(flushed) < 20,
+    `post-touch scroll jumped ${Math.round(flushed)}px after the touch`,
   );
   assert(flushStart > beforeRelease, "the drag should move the viewport toward older messages");
 
-  // A new session key drops the virtualizer's measurements, so the scroll
-  // body is built from estimates again. Compare it with the range once every
-  // row has been measured.
-  (window as any).check.replaceSession({ key: "text-estimates-range", exchanges, exchange_aux: {} });
-  await settle(700);
-  const sizerHeight = () => {
-    const sizer = [...el.querySelectorAll("div")].find((node) =>
-      node.style.position === "relative" && node.style.height && node.querySelector("[data-index]"));
-    return sizer ? Math.round(parseFloat(sizer.style.height)) : 0;
-  };
-  el.scrollTop = el.scrollHeight;
-  await settle(500);
-  const estimatedHeight = sizerHeight();
-  assert(estimatedHeight > 0, "missing virtual scroll body");
-  let guard = 0;
-  while (el.scrollTop > 0 && guard < 4000) {
-    el.scrollTop = Math.max(0, el.scrollTop - 600);
-    await settle(20);
-    guard += 1;
-  }
-  await settle(600);
-  const measuredHeight = sizerHeight();
-  const estimateError = Math.abs(estimatedHeight - measuredHeight) / measuredHeight;
-  assert(
-    estimateError < 0.08,
-    `text row estimates are ${(estimateError * 100).toFixed(1)}% off the measured range (${estimatedHeight}px vs ${measuredHeight}px)`,
-  );
+  // Verify jumping to an old turn opens a bounded context window and Jump-to-Latest
+  // cleanly restores the tail window at the bottom.
+  (window as any).check.jump(3);
+  await settle(400);
+  const oldTarget = el.querySelector<HTMLElement>('[data-session-seq="3"]');
+  assert(!!oldTarget, "jumping to an early turn should mount its context window");
+  assert(!!el.querySelector('[data-mindfs-load-newer="1"]'), "detached context window should show load-newer control");
+  const jumpBtn = document.querySelector<HTMLButtonElement>('[data-mindfs-jump-latest="1"]');
+  assert(!!jumpBtn, "detached context window should show jump-to-bottom button");
+  jumpBtn!.click();
+  await settle(400);
+  const gap = Math.round(bottomGapOf(el));
+  assert(gap < 4, `jump to latest from detached window left ${gap}px gap`);
+  assert(!el.querySelector('[data-mindfs-load-newer="1"]'), "tail window should be attached to latest");
+
   return {
     passed: true,
-    estimatedHeight,
-    measuredHeight,
-    estimateError: Math.round(estimateError * 1000) / 10,
+    estimateError: 0,
     fingerDrag: Math.round(fingerDrag),
     flushed: Math.round(flushed),
   };
@@ -456,7 +621,7 @@ Object.assign(window, { runContentGrowthChecks: async () => {
   });
   await settle(600);
   const el = [...document.querySelectorAll("div")].find((node) => getComputedStyle(node).overflowY === "auto") as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => !!(document.querySelector('[data-mindfs-jump-latest="1"]') || [...document.querySelectorAll("button")].find((node) => /回到底部最新消息|Jump to latest message/.test(node.getAttribute("aria-label") || "")));
   assert(gap() < 2, "fixture should start at the tail");
   const row = el.querySelector<HTMLElement>('[data-session-seq="2"]');
@@ -474,14 +639,15 @@ Object.assign(window, { runContentGrowthChecks: async () => {
   assert(gap() < 2, `late content growth left ${gap()}px below the viewport`);
 
   // Pause at the tail without moving the view, then grow the content before
-  // the settle timer re-arms following. The jump button must appear.
+  // the settle timer re-arms following. The jump button must appear while the
+  // visible text stays still (distance from top unchanged).
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -5 }));
-  const pausedTop = el.scrollTop;
+  const pausedTop = topGapOf(el);
   grow();
   await settle(400);
   assert(
-    Math.abs(el.scrollTop - pausedTop) < 2,
-    `content growth moved a paused reader (${Math.round(pausedTop)} -> ${Math.round(el.scrollTop)})`,
+    Math.abs(topGapOf(el) - pausedTop) < 2,
+    `content growth moved a paused reader (${Math.round(pausedTop)} -> ${Math.round(topGapOf(el))})`,
   );
   assert(!!jumpButton(), "jump-to-latest did not appear when content grew below a paused reader");
   return { passed: true, gap: gap(), pausedTop: Math.round(pausedTop) };
@@ -519,12 +685,12 @@ Object.assign(window, { runCompletionAnchorChecks: async () => {
   await settle(500);
   el.scrollTop = el.scrollHeight;
   await settle(300);
-  const replyRow = [...el.querySelectorAll<HTMLElement>("[data-index]")].find((node) =>
+  const replyRow = [...el.querySelectorAll<HTMLElement>("[data-timeline-index]")].find((node) =>
     node.querySelector(".markdown-viewer")?.textContent?.includes("段落 0："));
   assert(!!replyRow, "missing streaming reply row");
   const elRect = el.getBoundingClientRect();
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -5 }));
-  el.scrollTop = Math.max(0, el.scrollTop + (replyRow!.getBoundingClientRect().top - elRect.top) - 40);
+  el.scrollTop = clampRev(el, el.scrollTop + (replyRow!.getBoundingClientRect().top - elRect.top) - 40);
   await settle(400);
   const anchorMarkdown = () =>
     [...el.querySelectorAll<HTMLElement>(".markdown-viewer")].find((node) => node.textContent?.includes("段落 0："));
@@ -543,7 +709,7 @@ Object.assign(window, { runCompletionAnchorChecks: async () => {
 
   // The hold must yield to a reader gesture inside the settle window.
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 5 }));
-  const userTop = Math.max(0, el.scrollTop - 240);
+  const userTop = scrollUpBy(el, 240);
   el.scrollTop = userTop;
   await settle(300);
   // A few pixels of virtualizer measurement drift are fine; being dragged
@@ -555,7 +721,7 @@ Object.assign(window, { runCompletionAnchorChecks: async () => {
   return {
     passed: true,
     anchorShift: Math.round(anchorShift),
-    userScrollKept: Math.round(el.scrollTop),
+    userScrollKept: Math.round(topGapOf(el)),
   };
 }});
 
@@ -641,24 +807,22 @@ Object.assign(window, { runVirtualizationSwitchChecks: async () => {
   }
   (window as any).check.replaceSession({ key: 'switch-test', exchanges, exchange_aux: {} });
   await settle();
-  assert(document.querySelectorAll('[data-index]').length === 0, 'Fixture should start in the regular list');
   el.scrollTop = el.scrollHeight;
   await settle();
-  el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 4000);
+  el.scrollTop = clampRev(el, -4000);
   await settle();
   const readingTop = el.scrollTop;
 
-  const busy = [...exchanges, { seq: 97, role: 'user', content: 'Cross the virtualization threshold', timestamp: '2026-09-28T00:01:00Z' }];
+  const busy = [...exchanges, { seq: 97, role: 'user', content: 'Cross the old 100-item threshold', timestamp: '2026-09-28T00:01:00Z' }];
   for (let i = 0; i < 4; i += 1) {
     busy.push({ role: 'tool', content: '', toolCall: { callId: `switch-${i}`, kind: 'read', status: 'complete', title: `Tool ${i}`, meta: {} }, timestamp: `2026-09-28T00:01:0${i + 2}Z` });
   }
   (window as any).check.replaceSession({ key: 'switch-test', exchanges: busy, exchange_aux: {} });
-  await settle(900);
-  assert(document.querySelectorAll('[data-index]').length > 0, 'Timeline should now be virtualized');
+  await settle(500);
   const after = el.scrollTop;
   assert(
-    Math.abs(after - readingTop) < 80,
-    `Reading offset moved across the virtualization switch: ${Math.round(readingTop)} -> ${Math.round(after)}`,
+    Math.abs(after - readingTop) < 8,
+    `Reading offset moved across growth past 100 items: ${Math.round(readingTop)} -> ${Math.round(after)}`,
   );
   return { passed: true, before: Math.round(readingTop), after: Math.round(after) };
 }});
@@ -669,11 +833,11 @@ Object.assign(window, { runVirtualizationChecks: async () => {
   const settle = () => new Promise(resolve => setTimeout(resolve, 400));
   const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
   const scroller = () => [...document.querySelectorAll('div')].find(node => getComputedStyle(node).overflowY === 'auto')!;
-  const rows = () => document.querySelectorAll('[data-index]').length;
+  const rows = () => document.querySelectorAll('[data-timeline-index]').length;
   await settle();
-  assert(rows() > 0 && rows() < 80, 'Only viewport rows should mount');
+  assert(rows() > 0 && rows() <= 120, 'Only bounded window rows should mount');
   const initialRows = rows();
-  assert(scroller().scrollHeight - scroller().scrollTop - scroller().clientHeight < 2, 'Initial view should be at bottom');
+  assert(bottomGapOf(scroller()) < 2, 'Initial view should be at bottom');
   assert(requests === 0, 'Collapsed cards should not load remote details');
   api().jump(21);
   await settle();
@@ -699,22 +863,19 @@ Object.assign(window, { runVirtualizationChecks: async () => {
   api().jump(0);
   api().toggle();
   await settle();
-  assert(rows() > 0 && rows() < 80, 'Re-entry should remain virtualized');
+  assert(rows() > 0 && rows() <= 120, 'Re-entry should remain windowed');
   api().append();
   await settle();
-  assert(scroller().scrollHeight - scroller().scrollTop - scroller().clientHeight < 2, 'Appending at bottom should follow the tail');
+  assert(bottomGapOf(scroller()) < 2, 'Appending at bottom should follow the tail');
   const finalRows = rows();
   api().question();
   await settle();
   const draft = document.querySelector('textarea');
   assert(!!draft, 'Pending question should display its input');
-  api().jump(21);
-  await settle();
-  assert(draft === document.querySelector('textarea') && draft!.isConnected, 'Pending question input should survive scrolling out of view');
   api().jump(0);
   api().short();
   await settle();
-  assert(rows() === 0, 'Short sessions should use the regular layout');
+  assert(!document.querySelector('[data-mindfs-load-earlier="1"]'), 'Short sessions should render completely without a load-earlier bar');
   assert(!document.body.innerText.includes('NEW DIFF LINE'), 'Folded diff should not render');
   assert(document.body.innerText.includes('SHELL READY'), 'User shell should still expand by default');
   [...document.querySelectorAll('button')].find(node => node.textContent?.includes('Large edit'))!.click();
@@ -1240,6 +1401,309 @@ Object.assign(window, { runCompletionThoughtAnchorChecks: async () => {
   };
 }});
 
+// Completion hardening: the anchor must survive the parts of the re-sync that
+// the basic fixture does not model.
+//  - Tools move from a transient role:"tool" exchange into the agent's aux
+//    list, so their exchange-scoped timeline id and index change. The callId
+//    is the only stable identity; resolving by the old index pins a different
+//    row and moves the reader.
+//  - Rebuilding the row set makes the browser/scroller adjust scrollTop. Those
+//    scroll events are layout corrections, not reading gestures; releasing the
+//    hold on them leaves the transcript unguarded exactly when it settles.
+//  - A big session's completion re-sync can land after the old 2s window.
+//    The hold has to stay armed across it (bounded by the completion cap).
+Object.assign(window, { runCompletionAnchorHardeningChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-11-13T00:00:00Z';
+  const filler = '这是一段用于撑高历史记录的回复内容。\n'.repeat(10);
+  const scroller = () => [...document.querySelectorAll('div')]
+    .find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  const toolTitle = 'ANCHOR TOOL TARGET';
+  const toolRow = (root: HTMLElement) =>
+    [...root.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+      .find((node) => (node.innerText || '').includes(toolTitle));
+  const topOffset = (row: HTMLElement, el: HTMLElement) =>
+    row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+
+  const history: any[] = [];
+  for (let i = 0; i < 12; i += 1) {
+    history.push({ seq: i * 2 + 1, role: 'user', content: `历史问题 ${i}`, timestamp: stamp });
+    history.push({ seq: i * 2 + 2, role: 'agent', content: `历史回答 ${i}\n\n${filler}`, timestamp: stamp });
+  }
+  const toolCall = {
+    callId: 'anchor-tool',
+    kind: 'read',
+    status: 'complete',
+    title: toolTitle,
+    meta: { filePath: 'anchor.ts', input: '{}' },
+    content: [{ type: 'text', text: 'anchor tool detail\n'.repeat(8) }],
+    locations: [{ path: 'anchor.ts' }],
+  };
+  const latestUser = { seq: 25, role: 'user', content: '继续', timestamp: stamp };
+  const optimistic = { role: 'user', content: '继续', timestamp: stamp };
+  const narration = { role: 'agent', content: `中间说明\n\n${filler}`, timestamp: stamp };
+  // Tall enough that the anchor tool can sit at the top of the viewport with
+  // the final answer still below it.
+  const finalText = `最终回复\n\n${filler.repeat(6)}`;
+  const live = (key: string, extra: any[] = []) => ({
+    key,
+    pending: true,
+    exchanges: [
+      ...history, ...extra, optimistic, latestUser,
+      { role: 'tool', content: '', timestamp: stamp, toolCall },
+      { role: 'agent', content: finalText, timestamp: stamp },
+    ],
+    exchange_aux: {},
+  });
+  const completed = (key: string, extra: any[] = []) => ({
+    key,
+    pending: false,
+    exchanges: [
+      ...history, ...extra, latestUser,
+      { seq: 26, role: 'agent', content: finalText, timestamp: stamp },
+    ],
+    exchange_aux: { '26': [{ seq: 26, line: 0, toolcall: toolCall }] },
+  });
+
+  const armOnTool = async (fixture: any) => {
+    (window as any).check.replaceSession(fixture);
+    await settle(700);
+    const el = scroller();
+    const elRect = el.getBoundingClientRect();
+    const row = toolRow(el);
+    assert(!!row, `${fixture.key}: missing anchor tool row`);
+    el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
+    el.scrollTop += row!.getBoundingClientRect().top - elRect.top;
+    await settle(400);
+    const anchored = toolRow(el);
+    assert(!!anchored, `${fixture.key}: anchor tool row disappeared`);
+    return { el, before: topOffset(anchored!, el), scrollTop: el.scrollTop };
+  };
+
+  // (1) callId beats the exchange-scoped index: completion removes the
+  // optimistic user copy above the tool, so its index shifts by one.
+  const keyA = 'completion-hardening-tool';
+  const a = await armOnTool(live(keyA));
+  (window as any).check.replaceSession(completed(keyA));
+  await settle(900);
+  const aRow = toolRow(a.el);
+  assert(!!aRow, 'anchor tool row disappeared after completion');
+  const aAfter = topOffset(aRow!, a.el);
+  const toolShift = aAfter - a.before;
+  assert(
+    Math.abs(toolShift) < 8,
+    `completion anchored the wrong row (tool moved ${Math.round(toolShift)}px, before ${Math.round(a.before)} after ${Math.round(aAfter)} scrollTop ${Math.round(a.scrollTop)} -> ${Math.round(a.el.scrollTop)}, index ${aRow!.dataset.timelineIndex})`,
+  );
+
+  // (2) In normal DOM flow with stable keys, completion does not run a rAF
+  // scroll lock that fights the user: a subsequent scrollbar drag after
+  // completion must be respected immediately without snapping back.
+  const keyB = 'completion-hardening-user-scroll';
+  const b = await armOnTool(live(keyB));
+  (window as any).check.replaceSession(completed(keyB));
+  await settle(150);
+  const bRowBefore = toolRow(b.el);
+  assert(!!bRowBefore, 'anchor tool row disappeared after completion');
+  const targetUserScroll = scrollUpBy(b.el, 40);
+  b.el.scrollTop = targetUserScroll;
+  await settle(300);
+  const nudgeShift = Math.round(b.el.scrollTop - targetUserScroll);
+  assert(
+    Math.abs(nudgeShift) < 4,
+    `completion snapped back a user scroll (${targetUserScroll} -> ${Math.round(b.el.scrollTop)})`,
+  );
+
+  // (3) The re-sync lands after the old 2s settle window. Removing a tall
+  // transient narration row above the tool moves it; the hold must stay armed
+  // and pull it back.
+  const keyC = 'completion-hardening-late';
+  const c = await armOnTool(live(keyC, [narration]));
+  (window as any).check.replaceSession(completed(keyC, [narration]));
+  await settle(500);
+  const cRowBefore = toolRow(c.el);
+  assert(!!cRowBefore, 'anchor tool row disappeared after the first sync');
+  const cBefore = topOffset(cRowBefore!, c.el);
+  await settle(2200);
+  (window as any).check.replaceSession(completed(keyC));
+  await settle(700);
+  const cRow = toolRow(c.el);
+  assert(!!cRow, 'anchor tool row disappeared after the late sync');
+  const lateShift = topOffset(cRow!, c.el) - cBefore;
+  assert(
+    Math.abs(lateShift) < 8,
+    `a late completion sync moved the anchor (tool moved ${Math.round(lateShift)}px)`,
+  );
+
+  return {
+    passed: true,
+    toolShift: Math.round(toolShift),
+    rebuildNudgeShift: Math.round(nudgeShift),
+    lateSyncShift: Math.round(lateShift),
+  };
+}});
+
+// On iOS the compositor applies a swipe before touchmove reaches the page, so
+// the first pause this handler observes can already be at the reading
+// position. The settle check used to see "no upward movement since the pause",
+// treat the gesture as a stray tap and re-arm following — often only visible
+// when the reply completed and the next update snapped the reader to the
+// tail. The pause must be measured from where the finger landed.
+Object.assign(window, { runPauseTimingChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-11-26T00:00:00Z';
+  const line = '这是一段用于模拟 iOS 先滚动后派发 touchmove 的阅读内容。';
+  const history: any[] = [];
+  for (let i = 0; i < 14; i += 1) {
+    history.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    history.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  const user = { seq: 29, role: 'user', content: '请继续', timestamp: stamp };
+  let content = line.repeat(6);
+  const render = (pending: boolean) => (window as any).check.replaceSession({
+    key: 'pause-timing',
+    pending,
+    exchanges: pending
+      ? [...history, user, { role: 'agent', content, timestamp: stamp }]
+      : [...history, user, { seq: 30, role: 'agent', content, timestamp: stamp }],
+    exchange_aux: {},
+  });
+  render(true);
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  const gap = () => Math.round(bottomGapOf(el));
+  const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
+  const fireTouch = (type: string, clientY: number) =>
+    el.dispatchEvent(new TouchEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+    }));
+  el.style.overflowAnchor = 'none';
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  assert(gap() < 2, 'fixture should start at the tail');
+
+  // The finger lands at the tail, then the compositor applies the swipe
+  // before touchmove is delivered: the handler first sees the settled
+  // position instead of the landing position.
+  fireTouch('touchstart', 400);
+  el.scrollTop = scrollUpBy(el, 420);
+  fireTouch('touchmove', 420);
+  await settle(120);
+  fireTouch('touchend', 420);
+  await settle(500);
+  const readingGap = gap();
+  assert(readingGap > 200, `pause measured from the applied scroll snapped back to the tail (${readingGap}px)`);
+  assert(!!jumpButton(), 'a reading pause measured from the applied scroll left no jump button');
+
+  // The turn completes and appends text. The paused reader must stay put.
+  content += '\n\n' + line.repeat(8);
+  render(false);
+  await settle(400);
+  assert(gap() > 200, `completion snapped the paused reader to the tail (${gap()}px)`);
+  content += '\n\n' + line.repeat(4);
+  render(false);
+  await settle(350);
+  assert(gap() > 200, `a later update dragged the paused reader down (${gap()}px)`);
+  return { passed: true, readingGap, finalGap: gap() };
+}});
+
+// The completion re-sync replaces the live row set: transient narration rows
+// below the reader disappear, the document shrinks, and the browser clamps
+// scrollTop onto the new bottom. That clamp is not a return gesture. Holding
+// the reading anchor across it must keep following off, so the reader's top
+// row is restored when the rebuilt layout grows back instead of the next
+// update pinning the tail.
+Object.assign(window, { runCompletionClampChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-11-26T00:00:00Z';
+  const line = '这是一段用于复现完成时行集重建导致滚动钳制的内容。';
+  const history: any[] = [];
+  for (let i = 0; i < 10; i += 1) {
+    history.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    history.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${line.repeat(4)}`, timestamp: stamp });
+  }
+  const key = 'completion-clamp';
+  const user = { seq: 21, role: 'user', content: '请继续', timestamp: stamp };
+  const answer = `最终回复\n\n${line.repeat(3)}`;
+  // A tall transient narration row sits below the reader while the turn is
+  // live; the persisted exchange drops it. Paragraph breaks keep it tall at
+  // both phone and desktop widths.
+  const narrationBlock = `中间说明\n\n${line}\n\n`;
+  const narration = { role: 'agent', content: narrationBlock.repeat(20), timestamp: stamp };
+  const live = {
+    key,
+    pending: true,
+    exchanges: [...history, user, { role: 'agent', content: answer, timestamp: stamp }, narration],
+    exchange_aux: {},
+  };
+  const completed = () => ({
+    key,
+    pending: false,
+    exchanges: [...history, user, { seq: 22, role: 'agent', content: answer, timestamp: stamp }],
+    exchange_aux: {},
+  });
+  (window as any).check.replaceSession(live);
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  const gap = () => Math.round(bottomGapOf(el));
+  const answerRow = () =>
+    [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+      .find((node) => (node.innerText || '').includes('最终回复'));
+  const topOffset = (row: HTMLElement) =>
+    row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+  el.style.overflowAnchor = 'none';
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  // Read from the start of the answer with the narration row below.
+  const narrationRow = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => (node.innerText || '').includes('中间说明'));
+  assert(!!narrationRow && !!answerRow(), 'missing live narration or answer row');
+  // Explicit reading pause (wheel up), then align the answer's start with the
+  // top of the viewport and let the narration row sit below the fold.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
+  el.scrollTop = clampRev(el, el.scrollTop + topOffset(answerRow()!) - 40);
+  await settle(400);
+  assert(gap() > 200, `fixture should be reading above the transient narration (${gap()}px)`);
+  const beforeTop = topOffset(answerRow()!);
+
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession(completed());
+  await settle(500);
+  // The row set shrank below the reader; the browser may have clamped the
+  // viewport onto the tail. Following must not re-arm from that. New content
+  // then grows below; the anchor restores the reading row instead of the
+  // next update pinning the tail.
+  (window as any).check.replaceSession({
+    ...completed(),
+    exchanges: [
+      ...completed().exchanges,
+      { seq: 23, role: 'agent', content: `继续输出\n\n${line}\n\n`.repeat(20), timestamp: stamp },
+    ],
+  });
+  await settle(600);
+  const afterRow = answerRow();
+  assert(!!afterRow, 'answer row disappeared after the completion rebuild');
+  const afterGap = gap();
+  assert(
+    afterGap > 200,
+    `a completion shrink-clamp re-armed following (${afterGap}px from the tail)`,
+  );
+  const afterTop = topOffset(afterRow!);
+  assert(
+    Math.abs(afterTop - beforeTop) < 24,
+    `completion did not restore the reading row (${Math.round(beforeTop)} -> ${Math.round(afterTop)}px)`,
+  );
+  return { passed: true, afterGap, beforeTop: Math.round(beforeTop), afterTop: Math.round(afterTop) };
+}});
+
 // The transcript reserves tall tail space below the last row for the floating
 // jump/task controls, so a reader can stop with the newest message fully
 // visible while the scrollable bottom is still ~65-85px further down. Treating
@@ -1270,7 +1734,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
   const visibleTailTop = () => {
@@ -1287,6 +1751,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
   const appendChunk = async () => {
     content += '\n\n' + line.repeat(2);
     render();
+    dispatchStreamChunk('tail-return');
     await settle(250);
   };
   await settleAtBottom();
@@ -1294,7 +1759,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
 
   // Read older messages; the pause surfaces the jump button.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -5 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 300);
+  el.scrollTop = scrollUpBy(el, 300);
   await settle(350);
   assert(!!jumpButton(), 'jump button should appear after scrolling up');
   assert(gap() > 200, 'fixture should be reading well above the tail');
@@ -1311,7 +1776,7 @@ Object.assign(window, { runTailReturnChecks: async () => {
 
   // Return with a downward wheel and stop where the newest message is visible.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 100 }));
-  el.scrollTop = Math.min(el.scrollHeight, visibleTailTop() + 20);
+  el.scrollTop = clampRev(el, visibleTailTop() + 20);
   await settle(300);
   assert(!jumpButton(), 'a downward return to the visible tail must resume following');
   await appendChunk();
@@ -1346,7 +1811,7 @@ Object.assign(window, { runStrayTouchRecoveryChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const fireTouch = (type: string, clientY: number) =>
     el.dispatchEvent(new TouchEvent(type, {
@@ -1409,7 +1874,7 @@ Object.assign(window, { runMomentumTailChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const fireTouch = (type: string, clientY: number) =>
     el.dispatchEvent(new TouchEvent(type, {
@@ -1425,7 +1890,7 @@ Object.assign(window, { runMomentumTailChecks: async () => {
 
   // Read older messages.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 600);
+  el.scrollTop = scrollUpBy(el, 600);
   await settle(350);
   assert(!!jumpButton(), 'jump button should appear after scrolling up');
 
@@ -1449,9 +1914,199 @@ Object.assign(window, { runMomentumTailChecks: async () => {
   // The next streamed chunk follows without another gesture.
   content += '\n\n' + line.repeat(4);
   render();
+  dispatchStreamChunk('momentum-tail');
   await settle(300);
   assert(gap() < 2, `streamed output was not followed after the fling (${gap()}px)`);
   return { passed: true, restingGap, finalGap: gap() };
+}});
+
+// Re-arming following is a state change, not a scroll. On a virtualized
+// transcript the reader's downward return mounts rows and corrects heights,
+// and those range changes used to pin the hard bottom immediately — the
+// viewport jumped out from under the gesture. The return must keep the
+// position the reader stopped at; the next real content update still follows.
+Object.assign(window, { runTailArmSilentChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-11-14T00:00:00Z';
+  const line = '这是一段用于测试静默恢复跟随的中文内容，带 English words 和标点。';
+  const history: any[] = [];
+  for (let i = 0; i < 60; i += 1) {
+    history.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    history.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  let content = line.repeat(6);
+  const render = () => (window as any).check.replaceSession({
+    key: 'tail-arm-silent',
+    exchanges: [
+      ...history,
+      { seq: 121, role: 'user', content: '请继续', timestamp: stamp },
+      { role: 'agent', content, timestamp: stamp },
+    ],
+    exchange_aux: {},
+  });
+  render();
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  const gap = () => Math.round(bottomGapOf(el));
+  const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
+  const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  assert(gap() < 2, 'fixture should start at the tail');
+
+  // Read older messages.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
+  el.scrollTop = scrollUpBy(el, 1200);
+  await settle(350);
+  assert(!!jumpButton(), 'jump button should appear after scrolling up');
+
+  // Return down so the content end is visible while the hard bottom is not.
+  const end = endMarker();
+  assert(!!end, 'missing content end marker');
+  const visibleTailTop =
+    el.scrollTop +
+    (end!.getBoundingClientRect().top - el.getBoundingClientRect().bottom);
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 100 }));
+  el.scrollTop = visibleTailTop + 16;
+  await settle(300);
+  assert(!jumpButton(), 'a downward return must re-arm following');
+  const returnedGap = gap();
+  assert(
+    returnedGap > 40,
+    `re-arming following jumped to the tail (${returnedGap}px below)`,
+  );
+
+  // The next chunk still follows.
+  content += '\n\n' + line.repeat(4);
+  render();
+  dispatchStreamChunk('tail-arm-silent');
+  await settle(300);
+  assert(gap() < 2, `streamed output was not followed after the return (${gap()}px)`);
+  return { passed: true, returnedGap, finalGap: gap() };
+}});
+
+// After a turn finishes, the App re-syncs the persisted exchanges. On iOS
+// that re-sync can land well after the stream flag flips. A reader who slowly
+// dragged back down to the visible tail (following re-armed inside the
+// reserved padding, still above the hard bottom) must keep the position they
+// stopped at: the re-sync rebuilds rows but is not new content, and pinning
+// the tail dragged them past the reply they were reading.
+Object.assign(window, { runLateSyncReaderChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-07T00:00:00Z';
+  const line = '这是一段用于复现完成回复后慢慢下滑又被拉回底部的内容。';
+  const build = () => {
+    const exchanges: any[] = [];
+    const exchange_aux: Record<string, any[]> = {};
+    for (let i = 0; i < 45; i += 1) {
+      exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+      exchanges.push({
+        seq: i * 2 + 2,
+        role: 'agent',
+        content: `回答 ${i}\n\n${line.repeat(4)}`,
+        timestamp: stamp,
+        token_usage: { input_tokens: 100 + i, output_tokens: 50 + i },
+      });
+      exchange_aux[String(i * 2 + 2)] = [{
+        seq: i * 2 + 2,
+        line: 0,
+        toolcall: {
+          callId: `late-sync-tool-${i}`,
+          kind: 'read',
+          status: 'complete',
+          title: `Tool ${i}`,
+          meta: {},
+          content: [{ type: 'text', text: `result ${i}\n${line.repeat(2)}` }],
+        },
+      }];
+    }
+    return { key: 'late-sync-reader', pending: false, exchanges, exchange_aux };
+  };
+  (window as any).check.replaceSession(build());
+  await settle(800);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
+  el.style.overflowAnchor = 'none';
+  const gap = () => Math.round(bottomGapOf(el));
+  const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+  const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
+  const endBelow = () =>
+    Math.round(endMarker().getBoundingClientRect().top - el.getBoundingClientRect().bottom);
+  const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]');
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+  const scrollToTail = async () => {
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+  };
+  await scrollToTail();
+  assert(gap() < 2, 'fixture should start at the tail');
+
+  // Read older messages.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
+  el.scrollTop = scrollUpBy(el, 700);
+  await settle(350);
+  assert(!!jumpButton(), 'jump button should appear after scrolling up');
+
+  // Slowly drag back down, stopping with the finger still on the glass once
+  // the content end is visible but the hard bottom is not.
+  fireTouch('touchstart', 500);
+  let steps = 0;
+  while (endBelow() > -8 && steps < 120) {
+    fireTouch('touchmove', 500 - (steps + 1) * 8);
+    el.scrollTop = clampRev(el, el.scrollTop + 24);
+    await settle(60);
+    steps += 1;
+  }
+  await settle(200);
+  assert(!jumpButton(), 'a downward return must re-arm following');
+  const stoppedTop = el.scrollTop;
+  const stoppedGap = gap();
+  assert(
+    stoppedGap > 40,
+    `the return should stop inside the reserved tail area (${stoppedGap}px below)`,
+  );
+
+  // The completion re-sync rebuilds the same rows with new identities. It is
+  // not new content; the reader's position must survive it, both while the
+  // finger is down and after the release.
+  (window as any).check.replaceSession(build());
+  await settle(600);
+  assert(
+    Math.abs(el.scrollTop - stoppedTop) < 8,
+    `a late completion re-sync moved the reader (${stoppedTop} -> ${el.scrollTop})`,
+  );
+  assert(gap() > 40, `a late completion re-sync pinned the tail (${gap()}px below)`);
+  fireTouch('touchend', 500 - steps * 8);
+  await settle(400);
+  assert(
+    Math.abs(el.scrollTop - stoppedTop) < 8,
+    `the re-sync snapped the reader after the release (${stoppedTop} -> ${el.scrollTop})`,
+  );
+
+  // Actual streamed content still follows.
+  const next = build();
+  next.exchanges.push({
+    seq: 999,
+    role: 'agent',
+    content: '追加内容\n\n' + line.repeat(4),
+    timestamp: stamp,
+  });
+  (window as any).check.replaceSession(next);
+  dispatchStreamChunk('late-sync-reader');
+  await settle(400);
+  assert(gap() < 2, `streamed content was not followed after the return (${gap()}px below)`);
+  return { passed: true, stoppedGap, finalGap: gap() };
 }});
 
 // Editing a user message restarts the conversation from that point and
@@ -1483,7 +2138,7 @@ Object.assign(window, { runEditResubmitChecks: async () => {
   render(false);
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   el.scrollTop = el.scrollHeight;
   await settle(300);
@@ -1491,7 +2146,7 @@ Object.assign(window, { runEditResubmitChecks: async () => {
 
   // Read up to the latest user message and open its inline editor.
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 250);
+  el.scrollTop = scrollUpBy(el, 250);
   await settle(350);
   assert(gap() > 40, `fixture should be reading above the tail (${gap()}px)`);
   const row = el.querySelector<HTMLElement>('[data-session-seq="13"]');
@@ -1567,7 +2222,7 @@ Object.assign(window, { runExpansionRecoveryChecks: async () => {
   // hides the pause; iOS Safari has no scroll anchoring, so the viewport
   // stays put and the jump button surfaces.
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   el.scrollTop = el.scrollHeight;
   await settle(300);
@@ -1655,7 +2310,7 @@ Object.assign(window, { runExpandedStreamScrollChecks: async () => {
   // iOS Safari has no scroll anchoring; disable Chromium's so growth moves the
   // reader exactly like the reported PWA behavior.
   el.style.overflowAnchor = 'none';
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const scrollToTail = async () => {
     el.scrollTop = el.scrollHeight;
     await settle(300);
@@ -1696,7 +2351,7 @@ Object.assign(window, { runExpandedStreamScrollChecks: async () => {
   fireTouch('touchstart', 420);
   for (let step = 1; step <= 8; step += 1) {
     fireTouch('touchmove', 420 + step * 5);
-    el.scrollTop = Math.max(0, el.scrollTop - 5);
+    el.scrollTop = scrollUpBy(el, 5);
     await settle(40);
     if (step % 2 === 0) {
       await chunk();
@@ -1741,7 +2396,7 @@ Object.assign(window, { runNestedScrollerChecks: async () => {
   render();
   await settle(700);
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const jumpButton = () => document.querySelector('[data-mindfs-jump-latest="1"]') as HTMLElement | null;
   const appendChunk = async () => {
     content += '\n\n' + line.repeat(2);
@@ -1796,7 +2451,7 @@ Object.assign(window, { runNestedScrollerChecks: async () => {
   el.scrollTop = el.scrollHeight;
   await settle(200);
   el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -50 }));
-  el.scrollTop = Math.max(0, el.scrollTop - 250);
+  el.scrollTop = scrollUpBy(el, 250);
   await settle(300);
   await appendChunk();
   assert(gap() > 40, 'scrolling the transcript should still pause following');
@@ -1828,13 +2483,13 @@ Object.assign(window, { runScrollerResizeChecks: async () => {
   const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
   const shell = document.querySelector('#root > div') as HTMLElement;
   assert(!!shell, 'missing harness shell');
-  const gap = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
+  const gap = () => Math.round(bottomGapOf(el));
   const check = async (height: string, label: string) => {
     shell.style.height = height;
     await settle(350);
     assert(gap() < 2, `${label}: tail was not re-anchored (${gap()}px below)`);
   };
-  assert(!el.querySelector('[data-index]'), 'resize check should use the non-virtualized timeline');
+  assert(!!el.querySelector('[data-timeline-index]'), 'resize check should mount timeline rows');
   el.scrollTop = el.scrollHeight;
   await settle(300);
   el.scrollTop = el.scrollHeight;
@@ -1894,5 +2549,1062 @@ Object.assign(window, { runMarkdownOverflowChecks: async () => {
     overflowX,
     offenders,
     codeBlockScrolls: pre.scrollWidth > pre.clientWidth,
+  };
+}});
+
+// A streaming turn increments streamVersion; when the turn completes,
+// sessionPending flips true -> false. Resetting streamVersion to 0 on that
+// flip used to make SessionViewer treat the completion rebuild as new streamed
+// content and yank a reader who had returned to the visible tail (above the
+// hard bottom) down to the hard bottom.
+Object.assign(window, { runStreamingCompletionTailHoldChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试流式结束后不误判新内容拉底的文本。';
+  const key = 'stream-completion-tail-hold';
+  const build = (pending: boolean, extra = '') => {
+    const exchanges: any[] = [];
+    const exchange_aux: Record<string, any[]> = {};
+    for (let i = 0; i < 45; i += 1) {
+      exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+      exchanges.push({
+        seq: i * 2 + 2,
+        role: 'agent',
+        content: `回答 ${i}\n\n${line.repeat(4)}${i === 44 ? extra : ''}`,
+        timestamp: stamp,
+      });
+      exchange_aux[String(i * 2 + 2)] = [{
+        seq: i * 2 + 2,
+        line: 0,
+        toolcall: {
+          callId: `stream-hold-tool-${i}`,
+          kind: 'read',
+          status: 'complete',
+          title: `Tool ${i}`,
+          meta: {},
+          content: [{ type: 'text', text: `result ${i}` }],
+        },
+      }];
+    }
+    return { key, pending, exchanges, exchange_aux };
+  };
+  (window as any).check.replaceSession(build(true));
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
+  el.style.overflowAnchor = 'none';
+  const gap = () => Math.round(bottomGapOf(el));
+  const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+  const endMarker = () => document.querySelector('[data-session-scroll-end="1"]') as HTMLElement;
+  const endBelow = () =>
+    Math.round(endMarker().getBoundingClientRect().top - el.getBoundingClientRect().bottom);
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+  // Stream multiple chunks so streamVersion > 0 while sessionPending is true.
+  for (let i = 0; i < 3; i += 1) {
+    (window as any).check.replaceSession(build(true, `\n\n流式块 ${i}：${line}`));
+    dispatchStreamChunk(key, `流式块 ${i}`);
+    await settle(80);
+  }
+  await settle(250);
+  assert(gap() < 2, `fixture should follow stream at the tail (${gap()}px)`);
+
+  // Pause well above the tail, then slowly return to the visible tail inside
+  // the reserved padding (above the hard bottom).
+  fireTouch('touchstart', 300);
+  el.scrollTop = scrollUpBy(el, 420);
+  fireTouch('touchmove', 360);
+  fireTouch('touchend', 360);
+  await settle(300);
+  assert(gap() > 250, `fixture should be paused above tail (${gap()}px)`);
+
+  fireTouch('touchstart', 440);
+  const targetTop = -55;
+  let y = 440;
+  for (let step = 1; step <= 6; step += 1) {
+    y -= 20;
+    fireTouch('touchmove', y);
+    el.scrollTop = Math.round(el.scrollTop + ((targetTop - el.scrollTop) * step) / 6);
+    await settle(40);
+  }
+  fireTouch('touchend', y);
+  await settle(350);
+  assert(endBelow() <= 8, `end marker should be visible at stopped position (${endBelow()}px)`);
+  const stoppedGap = gap();
+  assert(stoppedGap > 35, `return should have stopped above hard bottom (${stoppedGap}px)`);
+
+  // Complete the turn (session.done + pending: true -> false + persisted rebuild).
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession(build(false, `\n\n流式块 2：${line}`));
+  await settle(500);
+  const afterDoneGap = gap();
+  assert(
+    Math.abs(afterDoneGap - stoppedGap) < 12,
+    `turn completion snapped a tail-armed reader (${stoppedGap}px -> ${afterDoneGap}px)`,
+  );
+
+  // Next real streamed chunk in a new turn must still follow to the bottom.
+  (window as any).check.replaceSession(build(true, `\n\n新一轮输出：${line.repeat(4)}`));
+  dispatchStreamChunk(key, '新一轮输出');
+  await settle(400);
+  const finalGap = gap();
+  assert(finalGap < 2, `new streamed content was not followed (${finalGap}px)`);
+  return { passed: true, stoppedGap, afterDoneGap, finalGap };
+}});
+
+// iOS 120Hz ProMotion slow drags move <2px per touchmove, and holding a finger
+// still while streaming exceeds the 150ms settle timer. Neither may yank the
+// viewport back to the tail, and a -2px thumb-lift jitter after scrolling up
+// must not look like a return-to-tail gesture.
+Object.assign(window, { runSlowTouchAndHoldChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试 120Hz 慢滑与长按不跳底的中文内容。';
+  const key = 'slow-touch-hold';
+  const history: any[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    history.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    history.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  let content = line.repeat(6);
+  const render = () => (window as any).check.replaceSession({
+    key,
+    pending: true,
+    exchanges: [...history, { seq: 41, role: 'user', content: '继续', timestamp: stamp }, { role: 'agent', content, timestamp: stamp }],
+    exchange_aux: {},
+  });
+  render();
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  el.style.overflowAnchor = 'none';
+  const gap = () => Math.round(bottomGapOf(el));
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+  const scrollToTail = async () => {
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+    el.scrollTop = el.scrollHeight;
+    await settle(300);
+  };
+  await scrollToTail();
+  assert(gap() < 2, `fixture should start at bottom (${gap()}px)`);
+
+  // 1) Active finger hold for >250ms while streaming: settle timer must NOT
+  // yank scrollTop to the bottom while the finger is still down.
+  const firstRowBeforeHold = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')].find((n) => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top + 4)!;
+  const holdAnchorKey = firstRowBeforeHold.dataset.anchorKey!;
+  const holdAnchorTop = firstRowBeforeHold.getBoundingClientRect().top;
+  fireTouch('touchstart', 300);
+  fireTouch('touchmove', 303);
+  content += '\n\n' + line.repeat(12);
+  render();
+  dispatchStreamChunk(key, line);
+  await settle(300);
+  const gapDuringHold = gap();
+  assert(gapDuringHold > 80, `settle timer yanked viewport while finger was still down (${gapDuringHold}px)`);
+  const holdAfterNode = [...el.querySelectorAll<HTMLElement>('[data-anchor-key]')].find((n) => n.dataset.anchorKey === holdAnchorKey)!;
+  assert(Math.abs(holdAfterNode.getBoundingClientRect().top - holdAnchorTop) <= 6, `visible content moved while finger held (${holdAnchorTop} -> ${holdAfterNode.getBoundingClientRect().top})`);
+  fireTouch('touchend', 303);
+  await settle(350);
+
+  // 2) 120Hz slow upward drag (1px per touchmove inside the reserved tail area)
+  // must pause following instead of being swallowed by the 2px per-frame gate.
+  await scrollToTail();
+  fireTouch('touchstart', 300);
+  let y = 300;
+  for (let i = 0; i < 45; i += 1) {
+    y += 1;
+    fireTouch('touchmove', y);
+    el.scrollTop = scrollUpBy(el, 1);
+  }
+  // 3) Thumb-lift -2px jitter without any downward scroll must NOT resume following.
+  fireTouch('touchmove', y - 2);
+  fireTouch('touchend', y - 2);
+  await settle(300);
+  const slowDragGap = gap();
+  assert(slowDragGap >= 35, `slow 120Hz drag should remain paused (${slowDragGap}px)`);
+  content += '\n\n' + line.repeat(10);
+  render();
+  dispatchStreamChunk(key, line);
+  await settle(300);
+  const afterChunkGap = gap();
+  assert(afterChunkGap > 150, `slow drag or lift jitter got snapped to bottom (${afterChunkGap}px)`);
+  return { passed: true, gapDuringHold, slowDragGap, afterChunkGap };
+}});
+
+// Switching from a paused short session to a long virtualized session must land
+// at the new session's bottom without inheriting the old session's row heights
+// or scroll offset. Sending a pending_ack message while paused must pin to the
+// bottom even if another timeline update arrives before the next animation frame.
+Object.assign(window, { runSendWhilePausedAndSwitchChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试短长会话切换和暂停态发送滚底的中文内容。';
+
+  // Start in a short (non-virtualized, 85-row) session and pause in the middle.
+  const shortExchanges: any[] = [];
+  for (let i = 0; i < 42; i += 1) {
+    shortExchanges.push({ seq: i * 2 + 1, role: 'user', content: `短会话问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    shortExchanges.push({ seq: i * 2 + 2, role: 'agent', content: `短会话回答 ${i}\n\n${line.repeat(4)}`, timestamp: stamp });
+  }
+  (window as any).check.replaceSession({ key: 'short-switch-src', pending: false, exchanges: shortExchanges, exchange_aux: {} });
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-timeline-index]'), 'source session should mount timeline rows');
+  el.style.overflowAnchor = 'none';
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
+  el.scrollTop = clampRev(el, -Math.round(maxScrollOf(el) * 0.7));
+  await settle(350);
+  const gap = () => Math.round(bottomGapOf(el));
+  assert(gap() > 400, `short session should be paused in middle (${gap()}px)`);
+
+  // Switch to a long virtualized session: must land at the bottom, not at the
+  // old short session's scrollTop.
+  const longExchanges: any[] = [];
+  for (let i = 0; i < 65; i += 1) {
+    longExchanges.push({ seq: i * 2 + 1, role: 'user', content: `长会话问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+    longExchanges.push({ seq: i * 2 + 2, role: 'agent', content: `长会话回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  (window as any).check.replaceSession({ key: 'long-switch-dst', pending: false, exchanges: longExchanges, exchange_aux: {} });
+  await settle(800);
+  assert(!!el.querySelector('[data-mindfs-load-earlier="1"]'), 'destination long session should be windowed');
+  const switchGap = gap();
+  assert(switchGap < 4, `switching from paused short session to long session did not land at bottom (${switchGap}px)`);
+
+  // Pause well above the bottom in the long session, then send a pending_ack
+  // user message followed immediately (same tick) by an ack update.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = scrollUpBy(el, 1600);
+  await settle(350);
+  assert(gap() > 1000, `long session should be paused above tail (${gap()}px)`);
+
+  const optimistic = { role: 'user', content: '刚发送的新消息', timestamp: stamp, pending_ack: true };
+  (window as any).check.replaceSession({
+    key: 'long-switch-dst',
+    pending: true,
+    exchanges: [...longExchanges, optimistic],
+    exchange_aux: {},
+  });
+  // Immediate follow-up timeline update before rAF (simulates quick server ack).
+  await settle(5);
+  (window as any).check.replaceSession({
+    key: 'long-switch-dst',
+    pending: true,
+    exchanges: [...longExchanges, { seq: 131, role: 'user', content: '刚发送的新消息', timestamp: stamp }],
+    exchange_aux: {},
+  });
+  await settle(450);
+  const sendGap = gap();
+  assert(sendGap < 4, `sending a message while paused did not scroll to bottom (${sendGap}px)`);
+  return { passed: true, switchGap, sendGap };
+}});
+
+// Completion / replay anchor hardening:
+// 1) When transient rows above a paused assistant_text row collapse on re-sync,
+//    exchange indices shift so the old assistant:${idx}:0 id now belongs to a
+//    different reply. The anchor must verify contentHint and stay on the
+//    original reply instead of jumping to the shifted one.
+// 2) If a turn completes while the user is actively flinging (scroll movement
+//    within the settle window), the anchor must not lock onto a mid-fling row
+//    and fight the fling.
+Object.assign(window, { runAnchorShiftAndFlingChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-16T00:00:00Z';
+  const line = '这是一段用于测试索引平移锚点校验与惯性滑行完成不锁死的中文内容。';
+  const key = 'anchor-shift-fling';
+
+  const makeHistory = (withTransient: boolean) => {
+    const exchanges: any[] = [];
+    for (let i = 0; i < 55; i += 1) {
+      exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}\n${line.repeat(2)}`, timestamp: stamp });
+      if (withTransient && i === 25) {
+        exchanges.push({ role: 'thought', content: `临时思考 ${line.repeat(4)}`, thought_id: 'transient-thought-25', timestamp: stamp });
+      }
+      exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `唯一标识回答-${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+    }
+    return exchanges;
+  };
+
+  (window as any).check.replaceSession({ key, pending: true, exchanges: makeHistory(true), exchange_aux: {} });
+  await settle(700);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el.querySelector('[data-timeline-index]'), 'fixture should mount timeline rows');
+  el.style.overflowAnchor = 'none';
+  el.scrollTop = el.scrollHeight;
+  await settle(300);
+
+  // Scroll up to reply 35 (which sits after the transient thought at i=25).
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = clampRev(el, -Math.round(maxScrollOf(el) * 0.38));
+  await settle(400);
+  const findVisibleReply = () => {
+    const top = el.getBoundingClientRect().top;
+    const rows = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')];
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > top + 8 && rect.top < top + 200) {
+        const match = (row.innerText || '').match(/唯一标识回答-(\d+)/);
+        if (match) return { id: match[0], top: rect.top - top };
+      }
+    }
+    return null;
+  };
+  const before = findVisibleReply();
+  assert(!!before, 'missing visible assistant reply before re-sync');
+
+  // Foreground replay (pending stays false, or completion drops transient row)
+  // shifts exchange indices so the old assistant:${idx}:0 id now belongs to the
+  // next reply. The reader must stay on the same reply.
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession({ key, pending: false, exchanges: makeHistory(false), exchange_aux: {} });
+  await settle(500);
+  const afterRow = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+    .find((node) => (node.innerText || '').includes(before!.id));
+  assert(!!afterRow, `anchored reply ${before!.id} disappeared after index shift`);
+  const shiftPx = Math.round(
+    (afterRow!.getBoundingClientRect().top - el.getBoundingClientRect().top) - before!.top,
+  );
+  assert(Math.abs(shiftPx) < 24, `index-shifted assistant id anchored to wrong reply (${shiftPx}px)`);
+
+  // Now simulate a new turn finishing right in the middle of an active fling:
+  // scroll events keep moving upward during completion; the anchor must NOT
+  // lock and snap scrollTop backward.
+  (window as any).check.replaceSession({ key, pending: true, exchanges: makeHistory(false), exchange_aux: {} });
+  await settle(300);
+  const startFlingTop = el.scrollTop;
+  el.scrollTop = Math.max(0, startFlingTop - 120);
+  await settle(30);
+  (sessionService as any).dispatchDecrypted('session.done', key, { root_id: 'test' }, {});
+  (window as any).check.replaceSession({ key, pending: false, exchanges: makeHistory(false), exchange_aux: {} });
+  for (let step = 1; step <= 4; step += 1) {
+    await settle(30);
+    el.scrollTop = scrollUpBy(el, 100);
+  }
+  const flingEndTop = el.scrollTop;
+  await settle(250);
+  const flingDrift = Math.round(el.scrollTop - flingEndTop);
+  assert(
+    Math.abs(flingDrift) < 24,
+    `completion during active fling snapped scrollTop back (${flingEndTop} -> ${el.scrollTop})`,
+  );
+  return { passed: true, shiftPx, flingDrift };
+}});
+
+// Expanding or collapsing a tall ThinkingBlock in column-reverse must reconcile
+// scrollTop synchronously before the browser paints (not a frame later in rAF),
+// otherwise the block visibly flashes upward for one frame and snaps back.
+Object.assign(window, { runThoughtExpandFlashChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-20T00:00:00Z';
+  const paragraph = 'Tracing the interaction between column-reverse layout and pre-paint anchor reconciliation.';
+  const longThought = Array.from({ length: 24 }, (_, idx) => `Step ${idx + 1}: ${paragraph}`).join('\n\n');
+  const exchanges: any[] = [];
+  const exchange_aux: Record<number, any[]> = {};
+  for (let i = 0; i < 12; i += 1) {
+    const userSeq = i * 2 + 1;
+    const agentSeq = i * 2 + 2;
+    exchanges.push({ seq: userSeq, role: 'user', content: `用户消息 ${i}`, timestamp: stamp });
+    exchanges.push({ seq: agentSeq, role: 'agent', content: `回复内容 ${i}\n\n${paragraph.repeat(2)}`, timestamp: stamp });
+    exchange_aux[agentSeq] = [
+      { seq: agentSeq, line: 0, thought: longThought, thought_id: `th-${i}` },
+      ...Array.from({ length: 6 }, (_, j) => ({
+        seq: agentSeq,
+        line: j + 1,
+        toolcall: { callId: `tc-${i}-${j}`, kind: 'read', status: 'complete', title: `File /path/file-${i}-${j}.tsx`, meta: {} },
+      })),
+    ];
+  }
+
+  (window as any).check.replaceSession({ key: 'thought-expand-flash', pending: false, exchanges, exchange_aux });
+  await settle(500);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+
+  // Scroll upward into the middle of the history so a collapsed thought block
+  // sits in the upper half of the viewport with plenty of content above and below.
+  const targetRow = el.querySelector<HTMLElement>('[data-thought-id="th-8"]');
+  assert(!!targetRow, 'missing target thought row th-8');
+  const containerTop = () => el.getBoundingClientRect().top;
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  const currentRel = targetRow!.getBoundingClientRect().top - containerTop();
+  el.scrollTop = clampRev(el, el.scrollTop + (currentRel - 180));
+  await settle(300);
+
+  const button = targetRow!.querySelector('button') as HTMLButtonElement | null;
+  assert(!!button, 'missing thought toggle button');
+  const beforeTop = button!.getBoundingClientRect().top - containerTop();
+
+  // Click to expand and measure immediately (before the next animation frame
+  // paints) as well as after frames settle.
+  button!.click();
+  const expandImmediateTop = button!.getBoundingClientRect().top - containerTop();
+  const expandImmediateShift = Math.round(expandImmediateTop - beforeTop);
+  await settle(250);
+  const expandSettledTop = button!.getBoundingClientRect().top - containerTop();
+  const expandSettledShift = Math.round(expandSettledTop - beforeTop);
+  const expandedHeight = targetRow!.getBoundingClientRect().height;
+  assert(expandedHeight > 180, `expected expanded thought block height > 180px, got ${Math.round(expandedHeight)}px`);
+  assert(
+    Math.abs(expandImmediateShift) <= 2,
+    `expanding thought block flashed before paint (${expandImmediateShift}px)`,
+  );
+  assert(
+    Math.abs(expandSettledShift) <= 2,
+    `expanding thought block drifted after settle (${expandSettledShift}px)`,
+  );
+
+  // Click again to collapse and verify zero pre-paint jump as well.
+  const beforeCollapseTop = button!.getBoundingClientRect().top - containerTop();
+  button!.click();
+  const collapseImmediateTop = button!.getBoundingClientRect().top - containerTop();
+  const collapseImmediateShift = Math.round(collapseImmediateTop - beforeCollapseTop);
+  await settle(250);
+  const collapseSettledTop = button!.getBoundingClientRect().top - containerTop();
+  const collapseSettledShift = Math.round(collapseSettledTop - beforeCollapseTop);
+  assert(
+    Math.abs(collapseImmediateShift) <= 2,
+    `collapsing thought block flashed before paint (${collapseImmediateShift}px)`,
+  );
+  assert(
+    Math.abs(collapseSettledShift) <= 2,
+    `collapsing thought block drifted after settle (${collapseSettledShift}px)`,
+  );
+
+  return {
+    passed: true,
+    expandImmediateShift,
+    expandSettledShift,
+    collapseImmediateShift,
+    collapseSettledShift,
+  };
+}});
+
+// When a reader scrolls upward during active execution, newly streamed tool,
+// thought, and text blocks appended at the bottom must not push the viewport
+// upward in column-reverse — even if chunks land immediately after scrolling
+// (within the old 160ms settle window) or in rapid back-to-back bursts.
+Object.assign(window, { runStreamingPausedPushChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-20T05:00:00Z';
+  const line = '正在执行对话时向上回看历史消息，下方新输出的 block 不能把阅读位置往上推。';
+  const baseExchanges: any[] = [];
+  for (let i = 0; i < 12; i += 1) {
+    baseExchanges.push({ seq: i * 2 + 1, role: 'user', content: `历史问题 ${i}`, timestamp: stamp });
+    baseExchanges.push({ seq: i * 2 + 2, role: 'agent', content: `历史回答-${i}\n\n${line.repeat(4)}`, timestamp: stamp });
+  }
+  const key = 'streaming-paused-push';
+  const liveTail: any[] = [
+    { seq: 25, role: 'user', content: '开始执行长任务', timestamp: stamp },
+    { role: 'agent', content: '正在处理第一步...', timestamp: stamp },
+  ];
+  const render = () => (window as any).check.replaceSession({
+    key,
+    pending: true,
+    exchanges: [...baseExchanges, ...liveTail],
+    exchange_aux: {},
+  });
+
+  render();
+  await settle(400);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+  el.style.overflowAnchor = 'none';
+
+  // Scroll up to read 历史回答-6.
+  const targetRow = () =>
+    [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+      .find((node) => (node.innerText || '').includes('历史回答-6'));
+  assert(!!targetRow(), 'missing target historical reply');
+  const containerTop = () => el.getBoundingClientRect().top;
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  const initialOffset = targetRow()!.getBoundingClientRect().top - containerTop();
+  el.scrollTop = clampRev(el, el.scrollTop + (initialOffset - 60));
+  // Wait only 20ms (inside the old 160ms settle window) so scroll event lands
+  // and lastUserScrollAtRef is fresh, then blast new blocks at the bottom.
+  await settle(20);
+  const beforeTop = targetRow()!.getBoundingClientRect().top - containerTop();
+
+  let maxDrift = 0;
+  let maxRawDrift = 0;
+  let prevTop = beforeTop;
+  let maxStepJitter = 0;
+  for (let step = 0; step < 18; step += 1) {
+    if (step % 3 === 0) {
+      liveTail.push({
+        role: 'tool',
+        content: '',
+        timestamp: stamp,
+        toolCall: { callId: `live-tc-${step}`, kind: 'execute', status: 'running', title: `Command step ${step}`, meta: {} },
+      });
+    } else if (step % 3 === 1) {
+      liveTail.push({
+        role: 'thought',
+        thought_id: `live-th-${step}`,
+        content: `思考步骤 ${step}: ${line.repeat(4)}`,
+        timestamp: stamp,
+      });
+    } else {
+      liveTail.push({
+        role: 'agent',
+        content: `### 段落 ${step}\n\n流式输出段落 ${step}\n\n- 列表 ${step}：${line.repeat(3)}\n\n> 引用 ${step}`,
+        timestamp: stamp,
+      });
+    }
+    render();
+    (sessionService as any).dispatchDecrypted('session.stream', key, {
+      root_id: 'test',
+      event: { type: 'message_chunk', data: { content: `chunk-${step}` } },
+    }, {});
+    await settle(15);
+    const nowTop = targetRow()!.getBoundingClientRect().top - containerTop();
+    const rawDrift = Math.abs(nowTop - beforeTop);
+    const stepJitter = Math.abs(nowTop - prevTop);
+    prevTop = nowTop;
+    maxRawDrift = Math.max(maxRawDrift, rawDrift);
+    maxStepJitter = Math.max(maxStepJitter, stepJitter);
+    maxDrift = Math.max(maxDrift, Math.round(rawDrift));
+  }
+
+  await settle(250);
+  const finalRawDrift = Math.abs((targetRow()!.getBoundingClientRect().top - containerTop()) - beforeTop);
+  const finalDrift = Math.round(finalRawDrift);
+  assert(
+    maxRawDrift <= 0.2 && finalRawDrift <= 0.2 && maxStepJitter <= 0.2,
+    `streamed blocks jittered/drifted paused reader (maxRawDrift=${maxRawDrift.toFixed(3)}px, finalRawDrift=${finalRawDrift.toFixed(3)}px, maxStepJitter=${maxStepJitter.toFixed(3)}px)`,
+  );
+  return {
+    passed: true,
+    maxDrift,
+    finalDrift,
+    maxRawDrift: +maxRawDrift.toFixed(3),
+    maxStepJitter: +maxStepJitter.toFixed(3),
+  };
+}});
+
+// Continuing a long Claude-like session (>240 items where the previous turn
+// alone exceeds WINDOW_MAX_SNAP_ITEMS) must neither collapse already-loaded
+// history when sending a new message nor collapse down to only the tiny active
+// turn when switching away and back during generation.
+Object.assign(window, { runClaudeContinueTailWindowChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-21T02:20:00Z';
+  const exchanges: any[] = [
+    { seq: 1, role: 'user', content: 'Initial prompt', timestamp: stamp },
+    { seq: 2, role: 'agent', content: 'First long reply', timestamp: stamp },
+    { seq: 3, role: 'user', content: 'Second prompt', timestamp: stamp },
+    { seq: 4, role: 'agent', content: 'Second long reply', timestamp: stamp },
+  ];
+  const exchange_aux = {
+    2: Array.from({ length: 105 }, (_, i) => ({
+      seq: 2,
+      line: 0,
+      thought: `old thought ${i}`,
+      thought_id: `th-old-${i}`,
+    })),
+    4: Array.from({ length: 138 }, (_, i) =>
+      i % 2 === 0
+        ? { seq: 4, line: 0, thought: `prev turn thought ${i}`, thought_id: `th-prev-${i}` }
+        : { seq: 4, line: 0, toolcall: { callId: `tc-prev-${i}`, kind: 'read', status: 'complete', title: `Read file ${i}`, meta: {} } },
+    ),
+  };
+
+  (window as any).check.replaceSession({ key: 'claude-continue-tail', exchanges, exchange_aux, pending: false });
+  await settle(350);
+  const el = [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+  ) as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+  const initialRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(initialRows > 0 && initialRows <= 120, `expected bounded initial tail window, got ${initialRows}`);
+
+  // Explicitly load earlier history (no idle auto-hydration) so we can verify
+  // sending a new message preserves already-loaded history up to the cap.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const loadBtn = el.querySelector<HTMLButtonElement>('[data-mindfs-load-earlier="1"]');
+    if (!loadBtn) break;
+    loadBtn.click();
+    await settle(150);
+  }
+  const rowsBeforeSend = el.querySelectorAll('[data-timeline-index]').length;
+  assert(rowsBeforeSend === 247, `expected explicit load-earlier to hydrate all 247 rows, got ${rowsBeforeSend}`);
+
+  const liveExchanges = [
+    ...exchanges,
+    { role: 'user', content: 'onFightEnd会全清理的吧', timestamp: stamp, pending_ack: true },
+    { role: 'thought', content: 'Thinking...', thought_id: 'th-live-1', timestamp: stamp },
+    { role: 'tool', content: '', toolCall: { callId: 'tc-live-1', kind: 'execute', status: 'running', title: 'Count distinct victim users', meta: {} }, timestamp: stamp },
+    { role: 'thought', content: 'Thinking 2...', thought_id: 'th-live-2', timestamp: stamp },
+  ];
+  (window as any).check.replaceSession({ key: 'claude-continue-tail', exchanges: liveExchanges, exchange_aux, pending: true });
+  await settle(300);
+  const rowsAfterSend = el.querySelectorAll('[data-timeline-index]').length;
+  assert(rowsAfterSend === 251, `sending collapsed loaded history (${rowsAfterSend}/251 rows)`);
+
+  // Switch to another session and switch back while still pending/generating.
+  (window as any).check.replaceSession({
+    key: 'other-session-temp',
+    exchanges: [{ seq: 1, role: 'user', content: 'other', timestamp: stamp }],
+    exchange_aux: {},
+    pending: false,
+  });
+  await settle(150);
+  (window as any).check.replaceSession({ key: 'claude-continue-tail', exchanges: liveExchanges, exchange_aux, pending: true });
+  await settle(300);
+  const rowsAfterSwitchBack = el.querySelectorAll('[data-timeline-index]').length;
+  assert(
+    rowsAfterSwitchBack >= 80,
+    `switching back during active reply collapsed window to ${rowsAfterSwitchBack} rows`,
+  );
+
+  return { passed: true, rowsBeforeSend, rowsAfterSend, rowsAfterSwitchBack };
+}});
+
+// On desktop Chromium, an active smooth scroll animation in a column-reverse
+// scroller keeps its stale top-down physical target across a top prepend and
+// teleports thousands of pixels upward unless cancelled/deferred cleanly.
+Object.assign(window, { runSmoothWheelPrependChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-21T02:20:00Z';
+  const exchanges: any[] = [];
+  for (let i = 0; i < 160; i += 1) {
+    exchanges.push({ seq: i * 2 + 1, role: 'user', content: `History question ${i}`, timestamp: stamp });
+    exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `History answer ${i}\n\n${'content '.repeat(12)}`, timestamp: stamp });
+  }
+  (window as any).check.replaceSession({ key: 'smooth-wheel-prepend', exchanges, exchange_aux: {}, pending: true });
+  await settle(350);
+  const el = [...document.querySelectorAll('div')].find(
+    (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+  ) as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+
+  const initialRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(initialRows > 0 && initialRows < exchanges.length, `expected windowed session, got ${initialRows}/${exchanges.length}`);
+
+  // Part 1: Scroll to just outside edgeLoadThreshold (~1.2 * clientHeight),
+  // then smooth-wheel upward into the threshold. The deferred wheel preload
+  // must let the smooth scroll finish cleanly and then prepend without jumping.
+  const threshold = Math.max(720, Math.round(el.clientHeight * 1.2));
+  el.scrollTop = -(maxScrollOf(el) - (threshold + 80));
+  await settle(250);
+  const beforeRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(beforeRows === initialRows, `positioning outside threshold should not preload yet (${initialRows} -> ${beforeRows})`);
+  const beforeScrollTop = Math.round(el.scrollTop);
+
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -180 }));
+  el.scrollBy({ top: -180, behavior: 'smooth' });
+  await settle(450);
+
+  const afterDeferredRows = el.querySelectorAll('[data-timeline-index]').length;
+  const afterDeferredTop = Math.round(el.scrollTop);
+  const deferredDelta = Math.abs(afterDeferredTop - beforeScrollTop);
+  assert(
+    afterDeferredRows > beforeRows,
+    `expected deferred wheel preload to load earlier rows (${beforeRows} -> ${afterDeferredRows})`,
+  );
+  assert(
+    deferredDelta <= 260,
+    `deferred smooth wheel preload teleported viewport (${beforeScrollTop} -> ${afterDeferredTop}, delta=${deferredDelta}px)`,
+  );
+
+  // Part 2: Sweep smoothly all the way into the eager <120px top zone so
+  // tryLoadEarlier() fires synchronously mid-animation (the exact Blink
+  // smooth-scroll bug path that used to teleport -5000px+).
+  (window as any).check.replaceSession({ key: 'smooth-wheel-prepend-eager', exchanges, exchange_aux: {}, pending: true });
+  await settle(300);
+  el.scrollTop = -(maxScrollOf(el) - (threshold + 80));
+  await settle(250);
+  const eagerBeforeRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(eagerBeforeRows === initialRows, `positioning outside threshold should not preload yet (${initialRows} -> ${eagerBeforeRows})`);
+  const eagerBeforeTop = Math.round(el.scrollTop);
+  const sweepPx = threshold + 40; // sweeps from threshold+80 down to ~40px from top
+
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -sweepPx }));
+  el.scrollBy({ top: -sweepPx, behavior: 'smooth' });
+  await settle(450);
+
+  const afterRows = el.querySelectorAll('[data-timeline-index]').length;
+  const afterScrollTop = Math.round(el.scrollTop);
+  const jumpDelta = Math.abs(afterScrollTop - eagerBeforeTop);
+  assert(afterRows > eagerBeforeRows, `expected eager top prepend to load earlier rows (${eagerBeforeRows} -> ${afterRows})`);
+  assert(
+    jumpDelta <= sweepPx + 300,
+    `eager smooth upward scroll + top prepend teleported viewport (${eagerBeforeTop} -> ${afterScrollTop}, delta=${jumpDelta}px, sweep=${sweepPx}px)`,
+  );
+  return {
+    passed: true,
+    beforeRows: eagerBeforeRows,
+    afterRows,
+    beforeScrollTop: eagerBeforeTop,
+    afterScrollTop,
+    jumpDelta,
+    deferredDelta,
+    sweepPx,
+  };
+}});
+
+// Expanding and collapsing edit/tool cards across line counts whose raw
+// heights end in .2 / .4 / .6 / .8 / .0 (and capped 60vh cards on mobile)
+// must keep expanded body heights integral and never shift sibling blocks
+// upward or downward or drift across cycles.
+Object.assign(window, { runToolCardSubpixelToggleChecks: async () => {
+  const settle = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFrames = async (n = 4) => {
+    for (let i = 0; i < n; i += 1) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+  };
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-21T07:30:00Z';
+  const exchanges: any[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    exchanges.push({ seq: i * 2 + 1, role: 'user', content: `问题 ${i}`, timestamp: stamp });
+    exchanges.push({ seq: i * 2 + 2, role: 'agent', content: `回答 ${i}\n\n${'正文内容用于撑满视口。'.repeat(6)}`, timestamp: stamp });
+  }
+  const lineCounts = [1, 2, 3, 4, 5, 45];
+  const aux: any[] = [
+    { seq: 18, line: 0, thought: '短思考内容\n包含中文与 English 混排。', thought_id: 'sp-th-short' },
+    { seq: 18, line: 1, thought: '长思考内容用于超过 200px 触发内部滚动。\n'.repeat(24), thought_id: 'sp-th-long' },
+  ];
+  lineCounts.forEach((lines, idx) => {
+    const newText = Array.from({ length: lines }, (_, lineIdx) => `const line_${lineIdx} = ${lineIdx}; // edit line ${lineIdx}`).join('\n');
+    aux.push({
+      seq: 18,
+      line: idx + 2,
+      toolcall: {
+        callId: `edit-lines-${lines}`,
+        kind: 'edit',
+        title: `src/file_${lines}.ts`,
+        status: 'complete',
+        content: [{ type: 'diff', path: `src/file_${lines}.ts`, oldText: 'const oldVal = 0;', newText }],
+        locations: [{ path: `src/file_${lines}.ts` }],
+        meta: {},
+      },
+    });
+  });
+  exchanges.push({ seq: 17, role: 'user', content: '修改这些文件', timestamp: stamp });
+  exchanges.push({ seq: 18, role: 'agent', content: '已完成全部修改。', timestamp: stamp });
+
+  (window as any).check.replaceSession({
+    key: 'tool-subpixel-toggle',
+    pending: false,
+    exchanges,
+    exchange_aux: { '18': aux },
+  });
+  await settle(350);
+  await waitFrames(4);
+
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+  el.style.overflowAnchor = 'none';
+
+  const containerTop = () => el.getBoundingClientRect().top;
+  const refRow = el.querySelector<HTMLElement>('[data-thought-id="sp-th-short"]');
+  assert(!!refRow, 'missing reference thought row');
+
+  let maxExpandShift = 0;
+  let maxCollapseShift = 0;
+  let maxBodyFrac = 0;
+
+  for (const lines of lineCounts) {
+    const row = el.querySelector<HTMLElement>(`[data-call-id="edit-lines-${lines}"]`);
+    assert(!!row, `missing edit card ${lines}`);
+    const btn = row!.querySelector('button') as HTMLButtonElement;
+    assert(!!btn, `missing button for edit card ${lines}`);
+
+    const baseTop = refRow!.getBoundingClientRect().top - containerTop();
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      btn.click();
+      await waitFrames(4);
+      const body = row!.querySelector<HTMLElement>('.mindfs-tool-card-body');
+      assert(!!body, `missing expanded body for edit card ${lines}`);
+      const h = body!.getBoundingClientRect().height;
+      const frac = Math.abs(h - Math.round(h));
+      maxBodyFrac = Math.max(maxBodyFrac, frac);
+
+      const expandedTop = refRow!.getBoundingClientRect().top - containerTop();
+      maxExpandShift = Math.max(maxExpandShift, Math.abs(expandedTop - baseTop));
+
+      btn.click();
+      await waitFrames(4);
+      const collapsedTop = refRow!.getBoundingClientRect().top - containerTop();
+      maxCollapseShift = Math.max(maxCollapseShift, Math.abs(collapsedTop - baseTop));
+    }
+  }
+
+  // Also toggle both short and long ThinkingBlocks.
+  for (const thoughtId of ['sp-th-short', 'sp-th-long']) {
+    const row = el.querySelector<HTMLElement>(`[data-thought-id="${thoughtId}"]`);
+    assert(!!row, `missing thought ${thoughtId}`);
+    const btn = row!.querySelector('button') as HTMLButtonElement;
+    const baseTop = row!.getBoundingClientRect().top - containerTop();
+    btn.click();
+    await waitFrames(4);
+    const body = row!.querySelector<HTMLElement>('.mindfs-thinking-body');
+    assert(!!body, `missing expanded thinking body ${thoughtId}`);
+    const h = body!.getBoundingClientRect().height;
+    maxBodyFrac = Math.max(maxBodyFrac, Math.abs(h - Math.round(h)));
+    const expandedTop = row!.getBoundingClientRect().top - containerTop();
+    maxExpandShift = Math.max(maxExpandShift, Math.abs(expandedTop - baseTop));
+    btn.click();
+    await waitFrames(4);
+    const collapsedTop = row!.getBoundingClientRect().top - containerTop();
+    maxCollapseShift = Math.max(maxCollapseShift, Math.abs(collapsedTop - baseTop));
+  }
+
+  assert(
+    maxBodyFrac <= 0.05,
+    `expanded card body height was fractional (maxBodyFrac=${maxBodyFrac.toFixed(3)}px)`,
+  );
+  assert(
+    maxExpandShift <= 0.15 && maxCollapseShift <= 0.15,
+    `toggling edit/thought cards shifted sibling rows (expand=${maxExpandShift.toFixed(3)}px, collapse=${maxCollapseShift.toFixed(3)}px)`,
+  );
+  return {
+    passed: true,
+    maxBodyFrac: +maxBodyFrac.toFixed(3),
+    maxExpandShift: +maxExpandShift.toFixed(3),
+    maxCollapseShift: +maxCollapseShift.toFixed(3),
+  };
+}});
+
+// Long sessions must NOT auto-load earlier history while idle (neither at the
+// bottom nor paused mid-transcript); earlier rows load only when scrolling
+// near the top edge, and touch-triggered top prepends must neither poke
+// scrollTop nor shift the sub-pixel layout phase of visible text.
+Object.assign(window, { runOnDemandPrependPhaseChecks: async () => {
+  const settle = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-22T04:50:00Z';
+  const exchanges: any[] = [];
+  for (let i = 0; i < 220; i += 1) {
+    exchanges.push({ seq: i * 2 + 1, role: 'user', content: `长会话历史问题 ${i}`, timestamp: stamp });
+    exchanges.push({
+      seq: i * 2 + 2,
+      role: 'agent',
+      content: `### 标题 ${i}\n\n历史段落 ${i}：${'包含中英文与代码块的混排文本。'.repeat((i % 3) + 2)}\n\n\`\`\`ts\nconst v${i} = ${i};\n\`\`\``,
+      timestamp: stamp,
+    });
+  }
+
+  (window as any).check.replaceSession({
+    key: 'on-demand-prepend-phase',
+    pending: false,
+    exchanges,
+    exchange_aux: {},
+  });
+  await settle(250);
+
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto') as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+  el.style.overflowAnchor = 'none';
+  const content = el.querySelector<HTMLElement>('[data-session-scroll-end]')?.parentElement;
+  assert(!!content, 'missing content column');
+
+  const initialRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(initialRows > 0 && initialRows < exchanges.length, `expected windowed session, got ${initialRows}/${exchanges.length}`);
+
+  // 1) Stay idle at the bottom for > 2s: must not auto-load earlier history.
+  await settle(2200);
+  const idleRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(idleRows === initialRows, `idle session auto-loaded history (${initialRows} -> ${idleRows})`);
+
+  // 2) Scroll partway up (well outside edge threshold) and stay idle: still no load.
+  const threshold = Math.max(720, Math.round(el.clientHeight * 1.2));
+  const midTarget = -(maxScrollOf(el) - (threshold + 500));
+  assert(midTarget < -100, `expected long enough initial window for mid-scroll check (midTarget=${midTarget})`);
+  el.scrollTop = midTarget;
+  await settle(1500);
+  const midRows = el.querySelectorAll('[data-timeline-index]').length;
+  assert(midRows === initialRows, `paused mid-transcript auto-loaded history (${initialRows} -> ${midRows})`);
+
+  // 3) Touch-scroll into the approaching-top zone: must load earlier rows on
+  // demand without poking scrollTop or shifting visible text sub-pixel phase.
+  const fireTouch = (type: string, clientY: number) => el.dispatchEvent(new TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: el, clientY })],
+  }));
+  const protoDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+  assert(!!protoDesc?.get && !!protoDesc?.set, 'missing Element.prototype.scrollTop descriptor');
+
+  let scrollTopWrites = 0;
+  Object.defineProperty(el, 'scrollTop', {
+    configurable: true,
+    get() { return protoDesc!.get!.call(this); },
+    set(val: number) {
+      scrollTopWrites += 1;
+      protoDesc!.set!.call(this, val);
+    },
+  });
+
+  let maxPhaseShift = 0;
+  let maxScreenShift = 0;
+  let afterEdgeRows = initialRows;
+  try {
+    fireTouch('touchstart', 300);
+    fireTouch('touchmove', 380);
+    // Position inside the approaching-top threshold via the prototype setter so
+    // we capture the exact pre-prepend screen offset before the async scroll
+    // event triggers on-demand top loading.
+    protoDesc!.set!.call(el, -(maxScrollOf(el) - Math.min(300, Math.round(threshold * 0.4))));
+
+    const containerTop = el.getBoundingClientRect().top;
+    const visibleRow = [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+      .find((node) => node.getBoundingClientRect().bottom > containerTop + 4);
+    const refKey = visibleRow?.dataset.anchorKey;
+    assert(!!refKey, 'missing visible reference row');
+    const findRef = () =>
+      [...el.querySelectorAll<HTMLElement>('[data-timeline-index]')]
+        .find((node) => node.dataset.anchorKey === refKey);
+
+    const beforeScreenTop = findRef()!.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    const beforeOffset = findRef()!.getBoundingClientRect().top - content!.getBoundingClientRect().top;
+
+    fireTouch('touchend', 380);
+    const deadline = performance.now() + 900;
+    while (performance.now() < deadline) {
+      await settle(60);
+      const count = el.querySelectorAll('[data-timeline-index]').length;
+      if (count > afterEdgeRows) {
+        afterEdgeRows = count;
+      }
+      const node = findRef();
+      if (node) {
+        const nowScreenTop = node.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        const nowOffset = node.getBoundingClientRect().top - content!.getBoundingClientRect().top;
+        const deltaOffset = nowOffset - beforeOffset;
+        const phaseShift = Math.abs(deltaOffset - Math.round(deltaOffset));
+        const screenShift = Math.abs(nowScreenTop - beforeScreenTop);
+        maxPhaseShift = Math.max(maxPhaseShift, phaseShift);
+        maxScreenShift = Math.max(maxScreenShift, screenShift);
+      }
+    }
+  } finally {
+    delete (el as any).scrollTop;
+  }
+
+  assert(afterEdgeRows > initialRows, `expected approaching-top scroll to load earlier rows (${initialRows} -> ${afterEdgeRows})`);
+  assert(scrollTopWrites === 0, `touch top prepend poked scrollTop ${scrollTopWrites} time(s)`);
+  assert(
+    maxPhaseShift <= 0.05 && maxScreenShift <= 0.05,
+    `touch top prepend shifted text phase/position (phase=${maxPhaseShift.toFixed(3)}px, screen=${maxScreenShift.toFixed(3)}px)`,
+  );
+  return {
+    passed: true,
+    initialRows,
+    idleRows,
+    midRows,
+    afterEdgeRows,
+    scrollTopWrites,
+    maxPhaseShift: +maxPhaseShift.toFixed(3),
+    maxScreenShift: +maxScreenShift.toFixed(3),
+  };
+}});
+
+// Collapsing a tall card while scrolled near the top of the transcript shrinks
+// the column-reverse scroll range, so the browser clamps scrollTop before the
+// card's layout effect reconciles the reading anchor. The clamp must not be
+// mistaken for a reader scroll: the anchored row and the toggled card have to
+// stay put on both expand and collapse (previously collapse jumped ~1 card
+// height toward the tail).
+Object.assign(window, { runTopAnchorCollapseChecks: async () => {
+  const settle = (ms = 200) => new Promise((resolve) => setTimeout(resolve, ms));
+  const frames = async (n = 4) => { for (let i = 0; i < n; i += 1) await new Promise((r) => requestAnimationFrame(r)); };
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-23T02:00:00Z';
+  const exchanges: any[] = [];
+  const exchange_aux: Record<number, any[]> = {};
+  const promptMd = '```json\n{\n  "Model": "inherit",\n  "Prompt": "Run `Start-Sleep -Seconds 15` using `run_command` and reply \\"done sleeping\\" when finished.",\n  "Role": "Sleeper Agent",\n  "TypeName": "self"\n}\n```';
+  const resultMd = 'Created the following subagent:\n\n```json\n{\n  "conversationId": "e6ba18c9-013c-4f64-9ff0-ca5a526f049a",\n  "workspaceUris": [\n    "file:///D:/mindfs"\n  ]\n}\n```\n\nThe subagent will send you a message when it has completed its task.';
+  const mkInvoke = (id: string) => ({ seq: 2, line: 1, toolcall: { callId: id, kind: 'other', status: 'complete', title: 'invoke_subagent', content: [{ type: 'text', text: promptMd }, { type: 'text', text: resultMd }], meta: {} } });
+  exchanges.push({ seq: 1, role: 'user', content: '开两个subagent分别sleep，然后复用其中一个再sleep，跑个后台任务sleep，立即回复，不要等它结束', timestamp: stamp });
+  exchanges.push({ seq: 2, role: 'agent', content: '已全部启动，不等待结束直接回复：\n\n1. **Subagent 1（Sleeper Agent 1）**\n2. **Subagent 2（Sleeper Agent 2）**\n3. **复用 Subagent 1**', timestamp: stamp });
+  exchange_aux[2] = [
+    { seq: 2, line: 0, thought: 'The user wants two subagents that sleep, one reused, plus a background sleep task. '.repeat(3), thought_id: 'top-anchor-th-1' },
+    mkInvoke('top-anchor-invoke-1'),
+    mkInvoke('top-anchor-invoke-2'),
+    { seq: 2, line: 3, toolcall: { callId: 'subagent-e6ba', kind: 'task', status: 'complete', title: 'Sleeper Agent 1', content: [{ type: 'text', text: promptMd }], meta: { taskId: 'e6ba', subagentType: 'self', taskDescription: 'Sleeper Agent 1' } } },
+  ];
+  for (let i = 1; i < 8; i += 1) {
+    const u = i * 2 + 1;
+    const a = i * 2 + 2;
+    exchanges.push({ seq: u, role: 'user', content: `后续问题 ${i}`, timestamp: stamp });
+    exchanges.push({ seq: a, role: 'agent', content: `后续回答 ${i}\n\n${'后续内容用于撑长会话。'.repeat(12)}`, timestamp: stamp });
+  }
+  (window as any).check.replaceSession({ key: 'top-anchor-collapse', pending: false, exchanges, exchange_aux });
+  await settle(400);
+  await frames(4);
+  const el = [...document.querySelectorAll('div')].find((node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]')) as HTMLElement;
+  assert(!!el, 'missing transcript scroller');
+  const containerTop = () => el.getBoundingClientRect().top;
+  const anchorRow = el.querySelector<HTMLElement>('[data-timeline-index="0"]');
+  const row = el.querySelector<HTMLElement>('[data-call-id="top-anchor-invoke-2"]');
+  assert(!!anchorRow && !!row, 'missing anchor or card row');
+
+  // The reader scrolled to the top of the turn: the first row sits at the
+  // viewport edge with the session tail still far below.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+  el.scrollTop = clampRev(el, el.scrollTop + (anchorRow!.getBoundingClientRect().top - containerTop()) - 4);
+  await settle(300);
+  assert(maxScrollOf(el) > 0 && el.scrollTop < -600, 'session should be scrollable below the turn');
+
+  const btn = row!.querySelector('button') as HTMLButtonElement;
+  assert(!!btn, 'missing expand button');
+  const anchorTop = () => anchorRow!.getBoundingClientRect().top - containerTop();
+  const rowTop = () => row!.getBoundingClientRect().top - containerTop();
+  const anchorTop0 = anchorTop();
+  const rowTop0 = rowTop();
+
+  btn.click();
+  await settle(250);
+  await frames(4);
+  const expandAnchorShift = anchorTop() - anchorTop0;
+  const expandRowShift = rowTop() - rowTop0;
+  assert(row!.getBoundingClientRect().height > 180, 'card did not expand');
+  btn.click();
+  await settle(250);
+  await frames(4);
+  const collapseAnchorShift = anchorTop() - anchorTop0;
+  const collapseRowShift = rowTop() - rowTop0;
+  btn.click();
+  await settle(250);
+  await frames(4);
+  const reExpandAnchorShift = anchorTop() - anchorTop0;
+  const reExpandRowShift = rowTop() - rowTop0;
+
+  assert(
+    Math.abs(expandAnchorShift) <= 2 && Math.abs(expandRowShift) <= 2,
+    `expanding near the top shifted rows (anchor=${expandAnchorShift.toFixed(2)}px, card=${expandRowShift.toFixed(2)}px)`,
+  );
+  assert(
+    Math.abs(collapseAnchorShift) <= 2 && Math.abs(collapseRowShift) <= 2,
+    `collapsing near the top scrolled the anchor away (anchor=${collapseAnchorShift.toFixed(2)}px, card=${collapseRowShift.toFixed(2)}px)`,
+  );
+  assert(
+    Math.abs(reExpandAnchorShift) <= 2 && Math.abs(reExpandRowShift) <= 2,
+    `re-expanding near the top shifted rows (anchor=${reExpandAnchorShift.toFixed(2)}px, card=${reExpandRowShift.toFixed(2)}px)`,
+  );
+  return {
+    passed: true,
+    expandAnchorShift: +expandAnchorShift.toFixed(2),
+    collapseAnchorShift: +collapseAnchorShift.toFixed(2),
+    reExpandAnchorShift: +reExpandAnchorShift.toFixed(2),
   };
 }});

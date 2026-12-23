@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   sessionService,
   type CompactNotice,
@@ -104,8 +104,7 @@ function stableTimelineID(
 // while a tool call is still running, its completion is persisted into the next
 // turn, so the same callId shows up twice. Timeline identity has to include the
 // exchange that recorded the item; duplicate keys made React reuse the wrong
-// card state (expanding B showed A's details) and collided in the virtualizer's
-// size cache, which stacked rows on top of each other.
+// card state (expanding B showed A's details).
 function exchangeScopedID(prefix: string, index: number, id: string): string {
   return `${prefix}:${index}:${id}`;
 }
@@ -604,6 +603,8 @@ export function useSessionStream(
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamVersion, setStreamVersion] = useState(0);
   const [streamStatusText, setStreamStatusText] = useState("");
+  const sessionPendingRef = useRef(sessionPending);
+  sessionPendingRef.current = sessionPending;
 
   const baseTimeline = useMemo(
     () =>
@@ -614,6 +615,10 @@ export function useSessionStream(
     [exchanges, exchangeAux, sessionContextWindow],
   );
 
+  // Only reset streamVersion and re-subscribe when switching sessions. Resetting
+  // streamVersion when sessionPending flips true -> false made the viewer's
+  // version comparison mistake a turn-completion rebuild for new streamed
+  // content and snap a reader who returned to the tail down to the hard bottom.
   useEffect(() => {
     setStreamVersion(0);
     setStreamStatusText("");
@@ -623,17 +628,23 @@ export function useSessionStream(
     }
     const unsubscribe = sessionService.subscribe(sessionKey, {
       onStream: (event) => {
-        setStreamVersion((value) => value + 1);
         if (event.type === "recovery") {
           setStreamStatusText(event.data?.message || translateNow("session.recovering"));
           setIsStreaming(true);
           return;
         }
-        if (event.type === "message_chunk") {
-          setStreamStatusText("");
-        }
         if (event.type === "message_done" || event.type === "context_update") {
           return;
+        }
+        // Only events that carry timeline content bump the version. The
+        // viewer uses it to tell a streamed update apart from a completion
+        // re-sync: a re-sync must not drag a reader who returned to the
+        // visible tail but is still above the hard bottom.
+        if (event.type !== "error") {
+          setStreamVersion((value) => value + 1);
+        }
+        if (event.type === "message_chunk") {
+          setStreamStatusText("");
         }
         if (event.type === "error") {
           setStreamStatusText("");
@@ -656,7 +667,7 @@ export function useSessionStream(
     // the turn finished during that time, those stale events would re-enter
     // the generating state forever: recompute from the authoritative live
     // stream flag, which session.done/session.error already cleared.
-    const streaming = sessionPending && sessionService.isSessionStreaming(sessionKey);
+    const streaming = sessionPendingRef.current && sessionService.isSessionStreaming(sessionKey);
     setIsStreaming(streaming);
     if (!streaming) {
       setStreamStatusText("");
@@ -665,6 +676,22 @@ export function useSessionStream(
     return () => {
       unsubscribe();
     };
+  }, [sessionKey]);
+
+  useEffect(() => {
+    if (!sessionKey) {
+      setIsStreaming(false);
+      setStreamStatusText("");
+      return;
+    }
+    if (!sessionPending) {
+      setIsStreaming(false);
+      setStreamStatusText("");
+      return;
+    }
+    if (sessionService.isSessionStreaming(sessionKey)) {
+      setIsStreaming(true);
+    }
   }, [sessionKey, sessionPending]);
 
   // Keep live running tool statuses intact while a turn is active so expanded

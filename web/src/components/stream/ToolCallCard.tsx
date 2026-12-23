@@ -23,6 +23,8 @@ type ToolCallCardProps = {
   viewCacheKey?: string;
   getFallbackResult?: (toolCall: Partial<ToolCall>) => string;
   onExpand?: () => void;
+  onCollapse?: () => void;
+  onLayoutAdjust?: () => void;
 };
 
 export type ToolCallViewCache = {
@@ -406,7 +408,7 @@ function AnsiOutput({ text, onRendered }: { text: string; onRendered?: () => voi
           color: "var(--mindfs-code-text, var(--text-primary))",
           fontFamily: terminalFontFamily,
           fontSize: "12px",
-          lineHeight: 1.6,
+          lineHeight: "19px",
           tabSize: 8,
           whiteSpace: "pre",
         }}
@@ -450,7 +452,7 @@ function ExecuteToolDetails({
               color: "var(--mindfs-code-text, var(--text-primary))",
               fontFamily: terminalFontFamily,
               fontSize: "12px",
-              lineHeight: 1.6,
+              lineHeight: "19px",
               whiteSpace: "pre-wrap",
               overflowWrap: "anywhere",
               wordBreak: "break-word",
@@ -463,6 +465,20 @@ function ExecuteToolDetails({
       {hasOutput ? <AnsiOutput text={output} onRendered={onOutputRendered} /> : null}
     </div>
   );
+}
+
+const TOOL_BODY_BASE_PADDING_BOTTOM = 22;
+
+function snapBodyHeightToInteger(el: HTMLElement | null, basePaddingBottom: number) {
+  if (!el) return;
+  el.style.paddingBottom = `${basePaddingBottom}px`;
+  const rectHeight = el.getBoundingClientRect().height;
+  if (!Number.isFinite(rectHeight) || rectHeight <= 0) return;
+  const fractional = rectHeight - Math.floor(rectHeight);
+  if (fractional <= 0.01 || fractional >= 0.99) return;
+  if (el.scrollHeight > el.clientHeight + 1) return;
+  const adjust = Math.round((1 - fractional) * 1000) / 1000;
+  el.style.paddingBottom = `${basePaddingBottom + adjust}px`;
 }
 
 export const ToolCallCard = memo(function ToolCallCard({
@@ -483,6 +499,8 @@ export const ToolCallCard = memo(function ToolCallCard({
   viewCacheKey,
   getFallbackResult,
   onExpand,
+  onCollapse,
+  onLayoutAdjust,
 }: ToolCallCardProps) {
   const { t } = useI18n();
   const expansionKey = viewCacheKey || _callId;
@@ -495,6 +513,10 @@ export const ToolCallCard = memo(function ToolCallCard({
   const [loadedToolCall, setLoadedToolCall] = useState<ToolCall | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
+  const layoutAdjustRef = useRef(onLayoutAdjust);
+  layoutAdjustRef.current = onLayoutAdjust;
+  const didMountLayoutRef = useRef(false);
+  const prevExpandedLayoutRef = useRef(expanded);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
   const loadingDetailKeyRef = useRef("");
   const loadedDetailKeyRef = useRef("");
@@ -822,6 +844,30 @@ export const ToolCallCard = memo(function ToolCallCard({
     if (!container || !shouldStickDetailsToBottomRef.current) return;
     container.scrollTop = container.scrollHeight;
   }, []);
+
+  useLayoutEffect(() => {
+    const wasExpanded = prevExpandedLayoutRef.current;
+    prevExpandedLayoutRef.current = expanded;
+    if (expanded && hasDetails) {
+      snapBodyHeightToInteger(detailScrollRef.current, TOOL_BODY_BASE_PADDING_BOTTOM);
+    }
+    if (!didMountLayoutRef.current) {
+      didMountLayoutRef.current = true;
+      return;
+    }
+    if (expanded || wasExpanded) {
+      layoutAdjustRef.current?.();
+    }
+  }, [
+    expanded,
+    hasDetails,
+    loadedToolCall,
+    loadingDetails,
+    detailLoadFailed,
+    effectiveContent,
+    effectiveLocations,
+    result,
+  ]);
   
   const statusColor = statusColors[normalizedStatus] || "#9ca3af";
 
@@ -853,6 +899,7 @@ export const ToolCallCard = memo(function ToolCallCard({
                 }
                 setExpanded(next);
                 if (next) onExpand?.();
+                else onCollapse?.();
               }
             : undefined
         }
@@ -943,11 +990,10 @@ export const ToolCallCard = memo(function ToolCallCard({
 
       {expanded && hasDetails && (
         <div
-          ref={isUserShell ? detailScrollRef : undefined}
+          ref={detailScrollRef}
+          className="mindfs-tool-card-body"
           style={{
-            padding: "0 10px 22px",
             borderTop: "1px solid var(--border-color)",
-            maxHeight: "min(60vh, 720px)",
             overflowY: "auto",
             WebkitOverflowScrolling: "touch",
             overscrollBehavior: isUserShell ? "auto" : undefined,

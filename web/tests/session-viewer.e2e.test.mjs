@@ -43,6 +43,80 @@ registerSessionViewerChecks([
     run: "runMomentumTailChecks",
     label: "a fling back to the newest message resumes following",
   },
+  // Re-arming following is a state change, not a scroll. On a virtualized
+  // transcript the return gesture mounts rows and corrects heights; those
+  // range changes must not pin the hard bottom by themselves, or the viewport
+  // jumps out from under the gesture. The next chunk still follows.
+  {
+    run: "runTailArmSilentChecks",
+    label: "a downward return to the tail re-arms without jumping",
+  },
+  // The completion re-sync can land after the reply finished. A reader who
+  // slowly dragged back to the visible tail, stopping inside the reserved
+  // padding, must keep the position they stopped at through that rebuild; a
+  // rebuild is not new content. The next real streamed chunk still follows.
+  {
+    run: "runLateSyncReaderChecks",
+    label: "a late completion re-sync keeps a reader who returned to the tail",
+    verify: (result) => {
+      assert.ok(
+        result.stoppedGap > 40,
+        `the return should have stopped above the hard bottom (${result.stoppedGap}px)`,
+      );
+      assert.ok(result.finalGap < 2, `streamed content was not followed (${result.finalGap}px)`);
+    },
+  },
+  // Completing a real streamed turn (sessionPending true -> false) must not
+  // reset streamVersion in a way that looks like new streamed content and
+  // snaps a reader who returned to the visible tail down to the hard bottom.
+  {
+    run: "runStreamingCompletionTailHoldChecks",
+    label: "completing a streamed turn keeps a reader who returned to the visible tail",
+    verify: (result) => {
+      assert.ok(result.stoppedGap > 35, `should stop above hard bottom (${result.stoppedGap}px)`);
+      assert.ok(
+        Math.abs(result.afterDoneGap - result.stoppedGap) < 12,
+        `completion snapped tail-armed reader (${result.stoppedGap}px -> ${result.afterDoneGap}px)`,
+      );
+      assert.ok(result.finalGap < 2, `next streamed turn was not followed (${result.finalGap}px)`);
+    },
+  },
+  // An active finger hold past the 150ms settle timer must not yank to bottom,
+  // 120Hz slow drags (<2px per frame) must pause following, and a -2px thumb
+  // lift jitter without downward scroll must not re-arm following.
+  {
+    run: "runSlowTouchAndHoldChecks",
+    label: "active touch hold, 120Hz slow drag, and thumb-lift jitter stay stable",
+    viewports: [
+      { ...MOBILE, hasTouch: true, userAgent: IPHONE_USER_AGENT },
+    ],
+    verify: (result) => {
+      assert.ok(result.gapDuringHold > 80, `active hold yanked to bottom (${result.gapDuringHold}px)`);
+      assert.ok(result.afterChunkGap > 150, `slow drag/jitter got snapped (${result.afterChunkGap}px)`);
+    },
+  },
+  // Switching from a paused short session to a long virtualized session must
+  // start at the bottom without inheriting old heights/offset, and sending a
+  // message while paused must reach the bottom even if an ack lands immediately.
+  {
+    run: "runSendWhilePausedAndSwitchChecks",
+    label: "switching short-to-long sessions and sending while paused both pin to bottom",
+    verify: (result) => {
+      assert.ok(result.switchGap < 4, `session switch left gap ${result.switchGap}px`);
+      assert.ok(result.sendGap < 4, `send while paused left gap ${result.sendGap}px`);
+    },
+  },
+  // Shifting exchange indices on completion must not anchor assistant_text to
+  // a different reply via its index-scoped id, and completing mid-fling must
+  // not lock the viewport against the reader's momentum.
+  {
+    run: "runAnchorShiftAndFlingChecks",
+    label: "index-shifted assistant anchor stays put and mid-fling completion does not snap",
+    verify: (result) => {
+      assert.ok(Math.abs(result.shiftPx) < 24, `shifted anchor moved by ${result.shiftPx}px`);
+      assert.ok(Math.abs(result.flingDrift) < 24, `mid-fling completion snapped by ${result.flingDrift}px`);
+    },
+  },
   // Editing a message regenerates the conversation from that point. There is
   // no optimistic pending_ack row to re-arm following, so submitting the
   // inline editor must return the viewport to the tail itself.
@@ -94,6 +168,14 @@ registerSessionViewerChecks([
     label: "a paused reader survives a streamed append",
     verify: (result) => assert.deepEqual(result.inputs, ["wheel", "touch"]),
   },
+  // Streamed text growth during a paused reader's top-edge rubber-band bounce
+  // must not change scrollHeight mid-bounce: the delta is absorbed into the
+  // tail padding while bouncing and restored with a matching scrollTop shift
+  // once the bounce returns into range.
+  {
+    run: "runTopBounceAbsorbChecks",
+    label: "top-edge bounce absorbs streamed growth and restores the tail padding",
+  },
   // A streamed append must not re-center the quick user-message popup while
   // the reader is scrolling through it.
   {
@@ -141,6 +223,64 @@ registerSessionViewerChecks([
       );
     },
   },
+  // Completion hardening: ensure the anchor resolves tools by callId across
+  // the live -> persisted re-key, respects user scrollbar movement immediately
+  // after completion without a fighting rAF lock, and stays anchored across a
+  // late re-sync (>2s later).
+  {
+    run: "runCompletionAnchorHardeningChecks",
+    label: "completion keeps the anchor through re-keys, user scrolls and late syncs",
+    verify: (result) => {
+      assert.ok(
+        Math.abs(result.toolShift) < 8,
+        `completion pinned a different row after the tool re-key (${result.toolShift}px)`,
+      );
+      assert.ok(
+        Math.abs(result.rebuildNudgeShift) < 4,
+        `completion snapped back a user scroll (${result.rebuildNudgeShift}px)`,
+      );
+      assert.ok(
+        Math.abs(result.lateSyncShift) < 8,
+        `a late completion sync moved the reading anchor (${result.lateSyncShift}px)`,
+      );
+    },
+  },
+  // iOS applies a swipe before touchmove reaches the page, so the first
+  // observed pause position can already be the reading position. The settle
+  // check must measure from where the finger landed instead of treating the
+  // gesture as a stray tap and re-arming following.
+  {
+    run: "runPauseTimingChecks",
+    label: "a reading pause survives iOS scrolled-before-touchmove timing",
+    verify: (result) => {
+      assert.ok(
+        result.readingGap > 200,
+        `pause settle snapped back to the tail (${result.readingGap}px)`,
+      );
+      assert.ok(
+        result.finalGap > 200,
+        `completion dragged the paused reader down (${result.finalGap}px)`,
+      );
+    },
+  },
+  // The completion re-sync can drop tall transient rows below a paused
+  // reader, and the browser clamps scrollTop onto the shrunken bottom. That
+  // clamp is a layout correction: it must not re-arm following or the next
+  // update pins the reader to the tail.
+  {
+    run: "runCompletionClampChecks",
+    label: "a completion shrink-clamp does not re-arm a paused reader",
+    verify: (result) => {
+      assert.ok(
+        result.afterGap > 200,
+        `the shrink-clamp re-armed following (${result.afterGap}px from the tail)`,
+      );
+      assert.ok(
+        Math.abs(result.afterTop - result.beforeTop) < 24,
+        `completion did not restore the reading row (${result.beforeTop} -> ${result.afterTop}px)`,
+      );
+    },
+  },
 
   // --- Tail layout ----------------------------------------------------------
   // The floating user-message-summary control must stay below the last
@@ -153,42 +293,40 @@ registerSessionViewerChecks([
       assert.ok(result.clearance >= 0, `expected no overlap, got ${result.clearance}px`),
   },
 
-  // --- Virtualizer estimates ------------------------------------------------
-  // Collapsed thinking rows are ~36px; the old generic 160px estimate left
-  // blank bands between rows while measurements lagged and inflated the
-  // scroll range, making thought-heavy sessions feel endlessly scrollable.
+  // --- Turn-windowed long sessions -----------------------------------------
+  // Thought-heavy long sessions mount only a bounded tail window in normal DOM
+  // flow, and loading earlier batches must preserve the anchored screen row.
   {
     run: "runTimelineEstimateChecks",
-    label: "the scroll range tracks real row heights",
-    verify: (result) =>
+    label: "long sessions mount a bounded window and load earlier without jumping",
+    verify: (result) => {
       assert.ok(
-        result.scrollHeight < result.thoughtCount * 60 + 500,
-        `scroll range ${result.scrollHeight}px is inflated for ${result.thoughtCount} collapsed rows`,
-      ),
+        result.initialRows > 0 && result.initialRows <= 120,
+        `expected bounded initial window, got ${result.initialRows} rows`,
+      );
+      assert.ok(
+        Math.abs(result.prependShift) <= 4,
+        `load earlier shifted viewport by ${result.prependShift}px`,
+      );
+    },
   },
-  // A 1,500-character reply on a 390px screen measures ~2,100px. The old
-  // 90-characters-per-line estimate corrected by more than a screen; iOS
-  // applies those scrollTop corrections after the finger lifts, sliding the
-  // content under an upward drag. Estimates must track width and font metrics.
+  // Dragging upward through long text replies on mobile PWA must have zero
+  // height-estimate drift under the finger and zero post-touch jump.
   {
     run: "runTextEstimateChecks",
-    label: "long text rows estimate close to their measured height",
+    label: "long text rows drag smoothly without drift or post-touch jump",
     viewports: [
       { ...MOBILE, hasTouch: true, userAgent: IPHONE_USER_AGENT },
       { ...DESKTOP, hasTouch: true },
     ],
     verify: (result) => {
       assert.ok(
-        result.estimateError < 8,
-        `estimated scroll range is ${result.estimateError}% off (${result.estimatedHeight}px vs ${result.measuredHeight}px)`,
-      );
-      assert.ok(
-        Math.abs(result.fingerDrag) < 250,
+        Math.abs(result.fingerDrag) < 20,
         `content slid ${result.fingerDrag}px under an upward drag`,
       );
       assert.ok(
-        Math.abs(result.flushed) < 250,
-        `deferred scroll correction jumped ${result.flushed}px after the touch`,
+        Math.abs(result.flushed) < 20,
+        `post-touch scroll jumped ${result.flushed}px after the touch`,
       );
     },
   },
@@ -251,5 +389,187 @@ registerSessionViewerChecks([
     ],
     verify: (result) =>
       assert.ok(result.codeBlockScrolls, "long code block lines should scroll inside their own block"),
+  },
+  // Expanding or collapsing a tall ThinkingBlock in column-reverse must
+  // reconcile scrollTop synchronously before paint rather than waiting for rAF,
+  // preventing a 1-frame upward jump and snap-back flash.
+  {
+    run: "runThoughtExpandFlashChecks",
+    label: "expanding and collapsing a thought block keeps its position without a pre-paint flash",
+    verify: (result) => {
+      assert.ok(
+        Math.abs(result.expandImmediateShift) <= 2 && Math.abs(result.expandSettledShift) <= 2,
+        `expanding thought block jumped (${result.expandImmediateShift}px immediate, ${result.expandSettledShift}px settled)`,
+      );
+      assert.ok(
+        Math.abs(result.collapseImmediateShift) <= 2 && Math.abs(result.collapseSettledShift) <= 2,
+        `collapsing thought block jumped (${result.collapseImmediateShift}px immediate, ${result.collapseSettledShift}px settled)`,
+      );
+    },
+  },
+  // Expanding and collapsing edit/tool cards across varying line counts (and
+  // capped 60vh cards on mobile) as well as thinking blocks must snap body
+  // heights to integer pixels and never shift sibling rows or drift on toggle.
+  {
+    run: "runToolCardSubpixelToggleChecks",
+    label: "expanding and collapsing edit and thought cards stays sub-pixel stable",
+    verify: (result) => {
+      assert.ok(
+        result.maxBodyFrac <= 0.05,
+        `expanded card body had fractional height (${result.maxBodyFrac}px)`,
+      );
+      assert.ok(
+        result.maxExpandShift <= 0.15 && result.maxCollapseShift <= 0.15,
+        `card toggle shifted rows (expand=${result.maxExpandShift}px, collapse=${result.maxCollapseShift}px)`,
+      );
+    },
+  },
+  // Collapsing a tall card while paused near the top of the transcript
+  // shrinks the column-reverse scroll range, so the browser clamps scrollTop
+  // before the card's layout effect reconciles. That clamp is a layout
+  // consequence, not a reader scroll; it used to be folded into the anchor's
+  // target offset and jumped the page down by the card height.
+  {
+    run: "runTopAnchorCollapseChecks",
+    label: "collapsing a tall card near the top keeps the reading anchor in place",
+    verify: (result) => {
+      assert.ok(
+        Math.abs(result.expandAnchorShift) <= 2 &&
+          Math.abs(result.collapseAnchorShift) <= 2 &&
+          Math.abs(result.reExpandAnchorShift) <= 2,
+        `card toggle near the top scrolled the anchor (expand=${result.expandAnchorShift}px, collapse=${result.collapseAnchorShift}px, re-expand=${result.reExpandAnchorShift}px)`,
+      );
+    },
+  },
+  // Long sessions must not auto-load earlier history while idle; earlier rows
+  // load only when approaching the top edge, and touch-triggered prepends must
+  // keep scrollTop untouched and visible text sub-pixel phase stable.
+  {
+    run: "runOnDemandPrependPhaseChecks",
+    label: "long session skips idle history preload and loads smoothly near top edge",
+    verify: (result) => {
+      assert.equal(result.idleRows, result.initialRows, `idle session preloaded (${result.initialRows} -> ${result.idleRows})`);
+      assert.equal(result.midRows, result.initialRows, `mid-transcript preloaded (${result.initialRows} -> ${result.midRows})`);
+      assert.ok(result.afterEdgeRows > result.initialRows, `expected edge load (${result.initialRows} -> ${result.afterEdgeRows})`);
+      assert.equal(result.scrollTopWrites, 0, `touch top prepend wrote scrollTop ${result.scrollTopWrites} times`);
+      assert.ok(
+        result.maxPhaseShift <= 0.05 && result.maxScreenShift <= 0.05,
+        `touch top prepend shifted visible text (phase=${result.maxPhaseShift}px, screen=${result.maxScreenShift}px)`,
+      );
+    },
+  },
+  // While scrolled up reading history during active execution, newly streamed
+  // blocks appended at the bottom must never push the paused viewport upward,
+  // even when they arrive right after scrolling or in rapid bursts.
+  {
+    run: "runStreamingPausedPushChecks",
+    label: "newly streamed blocks never push a paused reader upward",
+    verify: (result) => {
+      assert.ok(
+        result.maxDrift <= 4 && result.finalDrift <= 4,
+        `streamed blocks pushed paused reader upward (maxDrift=${result.maxDrift}px, finalDrift=${result.finalDrift}px)`,
+      );
+    },
+  },
+  // Continuing a long Claude-like session (>240 items where the previous turn
+  // exceeds WINDOW_MAX_SNAP_ITEMS) must not collapse history on send or shrink
+  // to only the tiny active turn when switching back while generating.
+  {
+    run: "runClaudeContinueTailWindowChecks",
+    label: "continuing a long agentic session keeps history mounted on send and switch-back",
+    viewports: [DESKTOP],
+    verify: (result) => {
+      assert.equal(result.rowsAfterSend, 251);
+      assert.ok(result.rowsAfterSwitchBack >= 80, `got only ${result.rowsAfterSwitchBack} rows after switch-back`);
+    },
+  },
+  // Desktop smooth upward scrolling colliding with a column-reverse top prepend
+  // must not let Blink's stale physical scroll target teleport the viewport.
+  {
+    run: "runSmoothWheelPrependChecks",
+    label: "smooth upward wheel scrolling does not teleport when loading earlier history",
+    viewports: [DESKTOP],
+    verify: (result) => {
+      assert.ok(result.afterRows > result.beforeRows);
+      assert.ok(
+        result.deferredDelta <= 260,
+        `deferred smooth wheel preload teleported (${result.deferredDelta}px)`,
+      );
+      assert.ok(
+        result.jumpDelta <= result.sweepPx + 300,
+        `smooth prepend teleported (${result.beforeScrollTop} -> ${result.afterScrollTop})`,
+      );
+    },
+  },
+  // Real compositor-thread mouse wheel scrolling across an async React top
+  // prepend must not let Blink's compositor sync a stale physical offset and
+  // teleport the viewport upward by the newly prepended height.
+  {
+    label: "compositor-thread mouse wheel does not teleport across top prepend",
+    viewports: [DESKTOP],
+    runPage: async (page) => {
+      const cdp = await page.context().newCDPSession(page);
+      const start = await page.evaluate(async () => {
+        const settle = (ms = 200) => new Promise((r) => setTimeout(r, ms));
+        const stamp = "2026-12-21T02:20:00Z";
+        const exchanges = [];
+        for (let i = 0; i < 200; i += 1) {
+          exchanges.push({ seq: i * 2 + 1, role: "user", content: `Question ${i}`, timestamp: stamp });
+          exchanges.push({
+            seq: i * 2 + 2,
+            role: "agent",
+            content: `Answer ${i}\n\n${"markdown text ".repeat(15)}`,
+            timestamp: stamp,
+          });
+        }
+        window.check.replaceSession({ key: "compositor-wheel-prepend", exchanges, exchange_aux: {}, pending: true });
+        await settle(350);
+        const el = [...document.querySelectorAll("div")].find(
+          (n) => getComputedStyle(n).overflowY === "auto" && n.querySelector("[data-timeline-index]"),
+        );
+        el.scrollTop = -(el.scrollHeight - el.clientHeight - 1050);
+        await settle(250);
+        const r = el.getBoundingClientRect();
+        return {
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+          scrollTop: Math.round(el.scrollTop),
+          rows: el.querySelectorAll("[data-timeline-index]").length,
+        };
+      });
+
+      await cdp.send("Input.synthesizeScrollGesture", {
+        x: start.x,
+        y: start.y,
+        yDistance: 1000,
+        speed: 1200,
+        gestureSourceType: "mouse",
+      });
+      await page.waitForTimeout(300);
+
+      const after = await page.evaluate(() => {
+        const el = [...document.querySelectorAll("div")].find(
+          (n) => getComputedStyle(n).overflowY === "auto" && n.querySelector("[data-timeline-index]"),
+        );
+        return {
+          scrollTop: Math.round(el.scrollTop),
+          rows: el.querySelectorAll("[data-timeline-index]").length,
+        };
+      });
+      const delta = after.scrollTop - start.scrollTop;
+      return {
+        passed: after.rows > start.rows && Math.abs(delta + 1000) <= 150,
+        startRows: start.rows,
+        afterRows: after.rows,
+        delta,
+      };
+    },
+    verify: (result) => {
+      assert.ok(result.afterRows > result.startRows, `expected prepend (${result.startRows} -> ${result.afterRows})`);
+      assert.ok(
+        Math.abs(result.delta + 1000) <= 150,
+        `compositor wheel teleported across top prepend (delta=${result.delta}px, expected ~ -1000px)`,
+      );
+    },
   },
 ]);

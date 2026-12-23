@@ -648,6 +648,8 @@ export const zhCN = {
   "association.noMatches": "未找到匹配的关联文件",
   "session.jumpLatest": "回到底部最新消息",
   "session.jumpBottom": "回到底部",
+  "session.loadEarlier": "加载更早消息（还有 {count} 条）",
+  "session.loadNewer": "加载后续消息（还有 {count} 条）",
   "session.userSummary": "用户消息摘要",
   "session.hideUserSummary": "隐藏用户消息摘要",
   "session.showUserSummary": "显示用户消息摘要",

@@ -30,7 +30,11 @@ export function registerSessionViewerChecks(checks) {
       server: { host: "127.0.0.1", port: await getFreePort() },
     });
     await server.listen();
-    browser = await chromium.launch({ executablePath, headless: true });
+    browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: ["--enable-smooth-scrolling", "--enable-threaded-compositing"],
+    });
   });
 
   after(async () => {
@@ -54,7 +58,9 @@ export function registerSessionViewerChecks(checks) {
           for (const selector of Array.isArray(selectors) ? selectors : [selectors]) {
             await page.waitForSelector(selector);
           }
-          const result = await page.evaluate((name) => window[name](), check.run);
+          const result = check.runPage
+            ? await check.runPage(page)
+            : await page.evaluate((name) => window[name](), check.run);
           assert.ok(result?.passed, `${check.label} did not pass`);
           check.verify?.(result);
         } finally {

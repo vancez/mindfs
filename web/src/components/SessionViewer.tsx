@@ -1,7 +1,14 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  buildTurnTimeline,
+  computeEarlierWindowStart,
+  computeJumpWindow,
+  computeNewerWindowEnd,
+  computeTailWindow,
+  type TranscriptWindow,
+} from "./sessionTurns";
 import { useSessionStream, type TimelineItem } from "../hooks/useSessionStream";
-import { sessionService, type TodoUpdate } from "../services/session";
+import { sessionService, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
 import { ThinkingBlock } from "./stream/ThinkingBlock";
 import { ToolCallCard, renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
 import { AgentIcon } from "./AgentIcon";
@@ -1058,20 +1065,45 @@ function ForkIcon() {
   );
 }
 
-// Ask-user cards are virtualized and can unmount while the server is still
-// persisting an accepted answer. Keep submitted answers for the lifetime of
-// the page so a remount does not reopen the form and invite a duplicate answer.
+// Ask-user cards can unmount when the transcript window shifts away while the
+// server is still persisting an accepted answer or while a user is editing a
+// draft. Keep submitted answers and in-progress drafts for the lifetime of the
+// page so a remount preserves them.
 const submittedAskUserAnswers = new Map<string, Record<string, string>>();
+const draftAskUserAnswers = new Map<string, Record<string, AskUserQuestionDraft>>();
 const submittedAskUserAnswersLimit = 200;
 
 function submittedAskUserAnswersFor(key: string): Record<string, string> | undefined {
   return key ? submittedAskUserAnswers.get(key) : undefined;
 }
 
+function draftAskUserAnswersFor(
+  key: string,
+): Record<string, AskUserQuestionDraft> | undefined {
+  return key ? draftAskUserAnswers.get(key) : undefined;
+}
+
+function rememberDraftAskUserAnswers(
+  key: string,
+  drafts: Record<string, AskUserQuestionDraft>,
+) {
+  if (!key) {
+    return;
+  }
+  draftAskUserAnswers.set(key, drafts);
+  if (draftAskUserAnswers.size > submittedAskUserAnswersLimit) {
+    const oldest = draftAskUserAnswers.keys().next().value;
+    if (oldest) {
+      draftAskUserAnswers.delete(oldest);
+    }
+  }
+}
+
 function rememberSubmittedAskUserAnswers(key: string, answers: Record<string, string>) {
   if (!key) {
     return;
   }
+  draftAskUserAnswers.delete(key);
   submittedAskUserAnswers.set(key, { ...answers });
   if (submittedAskUserAnswers.size > submittedAskUserAnswersLimit) {
     const oldest = submittedAskUserAnswers.keys().next().value;
@@ -1121,9 +1153,12 @@ function AskUserQuestionCard({
       ? `${rootId}::${sessionKey}::${toolUseId}`
       : "";
   const cachedAnswers = submittedAskUserAnswersFor(answerStateKey);
-  const [drafts, setDrafts] = useState<Record<string, AskUserQuestionDraft>>(() =>
-    askUserQuestionDrafts(questions, cachedAnswers || persistedAnswers),
-  );
+  const [drafts, setDrafts] = useState<Record<string, AskUserQuestionDraft>>(() => {
+    if (cachedAnswers || hasPersistedAnswers) {
+      return askUserQuestionDrafts(questions, cachedAnswers || persistedAnswers);
+    }
+    return draftAskUserAnswersFor(answerStateKey) || askUserQuestionDrafts(questions, {});
+  });
   const [submitted, setSubmitted] = useState(hasPersistedAnswers || !!cachedAnswers);
   const answerStateKeyRef = useRef(answerStateKey);
   const answers: Record<string, string> = {};
@@ -1171,7 +1206,7 @@ function AskUserQuestionCard({
       return;
     }
     if (keyChanged) {
-      setDrafts({});
+      setDrafts(draftAskUserAnswersFor(answerStateKey) || {});
       setSubmitted(false);
       setSubmitError("");
     }
@@ -1190,10 +1225,14 @@ function AskUserQuestionCard({
     update: (draft: AskUserQuestionDraft) => AskUserQuestionDraft,
   ) => {
     const key = `q_${index}`;
-    setDrafts((prev) => ({
-      ...prev,
-      [key]: update(prev[key] || { selected: [], custom: "" }),
-    }));
+    setDrafts((prev) => {
+      const next = {
+        ...prev,
+        [key]: update(prev[key] || { selected: [], custom: "" }),
+      };
+      rememberDraftAskUserAnswers(answerStateKey, next);
+      return next;
+    });
   };
   const toggleAnswer = (
     index: number,
@@ -1507,6 +1546,93 @@ function UserMessageListIcon() {
   );
 }
 
+// The summary/jump controls float over the lower-right corner of the
+// transcript. Reserve enough tail padding for the last message to clear them
+// when the view is scrolled to the bottom; while scrolling, content stays
+// visible around the controls.
+const SESSION_TAIL_CONTROLS_OFFSET = 16;
+const SESSION_TAIL_CONTROLS_SIZE = 34;
+const SESSION_TAIL_CONTROLS_BADGE_OVERHANG = 7;
+const SESSION_TAIL_CONTROLS_GAP = 8;
+const SESSION_CONTENT_PADDING_TOP = 22;
+const SESSION_USER_SCROLL_SETTLE_MS = 160;
+const SESSION_EDGE_LOAD_SETTLE_MS = 180;
+const SESSION_EDGE_LOAD_MIN_PX = 720;
+const SESSION_EDGE_LOAD_COOLDOWN_MS = 200;
+const SESSION_TAIL_KEEP_MAX_ITEMS = 480;
+
+// Coordinate helpers for the flex-direction: column-reverse transcript:
+//   scrollTop = 0                              -> bottom (newest messages)
+//   scrollTop = -(scrollHeight - clientHeight) -> top (oldest messages)
+// Prepending older messages at the visual top extends the negative range
+// without changing scrollTop or interrupting iOS 120fps native momentum.
+function getMaxScroll(el: HTMLElement): number {
+  return Math.max(0, el.scrollHeight - el.clientHeight);
+}
+
+function getDistanceFromBottom(el: HTMLElement): number {
+  return Math.max(0, -el.scrollTop);
+}
+
+function getDistanceFromTop(el: HTMLElement): number {
+  return Math.max(0, getMaxScroll(el) + el.scrollTop);
+}
+
+function clampReverseScrollTop(el: HTMLElement, top: number): number {
+  return Math.max(-getMaxScroll(el), Math.min(0, top));
+}
+
+// iOS rubber-band overscroll temporarily pushes scrollTop outside the
+// column-reverse [-maxScroll, 0] range. Automatic scrollTop writes (tail pins
+// while streaming, reading-anchor reconciliation on layout changes, history
+// prepends) issued during the bounce fight UIKit's bounce animation and make
+// the transcript shake, so they wait until the bounce settles. Chromium's
+// column-reverse scroll origin can rest 1px past 0 at a fractional layout
+// edge (scrollTop = 1), so allow 2px before calling it a bounce.
+const OVERSCROLL_BOUNCE_TOLERANCE_PX = 2;
+function isTopOverscrollBounce(el: HTMLElement): boolean {
+  return el.scrollTop < -getMaxScroll(el) - OVERSCROLL_BOUNCE_TOLERANCE_PX;
+}
+function isOverscrollBounce(el: HTMLElement): boolean {
+  return el.scrollTop > OVERSCROLL_BOUNCE_TOLERANCE_PX || isTopOverscrollBounce(el);
+}
+
+type DomReadingAnchor = {
+  sessionId: string;
+  renderKey: string;
+  index: number;
+  callId: string;
+  thoughtId: string;
+  itemType: string;
+  contentHint: string;
+  top: number;
+  scrollTop: number;
+  clientHeight: number;
+  clamped: boolean;
+};
+
+type ScrollWriteRecord = {
+  at: number;
+  offset: number;
+  rawOffset: number;
+};
+
+type BottomAppendAnchor = {
+  anchorKey: string;
+  beforeTop: number;
+};
+
+type WindowState = {
+  sessionId: string;
+  initialized: boolean;
+  start: number;
+  end: number;
+  attachedToTail: boolean;
+};
+
+const EMPTY_EXCHANGES: NonNullable<SessionItem["exchanges"]> = [];
+const EMPTY_EXCHANGE_AUX: Record<string, ExchangeAux[]> = {};
+
 function SessionViewerInner({
   session,
   loading = false,
@@ -1531,6 +1657,12 @@ function SessionViewerInner({
   onScheduledTask,
 }: SessionViewerProps) {
   const { locale, t } = useI18n();
+  const sessionTailPaddingBottom =
+    SESSION_TAIL_CONTROLS_OFFSET +
+    composerOverlayInset +
+    SESSION_TAIL_CONTROLS_SIZE +
+    SESSION_TAIL_CONTROLS_BADGE_OVERHANG +
+    SESSION_TAIL_CONTROLS_GAP;
   const [relatedFilesCollapsed, setRelatedFilesCollapsed] = useState(false);
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window === "undefined") {
@@ -1540,21 +1672,36 @@ function SessionViewerInner({
   });
   const replyInfoPreferences = useReplyInfoPreferences();
   const visibleReplyInfo = isMobile ? replyInfoPreferences : DEFAULT_REPLY_INFO_PREFERENCES;
-  const [savedPromptKeys, setSavedPromptKeys] = useState<Record<string, true>>(
-    {},
-  );
-  const [copiedMessageKeys, setCopiedMessageKeys] = useState<
-    Record<string, true>
-  >({});
+  const [savedPromptKeys, setSavedPromptKeys] = useState<Record<string, true>>({});
+  const [copiedMessageKeys, setCopiedMessageKeys] = useState<Record<string, true>>({});
+  const topSubpixelRef = useRef<HTMLDivElement>(null);
+  const topSubpixelHeightRef = useRef(2);
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const contentShellRef = useRef<HTMLDivElement>(null);
+  const tailSubpixelHeightRef = useRef(2);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const tailPaddingBottomRef = useRef(sessionTailPaddingBottom);
+  tailPaddingBottomRef.current = sessionTailPaddingBottom;
   const onFileClickRef = useRef(onFileClick);
+  const handleMarkdownFileClick = useCallback((path: string) => {
+    onFileClickRef.current?.({ path });
+  }, []);
   const copyResetTimersRef = useRef<Record<string, number>>({});
   const relatedFilesDefaultStateRef = useRef<string>("");
   const userSummaryRootRef = useRef<HTMLDivElement | null>(null);
   const userSummaryListRef = useRef<HTMLDivElement | null>(null);
+
   const sessionKey = session?.key || session?.session_key || null;
-  const [editingMessage, setEditingMessage] = useState<{ seq: number; original: string; timestamp: string; content: string } | null>(null);
+  const currentSessionId = `${rootId || ""}:${sessionKey || ""}`;
+  const currentSessionIdRef = useRef(currentSessionId);
+  currentSessionIdRef.current = currentSessionId;
+
+  const [editingMessage, setEditingMessage] = useState<{
+    seq: number;
+    original: string;
+    timestamp: string;
+    content: string;
+  } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState("");
   const editSubmitting = useRef(false);
@@ -1565,47 +1712,137 @@ function SessionViewerInner({
     editSubmitting.current = false;
     editComposing.current = false;
     setSavingEdit(false);
-    return () => { ++editVersion.current; };
+    return () => {
+      ++editVersion.current;
+    };
   }, [rootId, sessionKey]);
-  const submitEdit = async () => {
-    if (!rootId || !sessionKey || !editingMessage?.content.trim() || editSubmitting.current) return;
-    const version = editVersion.current;
-    editSubmitting.current = true;
-    setSavingEdit(true);
+  useEffect(() => {
+    setEditingMessage(null);
     setEditError("");
-    try {
-      await sessionService.editMessage(rootId, sessionKey, editingMessage.seq, editingMessage.content, editingMessage.original, editingMessage.timestamp);
-      if (version === editVersion.current) setEditingMessage(null);
-    } catch (error) {
-      if (version === editVersion.current) setEditError(error instanceof Error ? error.message : String(error));
-    } finally {
-      if (version === editVersion.current) { editSubmitting.current = false; setSavingEdit(false); }
-    }
-  };
-  useEffect(() => { setEditingMessage(null); setEditError(""); }, [rootId, sessionKey]);
-  const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : [];
+  }, [rootId, sessionKey]);
+
+  const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : EMPTY_EXCHANGES;
   const isAwaiting = !!(session as any)?.pending;
-  const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } = useSessionStream(
-    sessionKey,
-    exchanges,
-    session?.exchange_aux || {},
-    session?.context_window,
-    isAwaiting,
-  );
+  const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } =
+    useSessionStream(
+      sessionKey,
+      exchanges,
+      session?.exchange_aux || EMPTY_EXCHANGE_AUX,
+      session?.context_window,
+      isAwaiting,
+    );
   const timeline = useMemo(() => sanitizeAskUserTimeline(rawTimeline), [rawTimeline]);
-  const shouldStickToBottomRef = useRef(true);
-  const latestUserIndex = timeline.reduce((last, item, index) => item.type === "user_text" ? index : last, -1);
-  const latestCompletedReplyIndex = useMemo(() => {
-    for (let index = timeline.length - 1; index >= 0; index--) {
-      if (timeline[index].type === "assistant_text" &&
-          (timeline[index + 1]?.type === "user_text" || (index === timeline.length - 1 && !isStreaming))) return index;
+  const turnModel = useMemo(() => buildTurnTimeline(timeline), [timeline]);
+  const turnModelRef = useRef(turnModel);
+  turnModelRef.current = turnModel;
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
+
+  // Bounded turn-aligned normal-flow window. Long sessions mount only the
+  // active slice of turns in regular DOM flow so iOS momentum scrolling never
+  // fights dynamic row measurement or deferred scrollTop writes.
+  const [windowState, setWindowState] = useState<WindowState>(() => ({
+    sessionId: currentSessionId,
+    initialized: timeline.length > 0,
+    ...computeTailWindow(turnModel.turns, timeline.length),
+  }));
+  const isWindowInitialized =
+    windowState.sessionId === currentSessionId && windowState.initialized;
+  const effectiveWindow: TranscriptWindow = isWindowInitialized
+    ? {
+        start: Math.max(0, Math.min(windowState.start, timeline.length)),
+        end: windowState.attachedToTail
+          ? timeline.length
+          : Math.max(
+              Math.max(0, Math.min(windowState.start, timeline.length)),
+              Math.min(windowState.end, timeline.length),
+            ),
+        attachedToTail: windowState.attachedToTail,
+      }
+    : computeTailWindow(turnModel.turns, timeline.length);
+  const effectiveWindowRef = useRef(effectiveWindow);
+  effectiveWindowRef.current = effectiveWindow;
+
+  useLayoutEffect(() => {
+    if (timeline.length === 0) {
+      if (windowState.sessionId !== currentSessionId) {
+        setWindowState({
+          sessionId: currentSessionId,
+          initialized: false,
+          start: 0,
+          end: 0,
+          attachedToTail: true,
+        });
+      }
+      return;
     }
-    return -1;
-  }, [timeline, isStreaming]);
-  const lastSessionKeyRef = useRef<string | null>(null);
+    if (windowState.sessionId === currentSessionId && windowState.initialized) {
+      return;
+    }
+    const initial = computeTailWindow(turnModel.turns, timeline.length);
+    setWindowState({
+      sessionId: currentSessionId,
+      initialized: true,
+      ...initial,
+    });
+  }, [currentSessionId, timeline.length, turnModel.turns, windowState.sessionId, windowState.initialized]);
+
+  // Minimal scroll & tail-following state machine for normal DOM flow.
+  const isFollowingRef = useRef(true);
+  const holdAboveBottomRef = useRef(false);
+  const intentionalPauseRef = useRef(false);
+  const touchActiveRef = useRef(false);
+  const touchPauseRef = useRef(false);
+  const pauseOriginTopRef = useRef(0);
+  const pendingStreamPinAfterTouchRef = useRef(false);
+  const lastUserScrollAtRef = useRef(0);
+  const lastWheelScrollAtRef = useRef(0);
+  const lastTouchAtRef = useRef(0);
+  const lastAutoEdgeLoadAtRef = useRef(0);
+  const edgeLoadArmedRef = useRef(true);
+  const lastDownwardIntentAtRef = useRef(0);
+  const lastDownwardScrollAtRef = useRef(0);
+  const ownScrollWritesRef = useRef<ScrollWriteRecord[]>([]);
+  const readingAnchorRef = useRef<DomReadingAnchor | null>(null);
+  const bottomAppendAnchorRef = useRef<BottomAppendAnchor | null>(null);
+  const pendingTopPrependRef = useRef<{
+    cancelSmoothScroll: boolean;
+    wasUnscrollable: boolean;
+    beforeMaxScroll: number;
+    beforeScrollTop: number;
+    phaseAnchorKey: string;
+    beforeOffsetInContent: number | null;
+  } | null>(null);
+  const topPrependGuardRef = useRef<{
+    until: number;
+    beforeScrollTop: number;
+    deltaHeight: number;
+  } | null>(null);
+  const momentumStopRef = useRef<{
+    cancel: () => void;
+    done: () => void;
+  } | null>(null);
+  // While a paused reader bounces at the top, streamed growth would move the
+  // bounce boundary (maxScroll) in column-reverse and shake the bounce.
+  // Absorbing the height delta into the content shell paddings keeps
+  // scrollHeight constant for the duration of the bounce; the paddings are
+  // restored (with a matching scrollTop shift) once the bounce returns into
+  // range.
+  const topBounceRef = useRef(false);
+  const bounceAbsorbRef = useRef<{
+    appliedPaddingBottom: number;
+    appliedPaddingTop: number;
+  } | null>(null);
+  const pendingJumpIndexRef = useRef<number | null>(null);
+  const pendingTailScrollRef = useRef(false);
+  const prevTimelineForAnchorRef = useRef<TimelineItem[] | null>(null);
+  const followStreamVersionRef = useRef(0);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const previousLoadingRef = useRef(loading);
+  const lastPendingUserKeyRef = useRef("");
   const targetSeqScrollKeyRef = useRef("");
-  const targetSeqFrameRef = useRef<number | null>(null);
-  const targetSeqTimerRefs = useRef<number[]>([]);
+  const viewportStickFrameRef = useRef<number | null>(null);
+
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [userSummaryHoverOpen, setUserSummaryHoverOpen] = useState(false);
   const [userSummaryPinnedOpen, setUserSummaryPinnedOpen] = useState(false);
@@ -1618,72 +1855,1054 @@ function SessionViewerInner({
     return status === "complete" || status === "completed" || status === "done";
   }).length;
   const [currentUserMessageIndex, setCurrentUserMessageIndex] = useState(0);
-  const viewportStickFrameRef = useRef<number | null>(null);
+
+  const latestUserIndex = timeline.reduce(
+    (last, item, index) => (item.type === "user_text" ? index : last),
+    -1,
+  );
+  const latestCompletedReplyIndex = useMemo(() => {
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      if (
+        timeline[index].type === "assistant_text" &&
+        (timeline[index + 1]?.type === "user_text" ||
+          (index === timeline.length - 1 && !isStreaming))
+      ) {
+        return index;
+      }
+    }
+    return -1;
+  }, [timeline, isStreaming]);
+
   const toolViewCache = useMemo<ToolCallViewCache>(
     () => ({ expanded: new Map(), details: new Map() }),
     [rootId, sessionKey],
   );
-  const timelineNavigation = useMemo(() => {
-    let userIndex = 0;
-    let previousTimestamp = "";
-    const seqIndices = new Map<number, number>();
-    const userIndices: number[] = [];
-    const pendingQuestionIndices: number[] = [];
-    const rows = timeline.map((item, index) => {
-      const previousUserTime = previousTimestamp;
-      if (item.type === "user_text") {
-        userIndex += 1;
-        previousTimestamp = item.timestamp || "";
-        userIndices.push(index);
-      }
-      if ("seq" in item && item.seq && !seqIndices.has(item.seq)) seqIndices.set(item.seq, index);
-      // Keep unanswered forms mounted so scrolling cannot discard a user's draft.
-      if (item.type === "tool" && isAskUserToolCall(item.toolCall) &&
-          Object.keys(getAskUserAnswers(item.toolCall)).length === 0) {
-        pendingQuestionIndices.push(index);
-      }
-      return { userIndex, previousUserTime };
-    });
-    return { rows, seqIndices, userIndices, pendingQuestionIndices };
+  const duplicatedToolCallIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of timeline) {
+      if (item.type !== "tool") continue;
+      const callId = item.toolCall?.callId || "";
+      if (!callId) continue;
+      counts.set(callId, (counts.get(callId) || 0) + 1);
+    }
+    return new Set(
+      Array.from(counts)
+        .filter(([, count]) => count > 1)
+        .map(([callId]) => callId),
+    );
   }, [timeline]);
-  const virtualized = timeline.length > 100;
-  const virtualizer = useVirtualizer({
-    count: timeline.length,
-    getScrollElement: () => scrollRef.current,
-    enabled: virtualized,
-    getItemKey: (index) => `${rootId}:${sessionKey}:${timeline[index].id || index}`,
-    estimateSize: (index) => timeline[index].type === "tool" ? 40 : 160,
-    overscan: 8,
-    rangeExtractor: (range) => Array.from(new Set([
-      ...defaultRangeExtractor(range), ...timelineNavigation.pendingQuestionIndices,
-    ])).sort((a, b) => a - b),
-    onChange: (instance) => {
-      if (!shouldStickToBottomRef.current || instance.isScrolling) return;
-      if (viewportStickFrameRef.current !== null) cancelAnimationFrame(viewportStickFrameRef.current);
-      viewportStickFrameRef.current = requestAnimationFrame(() => {
-        viewportStickFrameRef.current = null;
-        if (shouldStickToBottomRef.current) stickSessionToBottom();
+  const duplicatedThoughtIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of timeline) {
+      if (item.type !== "thought" || !item.thoughtId) continue;
+      counts.set(item.thoughtId, (counts.get(item.thoughtId) || 0) + 1);
+    }
+    return new Set(
+      Array.from(counts)
+        .filter(([, count]) => count > 1)
+        .map(([thoughtId]) => thoughtId),
+    );
+  }, [timeline]);
+
+  const writeScrollTop = useCallback(
+    (container: HTMLDivElement, top: number, behavior: ScrollBehavior = "auto") => {
+      const now = performance.now();
+      const clamped = clampReverseScrollTop(container, top);
+      const recent = ownScrollWritesRef.current.filter((entry) => now - entry.at < 350);
+      recent.push({ at: now, offset: clamped, rawOffset: top });
+      if (recent.length > 16) {
+        recent.splice(0, recent.length - 16);
+      }
+      ownScrollWritesRef.current = recent;
+      if (behavior === "auto" || behavior === "instant") {
+        container.scrollTop = clamped;
+      } else {
+        container.scrollTo({ top: clamped, behavior });
+      }
+    },
+    [],
+  );
+
+  const cancelMomentumStop = useCallback(() => {
+    const active = momentumStopRef.current;
+    if (!active) {
+      return;
+    }
+    momentumStopRef.current = null;
+    active.cancel();
+  }, []);
+
+  // On iOS WebKit / PWA, writing scrollTop during an active momentum fling
+  // leaves UIKit's deceleration animation running so the transcript either
+  // overwrites our write or keeps gliding after tapping "Jump to bottom".
+  // Briefly toggling overflow-y: hidden across two frames tears down the
+  // native momentum animation; the clientWidth guard skips non-overlay desktop
+  // scrollbars so desktop layouts never shift.
+  const stopScrollMomentum = useCallback(
+    (container: HTMLDivElement | null, onRestored?: () => void) => {
+      if (!container || typeof window === "undefined") {
+        onRestored?.();
+        return;
+      }
+      if (momentumStopRef.current) {
+        momentumStopRef.current.done = () => onRestored?.();
+        onRestored?.();
+        return;
+      }
+      const { style } = container;
+      const prevValue = style.getPropertyValue("overflow-y");
+      const prevPriority = style.getPropertyPriority("overflow-y");
+      const widthBefore = container.clientWidth;
+      style.setProperty("overflow-y", "hidden", "important");
+      if (container.clientWidth !== widthBefore) {
+        style.setProperty("overflow-y", prevValue, prevPriority);
+        onRestored?.();
+        return;
+      }
+      onRestored?.();
+      let frame1: number | null = null;
+      let frame2: number | null = null;
+      const restore = () => {
+        if (
+          style.getPropertyValue("overflow-y") === "hidden" &&
+          style.getPropertyPriority("overflow-y") === "important"
+        ) {
+          style.setProperty("overflow-y", prevValue, prevPriority);
+        }
+      };
+      const entry = {
+        cancel: () => {
+          if (frame1 !== null) window.cancelAnimationFrame(frame1);
+          if (frame2 !== null) window.cancelAnimationFrame(frame2);
+          restore();
+        },
+        done: () => onRestored?.(),
+      };
+      momentumStopRef.current = entry;
+      frame1 = window.requestAnimationFrame(() => {
+        frame1 = null;
+        frame2 = window.requestAnimationFrame(() => {
+          frame2 = null;
+          if (momentumStopRef.current !== entry) {
+            return;
+          }
+          momentumStopRef.current = null;
+          restore();
+          entry.done();
+        });
       });
     },
-  });
+    [],
+  );
 
-  const cancelTargetSeqScroll = () => {
-    if (targetSeqFrameRef.current !== null) {
-      window.cancelAnimationFrame(targetSeqFrameRef.current);
-      targetSeqFrameRef.current = null;
+  const stickSessionToBottom = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      const container = scrollRef.current;
+      if (!container) {
+        return;
+      }
+      holdAboveBottomRef.current = false;
+      pendingStreamPinAfterTouchRef.current = false;
+      writeScrollTop(container, 0, behavior);
+    },
+    [writeScrollTop],
+  );
+
+  const isViewportHeldByUser = useCallback(
+    () =>
+      touchActiveRef.current ||
+      performance.now() - lastUserScrollAtRef.current < SESSION_USER_SCROLL_SETTLE_MS,
+    [],
+  );
+
+  const shouldHoldTailPin = useCallback(() => {
+    if (!holdAboveBottomRef.current) {
+      return isViewportHeldByUser();
     }
-    targetSeqTimerRefs.current.forEach((timer) => window.clearTimeout(timer));
-    targetSeqTimerRefs.current = [];
-  };
+    const container = scrollRef.current;
+    if (container && getDistanceFromBottom(container) <= 8) {
+      holdAboveBottomRef.current = false;
+      return isViewportHeldByUser();
+    }
+    return true;
+  }, [isViewportHeldByUser]);
 
-  const stickSessionToBottom = (behavior: ScrollBehavior = "auto") => {
+  const isNearSessionTail = useCallback(() => {
+    if (!effectiveWindowRef.current.attachedToTail) {
+      return false;
+    }
+    const container = scrollRef.current;
+    if (!container) {
+      return false;
+    }
+    const end = scrollEndRef.current;
+    if (
+      end &&
+      end.getBoundingClientRect().top <= container.getBoundingClientRect().bottom + 8
+    ) {
+      return true;
+    }
+    return getDistanceFromBottom(container) <= sessionTailPaddingBottom + 40;
+  }, [sessionTailPaddingBottom]);
+
+  const captureReadingAnchor = useCallback((): DomReadingAnchor | null => {
+    const container = scrollRef.current;
+    if (!container) {
+      return null;
+    }
+    const containerTop = container.getBoundingClientRect().top;
+    const nodes = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+    );
+    const node =
+      nodes.find((candidate) => candidate.getBoundingClientRect().bottom > containerTop + 1) ||
+      nodes[0];
+    if (!node) {
+      return null;
+    }
+    const index = Number(node.dataset.timelineIndex || "");
+    if (!Number.isInteger(index) || index < 0) {
+      return null;
+    }
+    const entry = turnModelRef.current.entries[index];
+    if (!entry) {
+      return null;
+    }
+    const item = entry.item;
+    return {
+      sessionId: currentSessionIdRef.current,
+      renderKey: entry.renderKey,
+      index,
+      callId: item.type === "tool" ? item.toolCall?.callId || "" : "",
+      thoughtId: item.type === "thought" ? item.thoughtId || "" : "",
+      itemType: item.type,
+      contentHint: "content" in item ? (item.content || "").slice(0, 80) : "",
+      top: node.getBoundingClientRect().top - containerTop,
+      scrollTop: container.scrollTop,
+      clientHeight: container.clientHeight,
+      clamped: false,
+    };
+  }, []);
+
+  // Restore the paddings that absorbed content growth during a top-edge
+  // bounce and shift scrollTop by the same amount so the reader's rows stay
+  // fixed once the bounce has returned into range.
+  const endTopBounceAbsorb = useCallback(() => {
+    topBounceRef.current = false;
+    const absorb = bounceAbsorbRef.current;
+    bounceAbsorbRef.current = null;
+    if (!absorb) {
+      return;
+    }
+    const shell = contentShellRef.current;
+    if (shell) {
+      shell.style.paddingBottom = `${tailPaddingBottomRef.current}px`;
+      shell.style.paddingTop = `${SESSION_CONTENT_PADDING_TOP}px`;
+    }
     const container = scrollRef.current;
     if (!container) {
       return;
     }
-    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    container.scrollTo({ top: maxTop, behavior });
+    const absorbed =
+      tailPaddingBottomRef.current +
+      SESSION_CONTENT_PADDING_TOP -
+      absorb.appliedPaddingBottom -
+      absorb.appliedPaddingTop;
+    if (Math.abs(absorbed) > 0.02) {
+      const target = clampReverseScrollTop(
+        container,
+        container.scrollTop - absorbed,
+      );
+      if (Math.abs(container.scrollTop - target) > 0.02) {
+        writeScrollTop(container, target, "auto");
+      }
+    }
+    readingAnchorRef.current = captureReadingAnchor();
+  }, [captureReadingAnchor, writeScrollTop]);
+
+  const absorbTopBounceGrowth = useCallback((delta: number) => {
+    const shell = contentShellRef.current;
+    if (!shell || Math.abs(delta) <= 0.05) {
+      return;
+    }
+    const baseBottom = tailPaddingBottomRef.current;
+    const baseTop = SESSION_CONTENT_PADDING_TOP;
+    const absorb = bounceAbsorbRef.current;
+    const prevBottom = absorb ? absorb.appliedPaddingBottom : baseBottom;
+    const prevTop = absorb ? absorb.appliedPaddingTop : baseTop;
+    const baseTotal = baseBottom + baseTop;
+    const desiredTotal = Math.max(
+      0,
+      Math.min(baseTotal + 2400, prevBottom + prevTop - delta),
+    );
+    // Growth (desiredTotal < baseTotal) shrinks the bottom padding first so
+    // the visible rows stay put; only then the top padding, which keeps
+    // scrollHeight constant (protecting the bounce boundary) at the cost of
+    // shifting the rows by the excess. Collapse grows the bottom padding.
+    const shrink = Math.max(0, baseTotal - desiredTotal);
+    const bottomShrink = Math.min(baseBottom, shrink);
+    const topShrink = shrink - bottomShrink;
+    const expandedBottom =
+      desiredTotal > baseTotal ? desiredTotal - baseTotal : 0;
+    const nextBottom = baseBottom - bottomShrink + expandedBottom;
+    const nextTop = baseTop - topShrink;
+    bounceAbsorbRef.current = {
+      appliedPaddingBottom: nextBottom,
+      appliedPaddingTop: nextTop,
+    };
+    if (Math.abs(nextBottom - prevBottom) > 0.02) {
+      shell.style.paddingBottom = `${nextBottom}px`;
+    }
+    if (Math.abs(nextTop - prevTop) > 0.02) {
+      shell.style.paddingTop = `${nextTop}px`;
+    }
+  }, []);
+
+  const isTranscriptBouncing = useCallback(
+    (el: HTMLElement | null) =>
+      !!el && (isOverscrollBounce(el) || topBounceRef.current),
+    [],
+  );
+
+  // A re-render can rewrite the content shell's inline shorthand padding
+  // while a top bounce is being absorbed; re-assert the absorbed values.
+  useLayoutEffect(() => {
+    const absorb = bounceAbsorbRef.current;
+    const shell = contentShellRef.current;
+    if (!absorb || !shell) {
+      return;
+    }
+    const appliedBottom = `${absorb.appliedPaddingBottom}px`;
+    if (shell.style.paddingBottom !== appliedBottom) {
+      shell.style.paddingBottom = appliedBottom;
+    }
+    const appliedTop = `${absorb.appliedPaddingTop}px`;
+    if (shell.style.paddingTop !== appliedTop) {
+      shell.style.paddingTop = appliedTop;
+    }
+  });
+
+  const resumeFollowing = useCallback((options?: { holdAboveBottom?: boolean }) => {
+    intentionalPauseRef.current = false;
+    touchPauseRef.current = false;
+    isFollowingRef.current = true;
+    const container = scrollRef.current;
+    holdAboveBottomRef.current =
+      !!options?.holdAboveBottom &&
+      !!container &&
+      getDistanceFromBottom(container) > 8;
+    readingAnchorRef.current = null;
+    if (topSubpixelHeightRef.current !== 2) {
+      topSubpixelHeightRef.current = 2;
+      if (topSubpixelRef.current) {
+        topSubpixelRef.current.style.height = "2px";
+      }
+    }
+    if (tailSubpixelHeightRef.current !== 2) {
+      tailSubpixelHeightRef.current = 2;
+      if (scrollEndRef.current) {
+        scrollEndRef.current.style.height = "2px";
+      }
+    }
+    setShowJumpToLatest(false);
+  }, []);
+
+  const jumpToLatest = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      endTopBounceAbsorb();
+      pendingJumpIndexRef.current = null;
+      bottomAppendAnchorRef.current = null;
+      resumeFollowing();
+      const win = effectiveWindowRef.current;
+      const total = timelineRef.current.length;
+      const needsWindowReset =
+        !win.attachedToTail || win.end - win.start > SESSION_TAIL_KEEP_MAX_ITEMS;
+      if (needsWindowReset) {
+        const tail = computeTailWindow(turnModelRef.current.turns, total);
+        pendingTailScrollRef.current = true;
+        setWindowState({
+          sessionId: currentSessionIdRef.current,
+          initialized: total > 0,
+          ...tail,
+        });
+        stopScrollMomentum(scrollRef.current, () => {
+          if (isFollowingRef.current && !touchActiveRef.current) {
+            stickSessionToBottom("auto");
+          }
+        });
+        return;
+      }
+      stopScrollMomentum(scrollRef.current, () => {
+        if (isFollowingRef.current && !touchActiveRef.current) {
+          stickSessionToBottom(behavior);
+        }
+      });
+    },
+    [endTopBounceAbsorb, resumeFollowing, stickSessionToBottom, stopScrollMomentum],
+  );
+
+  const pauseSessionFollowing = useCallback(() => {
+    readingAnchorRef.current = captureReadingAnchor();
+    if (isFollowingRef.current) {
+      pauseOriginTopRef.current = scrollRef.current?.scrollTop ?? 0;
+    }
+    lastUserScrollAtRef.current = 0;
+    intentionalPauseRef.current = true;
+    touchPauseRef.current = false;
+    isFollowingRef.current = false;
+    holdAboveBottomRef.current = false;
+    pendingStreamPinAfterTouchRef.current = false;
+    pendingJumpIndexRef.current = null;
+    if (viewportStickFrameRef.current !== null) {
+      window.cancelAnimationFrame(viewportStickFrameRef.current);
+      viewportStickFrameRef.current = null;
+    }
+    window.requestAnimationFrame(() => {
+      const container = scrollRef.current;
+      if (!container || isFollowingRef.current) {
+        return;
+      }
+      const distanceFromBottom = getDistanceFromBottom(container);
+      if (!effectiveWindowRef.current.attachedToTail || distanceFromBottom > 40) {
+        setShowJumpToLatest(true);
+      }
+    });
+  }, [captureReadingAnchor]);
+
+  const prepareCollapseAnchor = useCallback(() => {
+    if (isFollowingRef.current) {
+      return;
+    }
+    readingAnchorRef.current = captureReadingAnchor();
+    lastUserScrollAtRef.current = 0;
+  }, [captureReadingAnchor]);
+
+  // Synchronously restore the paused reader's anchored row after content grows
+  // or shrinks below them in column-reverse coordinates, before the browser
+  // paints. Separating user scroll deltas from pure layout shifts lets us cancel
+  // newly appended streaming blocks immediately without a dead zone and without
+  // fighting active user scrolling or top prepends.
+  const reconcileReadingAnchor = useCallback(() => {
+    const container = scrollRef.current;
+    const anchor = readingAnchorRef.current;
+    if (
+      !container ||
+      isFollowingRef.current ||
+      !anchor ||
+      anchor.sessionId !== currentSessionIdRef.current
+    ) {
+      return;
+    }
+    if (isTranscriptBouncing(container)) {
+      return;
+    }
+    const nodes = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+    );
+    if (nodes.length === 0) {
+      return;
+    }
+    const entries = turnModelRef.current.entries;
+    const pickNearest = (candidates: HTMLElement[]) =>
+      candidates.reduce((best, candidate) => {
+        const bestDist = Math.abs(Number(best.dataset.timelineIndex || 0) - anchor.index);
+        const candDist = Math.abs(Number(candidate.dataset.timelineIndex || 0) - anchor.index);
+        return candDist < bestDist ? candidate : best;
+      });
+
+    let matchedNode: HTMLElement | null = null;
+    if (anchor.callId) {
+      const matches = nodes.filter((node) => node.dataset.callId === anchor.callId);
+      if (matches.length > 0) {
+        matchedNode = pickNearest(matches);
+      }
+    }
+    if (!matchedNode && anchor.thoughtId) {
+      const matches = nodes.filter((node) => node.dataset.thoughtId === anchor.thoughtId);
+      if (matches.length > 0) {
+        matchedNode = pickNearest(matches);
+      }
+    }
+    if (!matchedNode && anchor.renderKey) {
+      const exact = nodes.find((node) => node.dataset.anchorKey === anchor.renderKey);
+      if (exact) {
+        const exactIdx = Number(exact.dataset.timelineIndex || -1);
+        const exactItem = entries[exactIdx]?.item;
+        const assistantMatches =
+          anchor.itemType !== "assistant_text" ||
+          !anchor.contentHint ||
+          (!!exactItem &&
+            "content" in exactItem &&
+            (exactItem.content || "").startsWith(anchor.contentHint));
+        if (assistantMatches) {
+          matchedNode = exact;
+        }
+      }
+    }
+    if (!matchedNode && anchor.contentHint) {
+      const matches = nodes.filter((node) => {
+        const idx = Number(node.dataset.timelineIndex || -1);
+        const entryItem = entries[idx]?.item;
+        return (
+          entryItem?.type === anchor.itemType &&
+          "content" in entryItem &&
+          (entryItem.content || "").startsWith(anchor.contentHint)
+        );
+      });
+      if (matches.length > 0) {
+        matchedNode = pickNearest(matches);
+      }
+    }
+    if (!matchedNode) {
+      return;
+    }
+
+    const containerTop = container.getBoundingClientRect().top;
+    const afterTop = matchedNode.getBoundingClientRect().top - containerTop;
+    const maxScroll = getMaxScroll(container);
+    // The browser clamps a column-reverse scrollTop into the shrunken
+    // [-maxScroll, 0] range as soon as content below the reader collapses,
+    // before this layout effect runs. That clamp is a layout consequence, not
+    // the reader scrolling; feeding it into targetTop as a scroll delta pulled
+    // the target above the viewport and scrolled the anchor row away.
+    const anchorScrollTop = Math.max(-maxScroll, Math.min(0, anchor.scrollTop));
+    const targetTop = anchor.clamped
+      ? anchor.top
+      : anchor.top -
+        (container.scrollTop - anchorScrollTop) +
+        (container.clientHeight - anchor.clientHeight);
+    const layoutDelta = afterTop - targetTop;
+    if (Math.abs(layoutDelta) <= 0.02) {
+      return;
+    }
+    const initialScrollTop = container.scrollTop;
+    const desired = initialScrollTop + layoutDelta;
+    // In column-reverse coordinates [-maxScroll, 0], desired > 1 means content
+    // below the reader shrank so the anchor cannot sit at its old offset yet;
+    // clamp toward the anchor so it stays in view, but keep the original
+    // anchor intact (marked clamped) until room returns.
+    //
+    // Try writing the exact desired offset first so engines that support
+    // fractional scrollTop (iOS WebKit / high-DPR compositors) keep native
+    // sub-pixel alignment without touching the bottom spacer.
+    const exactTarget = clampReverseScrollTop(container, desired);
+    if (Math.abs(container.scrollTop - exactTarget) > 0.02) {
+      writeScrollTop(container, exactTarget, "auto");
+    }
+    const withinRange = desired <= 1.5 && desired >= -maxScroll - 1.5;
+    if (withinRange) {
+      let postTop = matchedNode.getBoundingClientRect().top - containerTop;
+      let residual = postTop - targetTop;
+      // On engines that truncate scrollTop toward 0 (e.g. Blink at 1x DPR
+      // where -320.7 truncates to -320, leaving residual = -0.7), step to the
+      // nearest integer so the residual stays within [-0.5, +0.5].
+      if (Math.abs(residual) > 0.5) {
+        const roundedTarget = clampReverseScrollTop(
+          container,
+          Math.round(container.scrollTop + residual),
+        );
+        if (Math.abs(container.scrollTop - roundedTarget) >= 0.5) {
+          writeScrollTop(container, roundedTarget, "auto");
+          postTop = matchedNode.getBoundingClientRect().top - containerTop;
+          residual = postTop - targetTop;
+        }
+      }
+
+      if (
+        scrollEndRef.current &&
+        Math.abs(residual) > 0.02 &&
+        Math.abs(residual) <= 1.5
+      ) {
+        // Blink quantizes scrollTop to integer CSS pixels, while column-reverse
+        // aligns flex children to the fractional bottom height. Absorb the
+        // remaining sub-pixel residual into the bottom spacer, then re-measure
+        // immediately so any WebKit integer scrollOrigin snap (±1px) is
+        // corrected synchronously before paint.
+        const prevHeight = tailSubpixelHeightRef.current;
+        const prevScrollTop = container.scrollTop;
+        const prevAbsResidual = Math.abs(residual);
+
+        let nextHeight = prevHeight + residual;
+        let scrollAdjust = 0;
+        while (nextHeight < 1 && container.scrollTop + scrollAdjust - 1 >= -maxScroll) {
+          nextHeight += 1;
+          scrollAdjust -= 1;
+        }
+        while (nextHeight > 3 && container.scrollTop + scrollAdjust + 1 <= 0) {
+          nextHeight -= 1;
+          scrollAdjust += 1;
+        }
+        nextHeight = Math.max(0.5, Math.min(4, nextHeight));
+        const roundedHeight = Math.round(nextHeight * 1000) / 1000;
+        tailSubpixelHeightRef.current = roundedHeight;
+        scrollEndRef.current.style.height = `${roundedHeight}px`;
+        if (scrollAdjust !== 0) {
+          const adjustedTop = clampReverseScrollTop(
+            container,
+            container.scrollTop + scrollAdjust,
+          );
+          if (Math.abs(container.scrollTop - adjustedTop) > 0.02) {
+            writeScrollTop(container, adjustedTop, "auto");
+          }
+        }
+
+        let afterSpacerResidual =
+          matchedNode.getBoundingClientRect().top - containerTop - targetTop;
+        if (Math.abs(afterSpacerResidual) >= 0.5) {
+          const slipFix = clampReverseScrollTop(
+            container,
+            container.scrollTop + afterSpacerResidual,
+          );
+          if (Math.abs(container.scrollTop - slipFix) > 0.02) {
+            writeScrollTop(container, slipFix, "auto");
+            afterSpacerResidual =
+              matchedNode.getBoundingClientRect().top - containerTop - targetTop;
+          }
+          if (Math.abs(afterSpacerResidual) > 0.5) {
+            const roundedSlipFix = clampReverseScrollTop(
+              container,
+              Math.round(container.scrollTop + afterSpacerResidual),
+            );
+            if (Math.abs(container.scrollTop - roundedSlipFix) >= 0.5) {
+              writeScrollTop(container, roundedSlipFix, "auto");
+              afterSpacerResidual =
+                matchedNode.getBoundingClientRect().top - containerTop - targetTop;
+            }
+          }
+        }
+
+        if (Math.abs(afterSpacerResidual) > prevAbsResidual + 0.05) {
+          tailSubpixelHeightRef.current = prevHeight;
+          scrollEndRef.current.style.height = `${prevHeight}px`;
+          const restoreTop = clampReverseScrollTop(container, prevScrollTop);
+          if (Math.abs(container.scrollTop - restoreTop) > 0.02) {
+            writeScrollTop(container, restoreTop, "auto");
+          }
+        }
+      }
+    }
+    pauseOriginTopRef.current += container.scrollTop - initialScrollTop;
+    if (withinRange) {
+      // Preserve the original anchor.top instead of re-capturing a quantized
+      // post-write offset so sub-pixel rounding never accumulates into drift.
+      const matchedIndex = Number(matchedNode.dataset.timelineIndex || anchor.index);
+      readingAnchorRef.current = {
+        ...anchor,
+        renderKey: matchedNode.dataset.anchorKey || anchor.renderKey,
+        index:
+          Number.isInteger(matchedIndex) && matchedIndex >= 0
+            ? matchedIndex
+            : anchor.index,
+        top: targetTop,
+        scrollTop: container.scrollTop,
+        clientHeight: container.clientHeight,
+        clamped: false,
+      };
+    } else if (!anchor.clamped) {
+      readingAnchorRef.current = { ...anchor, clamped: true };
+    }
+  }, [writeScrollTop]);
+
+  // In a flex-direction: column-reverse scroller, prepending older messages at
+  // the visual top extends the negative scroll range without changing scrollTop
+  // or interrupting native iOS 120fps momentum.
+  const loadEarlier = useCallback(
+    (options?: { auto?: boolean }) => {
+      const auto = options?.auto === true;
+      const win = effectiveWindowRef.current;
+      if (win.start <= 0) {
+        return;
+      }
+      const nextStart = computeEarlierWindowStart(
+        turnModelRef.current.turns,
+        win.start,
+        auto ? 80 : 120,
+        auto ? 100 : 160,
+      );
+      if (nextStart >= win.start) {
+        return;
+      }
+      const now = performance.now();
+      const container = scrollRef.current;
+      // History prepends must not land while the scroller is rubber banding at
+      // the top: extending the negative range mid-bounce turns the bounce
+      // offset into a real scroll position and snaps the reader. Automatic
+      // loads retry once the bounce settles; an explicit button press ends the
+      // bounce absorb first and proceeds.
+      if (container && isTranscriptBouncing(container)) {
+        if (auto) {
+          return;
+        }
+        endTopBounceAbsorb();
+      }
+      const content = scrollEndRef.current?.parentElement || null;
+      const isRecentTouch =
+        touchActiveRef.current ||
+        (lastTouchAtRef.current > 0 &&
+          lastTouchAtRef.current >= lastWheelScrollAtRef.current &&
+          now - lastTouchAtRef.current < 5000);
+      const beforeMaxScroll = container ? getMaxScroll(container) : 0;
+      const cancelSmoothScroll = !isRecentTouch;
+      let phaseAnchorKey = "";
+      let beforeOffsetInContent: number | null = null;
+      if (!cancelSmoothScroll && container && content && beforeMaxScroll > 1) {
+        const containerTop = container.getBoundingClientRect().top;
+        const nodes = Array.from(
+          container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+        );
+        const visibleNode =
+          nodes.find((candidate) => candidate.getBoundingClientRect().bottom > containerTop + 1) ||
+          nodes[nodes.length - 1];
+        if (visibleNode?.dataset.anchorKey) {
+          phaseAnchorKey = visibleNode.dataset.anchorKey;
+          beforeOffsetInContent =
+            visibleNode.getBoundingClientRect().top -
+            content.getBoundingClientRect().top;
+        }
+      }
+      pendingTopPrependRef.current = {
+        // Only run the Blink compositor wheel smooth-scroll 1px nudge on
+        // non-touch top prepends — never during iOS touch momentum where
+        // poking scrollTop causes UIScrollView jitter.
+        cancelSmoothScroll,
+        wasUnscrollable: beforeMaxScroll <= 1,
+        beforeMaxScroll,
+        beforeScrollTop: container ? container.scrollTop : 0,
+        phaseAnchorKey,
+        beforeOffsetInContent,
+      };
+      if (!readingAnchorRef.current) {
+        readingAnchorRef.current = captureReadingAnchor();
+      }
+      isFollowingRef.current = false;
+      touchPauseRef.current = false;
+      holdAboveBottomRef.current = false;
+      pendingStreamPinAfterTouchRef.current = false;
+      lastAutoEdgeLoadAtRef.current = now;
+      setWindowState({
+        sessionId: currentSessionIdRef.current,
+        initialized: true,
+        start: nextStart,
+        end: win.end,
+        attachedToTail: win.attachedToTail,
+      });
+    },
+    [captureReadingAnchor, endTopBounceAbsorb],
+  );
+
+  const loadNewer = useCallback(() => {
+    const win = effectiveWindowRef.current;
+    const total = timelineRef.current.length;
+    if (win.attachedToTail || win.end >= total) {
+      return;
+    }
+    const next = computeNewerWindowEnd(turnModelRef.current.turns, win.end, total);
+    const container = scrollRef.current;
+    if (container) {
+      const containerTop = container.getBoundingClientRect().top;
+      const firstVisible =
+        Array.from(
+          container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+        ).find((node) => node.getBoundingClientRect().bottom > containerTop + 1) ||
+        container.querySelector<HTMLElement>("[data-timeline-index]");
+      if (firstVisible?.dataset.anchorKey) {
+        bottomAppendAnchorRef.current = {
+          anchorKey: firstVisible.dataset.anchorKey,
+          beforeTop: firstVisible.getBoundingClientRect().top - containerTop,
+        };
+      }
+    }
+    touchPauseRef.current = false;
+    lastAutoEdgeLoadAtRef.current = performance.now();
+    setWindowState({
+      sessionId: currentSessionIdRef.current,
+      initialized: true,
+      start: win.start,
+      end: next.end,
+      attachedToTail: next.attachedToTail,
+    });
+  }, []);
+
+  const scrollNodeToCenter = useCallback(
+    (container: HTMLDivElement, node: HTMLElement) => {
+      const containerRect = container.getBoundingClientRect();
+      const nodeRect = node.getBoundingClientRect();
+      const desired =
+        container.scrollTop +
+        nodeRect.top -
+        containerRect.top -
+        container.clientHeight / 2 +
+        nodeRect.height / 2;
+      const clamped = clampReverseScrollTop(container, desired);
+      writeScrollTop(container, clamped, "auto");
+      setShowJumpToLatest(
+        !effectiveWindowRef.current.attachedToTail || Math.max(0, -clamped) > 40,
+      );
+      readingAnchorRef.current = captureReadingAnchor();
+    },
+    [captureReadingAnchor, writeScrollTop],
+  );
+
+  const jumpToTimelineIndex = useCallback(
+    (targetIndex: number) => {
+      const total = timelineRef.current.length;
+      if (targetIndex < 0 || targetIndex >= total) {
+        return;
+      }
+      endTopBounceAbsorb();
+      intentionalPauseRef.current = true;
+      touchPauseRef.current = false;
+      isFollowingRef.current = false;
+      holdAboveBottomRef.current = false;
+      pendingStreamPinAfterTouchRef.current = false;
+      bottomAppendAnchorRef.current = null;
+      const win = effectiveWindowRef.current;
+      const container = scrollRef.current;
+      if (targetIndex >= win.start && targetIndex < win.end && container) {
+        const node = container.querySelector<HTMLElement>(
+          `[data-timeline-index="${targetIndex}"]`,
+        );
+        if (node) {
+          stopScrollMomentum(container, () => {
+            const latestContainer = scrollRef.current;
+            const latestNode = latestContainer?.querySelector<HTMLElement>(
+              `[data-timeline-index="${targetIndex}"]`,
+            );
+            if (latestContainer && latestNode && !touchActiveRef.current) {
+              scrollNodeToCenter(latestContainer, latestNode);
+            }
+          });
+          return;
+        }
+      }
+      pendingJumpIndexRef.current = targetIndex;
+      stopScrollMomentum(container);
+      const nextWin = computeJumpWindow(turnModelRef.current.turns, targetIndex, total);
+      setWindowState({
+        sessionId: currentSessionIdRef.current,
+        initialized: true,
+        ...nextWin,
+      });
+      setShowJumpToLatest(true);
+    },
+    [endTopBounceAbsorb, scrollNodeToCenter, stopScrollMomentum],
+  );
+
+  const submitEdit = async () => {
+    if (!rootId || !sessionKey || !editingMessage?.content.trim() || editSubmitting.current) {
+      return;
+    }
+    const version = editVersion.current;
+    editSubmitting.current = true;
+    setSavingEdit(true);
+    setEditError("");
+    try {
+      await sessionService.editMessage(
+        rootId,
+        sessionKey,
+        editingMessage.seq,
+        editingMessage.content,
+        editingMessage.original,
+        editingMessage.timestamp,
+      );
+      if (version === editVersion.current) {
+        setEditingMessage(null);
+        jumpToLatest("auto");
+        window.requestAnimationFrame(() => {
+          if (isFollowingRef.current) {
+            stickSessionToBottom("auto");
+          }
+        });
+      }
+    } catch (error) {
+      if (version === editVersion.current) {
+        setEditError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (version === editVersion.current) {
+        editSubmitting.current = false;
+        setSavingEdit(false);
+      }
+    }
   };
+
+  // Synchronous pre-paint scroll reconciliation for:
+  // 1) jumping to a target index after a window shift,
+  // 2) returning to the tail after resetting the window,
+  // 3) preserving scroll position when appending newer history in a detached jump window,
+  // 4) holding a paused reader's viewport row across completion/re-sync edits.
+  useLayoutEffect(() => {
+    const prevTimeline = prevTimelineForAnchorRef.current;
+    prevTimelineForAnchorRef.current = timeline;
+    const container = scrollRef.current;
+    if (!container) {
+      return;
+    }
+
+    if (pendingJumpIndexRef.current !== null) {
+      const targetIndex = pendingJumpIndexRef.current;
+      const node = container.querySelector<HTMLElement>(
+        `[data-timeline-index="${targetIndex}"]`,
+      );
+      if (node) {
+        pendingJumpIndexRef.current = null;
+        scrollNodeToCenter(container, node);
+      }
+      return;
+    }
+
+    if (pendingTailScrollRef.current) {
+      pendingTailScrollRef.current = false;
+      if (isFollowingRef.current) {
+        stickSessionToBottom("auto");
+      }
+      return;
+    }
+
+    if (bottomAppendAnchorRef.current) {
+      const anchor = bottomAppendAnchorRef.current;
+      bottomAppendAnchorRef.current = null;
+      const containerTop = container.getBoundingClientRect().top;
+      const node = Array.from(
+        container.querySelectorAll<HTMLElement>("[data-anchor-key]"),
+      ).find((candidate) => candidate.dataset.anchorKey === anchor.anchorKey);
+      if (node) {
+        const delta = node.getBoundingClientRect().top - containerTop - anchor.beforeTop;
+        if (Math.abs(delta) > 0.5) {
+          writeScrollTop(container, container.scrollTop + delta, "auto");
+        }
+      }
+      readingAnchorRef.current = captureReadingAnchor();
+      return;
+    }
+
+    if (pendingTopPrependRef.current) {
+      const prepend = pendingTopPrependRef.current;
+      pendingTopPrependRef.current = null;
+      // Keep the height prepended above visible rows an exact integer so
+      // WebKit's integer column-reverse scrollOrigin and every visible line's
+      // sub-pixel glyph phase stay identical across incremental history loads.
+      const content = scrollEndRef.current?.parentElement || null;
+      if (
+        !prepend.wasUnscrollable &&
+        prepend.phaseAnchorKey &&
+        prepend.beforeOffsetInContent !== null &&
+        content &&
+        topSubpixelRef.current
+      ) {
+        const nodes = Array.from(
+          container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+        );
+        const matchedNode = nodes.find(
+          (node) => node.dataset.anchorKey === prepend.phaseAnchorKey,
+        );
+        if (matchedNode) {
+          const afterOffsetInContent =
+            matchedNode.getBoundingClientRect().top -
+            content.getBoundingClientRect().top;
+          const prependedDelta =
+            afterOffsetInContent - prepend.beforeOffsetInContent;
+          const frac = prependedDelta - Math.round(prependedDelta);
+          if (Math.abs(frac) > 0.01) {
+            let nextHeight = topSubpixelHeightRef.current - frac;
+            while (nextHeight < 1) {
+              nextHeight += 1;
+            }
+            while (nextHeight > 3) {
+              nextHeight -= 1;
+            }
+            const roundedHeight = Math.round(nextHeight * 1000) / 1000;
+            topSubpixelHeightRef.current = roundedHeight;
+            topSubpixelRef.current.style.height = `${roundedHeight}px`;
+          }
+        }
+      }
+      // On desktop Blink with threaded compositing, prepending older messages
+      // in column-reverse grows maxScroll while an active compositor wheel
+      // scroll still holds a physical offset computed against the old maxScroll.
+      // Assigning container.scrollTop = container.scrollTop short-circuits in
+      // Blink (new_offset == current_offset) and skips pushing a main-thread
+      // scroll override to the compositor, letting the next compositor sync
+      // teleport the viewport upward by the entire prepended height. A 1px
+      // round-trip nudge forces Blink to commit the updated main-thread offset
+      // and cancel any stale smooth-scroll target before paint.
+      if (prepend.cancelSmoothScroll) {
+        const afterMaxScroll = getMaxScroll(container);
+        const deltaHeight = afterMaxScroll - prepend.beforeMaxScroll;
+        let curTop = container.scrollTop;
+        if (
+          deltaHeight >= 200 &&
+          !prepend.wasUnscrollable &&
+          curTop < prepend.beforeScrollTop - deltaHeight * 0.5
+        ) {
+          curTop = clampReverseScrollTop(container, curTop + deltaHeight);
+        }
+        if (afterMaxScroll >= 1) {
+          const nudgeTop = curTop <= -afterMaxScroll + 0.5 ? curTop + 1 : curTop - 1;
+          writeScrollTop(container, nudgeTop, "auto");
+          writeScrollTop(container, curTop, "auto");
+        }
+        if (deltaHeight >= 200 && !prepend.wasUnscrollable) {
+          topPrependGuardRef.current = {
+            until: performance.now() + 250,
+            beforeScrollTop: curTop,
+            deltaHeight,
+          };
+        }
+      }
+      if (prepend.wasUnscrollable && !isFollowingRef.current) {
+        readingAnchorRef.current = captureReadingAnchor();
+      }
+    }
+
+    if (
+      prevTimeline === null ||
+      prevTimeline === timeline ||
+      isFollowingRef.current
+    ) {
+      return;
+    }
+
+    reconcileReadingAnchor();
+  }, [
+    timeline,
+    turnModel,
+    effectiveWindow.start,
+    effectiveWindow.end,
+    currentSessionId,
+    captureReadingAnchor,
+    reconcileReadingAnchor,
+    scrollNodeToCenter,
+    stickSessionToBottom,
+    writeScrollTop,
+  ]);
+
+  // Sending a message always returns the view to the tail.
+  useEffect(() => {
+    let pendingUserId = "";
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const item = timeline[index];
+      if (item.type === "user_text" && item.pendingAck) {
+        pendingUserId = item.id;
+        break;
+      }
+    }
+    if (!pendingUserId) {
+      return;
+    }
+    const key = `${sessionKey || ""}:${pendingUserId}`;
+    if (lastPendingUserKeyRef.current === key) {
+      return;
+    }
+    lastPendingUserKeyRef.current = key;
+    jumpToLatest("auto");
+    const frame = window.requestAnimationFrame(() => {
+      if (isFollowingRef.current) {
+        stickSessionToBottom("auto");
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [timeline, sessionKey, jumpToLatest, stickSessionToBottom]);
 
   useEffect(() => {
     onFileClickRef.current = onFileClick;
@@ -1710,6 +2929,24 @@ function SessionViewerInner({
     setUserSummaryHoverOpen(false);
     setUserSummaryPinnedOpen(false);
     setCurrentUserMessageIndex(0);
+    readingAnchorRef.current = null;
+    if (topSubpixelHeightRef.current !== 2) {
+      topSubpixelHeightRef.current = 2;
+      if (topSubpixelRef.current) {
+        topSubpixelRef.current.style.height = "2px";
+      }
+    }
+    if (tailSubpixelHeightRef.current !== 2) {
+      tailSubpixelHeightRef.current = 2;
+      if (scrollEndRef.current) {
+        scrollEndRef.current.style.height = "2px";
+      }
+    }
+    bottomAppendAnchorRef.current = null;
+    pendingTopPrependRef.current = null;
+    topPrependGuardRef.current = null;
+    pendingJumpIndexRef.current = null;
+    cancelMomentumStop();
     relatedFilesDefaultStateRef.current = "";
     Object.values(copyResetTimersRef.current).forEach((timer) =>
       window.clearTimeout(timer),
@@ -1732,7 +2969,10 @@ function SessionViewerInner({
   const userMessageSummaries = useMemo(
     () =>
       timeline
-        .filter((item): item is TimelineItem & { type: "user_text"; id: string; content: string } => item.type === "user_text")
+        .filter(
+          (item): item is TimelineItem & { type: "user_text"; id: string; content: string } =>
+            item.type === "user_text",
+        )
         .map((item, index) => ({
           id: item.id || `user-${index}`,
           index: index + 1,
@@ -1741,33 +2981,26 @@ function SessionViewerInner({
     [timeline, t],
   );
   const userSummaryOpen = userSummaryHoverOpen || userSummaryPinnedOpen;
+  const userSummaryOpenRef = useRef(userSummaryOpen);
+  userSummaryOpenRef.current = userSummaryOpen;
 
   const readCurrentUserMessageIndex = useCallback(() => {
     const container = scrollRef.current;
     if (!container) {
       return 0;
     }
-    if (virtualized) {
-      const first = virtualizer.getVirtualItems().find((item) => item.end >= container.scrollTop - 24);
-      return first ? Math.max(1, timelineNavigation.rows[first.index]?.userIndex || 0) : 0;
-    }
-    const nodes = Array.from(
-      container.querySelectorAll<HTMLElement>("[data-user-message-index]"),
-    );
-    if (nodes.length === 0) {
-      return 0;
-    }
     const containerRect = container.getBoundingClientRect();
     const viewportTop = containerRect.top;
     const viewportBottom = containerRect.bottom;
+    const nodes = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-user-message-index]"),
+    );
     let firstVisible = 0;
     let firstFullyEntered = 0;
     let lastBeforeViewport = 0;
     for (const node of nodes) {
       const index = Number(node.dataset.userMessageIndex || 0);
-      if (!index) {
-        continue;
-      }
+      if (!index) continue;
       const rect = node.getBoundingClientRect();
       if (rect.bottom < viewportTop) {
         lastBeforeViewport = index;
@@ -1784,82 +3017,67 @@ function SessionViewerInner({
         firstFullyEntered = index;
       }
     }
-    return (
-      firstFullyEntered ||
-      firstVisible ||
-      lastBeforeViewport ||
-      Number(nodes[0]?.dataset.userMessageIndex || 0)
-    );
-  }, [virtualized, virtualizer, timelineNavigation]);
+    if (firstFullyEntered || firstVisible || lastBeforeViewport) {
+      return firstFullyEntered || firstVisible || lastBeforeViewport;
+    }
+    // Windowed slice may start mid-turn (after the turn's user bubble).
+    const firstRow = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+    ).find((node) => node.getBoundingClientRect().bottom >= viewportTop);
+    if (firstRow) {
+      const rowIdx = Number(firstRow.dataset.timelineIndex || -1);
+      const userIdx = turnModelRef.current.entries[rowIdx]?.userIndex || 0;
+      if (userIdx > 0) {
+        return userIdx;
+      }
+    }
+    return Number(nodes[0]?.dataset.userMessageIndex || 0);
+  }, []);
 
   const refreshCurrentUserMessageIndex = useCallback(() => {
     setCurrentUserMessageIndex(readCurrentUserMessageIndex());
   }, [readCurrentUserMessageIndex]);
+  const refreshCurrentUserMessageIndexRef = useRef(refreshCurrentUserMessageIndex);
+  refreshCurrentUserMessageIndexRef.current = refreshCurrentUserMessageIndex;
 
   const scrollToUserMessageSummary = (index: number) => {
-    if (virtualized) {
-      const target = timelineNavigation.userIndices[index - 1];
-      if (target === undefined) return;
-      shouldStickToBottomRef.current = false;
-      cancelTargetSeqScroll();
-      virtualizer.scrollToIndex(target, { align: "center" });
-      setShowJumpToLatest(true);
-      setUserSummaryPinnedOpen(false);
-      setUserSummaryHoverOpen(false);
-      setCurrentUserMessageIndex(index);
+    const target = turnModel.userIndices[index - 1];
+    if (target === undefined) {
       return;
     }
-    const container = scrollRef.current;
-    if (!container) {
-      return;
-    }
-    const node = container.querySelector<HTMLElement>(
-      `[data-user-message-index="${index}"]`,
-    );
-    if (!node) {
-      return;
-    }
-    shouldStickToBottomRef.current = false;
-    cancelTargetSeqScroll();
-    const containerRect = container.getBoundingClientRect();
-    const nodeRect = node.getBoundingClientRect();
-    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    const nextTop = Math.max(
-      0,
-      Math.min(
-        maxTop,
-        container.scrollTop +
-          nodeRect.top -
-          containerRect.top -
-          container.clientHeight / 2 +
-          nodeRect.height / 2,
-      ),
-    );
-    container.scrollTop = nextTop;
-    setShowJumpToLatest(nextTop < maxTop - 40);
+    jumpToTimelineIndex(target);
     setUserSummaryPinnedOpen(false);
     setUserSummaryHoverOpen(false);
     setCurrentUserMessageIndex(index);
   };
 
   useEffect(() => {
-    if (!userSummaryOpen) {
+    if (!userSummaryOpen || !currentUserMessageIndex) {
       return;
     }
-    const nextIndex = readCurrentUserMessageIndex();
-    setCurrentUserMessageIndex(nextIndex);
-    if (!nextIndex) {
+    const list = userSummaryListRef.current;
+    const scroller = list?.parentElement;
+    const item = list?.querySelector<HTMLElement>(
+      `[data-user-summary-index="${currentUserMessageIndex}"]`,
+    );
+    if (!scroller || !item) {
       return;
     }
-    const frame = window.requestAnimationFrame(() => {
-      const list = userSummaryListRef.current;
-      const item = list?.querySelector<HTMLElement>(
-        `[data-user-summary-index="${nextIndex}"]`,
-      );
-      item?.scrollIntoView({ block: "center" });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [readCurrentUserMessageIndex, userSummaryOpen, userMessageSummaries.length]);
+    const itemRect = item.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    scroller.scrollTop = Math.max(
+      0,
+      Math.min(
+        maxTop,
+        scroller.scrollTop +
+          itemRect.top -
+          scrollerRect.top -
+          scroller.clientHeight / 2 +
+          itemRect.height / 2,
+      ),
+    );
+  }, [currentUserMessageIndex, userSummaryOpen]);
 
   useEffect(() => {
     if (!userSummaryOpen) {
@@ -1883,45 +3101,92 @@ function SessionViewerInner({
         window.clearTimeout(timer),
       );
       copyResetTimersRef.current = {};
-      if (targetSeqFrameRef.current !== null) {
-        window.cancelAnimationFrame(targetSeqFrameRef.current);
-        targetSeqFrameRef.current = null;
-      }
       if (viewportStickFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportStickFrameRef.current);
         viewportStickFrameRef.current = null;
       }
-      targetSeqTimerRefs.current.forEach((timer) => window.clearTimeout(timer));
-      targetSeqTimerRefs.current = [];
+      cancelMomentumStop();
     };
-  }, []);
+  }, [cancelMomentumStop]);
 
-  useEffect(() => {
+
+  // Follow session switches, initial loads, and genuine streamed content.
+  useLayoutEffect(() => {
     const container = scrollRef.current;
-    if (!container) {
+    if (!container || !scrollEndRef.current) {
       return;
     }
-    if (!scrollEndRef.current) {
-      return;
-    }
-    const nextKey = sessionKey;
-    const isSessionChanged = lastSessionKeyRef.current !== nextKey;
-    if (isSessionChanged) {
-      lastSessionKeyRef.current = nextKey;
-      shouldStickToBottomRef.current = true;
-    }
-    if (shouldStickToBottomRef.current) {
-      stickSessionToBottom("auto");
-    }
-  }, [sessionKey, timeline, isStreaming, streamVersion, slashCommandResult]);
+    const loadingFinished = previousLoadingRef.current && !loading;
+    previousLoadingRef.current = loading;
+    const isSessionChanged = lastSessionIdRef.current !== currentSessionId;
+    const streamedContent =
+      !isSessionChanged && streamVersion > followStreamVersionRef.current;
+    followStreamVersionRef.current = streamVersion;
 
+    if (isSessionChanged) {
+      lastSessionIdRef.current = currentSessionId;
+      lastUserScrollAtRef.current = 0;
+      lastDownwardIntentAtRef.current = 0;
+      lastDownwardScrollAtRef.current = 0;
+      pendingStreamPinAfterTouchRef.current = false;
+      ownScrollWritesRef.current = [];
+      resumeFollowing();
+    }
+
+    const pendingTargetSeq =
+      !!targetSeq &&
+      targetSeqScrollKeyRef.current !==
+        `${sessionKey || ""}:${targetSeq}:${targetSeqRequestKey}` &&
+      turnModel.seqIndices.has(targetSeq);
+    if (pendingTargetSeq) {
+      return;
+    }
+
+    if (!isFollowingRef.current) {
+      return;
+    }
+    if (!effectiveWindowRef.current.attachedToTail) {
+      return;
+    }
+    if (holdAboveBottomRef.current && !streamedContent && !isSessionChanged && !loadingFinished) {
+      return;
+    }
+    if (!isSessionChanged && !loadingFinished && touchActiveRef.current) {
+      if (streamedContent) {
+        pendingStreamPinAfterTouchRef.current = true;
+      }
+      return;
+    }
+    // Let an active iOS rubber-band bounce settle on its own: writing
+    // scrollTop on every streamed chunk fights the bounce animation. The
+    // scroller is already at the tail, so it returns to scrollTop 0.
+    if (!isSessionChanged && isTranscriptBouncing(container)) {
+      return;
+    }
+    stickSessionToBottom("auto");
+  }, [
+    currentSessionId,
+    sessionKey,
+    timeline,
+    isStreaming,
+    streamVersion,
+    slashCommandResult,
+    loading,
+    targetSeq,
+    targetSeqRequestKey,
+    turnModel,
+    resumeFollowing,
+    stickSessionToBottom,
+  ]);
+
+  // Keep the tail pinned when visualViewport (iOS keyboard) or safe areas change.
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || typeof window === "undefined") {
       return;
     }
     const queueStickToBottom = () => {
-      if (!shouldStickToBottomRef.current) {
+      if (!isFollowingRef.current || !effectiveWindowRef.current.attachedToTail) {
         return;
       }
       if (viewportStickFrameRef.current !== null) {
@@ -1929,7 +3194,12 @@ function SessionViewerInner({
       }
       viewportStickFrameRef.current = window.requestAnimationFrame(() => {
         viewportStickFrameRef.current = null;
-        if (!shouldStickToBottomRef.current) {
+        if (
+          !isFollowingRef.current ||
+          !effectiveWindowRef.current.attachedToTail ||
+          shouldHoldTailPin() ||
+          isTranscriptBouncing(container)
+        ) {
           return;
         }
         stickSessionToBottom("auto");
@@ -1941,74 +3211,466 @@ function SessionViewerInner({
     return () => {
       window.visualViewport?.removeEventListener("resize", queueStickToBottom);
       window.visualViewport?.removeEventListener("scroll", queueStickToBottom);
-      window.removeEventListener("mindfs:safe-area-updated", queueStickToBottom as EventListener);
+      window.removeEventListener(
+        "mindfs:safe-area-updated",
+        queueStickToBottom as EventListener,
+      );
       if (viewportStickFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportStickFrameRef.current);
         viewportStickFrameRef.current = null;
       }
     };
-  }, [sessionKey]);
+  }, [sessionKey, shouldHoldTailPin, stickSessionToBottom]);
 
+  // User scroll & touch gesture listener for the column-reverse transcript.
   useEffect(() => {
     const el = scrollRef.current;
+    touchActiveRef.current = false;
     if (!el) {
-      shouldStickToBottomRef.current = true;
-      setShowJumpToLatest(false);
+      resumeFollowing();
       return;
     }
     let lastScrollTop = el.scrollTop;
     let lastScrollHeight = el.scrollHeight;
-    let lastClientHeight = el.clientHeight;
     let touchY: number | null = null;
-    const pauseFollowing = () => {
-      shouldStickToBottomRef.current = false;
-      setShowJumpToLatest(true);
-      cancelTargetSeqScroll();
+    let touchStartTop: number | null = null;
+    let touchStartedInNestedScroller = false;
+    let settleTimer: number | null = null;
+    let edgeLoadTimer: number | null = null;
+    let topBounceTimer: number | null = null;
+    const bottomSlop = 8;
+    const atBottom = () =>
+      effectiveWindowRef.current.attachedToTail &&
+      getDistanceFromBottom(el) <= bottomSlop;
+    const hasNestedVerticalScroller = (target: EventTarget | null): boolean => {
+      let node = target instanceof Element ? target : null;
+      while (node && node !== el) {
+        const overflowY = window.getComputedStyle(node).overflowY;
+        if (
+          (overflowY === "auto" || overflowY === "scroll") &&
+          node.scrollHeight > node.clientHeight + 1
+        ) {
+          return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+    const wheelHitsNestedScroller = (
+      target: EventTarget | null,
+      deltaY: number,
+    ): boolean => {
+      let node = target instanceof Element ? target : null;
+      while (node && node !== el) {
+        const overflowY = window.getComputedStyle(node).overflowY;
+        if (
+          (overflowY === "auto" || overflowY === "scroll") &&
+          node.scrollHeight > node.clientHeight + 1
+        ) {
+          const maxTop = node.scrollHeight - node.clientHeight;
+          if (deltaY < 0 ? node.scrollTop > 1 : node.scrollTop < maxTop - 1) {
+            return true;
+          }
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+    const clearEdgeLoadTimer = () => {
+      if (edgeLoadTimer !== null) {
+        window.clearTimeout(edgeLoadTimer);
+        edgeLoadTimer = null;
+      }
+    };
+    // Safety net for a top bounce whose final scroll event never arrives (or
+    // is coalesced away): once the scroller is no longer past the top edge the
+    // absorbed padding must be restored.
+    const scheduleTopBounceEndCheck = () => {
+      if (topBounceTimer !== null) {
+        return;
+      }
+      topBounceTimer = window.setTimeout(() => {
+        topBounceTimer = null;
+        if (!topBounceRef.current) {
+          return;
+        }
+        if (!isTopOverscrollBounce(el)) {
+          endTopBounceAbsorb();
+          return;
+        }
+        scheduleTopBounceEndCheck();
+      }, 160);
+    };
+    const edgeLoadThreshold = () =>
+      Math.max(SESSION_EDGE_LOAD_MIN_PX, Math.round(el.clientHeight * 1.2));
+    const tryLoadEarlier = () => {
+      if (isFollowingRef.current || momentumStopRef.current !== null) {
+        return false;
+      }
+      const now = performance.now();
+      if (now - lastAutoEdgeLoadAtRef.current < SESSION_EDGE_LOAD_COOLDOWN_MS) {
+        return false;
+      }
+      const win = effectiveWindowRef.current;
+      const distTopSigned = getMaxScroll(el) + el.scrollTop;
+      if (distTopSigned >= 0 && distTopSigned <= edgeLoadThreshold() && win.start > 0) {
+        loadEarlier({ auto: true });
+        return true;
+      }
+      return false;
+    };
+    const tryLoadNewer = () => {
+      if (
+        touchActiveRef.current ||
+        isFollowingRef.current ||
+        !edgeLoadArmedRef.current ||
+        momentumStopRef.current !== null
+      ) {
+        return false;
+      }
+      const now = performance.now();
+      if (now - lastAutoEdgeLoadAtRef.current < SESSION_EDGE_LOAD_COOLDOWN_MS) {
+        return false;
+      }
+      const win = effectiveWindowRef.current;
+      if (!win.attachedToTail && getDistanceFromBottom(el) <= edgeLoadThreshold()) {
+        edgeLoadArmedRef.current = false;
+        loadNewer();
+        return true;
+      }
+      return false;
+    };
+    const scheduleEdgeLoad = (waitMs = SESSION_EDGE_LOAD_SETTLE_MS) => {
+      clearEdgeLoadTimer();
+      edgeLoadTimer = window.setTimeout(() => {
+        edgeLoadTimer = null;
+        // Prepending older history extends the negative scroll range; doing
+        // that while the scroller is still rubber-banding converts the bounce
+        // offset into a real position and snaps the viewport. Wait for the
+        // bounce to settle first.
+        if (isTranscriptBouncing(el)) {
+          if (!touchActiveRef.current) {
+            scheduleEdgeLoad();
+          }
+          return;
+        }
+        const sinceWheel = performance.now() - lastWheelScrollAtRef.current;
+        if (
+          !touchActiveRef.current &&
+          sinceWheel < SESSION_EDGE_LOAD_SETTLE_MS &&
+          getDistanceFromTop(el) > 120
+        ) {
+          scheduleEdgeLoad(Math.max(40, SESSION_EDGE_LOAD_SETTLE_MS - sinceWheel));
+          return;
+        }
+        if (!tryLoadEarlier()) {
+          tryLoadNewer();
+        }
+      }, waitMs);
+    };
+    const resumeFollowingAtBottom = () => {
+      if (
+        touchActiveRef.current ||
+        intentionalPauseRef.current ||
+        !touchPauseRef.current ||
+        !effectiveWindowRef.current.attachedToTail
+      ) {
+        return;
+      }
+      if (isTranscriptBouncing(el)) {
+        settleFollowing();
+        return;
+      }
+      let strayOrGrowth = false;
+      if (!atBottom()) {
+        const movedUpSincePause = el.scrollTop < pauseOriginTopRef.current - bottomSlop;
+        if (movedUpSincePause) {
+          const now = performance.now();
+          const returnedDown =
+            now - lastDownwardIntentAtRef.current < 600 &&
+            now - lastDownwardScrollAtRef.current < 600;
+          if (!returnedDown || !isNearSessionTail()) {
+            // The reader genuinely scrolled upward away from the tail; this
+            // pause is no longer a potential stray tap.
+            touchPauseRef.current = false;
+            return;
+          }
+        } else {
+          // A tap that never moved the transcript upward is not a reading pause.
+          strayOrGrowth = true;
+        }
+      }
+      resumeFollowing({ holdAboveBottom: !strayOrGrowth });
+      if (strayOrGrowth) {
+        stickSessionToBottom("auto");
+      }
+    };
+    const settleFollowing = () => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        if (!isFollowingRef.current) {
+          resumeFollowingAtBottom();
+        }
+      }, 150);
+    };
+    const pauseFollowing = (fromTouch: boolean) => {
+      if (isFollowingRef.current) {
+        // iOS applies a swipe in the compositor before touchmove fires; record
+        // the higher of touchStartTop and current scrollTop as the pause origin.
+        pauseOriginTopRef.current =
+          fromTouch && touchStartTop !== null
+            ? Math.max(el.scrollTop, touchStartTop)
+            : el.scrollTop;
+        intentionalPauseRef.current = false;
+        touchPauseRef.current = fromTouch;
+      }
+      isFollowingRef.current = false;
+      holdAboveBottomRef.current = false;
+      pendingStreamPinAfterTouchRef.current = false;
+      pendingJumpIndexRef.current = null;
       if (viewportStickFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportStickFrameRef.current);
         viewportStickFrameRef.current = null;
       }
+      setShowJumpToLatest(!atBottom());
+      readingAnchorRef.current = captureReadingAnchor();
+      settleFollowing();
     };
     const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0) pauseFollowing();
+      clearEdgeLoadTimer();
+      cancelMomentumStop();
+      edgeLoadArmedRef.current = true;
+      ownScrollWritesRef.current = [];
+      lastWheelScrollAtRef.current = performance.now();
+      if (wheelHitsNestedScroller(event.target, event.deltaY)) {
+        return;
+      }
+      if (event.deltaY < 0) {
+        pauseFollowing(false);
+        const now = performance.now();
+        if (
+          getMaxScroll(el) <= 1 &&
+          effectiveWindowRef.current.start > 0 &&
+          (lastAutoEdgeLoadAtRef.current === 0 ||
+            now - lastAutoEdgeLoadAtRef.current >= SESSION_EDGE_LOAD_COOLDOWN_MS)
+        ) {
+          loadEarlier({ auto: true });
+        }
+      } else if (event.deltaY > 0) {
+        lastDownwardIntentAtRef.current = performance.now();
+      }
     };
     const onTouchStart = (event: TouchEvent) => {
+      clearEdgeLoadTimer();
+      cancelMomentumStop();
+      edgeLoadArmedRef.current = true;
+      touchActiveRef.current = true;
+      lastTouchAtRef.current = performance.now();
+      touchStartedInNestedScroller =
+        event.touches.length === 1 && hasNestedVerticalScroller(event.target);
       touchY = event.touches.length === 1 ? event.touches[0].clientY : null;
+      touchStartTop = event.touches.length === 1 ? el.scrollTop : null;
     };
     const onTouchMove = (event: TouchEvent) => {
+      const now = performance.now();
+      lastTouchAtRef.current = now;
       const nextY = event.touches.length === 1 ? event.touches[0].clientY : null;
-      // Moving the finger down scrolls toward older messages.
-      if (touchY !== null && nextY !== null && nextY > touchY) pauseFollowing();
-      touchY = nextY;
+      if (touchY !== null && nextY !== null) {
+        const fingerDelta = nextY - touchY;
+        // Accumulate until crossing 2px so slow 120Hz drags are not dropped.
+        if (fingerDelta >= 2) {
+          touchY = nextY;
+          ownScrollWritesRef.current = [];
+          if (!touchStartedInNestedScroller) {
+            pauseFollowing(true);
+            if (
+              getMaxScroll(el) <= 1 &&
+              effectiveWindowRef.current.start > 0 &&
+              (lastAutoEdgeLoadAtRef.current === 0 ||
+                now - lastAutoEdgeLoadAtRef.current >= SESSION_EDGE_LOAD_COOLDOWN_MS)
+            ) {
+              loadEarlier({ auto: true });
+            }
+          }
+        } else if (fingerDelta <= -2) {
+          touchY = nextY;
+          ownScrollWritesRef.current = [];
+          lastDownwardIntentAtRef.current = now;
+        }
+      } else {
+        touchY = nextY;
+      }
     };
-    const onTouchEnd = () => { touchY = null; };
-    const updateStickiness = () => {
-      const viewportGap = window.visualViewport
-        ? window.innerHeight - window.visualViewport.height - window.visualViewport.offsetTop
-        : 0;
-      const rawDistanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const finishTouch = () => {
+      touchActiveRef.current = false;
+      lastTouchAtRef.current = performance.now();
+      touchY = null;
+      touchStartTop = null;
+      touchStartedInNestedScroller = false;
+      if (pendingStreamPinAfterTouchRef.current) {
+        pendingStreamPinAfterTouchRef.current = false;
+        if (
+          isFollowingRef.current &&
+          effectiveWindowRef.current.attachedToTail &&
+          !isTranscriptBouncing(el)
+        ) {
+          stickSessionToBottom("auto");
+        }
+      }
+      if (!isFollowingRef.current) {
+        if (!intentionalPauseRef.current) {
+          settleFollowing();
+        }
+        scheduleEdgeLoad();
+      }
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      if (event.touches.length > 0) {
+        return;
+      }
+      finishTouch();
+    };
+    const clearStaleTouch = () => {
+      if (!touchActiveRef.current) {
+        return;
+      }
+      finishTouch();
+    };
+    const updateStickiness = (event?: Event) => {
+      if (event && event.target !== el) {
+        return;
+      }
+      if (isTopOverscrollBounce(el)) {
+        if (!topBounceRef.current) {
+          topBounceRef.current = true;
+          scheduleTopBounceEndCheck();
+        }
+      } else if (topBounceRef.current) {
+        // The bounce returned into range (or content growth consumed it):
+        // restore the absorbed padding and shift scrollTop to keep the
+        // reader's rows fixed before the rest of the bookkeeping runs.
+        endTopBounceAbsorb();
+      }
+      const overscrolled = isOverscrollBounce(el);
+      const guard = topPrependGuardRef.current;
+      if (guard) {
+        const guardNow = performance.now();
+        if (guardNow > guard.until) {
+          topPrependGuardRef.current = null;
+        } else if (
+          !overscrolled &&
+          el.scrollTop < guard.beforeScrollTop - guard.deltaHeight * 0.5
+        ) {
+          const corrected = clampReverseScrollTop(el, el.scrollTop + guard.deltaHeight);
+          guard.beforeScrollTop = corrected;
+          writeScrollTop(el, corrected, "auto");
+          lastScrollTop = el.scrollTop;
+          lastScrollHeight = el.scrollHeight;
+          readingAnchorRef.current = captureReadingAnchor();
+          return;
+        }
+      }
+      const elBottom = el.getBoundingClientRect().bottom;
+      const visibleBottom = window.visualViewport
+        ? window.visualViewport.offsetTop + window.visualViewport.height
+        : window.innerHeight;
+      const viewportGap = Math.max(0, elBottom - visibleBottom);
+      const rawDistanceFromBottom = getDistanceFromBottom(el);
       const distanceFromBottom = Math.max(0, rawDistanceFromBottom - viewportGap);
-      const isNearBottom = distanceFromBottom < 40;
+      const isNearBottom =
+        effectiveWindowRef.current.attachedToTail && distanceFromBottom < 40;
       const movedUp = el.scrollTop < lastScrollTop;
       const movedDown = el.scrollTop > lastScrollTop;
-      const geometryChanged = el.scrollHeight !== lastScrollHeight || el.clientHeight !== lastClientHeight;
-      // Upward motion wins even inside the bottom threshold. Stationary
-      // measurements must not resume following after a wheel/touch gesture.
-      // Measuring a virtual row can shrink the document and clamp scrollTop;
-      // that is not an upward reading gesture.
-      if (movedUp && !geometryChanged) {
-        shouldStickToBottomRef.current = false;
-      } else if (movedDown && isNearBottom) {
-        shouldStickToBottomRef.current = true;
+      const contentShrank = el.scrollHeight < lastScrollHeight;
+      const shrinkClamped =
+        contentShrank &&
+        movedDown &&
+        (rawDistanceFromBottom <= 2 || getDistanceFromTop(el) <= 2);
+      const now = performance.now();
+      const maxScroll = getMaxScroll(el);
+      const recentWrites = ownScrollWritesRef.current.filter((w) => now - w.at < 350);
+      ownScrollWritesRef.current = recentWrites;
+      const isOwnWrite = recentWrites.some(
+        (write) =>
+          Math.abs(el.scrollTop - write.offset) <= 4 ||
+          Math.abs(el.scrollTop - write.rawOffset) <= 4 ||
+          (write.rawOffset >= 0 && rawDistanceFromBottom <= 4) ||
+          (write.rawOffset <= -maxScroll && getDistanceFromTop(el) <= 4),
+      );
+      const layoutCorrection =
+        shrinkClamped || isOwnWrite || momentumStopRef.current !== null || overscrolled;
+
+      if (movedDown && !layoutCorrection) {
+        lastDownwardScrollAtRef.current = now;
+        if (now - lastDownwardIntentAtRef.current < 600) {
+          lastDownwardIntentAtRef.current = now;
+        }
       }
-      setShowJumpToLatest(!shouldStickToBottomRef.current);
-      refreshCurrentUserMessageIndex();
+      if ((movedUp || movedDown) && !layoutCorrection) {
+        lastUserScrollAtRef.current = now;
+        edgeLoadArmedRef.current = true;
+      }
+
+      if (
+        effectiveWindowRef.current.attachedToTail &&
+        ((isFollowingRef.current && rawDistanceFromBottom <= bottomSlop) ||
+          (intentionalPauseRef.current &&
+            !touchActiveRef.current &&
+            contentShrank &&
+            rawDistanceFromBottom <= 40))
+      ) {
+        resumeFollowing({ holdAboveBottom: true });
+      } else if (movedUp && !layoutCorrection) {
+        isFollowingRef.current = false;
+        holdAboveBottomRef.current = false;
+        pendingStreamPinAfterTouchRef.current = false;
+        if (touchPauseRef.current && el.scrollTop < pauseOriginTopRef.current - bottomSlop) {
+          touchPauseRef.current = false;
+        }
+      } else if (
+        movedDown &&
+        !layoutCorrection &&
+        effectiveWindowRef.current.attachedToTail &&
+        (isNearBottom ||
+          (now - lastDownwardIntentAtRef.current < 600 && isNearSessionTail()))
+      ) {
+        resumeFollowing({ holdAboveBottom: true });
+      }
+
+      setShowJumpToLatest(
+        !effectiveWindowRef.current.attachedToTail ||
+          (!isFollowingRef.current && !atBottom()),
+      );
+      if (userSummaryOpenRef.current) {
+        refreshCurrentUserMessageIndexRef.current();
+      }
+      if (!isFollowingRef.current && !layoutCorrection) {
+        readingAnchorRef.current = captureReadingAnchor();
+        // During desktop smooth-wheel scrolling, defer top preloading until the
+        // wheel settles (unless already near the top edge) so Blink's smooth
+        // scroll animation completes cleanly instead of colliding with a prepend.
+        const deferWheelPreload =
+          !touchActiveRef.current &&
+          lastWheelScrollAtRef.current > 0 &&
+          now - lastWheelScrollAtRef.current < 400 &&
+          getDistanceFromTop(el) > 120;
+        if (movedUp && !deferWheelPreload && tryLoadEarlier()) {
+          // Preloaded smoothly at the top without touching scrollTop or momentum.
+        } else {
+          scheduleEdgeLoad();
+        }
+      }
       lastScrollTop = el.scrollTop;
       lastScrollHeight = el.scrollHeight;
-      lastClientHeight = el.clientHeight;
+      if (!isFollowingRef.current && !layoutCorrection && touchPauseRef.current) {
+        settleFollowing();
+      }
     };
+
     updateStickiness();
-    // Observe intent and position before virtualizer scroll callbacks rerender.
     const options = { passive: true, capture: true };
     el.addEventListener("scroll", updateStickiness, options);
     el.addEventListener("wheel", onWheel, options);
@@ -2016,16 +3678,162 @@ function SessionViewerInner({
     el.addEventListener("touchmove", onTouchMove, options);
     el.addEventListener("touchend", onTouchEnd, options);
     el.addEventListener("touchcancel", onTouchEnd, options);
+    window.addEventListener("blur", clearStaleTouch);
+    document.addEventListener("visibilitychange", clearStaleTouch);
     return () => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      if (topBounceTimer !== null) {
+        window.clearTimeout(topBounceTimer);
+      }
+      topBounceRef.current = false;
+      bounceAbsorbRef.current = null;
+      if (contentShellRef.current) {
+        contentShellRef.current.style.paddingBottom = `${tailPaddingBottomRef.current}px`;
+        contentShellRef.current.style.paddingTop = `${SESSION_CONTENT_PADDING_TOP}px`;
+      }
+      clearEdgeLoadTimer();
       el.removeEventListener("scroll", updateStickiness, true);
       el.removeEventListener("wheel", onWheel, true);
       el.removeEventListener("touchstart", onTouchStart, true);
       el.removeEventListener("touchmove", onTouchMove, true);
       el.removeEventListener("touchend", onTouchEnd, true);
       el.removeEventListener("touchcancel", onTouchEnd, true);
+      window.removeEventListener("blur", clearStaleTouch);
+      document.removeEventListener("visibilitychange", clearStaleTouch);
+      touchActiveRef.current = false;
     };
-  }, [refreshCurrentUserMessageIndex, sessionKey]);
+  }, [
+    sessionKey,
+    cancelMomentumStop,
+    captureReadingAnchor,
+    endTopBounceAbsorb,
+    isNearSessionTail,
+    loadEarlier,
+    loadNewer,
+    resumeFollowing,
+    stickSessionToBottom,
+  ]);
 
+  // Follow late content growth (images, diagrams, code blocks, streamed layout)
+  // and keep a paused reader anchored synchronously before paint when content
+  // grows or shrinks below them in column-reverse coordinates.
+  useEffect(() => {
+    const container = scrollRef.current;
+    const content = scrollEndRef.current?.parentElement;
+    if (!container || !content || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    let lastContentHeight = content.getBoundingClientRect().height;
+    const update = () => {
+      const contentHeight = content.getBoundingClientRect().height;
+      const contentDelta = contentHeight - lastContentHeight;
+      const contentResized = Math.abs(contentDelta) > 0.05;
+      const contentShrank = contentDelta < -1;
+      lastContentHeight = contentHeight;
+      // A paused reader in a top-edge bounce keeps the bounce geometry intact
+      // while streamed text or a card toggle changes content height: trade
+      // the delta against the bottom tail padding so scrollHeight stays
+      // constant for the duration of the bounce.
+      if (contentResized && !isFollowingRef.current && topBounceRef.current) {
+        absorbTopBounceGrowth(contentDelta);
+        return;
+      }
+      if (bounceAbsorbRef.current !== null && !isFollowingRef.current) {
+        return;
+      }
+      // Streaming blocks and card toggles change the content height many times
+      // per second. Reconciling scrollTop against an active iOS rubber-band
+      // bounce shakes the viewport; the bounce returns to the clamped edge on
+      // its own and the next update reconciles from there.
+      if (isTranscriptBouncing(container)) {
+        return;
+      }
+      if (isFollowingRef.current && effectiveWindowRef.current.attachedToTail) {
+        setShowJumpToLatest((prev) => (prev ? false : prev));
+        if (shouldHoldTailPin()) {
+          return;
+        }
+        if (Math.abs(container.scrollTop) > 0.02) {
+          stickSessionToBottom("auto");
+        }
+        return;
+      }
+      // In column-reverse, growth or shrinkage below a paused reader shifts
+      // their anchored row; adjust scrollTop synchronously before paint so
+      // streaming blocks and expanding cards never push the viewport upward.
+      if (contentResized) {
+        reconcileReadingAnchor();
+      }
+      const distanceFromBottom = getDistanceFromBottom(container);
+      if (
+        effectiveWindowRef.current.attachedToTail &&
+        !touchActiveRef.current &&
+        intentionalPauseRef.current &&
+        contentShrank &&
+        distanceFromBottom <= 40
+      ) {
+        resumeFollowing({ holdAboveBottom: true });
+        return;
+      }
+      setShowJumpToLatest((prev) => {
+        const next = !effectiveWindowRef.current.attachedToTail || distanceFromBottom > 40;
+        return prev === next ? prev : next;
+      });
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+    };
+  }, [
+    sessionKey,
+    absorbTopBounceGrowth,
+    reconcileReadingAnchor,
+    resumeFollowing,
+    shouldHoldTailPin,
+    stickSessionToBottom,
+    isTranscriptBouncing,
+  ]);
+
+  // Keep the tail pinned when the transcript container itself resizes
+  // (growing composer or mobile keyboard).
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    let frame: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (!isFollowingRef.current || !effectiveWindowRef.current.attachedToTail) {
+        return;
+      }
+      if (frame !== null) {
+        window.cancelAnimationFrame(frame);
+      }
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        if (
+          isFollowingRef.current &&
+          effectiveWindowRef.current.attachedToTail &&
+          !shouldHoldTailPin() &&
+          !isTranscriptBouncing(container)
+        ) {
+          stickSessionToBottom("auto");
+        }
+      });
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+      if (frame !== null) {
+        window.cancelAnimationFrame(frame);
+      }
+    };
+  }, [sessionKey, shouldHoldTailPin, stickSessionToBottom]);
+
+  // Search target jump (targetSeq).
   useEffect(() => {
     if (!targetSeq) {
       targetSeqScrollKeyRef.current = "";
@@ -2035,65 +3843,13 @@ function SessionViewerInner({
     if (targetSeqScrollKeyRef.current === scrollKey) {
       return;
     }
-    const container = scrollRef.current;
-    if (!container || !timeline.length) {
-      return;
-    }
-    if (virtualized) {
-      const index = timelineNavigation.seqIndices.get(targetSeq);
-      if (index === undefined) return;
-      targetSeqScrollKeyRef.current = scrollKey;
-      shouldStickToBottomRef.current = false;
-      cancelTargetSeqScroll();
-      virtualizer.scrollToIndex(index, { align: "center" });
-      setShowJumpToLatest(true);
-      return;
-    }
-    const node = container.querySelector<HTMLElement>(
-      `[data-session-seq="${targetSeq}"]`,
-    );
-    if (!node) {
+    const index = turnModel.seqIndices.get(targetSeq);
+    if (index === undefined) {
       return;
     }
     targetSeqScrollKeyRef.current = scrollKey;
-    shouldStickToBottomRef.current = false;
-    cancelTargetSeqScroll();
-    const scrollToNode = () => {
-      const latestContainer = scrollRef.current;
-      const latestNode = latestContainer?.querySelector<HTMLElement>(
-        `[data-session-seq="${targetSeq}"]`,
-      );
-      if (!latestContainer || !latestNode) {
-        return;
-      }
-      shouldStickToBottomRef.current = false;
-      const nextTop = Math.max(
-        0,
-        latestNode.offsetTop -
-          latestContainer.clientHeight / 2 +
-          latestNode.offsetHeight / 2,
-      );
-      latestContainer.scrollTo({ top: nextTop, behavior: "auto" });
-    };
-    targetSeqFrameRef.current = window.requestAnimationFrame(() => {
-      targetSeqFrameRef.current = window.requestAnimationFrame(() => {
-        targetSeqFrameRef.current = null;
-        scrollToNode();
-      });
-    });
-    [80, 220, 480].forEach((delay) => {
-      const timer = window.setTimeout(() => {
-        targetSeqTimerRefs.current = targetSeqTimerRefs.current.filter(
-          (item) => item !== timer,
-        );
-        if (targetSeqScrollKeyRef.current !== scrollKey) {
-          return;
-        }
-        scrollToNode();
-      }, delay);
-      targetSeqTimerRefs.current.push(timer);
-    });
-  }, [sessionKey, targetSeq, targetSeqRequestKey, timeline, virtualized, virtualizer, timelineNavigation]);
+    jumpToTimelineIndex(index);
+  }, [sessionKey, targetSeq, targetSeqRequestKey, turnModel, jumpToTimelineIndex]);
 
   const rawRelated = session?.related_files || (session as any)?.outputs || [];
   const relatedFiles = (Array.isArray(rawRelated) ? rawRelated : [])
@@ -2274,14 +4030,35 @@ function SessionViewerInner({
     idx: number,
     spacing: string = "0",
   ) => {
-    const timelineItemKey = `${rootId}:${sessionKey}:${item.id || `${item.type}-${idx}`}`;
+    const entry = turnModel.entries[idx];
+    const renderKey = entry?.renderKey || item.id || `${item.type}-${idx}`;
+    const timelineItemKey = `${rootId}:${sessionKey}:${renderKey}`;
+    const rowAttrs = {
+      "data-timeline-index": idx,
+      "data-anchor-key": renderKey,
+      "data-item-type": item.type,
+    };
     if (item.type === "thought") {
+      const thoughtCacheKey =
+        item.thoughtId && !duplicatedThoughtIds.has(item.thoughtId)
+          ? `thought:${item.thoughtId}`
+          : `thought:${timelineItemKey}`;
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          data-thought-id={item.thoughtId || undefined}
+          style={{ marginTop: spacing }}
+        >
           <ThinkingBlock
             content={item.content || ""}
-            defaultExpanded={toolViewCache.expanded.get(`thought:${timelineItemKey}`) ?? false}
-            onExpandedChange={(expanded) => toolViewCache.expanded.set(`thought:${timelineItemKey}`, expanded)}
+            defaultExpanded={toolViewCache.expanded.get(thoughtCacheKey) ?? false}
+            onExpandedChange={(expanded) => {
+              toolViewCache.expanded.set(thoughtCacheKey, expanded);
+              if (expanded) pauseSessionFollowing();
+              else prepareCollapseAnchor();
+            }}
+            onLayoutAdjust={reconcileReadingAnchor}
           />
         </div>
       );
@@ -2296,7 +4073,12 @@ function SessionViewerInner({
         tc.callId ||
         (typeof tc.meta?.toolUseId === "string" ? tc.meta.toolUseId : "");
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          data-call-id={tc.callId || undefined}
+          style={{ marginTop: spacing }}
+        >
           {isAskUser ? (
             <AskUserQuestionCard
               toolCall={tc}
@@ -2320,7 +4102,11 @@ function SessionViewerInner({
               content={tc.content}
               getFallbackResult={formatToolCallFallbackResult}
               viewCache={toolViewCache}
-              viewCacheKey={timelineItemKey}
+              viewCacheKey={
+                tc.callId && !duplicatedToolCallIds.has(tc.callId)
+                  ? `tool:${tc.callId}`
+                  : timelineItemKey
+              }
               locations={tc.locations}
               meta={tc.meta}
               updateSeq={tc.updateSeq}
@@ -2328,6 +4114,9 @@ function SessionViewerInner({
               rootId={rootId}
               sessionKey={sessionKey}
               defaultExpanded={isUserShell}
+              onExpand={pauseSessionFollowing}
+              onCollapse={prepareCollapseAnchor}
+              onLayoutAdjust={reconcileReadingAnchor}
             />
           )}
         </div>
@@ -2335,28 +4124,28 @@ function SessionViewerInner({
     }
     if (item.type === "todo") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <TodoUpdateCard todoUpdate={item.todoUpdate} />
         </div>
       );
     }
     if (item.type === "tasks") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <TaskListCard tasksUpdate={item.tasksUpdate} />
         </div>
       );
     }
     if (item.type === "plan") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <PlanUpdateCard content={item.planUpdate?.content || ""} rootId={rootId} />
         </div>
       );
     }
     if (item.type === "compact") {
       return (
-        <div key={timelineItemKey} style={{ marginTop: spacing }}>
+        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <CompactNoticeCard
             status={item.compactNotice?.status}
             summary={item.compactNotice?.summary}
@@ -2366,7 +4155,7 @@ function SessionViewerInner({
     }
     const isUser = item.type === "user_text";
     const userMessageIndex = isUser
-      ? timelineNavigation.rows[idx].userIndex
+      ? entry?.userIndex
       : undefined;
     const next = idx + 1 < timeline.length ? timeline[idx + 1] : null;
     const hasFollowingAssistantFlow =
@@ -2399,7 +4188,7 @@ function SessionViewerInner({
       ? formatAssistantExchangeMeta(item, agents)
       : "";
     const assistantDurationLabel = !isUser
-      ? formatSessionDuration(timelineNavigation.rows[idx].previousUserTime, item.timestamp)
+      ? formatSessionDuration(entry?.previousUserTime, item.timestamp)
       : "";
     // Forking needs a server-assigned seq. Streaming replies only exist in the
     // client cache until the turn is persisted, so their inferred seq would be
@@ -2414,6 +4203,7 @@ function SessionViewerInner({
     return (
       <div
         key={timelineItemKey}
+        {...rowAttrs}
         data-session-seq={item.seq || undefined}
         data-user-message-index={userMessageIndex}
         style={{
@@ -2744,7 +4534,7 @@ function SessionViewerInner({
               <MarkdownViewer
                 content={item.content || ""}
                 root={rootId || undefined}
-                onFileClick={(path) => onFileClickRef.current?.({ path })}
+                onFileClick={handleMarkdownFileClick}
               />
             </div>
             {!hideAssistantMeta && (
@@ -3166,16 +4956,39 @@ function SessionViewerInner({
 
       {/* 滚动容器 */}
       <div style={{ flex: 1, minHeight: 0, minWidth: 0, position: "relative" }}>
-        <div ref={scrollRef} style={{ flex: 1, minHeight: 0, minWidth: 0, height: "100%", overflowY: "auto", overflowX: "hidden", position: "relative", WebkitOverflowScrolling: "touch" }}>
-          <div style={{
+        <div
+          ref={scrollRef}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            height: "100%",
+            overflowY: "auto",
+            overflowX: "hidden",
+            overflowAnchor: "none",
+            position: "relative",
+            WebkitOverflowScrolling: "touch",
+            display: "flex",
+            flexDirection: "column-reverse",
+          }}
+        >
+          <div ref={contentShellRef} style={{
             width: "100%",
             minWidth: 0,
-            display: "block",
-            padding: "24px 16px",
+            minHeight: "100%",
+            flexShrink: 0,
+            display: "flex",
+            flexDirection: "column",
+            padding: `${SESSION_CONTENT_PADDING_TOP}px 16px ${sessionTailPaddingBottom}px`,
             boxSizing: "border-box",
             overflowX: "hidden",
           }} data-mindfs-session-content-width="1">
           <div style={{ width: "100%", minWidth: 0, margin: "0", display: "flex", flexDirection: "column" }}>
+            <div
+              ref={topSubpixelRef}
+              data-session-top-spacer="1"
+              style={{ height: `${topSubpixelHeightRef.current}px`, flexShrink: 0 }}
+            />
             {loading && !hasVisibleTimeline ? (
               <div
                 style={{
@@ -3208,26 +5021,75 @@ function SessionViewerInner({
                 ))}
               </div>
             ) : null}
-            {virtualized ? (
-              <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%", overflowAnchor: "none" }}>
-                {virtualizer.getVirtualItems().map((row) => (
-                  <div
-                    key={row.key}
-                    data-index={row.index}
-                    ref={virtualizer.measureElement}
-                    style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)`, display: "flex", flexDirection: "column" }}
-                  >
-                    {renderTimelineItem(timeline[row.index], row.index, timelineItemSpacing(row.index > 0 ? timeline[row.index - 1] : null, timeline[row.index]))}
-                  </div>
-                ))}
+            {effectiveWindow.start > 0 ? (
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "center",
+                  marginBottom: "14px",
+                }}
+              >
+                <button
+                  type="button"
+                  data-mindfs-load-earlier="1"
+                  onClick={() => loadEarlier()}
+                  style={{
+                    border: "1px solid var(--border-color)",
+                    background: "var(--content-bg)",
+                    color: "var(--text-secondary)",
+                    borderRadius: "999px",
+                    padding: "6px 14px",
+                    fontSize: "12px",
+                    lineHeight: "18px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("session.loadEarlier", { count: effectiveWindow.start })}
+                </button>
               </div>
-            ) : timeline.map((item, idx) =>
-              renderTimelineItem(
-                item,
-                idx,
-                timelineItemSpacing(idx > 0 ? timeline[idx - 1] : null, item),
-              ),
-            )}
+            ) : null}
+            {timeline
+              .slice(effectiveWindow.start, effectiveWindow.end)
+              .map((item, offset) => {
+                const idx = effectiveWindow.start + offset;
+                return renderTimelineItem(
+                  item,
+                  idx,
+                  timelineItemSpacing(
+                    offset > 0 ? timeline[idx - 1] : null,
+                    item,
+                  ),
+                );
+              })}
+            {!effectiveWindow.attachedToTail && effectiveWindow.end < timeline.length ? (
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "center",
+                  marginTop: "14px",
+                }}
+              >
+                <button
+                  type="button"
+                  data-mindfs-load-newer="1"
+                  onClick={loadNewer}
+                  style={{
+                    border: "1px solid var(--border-color)",
+                    background: "var(--content-bg)",
+                    color: "var(--text-secondary)",
+                    borderRadius: "999px",
+                    padding: "6px 14px",
+                    fontSize: "12px",
+                    lineHeight: "18px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("session.loadNewer", {
+                    count: timeline.length - effectiveWindow.end,
+                  })}
+                </button>
+              </div>
+            ) : null}
             {renderSlashCommandResult()}
             {(isAwaiting || isStreaming) && (
               <div
@@ -3506,11 +5368,15 @@ function SessionViewerInner({
                 ) : null}
               </div>
             )}
-            <div ref={scrollEndRef} style={{ height: "1px" }} />
+            <div
+              ref={scrollEndRef}
+              data-session-scroll-end="1"
+              style={{ height: `${tailSubpixelHeightRef.current}px` }}
+            />
           </div>
           </div>
         </div>
-        {userMessageSummaries.length > 0 || showJumpToLatest ? (
+        {userMessageSummaries.length > 0 || showJumpToLatest || taskItems.length > 0 ? (
           <div
             style={{
               position: "absolute",
@@ -3526,16 +5392,14 @@ function SessionViewerInner({
               <button
                 type="button"
                 onClick={() => {
-                  cancelTargetSeqScroll();
                   if (targetSeq) {
                     targetSeqScrollKeyRef.current = `${sessionKey || ""}:${targetSeq}:${targetSeqRequestKey}`;
                   }
-                  shouldStickToBottomRef.current = true;
-                  setShowJumpToLatest(false);
-                  stickSessionToBottom("instant");
+                  jumpToLatest("instant");
                 }}
                 aria-label={t("session.jumpLatest")}
                 title={t("session.jumpLatest")}
+                data-mindfs-jump-latest="1"
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -3827,6 +5691,7 @@ function SessionViewerInner({
                   <UserMessageListIcon />
                   <span
                     aria-hidden="true"
+                    data-mindfs-user-summary-count="1"
                     style={{
                       position: "absolute",
                       top: "-7px",
