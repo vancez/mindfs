@@ -1159,6 +1159,23 @@ func (h *StreamHub) ListBackgroundTaskSessions() []BackgroundTaskSessionState {
 	return items
 }
 
+// BroadcastSessionToolCallUpdated broadcasts an out-of-band tool-call state
+// change (e.g. a background command that settled while the session was idle)
+// without appending it to the reply stream or flipping the session pending.
+func (h *StreamHub) BroadcastSessionToolCallUpdated(rootID, sessionKey string, toolCall agenttypes.ToolCall) {
+	if h == nil || blank(rootID) || blank(sessionKey) {
+		return
+	}
+	h.BroadcastAll(WSResponse{
+		Type: "session.tool_call.updated",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": sessionKey,
+			"tool_call":   toolCall,
+		},
+	})
+}
+
 // BroadcastSessionBackgroundTasks updates and broadcasts a session's active
 // background tasks (e.g. Claude local_bash) so all connected clients can
 // distinguish background-running sessions from truly finished ones.

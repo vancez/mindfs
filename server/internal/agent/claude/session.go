@@ -255,43 +255,22 @@ type session struct {
 	// subagentTranscripts caches resolved transcript paths per task id. Only
 	// the stream consumer goroutine touches it.
 	subagentTranscripts map[string]string
-	// runningAgentTasks tracks agent (Agent/Task tool) tasks that started but
-	// have not reported a terminal state yet. Claude runs these agents in the
-	// background by default, so the first ResultMessage of a turn is only a
-	// pause: the CLI waits for the agents, then auto-continues the same
-	// conversation and emits the real turn result afterwards. Agent tasks are
-	// also started/stopped by turn cancellation, hence the mutex.
-	agentTaskMu       sync.Mutex
-	runningAgentTasks map[string]struct{}
-	// backgroundedAgentTasks holds the agent tasks launched with an async
-	// acknowledgement in the current turn. Each such task produces one
-	// follow-up result when it reports.
-	backgroundedAgentTasks map[string]struct{}
-	// pendingAgentFollowups counts backgrounded agent tasks that have
-	// reported but whose follow-up result has not been consumed yet. The CLI
-	// queues one continuation query per such report, even when it reports
-	// while another query is still generating.
-	pendingAgentFollowups int
-	// turnResultCount counts ResultMessages seen for the current turn; the
-	// first one closes the initial query, later ones close follow-ups caused
-	// by backgrounded agents.
-	turnResultCount int
-	// deferredResultUsage accumulates token usage from the held-back results.
-	// Guarded by agentTaskMu, although only the stream consumer normally
-	// touches it.
-	deferredResultUsage *types.TokenUsage
-	// pendingTextSeparator inserts a paragraph break before the next top-level
-	// text emitted after a deferred result, so the initial reply and the
-	// agents' follow-up do not read as one run-on paragraph in the merged
-	// exchange. Only the stream consumer touches it.
-	pendingTextSeparator bool
-	pendingText          strings.Builder
-	pendingThinking      strings.Builder
+	// subagentToolMeta remembers which subagent owns a tool call so a
+	// background task launched inside a subagent can be attributed to it.
+	// Only the stream consumer goroutine touches it.
+	subagentToolMeta map[string]subagentMeta
+	// pendingText/pendingThinking coalesce token-level deltas for the turn.
+	pendingText     strings.Builder
+	pendingThinking strings.Builder
 
-	// backgroundTasks tracks non-agent background tasks (such as local_bash)
-	// that intentionally outlive a turn without holding it open. While any are
-	// active, the pool protects this session from idle eviction and the UI
-	// distinguishes it from a truly finished session.
+	// backgroundTasks tracks work that outlives a turn without holding it
+	// open: non-agent background tasks (such as local_bash) and backgrounded
+	// Agent/Task runs (recorded as TaskType "subagent"). Backgrounded agents
+	// finish on their own and their completions arrive as autonomous
+	// continuations. While any are active, the pool protects this session from
+	// idle eviction and the UI distinguishes it from a truly finished session;
+	// subagent entries are labeled as subagent tasks in the background-task
+	// list and locate back to their timeline card and child session.
 	backgroundTaskMu    sync.Mutex
 	backgroundTasks     map[string]types.BackgroundTask
 	backgroundTaskOrder []string
@@ -334,11 +313,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
 	s.sawMessageText = false
-	s.pendingTextSeparator = false
 	s.outOfTurnActive = false
-	// Background agents from a canceled or failed turn are no longer part of
-	// this turn; never let a stale task hold a new result open.
-	s.clearRunningAgentTasks()
 	log.Printf("[agent/claude] input session=%s content=%q", s.sessionKey, preview(content))
 
 	waiter := make(chan error, 1)
@@ -352,7 +327,6 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	select {
 	case err := <-waiter:
 		if err != nil {
-			s.clearRunningAgentTasks()
 			if !isTurnCanceledError(err) {
 				log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, err)
 			}
@@ -361,7 +335,6 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	case <-turnCtx.Done():
 		s.dequeueTurn(waiter)
 		s.settleAbandonedToolCalls(abandonedToolCallCanceledReason)
-		s.clearRunningAgentTasks()
 		log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, turnCtx.Err())
 		return turnCtx.Err()
 	}
@@ -726,6 +699,9 @@ func (s *session) consumeMessages() {
 		case claudeagent.CompactBoundaryMessage:
 			s.flushAllDeltas()
 			s.handleCompactBoundaryMessage(m)
+		case claudeagent.StatusMessage:
+			s.flushAllDeltas()
+			s.handleStatusMessage(m)
 		case claudeagent.AuthStatusMessage:
 			s.flushAllDeltas()
 			s.handleAuthStatusMessage(m)
@@ -769,13 +745,11 @@ func (s *session) consumeMessages() {
 }
 
 // handleResultMessage processes a per-query result boundary. A successful
-// result does not always end the logical turn: Claude runs Agent/Task
-// subagents in the background by default, so the CLI can finish the initial
-// query while an agent is still running or has already queued a follow-up.
-// It then auto-continues the same conversation and emits another result.
-// Holding the turn open keeps the subagent event stream routed to its child
-// session, keeps the session shown as replying, and lets the follow-up reply
-// persist with this turn instead of being dropped as an out-of-turn update.
+// result ends the active turn even when Agent/Task subagents or background
+// commands are still running: the CLI auto-continues the conversation when
+// their completion notifications arrive, and those continuations are handled
+// as out-of-turn turns by the observer so the session can go idle (and accept
+// new user messages) as soon as the assistant's reply is complete.
 func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	s.logRawMessage(raw)
 	// On resume, Claude can finish processing an older task notification while
@@ -790,30 +764,12 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	// Claude may place the final text here when no incremental tokens were
 	// streamed, so emit it as a last fallback.
 	s.flushAllDeltas()
-	if s.deferResultForAgentTasks(m) {
-		if !s.sawMessageText && strings.TrimSpace(m.Result) != "" {
-			s.emitMessageChunk(m.Result)
-		}
-		if s.sawMessageText {
-			s.pendingTextSeparator = true
-		}
-		s.updateContextWindow(m)
-		s.recordDeferredResultUsage(m)
-		s.sawDelta = false
-		s.sawSubagentText = nil
-		s.sawMessageText = false
-		log.Printf("[agent/claude] turn.deferred session=%s reason=background_agent_tasks", s.sessionKey)
-		return
-	}
 	if !s.sawMessageText && strings.TrimSpace(m.Result) != "" {
 		s.emitMessageChunk(m.Result)
 	}
 	s.updateContextWindow(m)
 	contextWindow, _ := s.ContextWindow(context.Background())
 	tokenUsage := claudeTokenUsage(m)
-	if deferred := s.takeDeferredResultUsage(); deferred != nil {
-		tokenUsage = mergeTokenUsage(deferred, tokenUsage)
-	}
 	s.emit(types.Event{
 		Type:      types.EventTypeMessageDone,
 		SessionID: s.SessionID(),
@@ -824,29 +780,7 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	s.sawDelta = false
 	s.sawSubagentText = nil
 	s.sawMessageText = false
-	s.pendingTextSeparator = false
 	s.outOfTurnActive = false
-	s.clearRunningAgentTasks()
-}
-
-// deferResultForAgentTasks reports whether a successful result is only a
-// checkpoint of the logical turn. Backgrounded agents each contribute one
-// follow-up query: when one reports while the initial query is still
-// generating, the CLI queues the continuation behind it, so the next result
-// is not the end either. The first result closes the initial query; every
-// later result consumes one pending follow-up.
-func (s *session) deferResultForAgentTasks(m claudeagent.ResultMessage) bool {
-	if resultErr(m) != nil {
-		return false
-	}
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	firstResult := s.turnResultCount == 0
-	s.turnResultCount++
-	if !firstResult && s.pendingAgentFollowups > 0 {
-		s.pendingAgentFollowups--
-	}
-	return len(s.runningAgentTasks) > 0 || s.pendingAgentFollowups > 0
 }
 
 func (s *session) handlePartialAssistantMessage(rawEvent json.RawMessage, meta subagentMeta) {
@@ -997,6 +931,57 @@ func (s *session) preferredSubagentTranscriptDir() string {
 		return ""
 	}
 	return filepath.Join(root, projectDir, sessionID, "subagents")
+}
+
+// sessionTranscriptPath locates the main Claude session transcript, which
+// carries compactMetadata.postTokens that the typed stream message omits.
+func (s *session) sessionTranscriptPath() string {
+	sessionID := strings.TrimSpace(s.SessionID())
+	root := claudeProjectsRoot()
+	if sessionID == "" || root == "" {
+		return ""
+	}
+	if projectDir := claudeProjectDirName(s.rootPath); projectDir != "" {
+		candidate := filepath.Join(root, projectDir, sessionID+".jsonl")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	matches, err := filepath.Glob(filepath.Join(root, "*", sessionID+".jsonl"))
+	if err == nil && len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+func readClaudeCompactPostTokens(path string) int {
+	if strings.TrimSpace(path) == "" {
+		return 0
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	postTokens := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.Contains(line, "compact_boundary") {
+			continue
+		}
+		var entry struct {
+			Type            string `json:"type"`
+			Subtype         string `json:"subtype"`
+			CompactMetadata struct {
+				PostTokens int `json:"postTokens"`
+			} `json:"compactMetadata"`
+		}
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue
+		}
+		if entry.Type == "system" && entry.Subtype == "compact_boundary" && entry.CompactMetadata.PostTokens > 0 {
+			postTokens = entry.CompactMetadata.PostTokens
+		}
+	}
+	return postTokens
 }
 
 func (s *session) subagentTranscriptDirs() []string {
@@ -1270,6 +1255,12 @@ func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDe
 			// arrives later as UserMessage + ToolUseResult.
 			s.logRawToolCallBlock(block)
 			toolCall := newRunningToolCall(block.ID, block.Name, block.Type, block.Input)
+			if meta.hasSubagentRef() && strings.TrimSpace(block.ID) != "" {
+				if s.subagentToolMeta == nil {
+					s.subagentToolMeta = make(map[string]subagentMeta)
+				}
+				s.subagentToolMeta[strings.TrimSpace(block.ID)] = meta
+			}
 			if !meta.hasSubagentRef() {
 				if targetTaskID := extractSubagentReuseTarget(block.Name, block.Input); targetTaskID != "" {
 					s.bindToolUseToTaskID(block.ID, targetTaskID)
@@ -1300,6 +1291,16 @@ func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDe
 				SessionID: s.SessionID(),
 				Data:      toolCall,
 			})
+			if meta.hasSubagentRef() && toolCall.Kind == types.ToolKindExecute {
+				task := types.BackgroundTask{
+					TaskID:      subagentToolBackgroundTaskID(toolCall.CallID),
+					ToolUseID:   toolCall.CallID,
+					TaskType:    "local_bash",
+					Description: firstNonEmpty(toolCall.Title, meta.TaskDescription, "command"),
+				}
+				applySubagentBackgroundAttribution(&task, meta)
+				s.markBackgroundTaskStarted(task)
+			}
 		}
 	}
 	if sawFinalizedText && meta.hasSubagentRef() {
@@ -1358,6 +1359,48 @@ func (s *session) handleCompactBoundaryMessage(msg claudeagent.CompactBoundaryMe
 			Status:  strings.TrimSpace(msg.CompactMetadata.Trigger),
 			Summary: compactBoundarySummary(msg),
 		},
+	})
+}
+
+func (s *session) handleStatusMessage(msg claudeagent.StatusMessage) {
+	if msg.CompactResult != claudeagent.CompactResultSuccess {
+		return
+	}
+	s.refreshContextWindowAfterCompact()
+}
+
+// refreshContextWindowAfterCompact updates the context badge as soon as a
+// compaction finishes. The stream's compact_boundary message only carries
+// pre_tokens; the post-compaction size is written to the session transcript's
+// compactMetadata.postTokens, so read it back with a short retry.
+func (s *session) refreshContextWindowAfterCompact() {
+	postTokens := 0
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for {
+		if tokens := readClaudeCompactPostTokens(s.sessionTranscriptPath()); tokens > 0 {
+			postTokens = tokens
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if postTokens <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.context.TotalTokens == postTokens {
+		s.mu.Unlock()
+		return
+	}
+	s.context.TotalTokens = postTokens
+	contextWindow := s.context
+	s.mu.Unlock()
+	s.emit(types.Event{
+		Type:      types.EventTypeContextUpdate,
+		SessionID: s.SessionID(),
+		Data:      types.ContextUpdate{ContextWindow: contextWindow},
 	})
 }
 
@@ -1428,14 +1471,26 @@ func (s *session) handleTaskStartedMessage(msg claudeagent.TaskStartedMessage) {
 		TaskDescription: msg.Description,
 	})
 	if isClaudeAgentTaskType(msg.TaskType) {
-		s.markRunningAgentTask(msg.TaskID)
-	} else if isClaudeBackgroundTaskType(msg.TaskType) {
+		// Background Agent/Task runs outlive the turn that launched them.
+		// Track them like background tasks so the pool keeps the runtime alive
+		// and the subagent child session stays open until the task settles; the
+		// UI labels TaskType "subagent" entries as subagent background tasks.
 		s.markBackgroundTaskStarted(types.BackgroundTask{
 			TaskID:      msg.TaskID,
 			ToolUseID:   msg.ToolUseID,
-			TaskType:    msg.TaskType,
+			TaskType:    "subagent",
 			Description: msg.Description,
 		})
+	} else if isClaudeBackgroundTaskType(msg.TaskType) {
+		attribution := s.subagentAttributionForToolUse(msg.ToolUseID)
+		if attribution.hasSubagentRef() {
+			// Commands inside a subagent are surfaced immediately from their
+			// tool_use event and settled by the tool result; the CLI's
+			// task_started arrives later and would duplicate / revive the entry.
+			return
+		}
+		task := types.BackgroundTask{TaskID: msg.TaskID, ToolUseID: msg.ToolUseID, TaskType: msg.TaskType, Description: msg.Description}
+		s.markBackgroundTaskStarted(task)
 	}
 	if isIgnoredClaudeTaskType(msg.TaskType) {
 		return
@@ -1505,6 +1560,7 @@ func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 	info := s.taskInfo(msg.TaskID)
 	if isClaudeTerminalTaskStatus(msg.Patch.Status) {
 		s.markBackgroundTaskSettled(msg.TaskID)
+		s.clearSubagentToolBackgroundTasks(msg.TaskID)
 	}
 	if isIgnoredClaudeTaskType(info.TaskType) {
 		return
@@ -1512,8 +1568,7 @@ func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 	if isClaudeTerminalTaskStatus(msg.Patch.Status) {
 		// task_updated reaches a terminal state alongside task_notification;
 		// settling here as well keeps a lost notification from holding the
-		// turn open forever.
-		s.markAgentTaskSettled(msg.TaskID)
+		// task open forever.
 		s.forgetPendingToolCall(info.ToolUseID)
 	}
 	description := firstNonEmpty(msg.Patch.Description, info.TaskDescription, info.Description)
@@ -1538,16 +1593,11 @@ func (s *session) handleTaskUpdatedMessage(msg claudeagent.TaskUpdatedMessage) {
 }
 
 func (s *session) handleTaskNotificationMessage(msg claudeagent.TaskNotificationMessage) {
-	s.markAgentTaskSettled(msg.TaskID)
 	s.markBackgroundTaskSettled(msg.TaskID)
+	s.clearSubagentToolBackgroundTasks(msg.TaskID)
 	info := s.taskInfo(msg.TaskID)
 	if isIgnoredClaudeTaskType(info.TaskType) {
 		return
-	}
-	if s.isBackgroundedAgentTask(msg.TaskID) {
-		// A backgrounded agent's report queues one continuation query; its
-		// result has to be folded into the turn that launched the agent.
-		s.noteAgentFollowup()
 	}
 	s.forgetPendingToolCall(firstNonEmpty(msg.ToolUseID, info.ToolUseID))
 	status := "complete"
@@ -2204,6 +2254,106 @@ func subagentMetaFromToolProgress(msg claudeagent.ToolProgressMessage) subagentM
 	return meta
 }
 
+func subagentMetaFromToolCallMeta(meta map[string]any) subagentMeta {
+	return subagentMeta{
+		ParentToolUseID: stringMeta(meta, "parentToolUseId"),
+		TaskID:          stringMeta(meta, "taskId"),
+		SubagentType:    stringMeta(meta, "subagentType"),
+		TaskDescription: stringMeta(meta, "taskDescription"),
+	}
+}
+
+// subagentAttributionForToolUse resolves the subagent that owns toolUseID so
+// background tasks launched inside a subagent can be labeled and located.
+func (s *session) subagentAttributionForToolUse(toolUseID string) subagentMeta {
+	toolUseID = strings.TrimSpace(toolUseID)
+	if toolUseID == "" {
+		return subagentMeta{}
+	}
+	if meta, ok := s.subagentToolMeta[toolUseID]; ok {
+		return s.enrichSubagentMeta(meta)
+	}
+	s.pendingToolMu.Lock()
+	toolCall, ok := s.pendingToolCalls[toolUseID]
+	s.pendingToolMu.Unlock()
+	if !ok || toolCall.Kind == types.ToolKindTask {
+		return subagentMeta{}
+	}
+	meta := subagentMetaFromToolCallMeta(toolCall.Meta)
+	if !meta.hasSubagentRef() {
+		return subagentMeta{}
+	}
+	return s.enrichSubagentMeta(meta)
+}
+
+func applySubagentBackgroundAttribution(task *types.BackgroundTask, meta subagentMeta) {
+	if task == nil || !meta.hasSubagentRef() {
+		return
+	}
+	if value := strings.TrimSpace(meta.ParentToolUseID); value != "" {
+		task.ParentToolUseID = value
+	}
+	if value := strings.TrimSpace(meta.TaskID); value != "" {
+		task.SubagentTaskID = value
+	}
+	if value := firstNonEmpty(meta.TaskDescription, meta.SubagentType); value != "" {
+		task.SubagentDescription = value
+	}
+}
+
+const subagentToolBackgroundTaskPrefix = "subagent-tool:"
+
+func subagentToolBackgroundTaskID(callID string) string {
+	return subagentToolBackgroundTaskPrefix + strings.TrimSpace(callID)
+}
+
+// settleSubagentToolBackgroundTask removes the synthetic background task that
+// represents a command running inside a subagent once its tool result arrives.
+func (s *session) settleSubagentToolBackgroundTask(callID string) {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return
+	}
+	s.markBackgroundTaskSettled(subagentToolBackgroundTaskID(callID))
+}
+
+// clearSubagentToolBackgroundTasks drops any still-running subagent command
+// entries when the owning subagent task settles.
+func (s *session) clearSubagentToolBackgroundTasks(subagentTaskID string) {
+	subagentTaskID = strings.TrimSpace(subagentTaskID)
+	if subagentTaskID == "" {
+		return
+	}
+	s.backgroundTaskMu.Lock()
+	if len(s.backgroundTasks) == 0 {
+		s.backgroundTaskMu.Unlock()
+		return
+	}
+	changed := false
+	nextOrder := make([]string, 0, len(s.backgroundTaskOrder))
+	for _, id := range s.backgroundTaskOrder {
+		task, ok := s.backgroundTasks[id]
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(task.TaskID, subagentToolBackgroundTaskPrefix) &&
+			strings.TrimSpace(task.SubagentTaskID) == subagentTaskID {
+			delete(s.backgroundTasks, id)
+			changed = true
+			continue
+		}
+		nextOrder = append(nextOrder, id)
+	}
+	if !changed {
+		s.backgroundTaskMu.Unlock()
+		return
+	}
+	s.backgroundTaskOrder = nextOrder
+	snapshot := s.backgroundTasksSnapshotLocked()
+	s.backgroundTaskMu.Unlock()
+	s.emitBackgroundTasks(snapshot)
+}
+
 // isClaudeToolProgressHeartbeat reports whether a tool progress event is one of
 // the periodic liveness heartbeats emitted for a still-running tool call. The
 // CLI derives their id from the original tool_use_id, so they must not be
@@ -2423,6 +2573,9 @@ func (s *session) markBackgroundTaskStarted(task types.BackgroundTask) {
 	task.ToolUseID = strings.TrimSpace(task.ToolUseID)
 	task.TaskType = strings.TrimSpace(task.TaskType)
 	task.Description = strings.TrimSpace(task.Description)
+	task.ParentToolUseID = strings.TrimSpace(task.ParentToolUseID)
+	task.SubagentTaskID = strings.TrimSpace(task.SubagentTaskID)
+	task.SubagentDescription = strings.TrimSpace(task.SubagentDescription)
 
 	s.backgroundTaskMu.Lock()
 	if s.backgroundTasks == nil {
@@ -2439,6 +2592,15 @@ func (s *session) markBackgroundTaskStarted(task types.BackgroundTask) {
 	}
 	if task.Description != "" {
 		next.Description = task.Description
+	}
+	if task.ParentToolUseID != "" {
+		next.ParentToolUseID = task.ParentToolUseID
+	}
+	if task.SubagentTaskID != "" {
+		next.SubagentTaskID = task.SubagentTaskID
+	}
+	if task.SubagentDescription != "" {
+		next.SubagentDescription = task.SubagentDescription
 	}
 	changed := !exists || next != existing
 	if !exists {
@@ -2508,127 +2670,6 @@ func isClaudeTerminalTaskStatus(status claudeagent.TaskRunStatus) bool {
 	default:
 		return false
 	}
-}
-
-func (s *session) markRunningAgentTask(taskID string) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return
-	}
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	if s.runningAgentTasks == nil {
-		s.runningAgentTasks = make(map[string]struct{})
-	}
-	s.runningAgentTasks[taskID] = struct{}{}
-}
-
-func (s *session) markAgentTaskSettled(taskID string) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return
-	}
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	delete(s.runningAgentTasks, taskID)
-}
-
-func (s *session) hasRunningAgentTasks() bool {
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	return len(s.runningAgentTasks) > 0
-}
-
-// clearRunningAgentTasks drops background-agent bookkeeping from a turn that
-// was canceled or failed. The agents may still be running, but they no longer
-// belong to the active request and must not hold a later turn open.
-func (s *session) clearRunningAgentTasks() {
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	s.runningAgentTasks = nil
-	s.backgroundedAgentTasks = nil
-	s.pendingAgentFollowups = 0
-	s.turnResultCount = 0
-	s.deferredResultUsage = nil
-}
-
-func (s *session) markBackgroundedAgentTask(taskID string) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return
-	}
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	if s.backgroundedAgentTasks == nil {
-		s.backgroundedAgentTasks = make(map[string]struct{})
-	}
-	s.backgroundedAgentTasks[taskID] = struct{}{}
-}
-
-func (s *session) isBackgroundedAgentTask(taskID string) bool {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return false
-	}
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	_, ok := s.backgroundedAgentTasks[taskID]
-	return ok
-}
-
-// noteAgentFollowup records that a backgrounded agent reported and therefore
-// queued one more query whose result must be folded into this turn.
-func (s *session) noteAgentFollowup() {
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	s.pendingAgentFollowups++
-}
-
-func (s *session) recordDeferredResultUsage(m claudeagent.ResultMessage) {
-	usage := claudeTokenUsage(m)
-	if usage == nil {
-		return
-	}
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	s.deferredResultUsage = mergeTokenUsage(s.deferredResultUsage, usage)
-}
-
-func (s *session) takeDeferredResultUsage() *types.TokenUsage {
-	s.agentTaskMu.Lock()
-	defer s.agentTaskMu.Unlock()
-	usage := s.deferredResultUsage
-	s.deferredResultUsage = nil
-	return usage
-}
-
-func mergeTokenUsage(left, right *types.TokenUsage) *types.TokenUsage {
-	switch {
-	case left == nil:
-		return right
-	case right == nil:
-		return left
-	}
-	merged := &types.TokenUsage{
-		InputTokens:  left.InputTokens + right.InputTokens,
-		OutputTokens: left.OutputTokens + right.OutputTokens,
-	}
-	if left.CacheReadTokens != nil || right.CacheReadTokens != nil {
-		value := tokenUsageValue(left.CacheReadTokens) + tokenUsageValue(right.CacheReadTokens)
-		merged.CacheReadTokens = &value
-	}
-	if left.CacheWriteTokens != nil || right.CacheWriteTokens != nil {
-		value := tokenUsageValue(left.CacheWriteTokens) + tokenUsageValue(right.CacheWriteTokens)
-		merged.CacheWriteTokens = &value
-	}
-	return merged
-}
-
-func tokenUsageValue(value *int) int {
-	if value == nil {
-		return 0
-	}
-	return *value
 }
 
 func (s *session) trackTaskInfo(taskID string, update claudeTaskInfo) {
@@ -2857,6 +2898,9 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 	if !ok {
 		return types.ToolCall{}, false
 	}
+	if subagentMetaFromToolCallMeta(base.Meta).hasSubagentRef() {
+		s.settleSubagentToolBackgroundTask(base.CallID)
+	}
 	if isTaskListToolCall(base) {
 		return s.taskListToolResultUpdate(base, msg.ToolUseResult)
 	}
@@ -2882,12 +2926,21 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 			"backgroundTaskId": bgTaskID,
 			"backgrounded":     true,
 		})
-		s.markBackgroundTaskStarted(types.BackgroundTask{
+		task := types.BackgroundTask{
 			TaskID:      bgTaskID,
 			ToolUseID:   update.CallID,
 			TaskType:    "local_bash",
 			Description: firstNonEmpty(stringMeta(update.Meta, "description"), update.Title),
-		})
+		}
+		attribution := s.subagentAttributionForToolUse(update.CallID)
+		if !attribution.hasSubagentRef() {
+			attribution = subagentMetaFromToolCallMeta(update.Meta)
+			if attribution.hasSubagentRef() {
+				attribution = s.enrichSubagentMeta(attribution)
+			}
+		}
+		applySubagentBackgroundAttribution(&task, attribution)
+		s.markBackgroundTaskStarted(task)
 	}
 	return update, true
 }
@@ -2916,8 +2969,11 @@ func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.T
 		parentToolUseID = strings.TrimSpace(*msg.ParentToolUseID)
 	}
 
+	var (
+		matched types.ToolCall
+		found   bool
+	)
 	s.pendingToolMu.Lock()
-	defer s.pendingToolMu.Unlock()
 	for _, key := range s.pendingKeysInOrderLocked() {
 		toolCall, ok := s.pendingToolCalls[key]
 		if !ok || stringMeta(toolCall.Meta, "parentToolUseId") != parentToolUseID {
@@ -2925,9 +2981,15 @@ func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.T
 		}
 		s.deletePendingToolCallLocked(key)
 		toolCall.Status = "complete"
-		return toolCall, true
+		matched = toolCall
+		found = true
+		break
 	}
-	return types.ToolCall{}, false
+	s.pendingToolMu.Unlock()
+	if found && subagentMetaFromToolCallMeta(matched.Meta).hasSubagentRef() {
+		s.settleSubagentToolBackgroundTask(matched.CallID)
+	}
+	return matched, found
 }
 
 // handleAgentTaskToolResult recognizes Agent/Task tool results. Claude runs
@@ -2973,7 +3035,6 @@ func (s *session) handleAgentTaskToolResult(raw any) (types.ToolCall, bool, bool
 		meta["outputFile"] = outputFile
 	}
 	update.Meta = mergeToolCallMeta(update.Meta, meta)
-	s.markBackgroundedAgentTask(agentID)
 	return update, true, true
 }
 
@@ -3854,6 +3915,12 @@ func claudeToolResultKind(raw any) (types.ToolKind, bool) {
 		return types.ToolKindTask, true
 	case has("commandName") && has("success"):
 		return types.ToolKindOther, true
+	// SendMessage returns {success, message, pin} when a follow-up message is
+	// queued for a running agent. "message" alone used to classify it as
+	// Think, so the pending SendMessage card never matched and was settled as
+	// failed at the turn boundary.
+	case has("success") && has("message"):
+		return types.ToolKindOther, true
 	case has("plan"), has("message"):
 		return types.ToolKindThink, true
 	}
@@ -3996,6 +4063,22 @@ func matchPendingToolCallIdentity(pending map[string]types.ToolCall, candidates 
 		}
 		if len(matches) > 1 {
 			return "", false
+		}
+	}
+	if pin, ok := payload["pin"].(map[string]any); ok {
+		if pinID := strings.TrimSpace(stringField(pin, "id")); pinID != "" {
+			matches := make([]string, 0, 1)
+			for _, key := range candidates {
+				if strings.TrimSpace(stringMeta(pending[key].Meta, "taskId")) == pinID {
+					matches = append(matches, key)
+				}
+			}
+			if len(matches) == 1 {
+				return matches[0], true
+			}
+			if len(matches) > 1 {
+				return "", false
+			}
 		}
 	}
 	if tool := taskToolForResult(payload); tool != "" {
@@ -4461,14 +4544,8 @@ func (s *session) emitMessageChunk(content string) {
 }
 
 func (s *session) emitMessageChunkWithMeta(content string, meta subagentMeta) {
-	if !meta.hasSubagentRef() {
-		if s.pendingTextSeparator && strings.TrimSpace(content) != "" {
-			content = "\n\n" + content
-			s.pendingTextSeparator = false
-		}
-		if strings.TrimSpace(content) != "" {
-			s.sawMessageText = true
-		}
+	if !meta.hasSubagentRef() && strings.TrimSpace(content) != "" {
+		s.sawMessageText = true
 	}
 	s.emit(types.Event{
 		Type:      types.EventTypeMessageChunk,
@@ -4568,6 +4645,8 @@ func (s *session) updateSessionID(msg any) {
 	case claudeagent.PartialAssistantMessage:
 		s.setSessionID(m.SessionID)
 	case claudeagent.CompactBoundaryMessage:
+		s.setSessionID(m.SessionID)
+	case claudeagent.StatusMessage:
 		s.setSessionID(m.SessionID)
 	case claudeagent.AuthStatusMessage:
 		s.setSessionID(m.SessionID)

@@ -100,6 +100,64 @@ func TestSyncExternalSessionDeltaFastDoesNotApplyCtxSeqToFilteredImport(t *testi
 	}
 }
 
+func TestSyncExternalSessionDeltaSkipsLiveSubagentChild(t *testing.T) {
+	ctx := context.Background()
+	root := fs.NewRootInfo("root", "Root", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := manager.Create(ctx, session.CreateInput{
+		Type:             session.TypeChat,
+		ParentSessionKey: parent.Key,
+		ParentToolCallID: "subagent-child-1",
+		Agent:            "antigravity",
+		Name:             "Sleeper Agent 1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddExchangeForAgentAt(ctx, child, "user", "initial prompt", "antigravity", "", "", "", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	markLiveSubagentChild(child.Key)
+	if err := manager.UpsertAgentBinding(ctx, session.AgentBinding{
+		SessionKey:     child.Key,
+		Agent:          "antigravity",
+		AgentSessionID: "child-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	importer := &syncDeltaTestImporter{
+		exchanges: []agenttypes.ImportedExchange{
+			{Role: "agent", Content: "Both sleeps completed", Timestamp: time.Now().UTC().Add(time.Second)},
+		},
+	}
+	svc := &Service{Registry: &syncDeltaTestRegistry{
+		root:     root,
+		manager:  manager,
+		importer: importer,
+	}}
+	out, err := svc.SyncExternalSessionDelta(ctx, SyncExternalSessionDeltaInput{
+		RootID: root.ID,
+		Key:    child.Key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ImportedCount != 0 {
+		t.Fatalf("ImportedCount = %d, want 0 for live subagent child", out.ImportedCount)
+	}
+	latest, err := manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest.Exchanges) != 1 || latest.Exchanges[0].Content != "initial prompt" {
+		t.Fatalf("live child exchanges changed: %#v", latest.Exchanges)
+	}
+}
+
 func TestImportExternalSessionOnlyPersistsSelectedAuxKinds(t *testing.T) {
 	root := fs.NewRootInfo("root", "Root", t.TempDir())
 	manager := session.NewManager(root)
@@ -472,3 +530,93 @@ func (r *syncDeltaTestRegistry) GetFileWatcher(string, *session.Manager) (*fs.Sh
 }
 
 func (r *syncDeltaTestRegistry) ReleaseFileWatcher(string, string) {}
+
+func TestSyncImportedSubagentSessionsSkipsLiveChildMidTurnImports(t *testing.T) {
+	ctx := context.Background()
+	root := fs.NewRootInfo("root", "Root", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := manager.Create(ctx, session.CreateInput{
+		Type:             session.TypeChat,
+		ParentSessionKey: parent.Key,
+		ParentToolCallID: "tool-1",
+		Agent:            "claude",
+		Name:             "live child",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, child, "user", "do work", "claude", "default", "medium", "off"); err != nil {
+		t.Fatal(err)
+	}
+	markLiveSubagentChild(child.Key)
+	// The live router creates the durable binding before the first turn ends.
+	if err := manager.UpsertAgentBinding(ctx, session.AgentBinding{
+		SessionKey:     child.Key,
+		Agent:          "claude",
+		AgentSessionID: "claude-subagent:agent-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	item := agenttypes.ImportedSubagentSession{
+		AgentSessionID:   "claude-subagent:agent-1",
+		ParentToolCallID: "tool-1",
+		Title:            "live child",
+		Cursor:           agenttypes.ExternalSessionCursor{SourcePath: "/agent/child.jsonl", Offset: 10, ModTimeUnixNano: 20},
+		Exchanges: []agenttypes.ImportedExchange{
+			{Role: "user", Content: "do work"},
+			{Role: "agent", Content: "", Aux: []agenttypes.ImportedExchangeAux{{
+				ToolCall: &agenttypes.ToolCall{CallID: "call-child-bash", Kind: agenttypes.ToolKindExecute},
+			}}},
+		},
+	}
+	count, err := syncImportedSubagentSessions(ctx, manager, parent, "claude", []agenttypes.ImportedSubagentSession{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("mid-turn live import count = %d, want 0", count)
+	}
+	latest, err := manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest.Exchanges) != 1 || latest.Exchanges[0].Content != "do work" {
+		t.Fatalf("mid-turn live child exchanges = %#v, want only seeded prompt", latest.Exchanges)
+	}
+
+	// Live turn finishes and persists its reply; the aligned transcript delta
+	// must not append duplicates either.
+	if err := manager.AddExchangeForAgent(ctx, latest, "agent", "done", "claude", "default", "medium", "off"); err != nil {
+		t.Fatal(err)
+	}
+	latest, err = manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.UpdateAgentState(ctx, latest, "claude", len(latest.Exchanges), "claude-subagent:agent-1"); err != nil {
+		t.Fatal(err)
+	}
+	item.Cursor = agenttypes.ExternalSessionCursor{SourcePath: "/agent/child.jsonl", Offset: 25, ModTimeUnixNano: 30}
+	item.Exchanges = []agenttypes.ImportedExchange{
+		{Role: "user", Content: "do work"},
+		{Role: "agent", Content: "done"},
+	}
+	count, err = syncImportedSubagentSessions(ctx, manager, parent, "claude", []agenttypes.ImportedSubagentSession{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("post-finish live import count = %d, want 0", count)
+	}
+	latest, err = manager.Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest.Exchanges) != 2 || latest.Exchanges[0].Content != "do work" || latest.Exchanges[1].Content != "done" {
+		t.Fatalf("final live child exchanges = %#v", latest.Exchanges)
+	}
+}

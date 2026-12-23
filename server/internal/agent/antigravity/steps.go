@@ -233,15 +233,15 @@ func (r UpstreamListBackgroundTasksResp) Normalized() []UpstreamBackgroundTask {
 }
 
 type TrajectoryRunCommand struct {
-	CommandLine          string `json:"commandLine,omitempty"`
-	ProposedCommandLine  string `json:"proposedCommandLine,omitempty"`
-	Cwd                  string `json:"cwd,omitempty"`
-	ExitCode             *int   `json:"exitCode,omitempty"`
-	CombinedOutput       *struct {
+	CommandLine         string `json:"commandLine,omitempty"`
+	ProposedCommandLine string `json:"proposedCommandLine,omitempty"`
+	Cwd                 string `json:"cwd,omitempty"`
+	ExitCode            *int   `json:"exitCode,omitempty"`
+	CombinedOutput      *struct {
 		Full string `json:"full,omitempty"`
 	} `json:"combinedOutput,omitempty"`
-	Output               string `json:"output,omitempty"`
-	IsDaemon             bool   `json:"isDaemon,omitempty"`
+	Output   string `json:"output,omitempty"`
+	IsDaemon bool   `json:"isDaemon,omitempty"`
 }
 
 type TrajectoryStep struct {
@@ -381,10 +381,10 @@ type TrajectoryStep struct {
 	} `json:"mcpTool,omitempty"`
 	ErrorMessage *struct {
 		Error struct {
-			UserErrorMessage  string `json:"userErrorMessage"`
-			ShortError        string `json:"shortError"`
-			FullError         string `json:"fullError"`
-			IsBenign          bool   `json:"isBenign"`
+			UserErrorMessage string `json:"userErrorMessage"`
+			ShortError       string `json:"shortError"`
+			FullError        string `json:"fullError"`
+			IsBenign         bool   `json:"isBenign"`
 		} `json:"error"`
 	} `json:"errorMessage,omitempty"`
 	Error *struct {
@@ -712,10 +712,10 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 				callID := stepCallID(step, idx)
 				questions := mapAskUserQuestions(req.AskQuestion.Questions)
 				tc := types.ToolCall{
-					CallID: callID,
-					Title:  "Ask User Question",
-					Status: "in_progress",
-					Kind:   types.ToolKindAskUser,
+					CallID:  callID,
+					Title:   "Ask User Question",
+					Status:  "in_progress",
+					Kind:    types.ToolKindAskUser,
 					RawType: "ask_question",
 					Meta: map[string]any{
 						"questions": questions,
@@ -1111,7 +1111,11 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		"":
 		return types.ToolCall{}, false
 	}
-	if toolName == "update_focus" || toolName == "update_steps" {
+	if toolName == "update_focus" || toolName == "update_steps" || toolName == "invoke_subagent" {
+		// invoke_subagent gets a dedicated ToolKindTask card from the
+		// CORTEX_STEP_TYPE_INVOKE_SUBAGENT branch; the same invocation also
+		// surfaces as a generic tool call step in some trajectories, which
+		// must not be emitted as a second stuck in-progress card.
 		return types.ToolCall{}, false
 	}
 	if step.Generic != nil && step.Generic.Result != nil && step.Generic.Result.StepRenderInfo != nil && step.Generic.Result.StepRenderInfo.Hidden {

@@ -2,12 +2,99 @@ package usecase
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	agenttypes "mindfs/server/internal/agent/types"
 	rootfs "mindfs/server/internal/fs"
 	"mindfs/server/internal/session"
 )
+
+func TestOutOfTurnObserverSilentlyUpdatesSettledBackgroundToolCall(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-bg-tool", "root-bg-tool", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "antigravity",
+		Name:  "Idle background session",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "user", "start the dev server", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed user exchange: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "agent", "Started it in the background.", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed agent exchange: %v", err)
+	}
+	call := agenttypes.ToolCall{
+		CallID:  "toolu-bg-1",
+		Title:   "npm run dev",
+		Status:  "in_progress",
+		Kind:    agenttypes.ToolKindExecute,
+		Content: []agenttypes.ToolCallContentItem{{Type: "text", Text: "$ npm run dev"}},
+	}
+	if err := manager.AddExchangeAux(ctx, created.Key, session.ExchangeAux{Seq: 2, Line: 0, ToolCall: &call}); err != nil {
+		t.Fatalf("seed tool call aux: %v", err)
+	}
+
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-ext-1"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	var started int
+	var streamed []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			started++
+		},
+		OnUpdate: func(ev agenttypes.Event) {
+			streamed = append(streamed, ev)
+		},
+	})
+	defer deactivateOutOfTurnObserver(ctx, created.Key)
+	obs.Start()
+
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID: "toolu-bg-1",
+			Status: "completed",
+			Kind:   agenttypes.ToolKindExecute,
+			Content: []agenttypes.ToolCallContentItem{{
+				Type: "text",
+				Text: "$ npm run dev\nlistening on :3000",
+			}},
+		},
+	})
+
+	if started != 0 {
+		t.Fatalf("settled background tool call must not start an out-of-turn run, started=%d", started)
+	}
+	if len(streamed) != 1 {
+		t.Fatalf("streamed = %#v, want 1 silent tool update", streamed)
+	}
+	if streamed[0].Type != agenttypes.EventTypeToolUpdate || !streamed[0].Silent {
+		t.Fatalf("streamed[0] = %#v, want silent tool_update", streamed[0])
+	}
+	full, err := manager.GetFullToolCall(ctx, created.Key, "toolu-bg-1")
+	if err != nil {
+		t.Fatalf("get full tool call: %v", err)
+	}
+	if full.Status != "completed" {
+		t.Fatalf("status = %q, want completed", full.Status)
+	}
+	if len(full.Content) == 0 || !strings.Contains(full.Content[0].Text, "listening on :3000") {
+		t.Fatalf("content = %#v, want final output persisted", full.Content)
+	}
+}
 
 func TestOutOfTurnObserverPersistsAndStreamsBackgroundContinuation(t *testing.T) {
 	root := rootfs.NewRootInfo("root-bg", "root-bg", t.TempDir())
@@ -298,6 +385,136 @@ func TestOutOfTurnObserverEmptyTurnCallsSilentDoneWithoutPersisting(t *testing.T
 	}
 	if len(loaded.Exchanges) != 2 {
 		t.Fatalf("expected no empty exchange persisted, got %d exchanges: %#v", len(loaded.Exchanges), loaded.Exchanges)
+	}
+}
+
+func TestOutOfTurnContinuationFoldsExistingToolUpdateWithoutDuplicateBlock(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-bg-dup", "root-bg-dup", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "antigravity",
+		Name:  "Background subagent session",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "user", "spawn two sleep workers", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed user exchange: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "agent", "Started both workers.", "antigravity", "", "", ""); err != nil {
+		t.Fatalf("seed agent exchange: %v", err)
+	}
+	call := agenttypes.ToolCall{
+		CallID:  "subagent-child-1",
+		Title:   "Sleep Worker B",
+		Status:  "in_progress",
+		Kind:    agenttypes.ToolKindTask,
+		RawType: "claude_task",
+		Meta:    map[string]any{"taskId": "child-1"},
+	}
+	if err := manager.AddExchangeAux(ctx, created.Key, session.ExchangeAux{Seq: 2, Line: 0, ToolCall: &call}); err != nil {
+		t.Fatalf("seed subagent card aux: %v", err)
+	}
+
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-ext-dup"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	var started int
+	var streamed []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			started++
+		},
+		OnUpdate: func(ev agenttypes.Event) {
+			streamed = append(streamed, ev)
+		},
+	})
+	defer deactivateOutOfTurnObserver(ctx, created.Key)
+	obs.Start()
+
+	// Subagent B finishes while the parent is already streaming its
+	// continuation reply: the completion update must update the original card
+	// instead of adding a second "Sleep Worker B" block to the new turn.
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Sleep Worker B finished."},
+	})
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID:  "subagent-child-1",
+			Title:   "Sleep Worker B",
+			Status:  "completed",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta:    map[string]any{"taskId": "child-1"},
+		},
+	})
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{},
+	})
+
+	if started != 1 {
+		t.Fatalf("expected one continuation turn, started=%d", started)
+	}
+	full, err := manager.GetFullToolCall(ctx, created.Key, "subagent-child-1")
+	if err != nil {
+		t.Fatalf("get full tool call: %v", err)
+	}
+	if full.Status != "completed" {
+		t.Fatalf("original card status = %q, want completed", full.Status)
+	}
+
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 {
+		t.Fatalf("expected user + original agent + continuation agent exchanges, got %d: %#v", len(loaded.Exchanges), loaded.Exchanges)
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("load aux: %v", err)
+	}
+	cardEntries := 0
+	for seq, entries := range auxBySeq {
+		for _, entry := range entries {
+			if entry.ToolCall == nil || entry.ToolCall.CallID != "subagent-child-1" {
+				continue
+			}
+			cardEntries++
+			if seq != 2 {
+				t.Fatalf("duplicate card aux persisted at seq %d, want only seq 2: %#v", seq, entry.ToolCall)
+			}
+		}
+	}
+	if cardEntries != 1 {
+		t.Fatalf("expected exactly 1 persisted aux entry for the subagent card, got %d (%#v)", cardEntries, auxBySeq)
+	}
+
+	sawSilentUpdate, sawStreamUpdate := false, false
+	for _, ev := range streamed {
+		if ev.Type != agenttypes.EventTypeToolUpdate {
+			continue
+		}
+		if ev.Silent {
+			sawSilentUpdate = true
+		} else {
+			sawStreamUpdate = true
+		}
+	}
+	if !sawSilentUpdate || sawStreamUpdate {
+		t.Fatalf("expected folded tool update to be silent only, got %#v", streamed)
 	}
 }
 

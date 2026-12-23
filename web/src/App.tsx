@@ -35,6 +35,8 @@ import {
   getCachedSessionList,
   saveCachedMultiRootSessionList,
   saveCachedSessionList,
+  isSubagentBackgroundTask,
+  isSubagentOwnedBackgroundTask,
   sessionService,
   setCachedSessionRelatedFiles,
   syncSession,
@@ -641,14 +643,69 @@ function normalizeBackgroundTasks(raw: unknown): BackgroundTask[] | undefined {
     const rec = item as Record<string, unknown>;
     const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
     if (!taskId) continue;
-    tasks.push({
+    const task: BackgroundTask = {
       taskId,
       toolUseId: typeof rec.toolUseId === "string" ? rec.toolUseId.trim() : undefined,
       taskType: typeof rec.taskType === "string" ? rec.taskType.trim() : undefined,
       description: typeof rec.description === "string" ? rec.description.trim() : undefined,
-    });
+      parentToolUseId:
+        typeof rec.parentToolUseId === "string" ? rec.parentToolUseId.trim() : undefined,
+      subagentTaskId:
+        typeof rec.subagentTaskId === "string" ? rec.subagentTaskId.trim() : undefined,
+      subagentDescription:
+        typeof rec.subagentDescription === "string"
+          ? rec.subagentDescription.trim()
+          : undefined,
+    };
+    if (isSubagentBackgroundTask(task)) continue;
+    tasks.push(task);
   }
   return tasks;
+}
+
+function mergeToolCallForSession(existing: any, incoming: any) {
+  const merged = {
+    ...(existing || {}),
+    ...incoming,
+    updateSeq: Number(existing?.updateSeq || 0) + 1,
+  };
+  const incomingMeta = (incoming?.meta || {}) as Record<string, unknown>;
+  if (existing?.meta || incoming?.meta) {
+    merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
+  }
+  const isUserShellStream =
+    incomingMeta.source === "userShell" && incomingMeta.phase === "stream";
+  if (isUserShellStream) {
+    const mergedContent = incomingMeta.replaySnapshot === true
+      ? [...((incoming?.content || []) as any[])]
+      : [
+          ...((existing?.content || []) as any[]),
+          ...((incoming?.content || []) as any[]),
+        ];
+    const totalText = mergedContent.map((item) => item?.text || "").join("");
+    if (totalText.length > 256 * 1024) {
+      merged.content = [{ type: "text", text: totalText.slice(-256 * 1024) }];
+    } else {
+      merged.content = mergedContent;
+    }
+    merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
+  }
+  if (!incoming.kind && existing?.kind) merged.kind = existing.kind;
+  if (!incoming.title && existing?.title) merged.title = existing.title;
+  const existingStatus = `${existing?.status || ""}`.toLowerCase();
+  const incomingStatus = `${incoming?.status || ""}`.toLowerCase();
+  if (
+    (existingStatus === "failed" ||
+      existingStatus === "error" ||
+      existingStatus === "complete" ||
+      existingStatus === "success") &&
+    (incomingStatus === "running" ||
+      incomingStatus === "pending" ||
+      incomingStatus === "in_progress")
+  ) {
+    merged.status = existing.status;
+  }
+  return merged;
 }
 type Exchange = {
   seq?: number;
@@ -3784,7 +3841,9 @@ export function App({ onGoHome }: AppProps) {
       const inflight = loadingSessionRef.current[cacheKey];
       const request =
         inflight ||
-        syncSession(resolvedRoot, resolvedKey).finally(() => {
+        syncSession(resolvedRoot, resolvedKey, {
+          baseSession: cachedBeforeSync,
+        }).finally(() => {
           delete loadingSessionRef.current[cacheKey];
         });
       if (!inflight) {
@@ -4545,50 +4604,7 @@ export function App({ onGoHome }: AppProps) {
       if (!toolCall) return;
       const now = new Date().toISOString();
       const cacheKey = rootSessionKey(rootID, sessionKey);
-      const mergeToolCall = (existing: any, incoming: any) => {
-        const merged = {
-          ...(existing || {}),
-          ...incoming,
-          updateSeq: Number(existing?.updateSeq || 0) + 1,
-        };
-        const incomingMeta = (incoming?.meta || {}) as Record<string, unknown>;
-        if (existing?.meta || incoming?.meta) {
-          merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
-        }
-        const isUserShellStream =
-          incomingMeta.source === "userShell" && incomingMeta.phase === "stream";
-        if (isUserShellStream) {
-          const mergedContent = incomingMeta.replaySnapshot === true
-            ? [...((incoming?.content || []) as any[])]
-            : [
-                ...((existing?.content || []) as any[]),
-                ...((incoming?.content || []) as any[]),
-              ];
-          const totalText = mergedContent.map((item) => item?.text || "").join("");
-          if (totalText.length > 256 * 1024) {
-            merged.content = [{ type: "text", text: totalText.slice(-256 * 1024) }];
-          } else {
-            merged.content = mergedContent;
-          }
-          merged.meta = { ...(existing?.meta || {}), ...incomingMeta };
-        }
-        if (!incoming.kind && existing?.kind) merged.kind = existing.kind;
-        if (!incoming.title && existing?.title) merged.title = existing.title;
-        const existingStatus = `${existing?.status || ""}`.toLowerCase();
-        const incomingStatus = `${incoming?.status || ""}`.toLowerCase();
-        if (
-          (existingStatus === "failed" ||
-            existingStatus === "error" ||
-            existingStatus === "complete" ||
-            existingStatus === "success") &&
-          (incomingStatus === "running" ||
-            incomingStatus === "pending" ||
-            incomingStatus === "in_progress")
-        ) {
-          merged.status = existing.status;
-        }
-        return merged;
-      };
+      const mergeToolCall = mergeToolCallForSession;
       const updateList = (prevList: Exchange[]) => {
         const list = [...(prevList || [])];
         const callId =
@@ -6275,6 +6291,79 @@ export function App({ onGoHome }: AppProps) {
     ],
   );
 
+  const [toolCallLocateRequest, setToolCallLocateRequest] = useState<{
+    sessionKey: string;
+    callId?: string;
+    taskId?: string;
+    token: number;
+  } | null>(null);
+  const toolCallLocateSeqRef = useRef(0);
+  const handleToolCallLocateHandled = useCallback((token: number) => {
+    setToolCallLocateRequest((prev) =>
+      prev && prev.token === token ? null : prev,
+    );
+  }, []);
+  const handleOpenSubagentBackgroundTask = useCallback(
+    async (task: Partial<BackgroundTask>) => {
+      if (!task || !isSubagentOwnedBackgroundTask(task)) return;
+      const activeRoot =
+        selectedSessionRef.current?.root_id || currentRootIdRef.current || "";
+      const parentKey =
+        selectedSessionRef.current?.key ||
+        selectedSessionRef.current?.session_key ||
+        "";
+      if (!activeRoot || !parentKey) return;
+      const parentToolUseId = `${task.parentToolUseId || ""}`.trim();
+      const subagentTaskId = `${task.subagentTaskId || ""}`.trim();
+      const matches = (item: any) => {
+        const key = String(item?.key || item?.session_key || "").trim();
+        if (!key || key === parentKey) return false;
+        const itemRoot = String(item?.root_id || activeRoot).trim();
+        if (itemRoot && itemRoot !== activeRoot) return false;
+        const itemParent = String(item?.parent_session_key || "").trim();
+        if (itemParent && itemParent !== parentKey) return false;
+        const parentToolCallId = String(item?.parent_tool_call_id || "").trim();
+        if (parentToolUseId && parentToolCallId === parentToolUseId) return true;
+        if (subagentTaskId && String(item?.task_id || "").trim() === subagentTaskId) {
+          return true;
+        }
+        return false;
+      };
+      let child: any = (sessionsRef.current || []).find(matches);
+      if (!child) {
+        const fetched = await sessionService.fetchChildSessions(
+          activeRoot,
+          parentKey,
+          { limit: 200 },
+        );
+        child =
+          fetched.map((item) => toSessionItem(activeRoot, item)).find(matches) ||
+          fetched.find(matches);
+        if (child) {
+          const merged = fetched
+            .map((item) => toSessionItem(activeRoot, item))
+            .filter((item): item is SessionItem => !!item);
+          if (merged.length > 0 && currentRootIdRef.current === activeRoot) {
+            setSessions((prev) => mergeSessionItems(prev, merged));
+          }
+        }
+      }
+      if (!child) return;
+      const childKey = String(child.key || child.session_key || "").trim();
+      if (!childKey) return;
+      toolCallLocateSeqRef.current += 1;
+      const token = toolCallLocateSeqRef.current;
+      setToolCallLocateRequest({
+        sessionKey: childKey,
+        callId: `${task.toolUseId || ""}`.trim(),
+        taskId: subagentTaskId || `${task.taskId || ""}`.trim(),
+        token,
+      });
+      await handleSelectSession({ ...(child as any), root_id: activeRoot });
+    },
+    [handleSelectSession],
+  );
+
   const tryShowBoundSessionForRoot = useCallback(
     async (
       rootID: string | null | undefined,
@@ -6704,7 +6793,10 @@ export function App({ onGoHome }: AppProps) {
         return next;
       });
       try {
-        const result = await syncSession(rootID, sessionKey, { full: true });
+        const result = await syncSession(rootID, sessionKey, {
+          full: true,
+          baseSession: sessionCacheRef.current[cacheKey] || null,
+        });
         const synced = result.session;
         if (!synced) {
           reportError("session.sync_failed", t("session.syncFailed"));
@@ -7770,6 +7862,103 @@ export function App({ onGoHome }: AppProps) {
       rootSessionKey,
       setDrawerSessionForRoot,
     ],
+  );
+
+  const updateSessionToolCallFromServer = useCallback(
+    (rootID: string, sessionKey: string, toolCall: any) => {
+      if (!rootID || !sessionKey || !toolCall) return;
+      const callId =
+        toolCall.callId || toolCall.toolCallId || toolCall.tool_call_id || "";
+      if (!callId) return;
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const applyUpdate = <T,>(session: T): T => {
+        const rec = session as any;
+        const auxMap =
+          rec?.exchange_aux && typeof rec.exchange_aux === "object"
+            ? (rec.exchange_aux as Record<string, any>)
+            : null;
+        let nextAux = auxMap;
+        if (auxMap) {
+          let auxChanged = false;
+          const updated: Record<string, any> = {};
+          for (const [seq, list] of Object.entries(auxMap)) {
+            if (!Array.isArray(list)) {
+              updated[seq] = list;
+              continue;
+            }
+            let listChanged = false;
+            const nextList = list.map((aux: any) => {
+              const tc = aux?.toolcall;
+              if (!tc) return aux;
+              const tcId = tc.callId || tc.toolCallId || tc.tool_call_id || "";
+              if (tcId !== callId) return aux;
+              listChanged = true;
+              return { ...aux, toolcall: mergeToolCallForSession(tc, toolCall) };
+            });
+            if (listChanged) {
+              auxChanged = true;
+              updated[seq] = nextList;
+            } else {
+              updated[seq] = list;
+            }
+          }
+          if (auxChanged) nextAux = updated;
+        }
+        const exchanges = Array.isArray(rec?.exchanges)
+          ? (rec.exchanges as any[])
+          : null;
+        let nextExchanges = rec?.exchanges;
+        if (exchanges) {
+          let exchangesChanged = false;
+          const nextList = exchanges.map((ex: any) => {
+            if (ex?.role !== "tool") return ex;
+            const tc = ex.toolCall || {};
+            const tcId = tc.callId || tc.toolCallId || tc.tool_call_id || "";
+            if (tcId !== callId) return ex;
+            exchangesChanged = true;
+            return {
+              ...ex,
+              timestamp: new Date().toISOString(),
+              toolCall: mergeToolCallForSession(tc, toolCall),
+            };
+          });
+          if (exchangesChanged) nextExchanges = nextList;
+        }
+        if (
+          nextAux === auxMap &&
+          nextExchanges === rec?.exchanges
+        ) {
+          return session;
+        }
+        return {
+          ...rec,
+          ...(nextAux !== auxMap ? { exchange_aux: nextAux } : {}),
+          ...(nextExchanges !== rec?.exchanges
+            ? { exchanges: nextExchanges }
+            : {}),
+          updated_at: new Date().toISOString(),
+        } as T;
+      };
+      const cached = sessionCacheRef.current[cacheKey];
+      if (cached) {
+        const next = applyUpdate(cached);
+        if (next !== cached) {
+          sessionCacheRef.current[cacheKey] = next as Session;
+          bumpCacheVersion();
+        }
+      }
+      const drawer = drawerSessionByRootRef.current[rootID];
+      if (
+        drawer &&
+        (drawer.key || (drawer as any).session_key) === sessionKey
+      ) {
+        const next = applyUpdate(drawer);
+        if (next !== drawer) {
+          setDrawerSessionForRoot(rootID, next as Session);
+        }
+      }
+    },
+    [rootSessionKey, bumpCacheVersion, setDrawerSessionForRoot],
   );
 
   const handleRemoveQueuedMessage = useCallback(
@@ -11241,6 +11430,17 @@ export function App({ onGoHome }: AppProps) {
           updateSessionBackgroundTasks(rootID, sessionKey, tasks);
           break;
         }
+        case "session.tool_call.updated": {
+          const rootID =
+            typeof payload?.root_id === "string" ? payload.root_id : "";
+          const sessionKey =
+            typeof payload?.session_key === "string" ? payload.session_key : "";
+          if (!rootID || !sessionKey) {
+            break;
+          }
+          updateSessionToolCallFromServer(rootID, sessionKey, payload?.tool_call);
+          break;
+        }
         case "session.deleted": {
           const rootID =
             typeof payload?.root_id === "string" ? payload.root_id : "";
@@ -11764,6 +11964,7 @@ export function App({ onGoHome }: AppProps) {
     clearSessionStale,
     markSessionPending,
     updateSessionBackgroundTasks,
+    updateSessionToolCallFromServer,
     markSessionStale,
     resolvePendingForSession,
     setSelectedPendingByKey,
@@ -13013,6 +13214,9 @@ export function App({ onGoHome }: AppProps) {
   const sessionView = (
     <SessionViewer
       session={selectedSessionForViewer}
+      locateToolCallRequest={toolCallLocateRequest}
+      onLocateToolCallHandled={handleToolCallLocateHandled}
+      onOpenSubagentBackgroundTask={handleOpenSubagentBackgroundTask}
       onRenameSession={selectedSessionSnapshot ? (name) => handleRenameSession(selectedSessionSnapshot, name) : undefined}
       onDeleteSession={selectedSessionSnapshot ? () => void handleDeleteSession(selectedSessionSnapshot) : undefined}
       onDetachSession={selectedSessionSnapshot?.parent_session_key ? () => void handleDetachSession(selectedSessionSnapshot) : undefined}
@@ -16409,6 +16613,9 @@ export function App({ onGoHome }: AppProps) {
             {drawerSessionSnapshot ? (
               <SessionViewer
                 session={drawerSessionSnapshot}
+                locateToolCallRequest={toolCallLocateRequest}
+                onLocateToolCallHandled={handleToolCallLocateHandled}
+                onOpenSubagentBackgroundTask={handleOpenSubagentBackgroundTask}
                 agents={availableAgents}
                 slashCommandResult={slashCommandResultForSession(
                   currentRootId,

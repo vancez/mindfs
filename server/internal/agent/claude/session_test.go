@@ -260,6 +260,98 @@ func TestClaudeTaskNotificationResultDoesNotCompletePendingPrompt(t *testing.T) 
 	}
 }
 
+func TestClaudeResultCompletesTurnWhileBackgroundAgentRuns(t *testing.T) {
+	events := make([]types.Event, 0, 6)
+	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
+		events = append(events, event)
+	}}
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:       "agent-b",
+		ToolUseID:    "tool-b",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+		Description:  "sleep test",
+	})
+	if !s.HasBackgroundTasks() {
+		t.Fatal("background agent task was not tracked as a background task")
+	}
+	tasks := s.BackgroundTasks()
+	if len(tasks) != 1 || tasks[0].TaskType != "subagent" || tasks[0].TaskID != "agent-b" {
+		t.Fatalf("background tasks = %#v, want subagent agent-b", tasks)
+	}
+	events = events[:0]
+
+	waiter := make(chan error, 1)
+	s.enqueueTurn(waiter)
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Subtype: "success",
+		Result:  "Started agent B.",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 10, OutputTokens: 2},
+	}, nil)
+
+	// The assistant reply ends the turn immediately even though the
+	// backgrounded agent is still running, so new user messages do not queue.
+	select {
+	case err := <-waiter:
+		if err != nil {
+			t.Fatalf("turn completed with error: %v", err)
+		}
+	default:
+		t.Fatal("result did not complete the turn while background agent was running")
+	}
+	sawDone, sawStarted := false, false
+	for _, ev := range events {
+		switch ev.Type {
+		case types.EventTypeMessageDone:
+			sawDone = true
+		case types.EventTypeMessageChunk:
+			if chunk, ok := ev.Data.(types.MessageChunk); ok && strings.Contains(chunk.Content, "Started agent B.") {
+				sawStarted = true
+			}
+		}
+	}
+	if !sawStarted || !sawDone {
+		t.Fatalf("events = %#v, want reply chunk and message_done", events)
+	}
+
+	// Agent B finishes: the notification settles the hidden background task.
+	events = events[:0]
+	s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
+		Subtype:   "task_notification",
+		TaskID:    "agent-b",
+		ToolUseID: "tool-b",
+		Status:    claudeagent.TaskNotificationStatusCompleted,
+		Summary:   "B done",
+	})
+	if s.HasBackgroundTasks() {
+		t.Fatalf("terminal task notification did not settle background task: %#v", s.BackgroundTasks())
+	}
+
+	// With no pending prompt, the CLI's task-notification continuation result
+	// is emitted as a standalone out-of-turn reply.
+	events = events[:0]
+	s.handleResultMessage(claudeagent.ResultMessage{
+		Subtype: "success",
+		Origin:  &claudeagent.MessageOrigin{Kind: claudeagent.MessageOriginKindTaskNotification},
+		Result:  "Agent B finished.",
+		Usage:   &claudeagent.NonNullableUsage{InputTokens: 12, OutputTokens: 3},
+	}, nil)
+	sawContinuation, sawContinuationDone := false, false
+	for _, ev := range events {
+		switch ev.Type {
+		case types.EventTypeMessageDone:
+			sawContinuationDone = true
+		case types.EventTypeMessageChunk:
+			if chunk, ok := ev.Data.(types.MessageChunk); ok && strings.Contains(chunk.Content, "Agent B finished.") {
+				sawContinuation = true
+			}
+		}
+	}
+	if !sawContinuation || !sawContinuationDone {
+		t.Fatalf("continuation events = %#v, want chunk and message_done", events)
+	}
+}
+
 func TestClaudeLocalBashTaskLifecycleTracksBackgroundStateWithoutToolCards(t *testing.T) {
 	events := make([]types.Event, 0, 4)
 	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
@@ -381,8 +473,8 @@ func TestClaudeAsyncAgentLaunchKeepsTaskCardRunning(t *testing.T) {
 		Description:  "sleep test",
 		Prompt:       "Run the Bash command `sleep 6`.",
 	})
-	if !s.hasRunningAgentTasks() {
-		t.Fatal("agent task was not tracked as running")
+	if !s.HasBackgroundTasks() {
+		t.Fatal("agent task was not tracked as background work")
 	}
 	if !s.hasPendingToolCall("tool-1") {
 		t.Fatal("task_started did not track the pending Task call")
@@ -420,7 +512,7 @@ func TestClaudeAsyncAgentLaunchKeepsTaskCardRunning(t *testing.T) {
 		Status:    claudeagent.TaskNotificationStatusCompleted,
 		Summary:   "PONG",
 	})
-	if s.hasRunningAgentTasks() {
+	if s.HasBackgroundTasks() {
 		t.Fatal("terminal task notification did not settle the agent task")
 	}
 }
@@ -455,180 +547,16 @@ func TestClaudeSynchronousAgentTaskResultDrainsPendingCall(t *testing.T) {
 	}
 }
 
-func TestClaudeResultDefersUntilAgentTasksSettle(t *testing.T) {
-	events := make([]types.Event, 0, 2)
-	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
-		events = append(events, event)
-	}}
-	s.markRunningAgentTask("task-1")
-
-	s.handleResultMessage(claudeagent.ResultMessage{
-		Status:  "success",
-		Subtype: "success",
-		Usage:   &claudeagent.NonNullableUsage{InputTokens: 10, OutputTokens: 2},
-	}, nil)
-	for _, event := range events {
-		if event.Type == types.EventTypeMessageDone {
-			t.Fatal("turn ended while a background agent task was still running")
-		}
-	}
-
-	s.markAgentTaskSettled("task-1")
-	s.handleResultMessage(claudeagent.ResultMessage{
-		Status:  "success",
-		Subtype: "success",
-		Usage:   &claudeagent.NonNullableUsage{InputTokens: 3, OutputTokens: 1},
-	}, nil)
-
-	var done *types.MessageDone
-	for _, event := range events {
-		if event.Type != types.EventTypeMessageDone {
-			continue
-		}
-		value, ok := event.Data.(types.MessageDone)
-		if !ok {
-			t.Fatalf("message done data = %T", event.Data)
-		}
-		done = &value
-	}
-	if done == nil {
-		t.Fatal("settled agent task did not end the turn")
-	}
-	if done.TokenUsage == nil {
-		t.Fatal("token usage was not carried into the final result")
-	}
-	if done.TokenUsage.InputTokens != 13 || done.TokenUsage.OutputTokens != 3 {
-		t.Fatalf("token usage = %#v, want the deferred result usage merged in", done.TokenUsage)
-	}
-}
-
-func TestClaudeResultDefersForQueuedBackgroundAgentReports(t *testing.T) {
-	events := make([]types.Event, 0, 4)
-	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
-		events = append(events, event)
-	}}
-
-	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
-		TaskID:       "task-1",
-		ToolUseID:    "tool-1",
-		TaskType:     "local_agent",
-		SubagentType: "general-purpose",
-		Description:  "quick",
-	})
-	if _, ok := s.toolResultUpdate(claudeagent.UserMessage{
-		ToolUseResult: map[string]any{
-			"isAsync": true, "status": "async_launched", "agentId": "task-1",
-			"description": "quick", "outputFile": "/tmp/task-1.output",
-		},
-	}); !ok {
-		t.Fatal("async launch result was not handled")
-	}
-	// The agent finishes while the main query is still generating, so its
-	// report is queued behind that query's result.
-	s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
-		Subtype:   "task_notification",
-		TaskID:    "task-1",
-		ToolUseID: "tool-1",
-		Status:    claudeagent.TaskNotificationStatusCompleted,
-		Summary:   "PONG",
-	})
-
-	countDone := func() int {
-		count := 0
-		for _, event := range events {
-			if event.Type == types.EventTypeMessageDone {
-				count++
-			}
-		}
-		return count
-	}
-
-	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
-	if got := countDone(); got != 0 {
-		t.Fatalf("message done events after initial result = %d, want 0", got)
-	}
-	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
-	if got := countDone(); got != 1 {
-		t.Fatalf("message done events after follow-up result = %d, want 1", got)
-	}
-}
-
-func TestClaudeResultConsumesOneAgentFollowupPerResult(t *testing.T) {
-	events := make([]types.Event, 0, 4)
-	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
-		events = append(events, event)
-	}}
-	launch := func(taskID, toolUseID string) {
-		s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
-			TaskID: taskID, ToolUseID: toolUseID, TaskType: "local_agent",
-			SubagentType: "general-purpose", Description: taskID,
-		})
-		s.toolResultUpdate(claudeagent.UserMessage{ToolUseResult: map[string]any{
-			"isAsync": true, "status": "async_launched", "agentId": taskID,
-			"description": taskID,
-		}})
-		s.handleTaskNotificationMessage(claudeagent.TaskNotificationMessage{
-			Subtype: "task_notification", TaskID: taskID, ToolUseID: toolUseID,
-			Status: claudeagent.TaskNotificationStatusCompleted, Summary: "PONG",
-		})
-	}
-	launch("task-1", "tool-1")
-	launch("task-2", "tool-2")
-
-	countDone := func() int {
-		count := 0
-		for _, event := range events {
-			if event.Type == types.EventTypeMessageDone {
-				count++
-			}
-		}
-		return count
-	}
-	for index := 0; index < 2; index++ {
-		s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
-		if got := countDone(); got != 0 {
-			t.Fatalf("message done emitted after result %d, want none until both follow-ups are consumed", index+1)
-		}
-	}
-	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
-	if got := countDone(); got != 1 {
-		t.Fatalf("message done events = %d, want the final result only", got)
-	}
-}
-
-func TestClaudeDeferredAgentFollowupStartsNewParagraph(t *testing.T) {
-	chunks := make([]string, 0, 4)
-	s := &session{sessionID: "claude-session", onUpdate: func(event types.Event) {
-		if event.Type != types.EventTypeMessageChunk {
-			return
-		}
-		chunk, ok := event.Data.(types.MessageChunk)
-		if ok && chunk.ParentToolUseID == "" {
-			chunks = append(chunks, chunk.Content)
-		}
-	}}
-	s.markRunningAgentTask("task-1")
-	s.emitMessageChunk("initial reply")
-	s.handleResultMessage(claudeagent.ResultMessage{Status: "success", Subtype: "success"}, nil)
-	s.emitMessageChunk("background agent finished")
-
-	if len(chunks) != 2 {
-		t.Fatalf("chunks = %#v, want two", chunks)
-	}
-	if chunks[1] != "\n\nbackground agent finished" {
-		t.Fatalf("follow-up chunk = %q, want a paragraph break", chunks[1])
-	}
-}
-
-func TestClaudeLocalBashTaskDoesNotHoldTurn(t *testing.T) {
+func TestClaudeLocalBashTaskTrackedAsBackgroundTask(t *testing.T) {
 	s := &session{sessionID: "claude-session", onUpdate: func(types.Event) {}}
 	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
 		TaskID:    "bash-1",
 		ToolUseID: "tool-bash",
 		TaskType:  "local_bash",
 	})
-	if s.hasRunningAgentTasks() {
-		t.Fatal("bash task must not hold the turn open")
+	tasks := s.BackgroundTasks()
+	if len(tasks) != 1 || tasks[0].TaskType != "local_bash" || tasks[0].TaskID != "bash-1" {
+		t.Fatalf("background tasks = %#v, want local_bash bash-1", tasks)
 	}
 }
 
@@ -703,11 +631,11 @@ func TestClaudeLocalAgentTaskProgressEmitsParentTaskUpdate(t *testing.T) {
 		SubagentType: "general-purpose",
 	})
 
-	if len(events) != 2 {
-		t.Fatalf("events = %#v, want start and progress", events)
+	if len(events) != 3 {
+		t.Fatalf("events = %#v, want background task, start and progress", events)
 	}
-	if events[0].Type != types.EventTypeToolCall || events[1].Type != types.EventTypeToolUpdate {
-		t.Fatalf("event types = %q, %q", events[0].Type, events[1].Type)
+	if events[0].Type != types.EventTypeBackgroundTasks || events[1].Type != types.EventTypeToolCall || events[2].Type != types.EventTypeToolUpdate {
+		t.Fatalf("event types = %q, %q, %q", events[0].Type, events[1].Type, events[2].Type)
 	}
 }
 
@@ -2075,7 +2003,6 @@ func TestWaitForAssistantAskUserSeesPendingToolCall(t *testing.T) {
 	}
 }
 
-
 func TestClaudeSubagentReuseEnrichesTaskIDFromSendMessageAndResume(t *testing.T) {
 	var events []types.Event
 	s := &session{
@@ -2139,5 +2066,247 @@ func TestClaudeSubagentReuseEnrichesTaskIDFromSendMessageAndResume(t *testing.T)
 	}
 	if !foundChildChunk {
 		t.Fatal("expected child MessageChunk with enriched TaskID")
+	}
+}
+
+func TestClaudeCompactStatusRefreshesContextWindow(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	rootPath := filepath.Join(t.TempDir(), "project")
+	projectDir := filepath.Join(home, ".claude", "projects", claudeProjectDirName(rootPath))
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcript := `{"type":"user","message":{"role":"user","content":"old"}}` + "\n" +
+		`{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"manual","preTokens":709654,"postTokens":11462}}` + "\n"
+	if err := os.WriteFile(filepath.Join(projectDir, "sess-compact.jsonl"), []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var events []types.Event
+	s := &session{
+		sessionID: "sess-compact",
+		rootPath:  rootPath,
+		context:   types.ContextWindow{TotalTokens: 709654, ModelContextWindow: 1000000},
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype:       "status",
+		CompactResult: claudeagent.CompactResultSuccess,
+	})
+
+	if len(events) != 1 || events[0].Type != types.EventTypeContextUpdate {
+		t.Fatalf("events = %#v, want one context update", events)
+	}
+	update, ok := events[0].Data.(types.ContextUpdate)
+	if !ok {
+		t.Fatalf("event data = %T, want ContextUpdate", events[0].Data)
+	}
+	if update.ContextWindow.TotalTokens != 11462 || update.ContextWindow.ModelContextWindow != 1000000 {
+		t.Fatalf("context window = %#v, want postTokens 11462 / 1000000", update.ContextWindow)
+	}
+	if got, _ := s.ContextWindow(context.Background()); got.TotalTokens != 11462 {
+		t.Fatalf("stored context window = %#v, want postTokens 11462", got)
+	}
+}
+
+func TestClaudeSendMessageQueuedResultCompletesToolCall(t *testing.T) {
+	var events []types.Event
+	s := &session{
+		sessionID: "claude-session",
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "task-a",
+		Kind:   types.ToolKindTask,
+		Status: "running",
+		Title:  "Background sleep agent A",
+	})
+	s.trackPendingToolCall(types.ToolCall{
+		CallID: "task-b",
+		Kind:   types.ToolKindTask,
+		Status: "running",
+		Title:  "Background sleep agent B",
+	})
+	sendMsg := claudeagent.AssistantMessage{}
+	sendMsg.Message.Content = []claudeagent.ContentBlock{
+		{
+			Type:  "tool_use",
+			ID:    "call-send",
+			Name:  "SendMessage",
+			Input: json.RawMessage(`{"to":"agent-a","message":"sleep 120 again"}`),
+		},
+	}
+	s.handleAssistantMessage(sendMsg, false)
+	events = events[:0]
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"success": true,
+			"message": "Message queued for delivery to agent-a at its next tool round.",
+			"pin": map[string]any{
+				"id":   "agent-a",
+				"name": "agent-a",
+				"ref":  "f14a35",
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("queued SendMessage result did not match the pending tool call")
+	}
+	if update.CallID != "call-send" || update.Status != "complete" {
+		t.Fatalf("update = %#v, want complete call-send", update)
+	}
+	if s.hasPendingToolCall("call-send") {
+		t.Fatal("queued SendMessage result did not drain the pending call")
+	}
+	if got := stringMeta(update.Meta, "output"); !strings.Contains(got, "Message queued") {
+		t.Fatalf("output = %q, want queued ack", got)
+	}
+	if !s.hasPendingToolCall("task-a") || !s.hasPendingToolCall("task-b") {
+		t.Fatal("SendMessage result drained unrelated pending task calls")
+	}
+}
+
+func TestClaudeSubagentBackgroundTaskCarriesAttribution(t *testing.T) {
+	s := &session{sessionID: "claude-session", onUpdate: func(types.Event) {}}
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:       "agent-a",
+		ToolUseID:    "tool-agent-a",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+		Description:  "Sleep 45s agent A",
+	})
+	if _, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ToolUseResult: map[string]any{
+			"isAsync":     true,
+			"status":      "async_launched",
+			"agentId":     "agent-a",
+			"description": "Sleep 45s agent A",
+		},
+	}); !ok {
+		t.Fatal("async agent launch result did not match")
+	}
+
+	parentID := "tool-agent-a"
+	assistant := claudeagent.AssistantMessage{ParentToolUseID: &parentID}
+	assistant.Message.Content = []claudeagent.ContentBlock{{
+		Type:  "tool_use",
+		ID:    "call-child-bg",
+		Name:  "Bash",
+		Input: json.RawMessage(`{"command":"sleep 60","description":"Sleep 60s in background","run_in_background":true}`),
+	}}
+	s.handleAssistantMessage(assistant, false)
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ParentToolUseID: &parentID,
+		ToolUseResult: map[string]any{
+			"stdout":           "",
+			"stderr":           "",
+			"backgroundTaskId": "bg-child-1",
+		},
+	})
+	if !ok {
+		t.Fatal("subagent background bash result did not match")
+	}
+	if update.CallID != "call-child-bg" {
+		t.Fatalf("update call id = %q, want call-child-bg", update.CallID)
+	}
+
+	var childTask *types.BackgroundTask
+	for _, task := range s.BackgroundTasks() {
+		if task.TaskID == "bg-child-1" {
+			copy := task
+			childTask = &copy
+		}
+	}
+	if childTask == nil {
+		t.Fatalf("subagent background task missing: %#v", s.BackgroundTasks())
+	}
+	if childTask.ToolUseID != "call-child-bg" || childTask.TaskType != "local_bash" {
+		t.Fatalf("task = %#v, want local_bash call-child-bg", childTask)
+	}
+	if childTask.ParentToolUseID != "tool-agent-a" {
+		t.Fatalf("ParentToolUseID = %q, want tool-agent-a", childTask.ParentToolUseID)
+	}
+	if childTask.SubagentTaskID != "agent-a" {
+		t.Fatalf("SubagentTaskID = %q, want agent-a", childTask.SubagentTaskID)
+	}
+	if childTask.SubagentDescription != "Sleep 45s agent A" {
+		t.Fatalf("SubagentDescription = %q, want Sleep 45s agent A", childTask.SubagentDescription)
+	}
+}
+
+func TestClaudeSubagentCommandTaskStartedCarriesAttribution(t *testing.T) {
+	s := &session{sessionID: "claude-session", onUpdate: func(types.Event) {}}
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:       "agent-a",
+		ToolUseID:    "tool-agent-a",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+		Description:  "Sleep agent A",
+	})
+	parentID := "tool-agent-a"
+	assistant := claudeagent.AssistantMessage{ParentToolUseID: &parentID}
+	assistant.Message.Content = []claudeagent.ContentBlock{{
+		Type:  "tool_use",
+		ID:    "call-child-bash",
+		Name:  "Bash",
+		Input: json.RawMessage(`{"command":"sleep 5","description":"Sleep for 5 seconds"}`),
+	}}
+	s.handleAssistantMessage(assistant, false)
+
+	// The command entry is surfaced immediately from the child tool_use so the
+	// dock is as timely as the streamed tool card.
+	var task *types.BackgroundTask
+	for _, item := range s.BackgroundTasks() {
+		if item.TaskID == subagentToolBackgroundTaskID("call-child-bash") {
+			copy := item
+			task = &copy
+		}
+	}
+	if task == nil {
+		t.Fatalf("subagent command task missing from background tasks: %#v", s.BackgroundTasks())
+	}
+	if task.TaskType != "local_bash" || task.ToolUseID != "call-child-bash" || task.Description != "Sleep for 5 seconds" {
+		t.Fatalf("task = %#v, want local_bash command card", task)
+	}
+	if task.ParentToolUseID != "tool-agent-a" || task.SubagentTaskID != "agent-a" || task.SubagentDescription != "Sleep agent A" {
+		t.Fatalf("attribution = %#v", task)
+	}
+
+	// The CLI's delayed task_started for the same command must not duplicate
+	// or revive the entry.
+	s.handleTaskStartedMessage(claudeagent.TaskStartedMessage{
+		TaskID:      "task-bash-1",
+		ToolUseID:   "call-child-bash",
+		TaskType:    "local_bash",
+		Description: "Sleep for 5 seconds",
+	})
+	childCommandTasks := 0
+	for _, item := range s.BackgroundTasks() {
+		if item.TaskID == "task-bash-1" {
+			t.Fatalf("delayed subagent task_started duplicated command entry: %#v", item)
+		}
+		if strings.HasPrefix(item.TaskID, subagentToolBackgroundTaskPrefix) {
+			childCommandTasks++
+		}
+	}
+	if childCommandTasks != 1 {
+		t.Fatalf("child command tasks = %d, want 1", childCommandTasks)
+	}
+
+	update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+		ParentToolUseID: &parentID,
+		ToolUseResult:   map[string]any{"stdout": "", "stderr": ""},
+	})
+	if !ok || update.CallID != "call-child-bash" {
+		t.Fatalf("child bash result update = %#v ok=%v", update, ok)
+	}
+	for _, item := range s.BackgroundTasks() {
+		if strings.HasPrefix(item.TaskID, subagentToolBackgroundTaskPrefix) {
+			t.Fatalf("completed subagent command still listed: %#v", item)
+		}
 	}
 }

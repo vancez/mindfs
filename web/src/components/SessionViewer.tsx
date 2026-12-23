@@ -14,7 +14,7 @@ import {
   type SessionViewportController,
 } from "../services/sessionReturn";
 import { useSessionStream, type TimelineItem } from "../hooks/useSessionStream";
-import { sessionService, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
+import { sessionService, isSubagentBackgroundTask, isSubagentOwnedBackgroundTask, type BackgroundTask, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
 import { ThinkingBlock } from "./stream/ThinkingBlock";
 import { ToolCallCard, renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
 import { AgentIcon } from "./AgentIcon";
@@ -114,6 +114,14 @@ type SessionViewerProps = SessionHeaderActions & {
   composerOverlayInset?: number;
   viewportControllerRef?: React.MutableRefObject<SessionViewportController | null>;
   pendingViewportRestore?: PendingSessionViewportRestore | null;
+  locateToolCallRequest?: {
+    sessionKey?: string;
+    callId?: string;
+    taskId?: string;
+    token: number;
+  } | null;
+  onLocateToolCallHandled?: (token: number) => void;
+  onOpenSubagentBackgroundTask?: (task: Partial<BackgroundTask>) => void;
 };
 
 type AskUserQuestionOption = {
@@ -1751,6 +1759,9 @@ function SessionViewerInner({
   onScheduledTask,
   viewportControllerRef,
   pendingViewportRestore = null,
+  locateToolCallRequest = null,
+  onLocateToolCallHandled,
+  onOpenSubagentBackgroundTask,
 }: SessionViewerProps) {
   const { locale, t } = useI18n();
   const sessionTailPaddingBottom =
@@ -1822,6 +1833,33 @@ function SessionViewerInner({
     setEditError("");
   }, [rootId, sessionKey]);
 
+  const [backgroundTasksExpanded, setBackgroundTasksExpanded] = useState(false);
+  const [locatedToolCall, setLocatedToolCall] = useState<{
+    callId: string;
+    token: number;
+  } | null>(null);
+  const locateTokenRef = useRef(0);
+  const locateTimerRef = useRef<number | null>(null);
+  const [reconciledToolCalls, setReconciledToolCalls] = useState<
+    Record<string, ToolCall>
+  >({});
+  const reconciledCheckRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    setBackgroundTasksExpanded(false);
+    setLocatedToolCall(null);
+    setReconciledToolCalls({});
+    reconciledCheckRef.current = new Set();
+  }, [rootId, sessionKey]);
+  useEffect(
+    () => () => {
+      if (locateTimerRef.current !== null) {
+        window.clearTimeout(locateTimerRef.current);
+        locateTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : EMPTY_EXCHANGES;
   const isAwaiting = !!(session as any)?.pending;
   const backgroundTasks = Array.isArray((session as any)?.background_tasks)
@@ -1830,7 +1868,10 @@ function SessionViewerInner({
         toolUseId?: string;
         taskType?: string;
         description?: string;
-      }>)
+        parentToolUseId?: string;
+        subagentTaskId?: string;
+        subagentDescription?: string;
+      }>).filter((item) => !isSubagentBackgroundTask(item))
     : [];
   const { timeline: rawTimeline, isStreaming, streamVersion, streamStatusText, latestTaskList } =
     useSessionStream(
@@ -1841,6 +1882,67 @@ function SessionViewerInner({
       isAwaiting,
     );
   const timeline = useMemo(() => sanitizeAskUserTimeline(rawTimeline), [rawTimeline]);
+  // A session cached before an out-of-band tool update arrived (or loaded from
+  // a stale IndexedDB copy) can show a settled task card as still running.
+  // Once the session is idle, verify any running tool cards against the server
+  // and apply the terminal state locally.
+  useEffect(() => {
+    if (!rootId || !sessionKey || isAwaiting) return;
+    const checks: string[] = [];
+    for (const item of timeline) {
+      if (item.type !== "tool") continue;
+      const tc = item.toolCall;
+      if (!tc?.callId) continue;
+      const status = `${tc.status || ""}`.toLowerCase();
+      if (!(status === "running" || status === "in_progress" || status === "pending")) {
+        continue;
+      }
+      if (`${tc.kind || ""}`.toLowerCase() === "ask_user") continue;
+      if (reconciledCheckRef.current.has(tc.callId)) continue;
+      reconciledCheckRef.current.add(tc.callId);
+      checks.push(tc.callId);
+    }
+    if (checks.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      checks.map(async (callId) => {
+        try {
+          const full = await sessionService.getToolCall(
+            String(rootId),
+            sessionKey,
+            callId,
+          );
+          if (!full || cancelled) return;
+          const nextStatus = `${full.status || ""}`.toLowerCase();
+          if (
+            nextStatus === "" ||
+            nextStatus === "running" ||
+            nextStatus === "in_progress" ||
+            nextStatus === "pending"
+          ) {
+            return;
+          }
+          const normalized: ToolCall = { ...full, callId };
+          setReconciledToolCalls((prev) => {
+            const existing = prev[callId];
+            if (
+              existing &&
+              existing.status === normalized.status &&
+              existing.title === normalized.title
+            ) {
+              return prev;
+            }
+            return { ...prev, [callId]: normalized };
+          });
+        } catch {
+          // Best-effort reconciliation; keep the cached card on failure.
+        }
+      }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rootId, sessionKey, isAwaiting, timeline]);
   const defaultExpandedUserShellIndices = useMemo(() => {
     const expanded = new Set<number>();
     let recentCount = 0;
@@ -2872,6 +2974,122 @@ function SessionViewerInner({
     },
     [endTopBounceAbsorb, scrollNodeToCenter, stopScrollMomentum],
   );
+
+  const locateToolCallInTimeline = useCallback(
+    (target: { callId?: string; taskId?: string }): boolean => {
+      const callID = `${target?.callId || ""}`.trim();
+      const taskID = `${target?.taskId || ""}`.trim();
+      const items = timelineRef.current;
+      let targetIndex = -1;
+      if (callID) {
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i];
+          if (item.type === "tool" && item.toolCall?.callId === callID) {
+            targetIndex = i;
+            break;
+          }
+        }
+      }
+      if (targetIndex < 0 && taskID) {
+        const bareTaskID = taskID.startsWith("subagent:")
+          ? taskID.slice("subagent:".length)
+          : taskID;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i];
+          if (item.type !== "tool") continue;
+          const meta = item.toolCall?.meta || {};
+          const metaTaskId = `${(meta as any).taskId || ""}`.trim();
+          const metaToolUseId = `${(meta as any).toolUseId || ""}`.trim();
+          const metaBackgroundTaskId = `${(meta as any).backgroundTaskId || ""}`.trim();
+          if (
+            (item.toolCall?.callId &&
+              (item.toolCall.callId === taskID || item.toolCall.callId === callID)) ||
+            (metaTaskId &&
+              (metaTaskId === taskID || metaTaskId === bareTaskID)) ||
+            (metaToolUseId &&
+              (metaToolUseId === taskID ||
+                (callID !== "" && metaToolUseId === callID))) ||
+            (metaBackgroundTaskId &&
+              (metaBackgroundTaskId === taskID ||
+                metaBackgroundTaskId === bareTaskID))
+          ) {
+            targetIndex = i;
+            break;
+          }
+        }
+      }
+      if (targetIndex < 0) return false;
+      const matched = items[targetIndex];
+      const locatedCallId =
+        (matched.type === "tool" && matched.toolCall?.callId) || callID;
+      if (!locatedCallId) return false;
+      jumpToTimelineIndex(targetIndex);
+      locateTokenRef.current += 1;
+      setLocatedToolCall({ callId: locatedCallId, token: locateTokenRef.current });
+      if (locateTimerRef.current !== null) {
+        window.clearTimeout(locateTimerRef.current);
+      }
+      locateTimerRef.current = window.setTimeout(() => {
+        setLocatedToolCall((current) =>
+          current?.callId === locatedCallId ? null : current,
+        );
+        locateTimerRef.current = null;
+      }, 2200);
+      return true;
+    },
+    [jumpToTimelineIndex],
+  );
+
+  const locateBackgroundTask = useCallback(
+    (task: {
+      toolUseId?: string;
+      taskId?: string;
+      parentToolUseId?: string;
+      subagentTaskId?: string;
+      subagentDescription?: string;
+    }) => {
+      if (
+        locateToolCallInTimeline({
+          callId: task?.toolUseId,
+          taskId: task?.taskId,
+        })
+      ) {
+        return;
+      }
+      // Background tasks launched inside a subagent live in the subagent's
+      // child session timeline; open that session and locate the card there.
+      if (onOpenSubagentBackgroundTask && isSubagentOwnedBackgroundTask(task)) {
+        onOpenSubagentBackgroundTask(task);
+      }
+    },
+    [locateToolCallInTimeline, onOpenSubagentBackgroundTask],
+  );
+
+  const appliedLocateRequestTokenRef = useRef(0);
+  useEffect(() => {
+    const req = locateToolCallRequest;
+    if (!req || !req.token || req.token === appliedLocateRequestTokenRef.current) {
+      return;
+    }
+    if (req.sessionKey && req.sessionKey !== sessionKey) {
+      return;
+    }
+    const located = locateToolCallInTimeline({
+      callId: req.callId,
+      taskId: req.taskId,
+    });
+    if (!located) {
+      return;
+    }
+    appliedLocateRequestTokenRef.current = req.token;
+    onLocateToolCallHandled?.(req.token);
+  }, [
+    locateToolCallRequest,
+    sessionKey,
+    timeline,
+    locateToolCallInTimeline,
+    onLocateToolCallHandled,
+  ]);
 
   const submitEdit = async () => {
     if (!rootId || !sessionKey || !editingMessage?.content.trim() || editSubmitting.current) {
@@ -4383,7 +4601,11 @@ function SessionViewerInner({
       );
     }
     if (item.type === "tool") {
-      const tc = item.toolCall || {};
+      const rawTc = item.toolCall || {};
+      const reconciledTc = rawTc.callId
+        ? reconciledToolCalls[rawTc.callId]
+        : undefined;
+      const tc = reconciledTc ? { ...rawTc, ...reconciledTc } : rawTc;
       const isAskUser = isAskUserToolCall(tc);
       const isUserShell =
         `${tc.kind || ""}`.toLowerCase() === "execute" &&
@@ -4393,12 +4615,24 @@ function SessionViewerInner({
       const toolUseId =
         tc.callId ||
         (typeof tc.meta?.toolUseId === "string" ? tc.meta.toolUseId : "");
+      const isLocatedToolCard =
+        !!locatedToolCall && !!tc.callId && locatedToolCall.callId === tc.callId;
       return (
         <div
           key={timelineItemKey}
           {...rowAttrs}
           data-call-id={tc.callId || undefined}
-          style={{ marginTop: spacing }}
+          data-mindfs-located-call={isLocatedToolCard ? "1" : undefined}
+          style={{
+            marginTop: spacing,
+            ...(isLocatedToolCard
+              ? {
+                  borderRadius: 10,
+                  boxShadow:
+                    "0 0 0 2px rgba(217, 119, 6, 0.55), 0 0 0 6px rgba(245, 158, 11, 0.16)",
+                }
+              : null),
+          }}
         >
           {isAskUser ? (
             <AskUserQuestionCard
@@ -4435,6 +4669,7 @@ function SessionViewerInner({
               rootId={rootId}
               sessionKey={sessionKey}
               defaultExpanded={shouldDefaultExpandTool}
+              revealToken={isLocatedToolCard ? locatedToolCall?.token : undefined}
               onExpand={pauseSessionFollowing}
               onCollapse={prepareCollapseAnchor}
               onLayoutAdjust={reconcileReadingAnchor}
@@ -5448,66 +5683,6 @@ function SessionViewerInner({
                   : t("session.sentWaiting")}
               </div>
             )}
-            {!(isAwaiting || isStreaming) && backgroundTasks.length > 0 && (() => {
-              const descriptions = backgroundTasks
-                .map((item) => (item?.description || "").trim())
-                .filter(Boolean);
-              const detail = descriptions.join(" · ");
-              const label =
-                backgroundTasks.length > 1
-                  ? detail
-                    ? t("session.backgroundRunningCountDetail", {
-                        count: backgroundTasks.length,
-                        detail,
-                      })
-                    : t("session.backgroundRunningCount", {
-                        count: backgroundTasks.length,
-                      })
-                  : detail
-                    ? t("session.backgroundRunningDetail", { detail })
-                    : t("session.backgroundRunning");
-              return (
-                <div
-                  data-mindfs-background-running="1"
-                  style={{
-                    marginTop: "14px",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "7px",
-                    padding: "5px 10px",
-                    borderRadius: "8px",
-                    fontSize: "12px",
-                    color: "#b45309",
-                    background: "rgba(245, 158, 11, 0.10)",
-                    border: "1px solid rgba(217, 119, 6, 0.25)",
-                    maxWidth: "100%",
-                  }}
-                >
-                  <span
-                    style={{
-                      width: "8px",
-                      height: "8px",
-                      borderRadius: "50%",
-                      border: "1.5px solid #d97706",
-                      background: "rgba(245, 158, 11, 0.4)",
-                      animation: "pulse 1.6s infinite",
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span
-                    style={{
-                      minWidth: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                    title={label}
-                  >
-                    {label}
-                  </span>
-                </div>
-              );
-            })()}
 
             {relatedFiles.length > 0 && (
               <div
@@ -5768,18 +5943,323 @@ function SessionViewerInner({
           </div>
           </div>
         </div>
-        {userMessageSummaries.length > 0 || showJumpToLatest || taskItems.length > 0 ? (
+        {backgroundTasks.length > 0 || userMessageSummaries.length > 0 || showJumpToLatest || taskItems.length > 0 ? (
           <div
             style={{
               position: "absolute",
-              right: "16px",
+              left: 0,
+              right: 0,
               bottom: `${16 + composerOverlayInset}px`,
               zIndex: 4,
+              padding: "0 16px",
               display: "flex",
-              alignItems: "center",
-              gap: "6px",
+              alignItems: "flex-end",
+              justifyContent: "flex-end",
+              gap: "8px",
+              pointerEvents: "none",
+              boxSizing: "border-box",
             }}
           >
+            {backgroundTasks.length > 0 ? (() => {
+              const taskTypeInfo = (item: {
+                taskType?: string;
+                taskId: string;
+                parentToolUseId?: string;
+                subagentTaskId?: string;
+                subagentDescription?: string;
+              }) => {
+                const type = `${item?.taskType || ""}`.toLowerCase();
+                const isCommand =
+                  type.includes("command") ||
+                  type === "execute" ||
+                  type.includes("shell") ||
+                  type.includes("bash");
+                const isMonitor = type.includes("monitor");
+                const isSubagentSelf =
+                  type === "subagent" ||
+                  type === "local_agent" ||
+                  `${item?.taskId || ""}`.startsWith("subagent:");
+                const iconKind = isCommand
+                  ? "execute"
+                  : isSubagentSelf
+                    ? "task"
+                    : "other";
+                if (isSubagentOwnedBackgroundTask(item)) {
+                  return {
+                    iconKind,
+                    label: t("session.backgroundTaskTypeSubagent"),
+                    key: "subagent",
+                  };
+                }
+                if (isCommand) {
+                  return {
+                    iconKind,
+                    label: t("session.backgroundTaskTypeExecute"),
+                    key: "execute",
+                  };
+                }
+                if (isMonitor) {
+                  return {
+                    iconKind,
+                    label: t("session.backgroundTaskTypeMonitor"),
+                    key: "monitor",
+                  };
+                }
+                return { iconKind, label: "", key: "" };
+              };
+              const taskTitle = (item: {
+                description?: string;
+                taskType?: string;
+                taskId: string;
+                subagentDescription?: string;
+              }) => {
+                const desc =
+                  (item?.description || "").trim() ||
+                  (item?.taskType || "").trim() ||
+                  item?.taskId ||
+                  "";
+                const owner = (item?.subagentDescription || "").trim();
+                if (owner && desc && owner !== desc) {
+                  return `${owner} · ${desc}`;
+                }
+                return desc || owner;
+              };
+              const descriptions = backgroundTasks
+                .map((item) => taskTitle(item))
+                .filter(Boolean);
+              const detail = descriptions.join(" · ");
+              const canLocateTask = (item: {
+                toolUseId?: string;
+                taskId?: string;
+              }) =>
+                !!(
+                  `${item?.toolUseId || ""}`.trim() ||
+                  `${item?.taskId || ""}`.trim()
+                );
+              const pillStyle: React.CSSProperties = {
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "7px",
+                padding: "6px 10px",
+                borderRadius: "9px",
+                fontSize: "12px",
+                lineHeight: "18px",
+                color: "#b45309",
+                background: "var(--menu-bg)",
+                border: "1px solid rgba(217, 119, 6, 0.32)",
+                boxShadow: "0 8px 22px rgba(15, 23, 42, 0.14)",
+                maxWidth: "100%",
+                fontFamily: "inherit",
+              };
+              const ellipsisStyle: React.CSSProperties = {
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              };
+              const typeChipStyle: React.CSSProperties = {
+                flexShrink: 0,
+                padding: "0 5px",
+                borderRadius: "999px",
+                background: "rgba(217, 119, 6, 0.14)",
+                color: "#b45309",
+                fontSize: "10px",
+                fontWeight: 600,
+                lineHeight: "16px",
+              };
+              const pulsingDot = (
+                <span
+                  style={{
+                    width: "8px",
+                    height: "8px",
+                    borderRadius: "50%",
+                    border: "1.5px solid #d97706",
+                    background: "rgba(245, 158, 11, 0.4)",
+                    animation: "pulse 1.6s infinite",
+                    flexShrink: 0,
+                  }}
+                />
+              );
+              const taskIcon = (iconKind: string) => (
+                <span
+                  style={{
+                    display: "inline-flex",
+                    flexShrink: 0,
+                    alignItems: "center",
+                    transform: "scale(0.85)",
+                    transformOrigin: "center",
+                  }}
+                >
+                  {renderToolIcon(iconKind)}
+                </span>
+              );
+              const locateIcon = (
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  style={{ flexShrink: 0, opacity: 0.65 }}
+                >
+                  <path d="M5 12h14M13 6l6 6-6 6" />
+                </svg>
+              );
+              const label =
+                backgroundTasks.length === 1
+                  ? detail
+                    ? t("session.backgroundRunningDetail", { detail })
+                    : t("session.backgroundRunning")
+                  : detail
+                    ? t("session.backgroundRunningCountDetail", {
+                        count: backgroundTasks.length,
+                        detail,
+                      })
+                    : t("session.backgroundRunningCount", {
+                        count: backgroundTasks.length,
+                      });
+              return (
+                <div
+                  data-mindfs-background-running="1"
+                  style={{
+                    position: "relative",
+                    marginRight: "auto",
+                    minWidth: 0,
+                    pointerEvents: "auto",
+                    maxWidth: "min(420px, calc(100vw - 110px))",
+                  }}
+                >
+                  {backgroundTasksExpanded ? (
+                    <div
+                      role="dialog"
+                      aria-label={label}
+                      data-mindfs-background-list="1"
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        bottom: "calc(100% + 8px)",
+                        width: "min(360px, calc(100vw - 48px))",
+                        maxHeight: "260px",
+                        overflowY: "auto",
+                        padding: "6px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "2px",
+                        borderRadius: "10px",
+                        border: "1px solid var(--menu-border)",
+                        background: "var(--menu-bg)",
+                        boxShadow: "0 16px 34px rgba(15, 23, 42, 0.18)",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      {backgroundTasks.map((task, index) => {
+                        const title = taskTitle(task);
+                        const typeInfo = taskTypeInfo(task);
+                        const canLocate = canLocateTask(task);
+                        return (
+                          <button
+                            key={`${task.taskId}:${index}`}
+                            type="button"
+                            data-mindfs-background-task="1"
+                            data-mindfs-background-task-type={typeInfo.key || undefined}
+                            disabled={!canLocate}
+                            onClick={() => {
+                              setBackgroundTasksExpanded(false);
+                              locateBackgroundTask(task);
+                            }}
+                            title={
+                              canLocate
+                                ? `${typeInfo.label ? `${typeInfo.label} · ` : ""}${title} · ${t("session.backgroundTaskLocate")}`
+                                : title
+                            }
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "7px",
+                              padding: "6px 8px",
+                              width: "100%",
+                              boxSizing: "border-box",
+                              border: "none",
+                              borderRadius: "7px",
+                              background: "transparent",
+                              color: "#b45309",
+                              fontFamily: "inherit",
+                              fontSize: "12px",
+                              lineHeight: "18px",
+                              textAlign: "left",
+                              cursor: canLocate ? "pointer" : "default",
+                            }}
+                          >
+                            {taskIcon(typeInfo.iconKind)}
+                            <span style={{ ...ellipsisStyle, flex: "1 1 auto" }}>
+                              {title}
+                            </span>
+                            {typeInfo.label ? (
+                              <span
+                                data-mindfs-background-task-type-label="1"
+                                style={typeChipStyle}
+                              >
+                                {typeInfo.label}
+                              </span>
+                            ) : null}
+                            {canLocate ? locateIcon : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-mindfs-background-toggle="1"
+                    aria-expanded={backgroundTasksExpanded}
+                    aria-label={t(
+                      backgroundTasksExpanded
+                        ? "session.backgroundTasksCollapse"
+                        : "session.backgroundTasksExpand",
+                    )}
+                    title={label}
+                    onClick={() => setBackgroundTasksExpanded((open) => !open)}
+                    style={{ ...pillStyle, cursor: "pointer", textAlign: "left" }}
+                  >
+                    {pulsingDot}
+                    <span style={ellipsisStyle}>{label}</span>
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                      style={{
+                        flexShrink: 0,
+                        transform: backgroundTasksExpanded
+                          ? "rotate(180deg)"
+                          : undefined,
+                        transition: "transform 0.15s ease",
+                      }}
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                </div>
+              );
+            })() : null}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                flexShrink: 0,
+                pointerEvents: "auto",
+              }}
+            >
             {showJumpToLatest ? (
               <button
                 type="button"
@@ -6110,6 +6590,7 @@ function SessionViewerInner({
                 </button>
               </div>
             ) : null}
+            </div>
           </div>
         ) : null}
       </div>
@@ -6149,5 +6630,8 @@ export const SessionViewer = memo(
     prev.onHandoffPack === next.onHandoffPack &&
     prev.onScheduledTask === next.onScheduledTask &&
     prev.viewportControllerRef === next.viewportControllerRef &&
-    prev.pendingViewportRestore === next.pendingViewportRestore,
+    prev.pendingViewportRestore === next.pendingViewportRestore &&
+    prev.locateToolCallRequest === next.locateToolCallRequest &&
+    prev.onLocateToolCallHandled === next.onLocateToolCallHandled &&
+    prev.onOpenSubagentBackgroundTask === next.onOpenSubagentBackgroundTask,
 );

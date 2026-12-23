@@ -300,15 +300,15 @@ type CommandList struct {
 type EventType string
 
 const (
-	EventTypeMessageChunk  EventType = "message_chunk"
-	EventTypeThoughtChunk  EventType = "thought_chunk"
-	EventTypeToolCall      EventType = "tool_call"
-	EventTypeToolUpdate    EventType = "tool_update"
-	EventTypeTodoUpdate    EventType = "todo_update"
-	EventTypeTaskUpdate    EventType = "task_update"
-	EventTypePlanUpdate    EventType = "plan_update"
-	EventTypeCompact       EventType = "compact_notice"
-	EventTypeLogin         EventType = "login_notice"
+	EventTypeMessageChunk    EventType = "message_chunk"
+	EventTypeThoughtChunk    EventType = "thought_chunk"
+	EventTypeToolCall        EventType = "tool_call"
+	EventTypeToolUpdate      EventType = "tool_update"
+	EventTypeTodoUpdate      EventType = "todo_update"
+	EventTypeTaskUpdate      EventType = "task_update"
+	EventTypePlanUpdate      EventType = "plan_update"
+	EventTypeCompact         EventType = "compact_notice"
+	EventTypeLogin           EventType = "login_notice"
 	EventTypeMessageDone     EventType = "message_done"
 	EventTypeTurnStart       EventType = "turn_start"
 	EventTypeContextUpdate   EventType = "context_update"
@@ -321,6 +321,10 @@ type Event struct {
 	Type      EventType
 	SessionID string
 	Data      any
+	// Silent marks an out-of-band update (e.g. a background tool call settling
+	// while the session is idle) that should reach the timeline without opening
+	// a new turn.
+	Silent bool
 }
 
 type MessageChunk struct {
@@ -373,6 +377,13 @@ type BackgroundTask struct {
 	ToolUseID   string `json:"toolUseId,omitempty"`
 	TaskType    string `json:"taskType,omitempty"`
 	Description string `json:"description,omitempty"`
+	// Subagent attribution for background tasks launched inside a subagent
+	// conversation. ParentToolUseID is the parent Agent/invoke_subagent card
+	// call id, SubagentTaskID is the subagent's task/conversation id, and
+	// SubagentDescription is the human label of that subagent.
+	ParentToolUseID     string `json:"parentToolUseId,omitempty"`
+	SubagentTaskID      string `json:"subagentTaskId,omitempty"`
+	SubagentDescription string `json:"subagentDescription,omitempty"`
 }
 
 // BackgroundTasksUpdate carries the full snapshot of currently running

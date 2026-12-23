@@ -19,6 +19,9 @@ type ToolCallCardProps = {
   rootId?: string | null;
   sessionKey?: string | null;
   defaultExpanded?: boolean;
+  // Bumping this token forces an already-mounted card to expand (used when
+  // jumping from a background task row to its tool card).
+  revealToken?: number;
   viewCache?: ToolCallViewCache;
   viewCacheKey?: string;
   getFallbackResult?: (toolCall: Partial<ToolCall>) => string;
@@ -495,6 +498,7 @@ export const ToolCallCard = memo(function ToolCallCard({
   rootId,
   sessionKey,
   defaultExpanded = false,
+  revealToken,
   viewCache,
   viewCacheKey,
   getFallbackResult,
@@ -620,6 +624,18 @@ export const ToolCallCard = memo(function ToolCallCard({
       : isExecute
       ? hasExecuteCommand || hasExecuteOutput || hasContent
       : hasContent || hasLocations || hasResult || hasCollabDetails) || canLoadDetails;
+  const lastRevealTokenRef = useRef(0);
+  useEffect(() => {
+    if (!revealToken || revealToken === lastRevealTokenRef.current) {
+      return;
+    }
+    lastRevealTokenRef.current = revealToken;
+    if (hasDetails && !expanded) {
+      setExpanded(true);
+    }
+    // setExpanded only writes the view cache and local state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealToken, hasDetails, expanded]);
   const icon = renderToolIcon(normalizedKind);
   const normalizedStatus = (effectiveStatus || "").toLowerCase();
   const detailSections = useMemo(() => {

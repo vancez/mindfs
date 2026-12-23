@@ -244,7 +244,7 @@ func (i *Importer) ImportExternalSession(ctx context.Context, in types.ImportExt
 			if childUnchanged {
 				grandRefs = extractDispatchedSubagents(childTraj.Trajectory.Steps)
 			} else {
-				childExchanges, grandRefs = convertStepsToImportedExchanges(childTraj.Trajectory.Steps)
+				childExchanges, grandRefs = convertSubagentStepsToImportedExchanges(childTraj.Trajectory.Steps, parentID)
 				if len(childExchanges) == 0 && ref.InitialPrompt != "" {
 					childExchanges = append(childExchanges, types.ImportedExchange{
 						Role:    "user",
@@ -352,6 +352,18 @@ func convertStepsToImportedExchanges(steps []TrajectoryStep) ([]types.ImportedEx
 }
 
 func convertStepsToImportedExchangesAfter(steps []TrajectoryStep, startIdx int, after time.Time) ([]types.ImportedExchange, []dispatchedSubagent) {
+	return convertStepsToImportedExchangesWithParent(steps, startIdx, after, "")
+}
+
+// convertSubagentStepsToImportedExchanges converts a child conversation
+// transcript. Messages pushed to a reused subagent arrive as SYSTEM_MESSAGE
+// steps whose sender is the parent conversation; surface them as user prompts
+// so imported child sessions show the reused conversation.
+func convertSubagentStepsToImportedExchanges(steps []TrajectoryStep, parentConversationID string) ([]types.ImportedExchange, []dispatchedSubagent) {
+	return convertStepsToImportedExchangesWithParent(steps, 0, time.Time{}, strings.TrimSpace(parentConversationID))
+}
+
+func convertStepsToImportedExchangesWithParent(steps []TrajectoryStep, startIdx int, after time.Time, parentConversationID string) ([]types.ImportedExchange, []dispatchedSubagent) {
 	if startIdx < 0 {
 		startIdx = 0
 	}
@@ -399,6 +411,24 @@ func convertStepsToImportedExchangesAfter(steps []TrajectoryStep, startIdx int, 
 					Timestamp: ts,
 				})
 			}
+
+		case "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+			if !includeInExchanges || parentConversationID == "" {
+				continue
+			}
+			sender, text := parseParentSystemMessage(step.Content)
+			if sender == "" || !strings.EqualFold(sender, parentConversationID) || text == "" {
+				continue
+			}
+			flushAssistant()
+			if n := len(exchanges); n > 0 && exchanges[n-1].Role == "user" && strings.TrimSpace(exchanges[n-1].Content) == text {
+				continue
+			}
+			exchanges = append(exchanges, types.ImportedExchange{
+				Role:      "user",
+				Content:   text,
+				Timestamp: ts,
+			})
 
 		case "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
 			if !includeInExchanges {
@@ -591,6 +621,34 @@ func countLines(s string) int {
 		return 0
 	}
 	return strings.Count(s, "\n") + 1
+}
+
+// parseParentSystemMessage extracts the sender conversation id and message
+// text from an antigravity SYSTEM_MESSAGE step. Reused subagents receive their
+// follow-up prompt as a "[Message] ... sender=<parent> ... content=<text>"
+// block, so the child transcript carries the prompt as a system step rather
+// than USER_INPUT.
+func parseParentSystemMessage(content string) (sender, message string) {
+	idx := strings.Index(content, "[Message]")
+	if idx < 0 {
+		return "", ""
+	}
+	line := strings.TrimSpace(content[idx+len("[Message]"):])
+	if end := strings.Index(line, "</SYSTEM_MESSAGE>"); end >= 0 {
+		line = strings.TrimSpace(line[:end])
+	}
+	senderIdx := strings.Index(line, "sender=")
+	contentIdx := strings.Index(line, " content=")
+	if senderIdx < 0 || contentIdx < 0 || contentIdx <= senderIdx {
+		return "", ""
+	}
+	senderField := line[senderIdx+len("sender=") : contentIdx]
+	sender = strings.TrimSpace(senderField)
+	if space := strings.IndexAny(sender, " \t\r\n"); space >= 0 {
+		sender = sender[:space]
+	}
+	message = strings.TrimSpace(line[contentIdx+len(" content="):])
+	return strings.TrimSpace(sender), message
 }
 
 func cloneStringMap(in map[string]string) map[string]string {

@@ -248,6 +248,14 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 
 	o.mu.Lock()
 	run := o.run
+	if run == nil && !o.deactivated && update.Type == agenttypes.EventTypeToolUpdate {
+		o.mu.Unlock()
+		if o.applySilentToolUpdate(update) {
+			return
+		}
+		o.mu.Lock()
+		run = o.run
+	}
 	if run == nil {
 		if o.deactivated || !isOutOfTurnStartEvent(update) {
 			o.mu.Unlock()
@@ -262,6 +270,94 @@ func (o *outOfTurnObserver) Handle(update agenttypes.Event) {
 	o.mu.Unlock()
 
 	o.processRunEvent(run, update)
+}
+
+// applySilentToolUpdate folds a status update for a tool call that an earlier
+// turn already persisted (for example an Antigravity background command
+// finishing while the session is idle) into its aux record and forwards it to
+// clients without opening an out-of-turn run. Returns false when no persisted
+// call matches, so genuine out-of-turn tool updates still start a turn.
+func (o *outOfTurnObserver) applySilentToolUpdate(update agenttypes.Event) bool {
+	if !o.foldToolUpdateIntoPersistedAux(update) {
+		return false
+	}
+	if o.cfg.Watcher != nil {
+		o.cfg.Watcher.MarkSessionActive(o.cfg.SessionKey)
+	}
+	if o.cfg.OnUpdate != nil {
+		silent := update
+		silent.Silent = true
+		o.cfg.OnUpdate(compactAgentUpdate(silent))
+	}
+	return true
+}
+
+// foldToolUpdateIntoPersistedAux applies a tool update that belongs to a card
+// persisted by an earlier turn (for example a completed subagent or background
+// command) to its existing aux entry, so a continuation turn updates the
+// original card instead of rendering a duplicate block. Returns false when no
+// persisted call matches.
+func (o *outOfTurnObserver) foldToolUpdateIntoPersistedAux(update agenttypes.Event) bool {
+	if o.cfg.Manager == nil {
+		return false
+	}
+	toolCall, ok := update.Data.(agenttypes.ToolCall)
+	if !ok || strings.TrimSpace(toolCall.CallID) == "" {
+		return false
+	}
+	return foldPersistedToolUpdate(context.Background(), o.cfg.Manager, o.cfg.SessionKey, toolCall)
+}
+
+// foldPersistedToolUpdate applies a tool state update onto an existing
+// persisted aux card for callID. Returns false when the call has no persisted
+// aux entry yet, so callers can append it as a new card instead.
+func foldPersistedToolUpdate(ctx context.Context, manager *session.Manager, sessionKey string, toolCall agenttypes.ToolCall) bool {
+	if manager == nil || strings.TrimSpace(toolCall.CallID) == "" {
+		return false
+	}
+	found := false
+	err := manager.UpdateExchangeAuxToolCall(ctx, sessionKey, toolCall.CallID, func(existing *agenttypes.ToolCall) {
+		found = true
+		mergeSilentToolCallUpdate(existing, toolCall)
+	})
+	return err == nil && found
+}
+
+// mergeSilentToolCallUpdate applies a settled tool call state onto the
+// persisted aux copy, mirroring the frontend's tool-call merge semantics.
+func mergeSilentToolCallUpdate(existing *agenttypes.ToolCall, incoming agenttypes.ToolCall) {
+	if existing == nil {
+		return
+	}
+	if incoming.Kind != "" {
+		existing.Kind = incoming.Kind
+	}
+	if incoming.Title != "" {
+		existing.Title = incoming.Title
+	}
+	if incoming.RawType != "" {
+		existing.RawType = incoming.RawType
+	}
+	if len(incoming.Content) > 0 {
+		existing.Content = append([]agenttypes.ToolCallContentItem(nil), incoming.Content...)
+	}
+	if len(incoming.Locations) > 0 {
+		existing.Locations = append([]agenttypes.ToolCallLocation(nil), incoming.Locations...)
+	}
+	if incoming.Status != "" {
+		// Never regress a settled card back to a running state.
+		if !isTerminalToolCallStatus(existing.Status) || isTerminalToolCallStatus(incoming.Status) {
+			existing.Status = incoming.Status
+		}
+	}
+	if len(incoming.Meta) > 0 {
+		if existing.Meta == nil {
+			existing.Meta = make(map[string]any, len(incoming.Meta))
+		}
+		for key, value := range incoming.Meta {
+			existing.Meta[key] = value
+		}
+	}
 }
 
 func isOutOfTurnStartEvent(update agenttypes.Event) bool {
@@ -356,6 +452,20 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 		})
 	}
 
+	// A tool update mentioning a call that this run has not created belongs to
+	// a card persisted by an earlier turn. Fold it into that card's aux record
+	// and forward it as a silent update so the continuation turn does not
+	// render a duplicate block for the same tool call.
+	foldedToolUpdate := false
+	if update.Type == agenttypes.EventTypeToolUpdate {
+		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+			callID := strings.TrimSpace(toolCall.CallID)
+			if callID != "" && !run.seenToolCalls[callID] {
+				foldedToolUpdate = o.foldToolUpdateIntoPersistedAux(update)
+			}
+		}
+	}
+
 	switch update.Type {
 	case agenttypes.EventTypeThoughtChunk:
 		if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -367,7 +477,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			run.thoughtBuffer.WriteString(chunk.Content)
 		}
 	default:
-		if isThoughtBoundary(update, run.seenToolCalls) {
+		if !foldedToolUpdate && isThoughtBoundary(update, run.seenToolCalls) {
 			flushThought()
 		}
 	}
@@ -404,7 +514,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 				OnCreated:   o.cfg.OnSubSessionCreated,
 				OnUpdate:    o.cfg.OnSubSessionUpdate,
 			})
-			if shouldPersistToolCallAux(toolCall) {
+			if shouldPersistToolCallAux(toolCall) && !foldedToolUpdate {
 				toolCallCopy := toolCall
 				run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
 					Seq:      run.plannedAssistantSeq,
@@ -465,14 +575,18 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			run.lastContextWindow = done.ContextWindow
 			run.turnTokenUsage = done.TokenUsage
 		}
-	} else if update.Type == agenttypes.EventTypeThoughtChunk ||
-		update.Type == agenttypes.EventTypeToolCall ||
-		update.Type == agenttypes.EventTypeToolUpdate ||
-		update.Type == agenttypes.EventTypeTodoUpdate ||
-		update.Type == agenttypes.EventTypeTaskUpdate ||
-		update.Type == agenttypes.EventTypePlanUpdate ||
-		update.Type == agenttypes.EventTypeCompact {
+	} else if !foldedToolUpdate &&
+		(update.Type == agenttypes.EventTypeThoughtChunk ||
+			update.Type == agenttypes.EventTypeToolCall ||
+			update.Type == agenttypes.EventTypeToolUpdate ||
+			update.Type == agenttypes.EventTypeTodoUpdate ||
+			update.Type == agenttypes.EventTypeTaskUpdate ||
+			update.Type == agenttypes.EventTypePlanUpdate ||
+			update.Type == agenttypes.EventTypeCompact) {
 		run.lastUpdateType = string(update.Type)
+	}
+	if foldedToolUpdate {
+		clientUpdate.Silent = true
 	}
 	if o.cfg.Watcher != nil {
 		o.cfg.Watcher.MarkSessionActive(o.cfg.SessionKey)

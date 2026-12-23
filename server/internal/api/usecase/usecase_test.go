@@ -1239,6 +1239,63 @@ func TestClaudeSubagentRouterRoutesTaskNotificationSummaryAndKeepsParentUpdate(t
 	}
 }
 
+func TestClaudeSubagentTerminalSummaryNotDuplicatedAfterStreamedFinalText(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	var created *session.Session
+	router := newClaudeSubagentRouter(subagentSessionInput{
+		RootID:  root.ID,
+		Parent:  parent,
+		Agent:   "claude",
+		Manager: manager,
+		OnCreated: func(child *session.Session) {
+			created = child
+		},
+	})
+
+	if consumed := router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{
+			Content:         "B woke up",
+			ParentToolUseID: "tool-1",
+			TaskID:          "task-1",
+		},
+	}); !consumed {
+		t.Fatal("subagent chunk was not consumed")
+	}
+
+	notification := agenttypes.ToolCall{
+		CallID:  "tool-1",
+		Title:   "B woke up",
+		Status:  "complete",
+		Kind:    agenttypes.ToolKindTask,
+		RawType: "claude_task",
+		Meta: map[string]any{
+			"parentToolUseId": "tool-1",
+			"taskId":          "task-1",
+			"subtype":         "task_notification",
+			"summary":         "B woke up",
+		},
+	}
+	if consumed := router.Handle(ctx, agenttypes.Event{Type: agenttypes.EventTypeToolUpdate, Data: notification}); consumed {
+		t.Fatal("terminal task update should still be visible on parent")
+	}
+
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 1 || loaded.Exchanges[0].Content != "B woke up" {
+		t.Fatalf("child exchanges = %#v, want single streamed final text without duplicated summary", loaded.Exchanges)
+	}
+}
+
 func testSubagentContextUpdate(parentToolUseID string, used, output int) agenttypes.Event {
 	cacheRead := 600
 	cacheWrite := 0
@@ -3417,7 +3474,6 @@ func TestSvnRelatedFileDiffRejectsRepoPathOutsideRoot(t *testing.T) {
 	}
 }
 
-
 func TestClaudeSubagentRouterReusesSameChildAcrossParentTurns(t *testing.T) {
 	ctx := context.Background()
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
@@ -3605,6 +3661,325 @@ func TestClaudeSubagentRouterReopensSameChildWithinSameTurn(t *testing.T) {
 	}
 	if loaded.Exchanges[2].Content != "Prompt 2" || loaded.Exchanges[3].Content != "Reply 2" {
 		t.Fatalf("unexpected reopened turn exchanges: %#v", loaded.Exchanges)
+	}
+}
+
+func TestClaudeSubagentRouterSeedsReusePromptWhileChildOpen(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	var created []*session.Session
+	r := newClaudeSubagentRouter(subagentSessionInput{
+		RootID:    root.ID,
+		Parent:    parent,
+		Agent:     "claude",
+		Manager:   manager,
+		OnCreated: func(child *session.Session) { created = append(created, child) },
+	})
+
+	// Parent spawns the subagent and the child starts streaming a tool call,
+	// but has not finished its first turn yet.
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_1",
+			Title:   "Sleep",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta: map[string]any{
+				"parentToolUseId": "call_1",
+				"taskId":          "agent-open",
+				"taskDescription": "Sleep",
+				"prompt":          "First prompt",
+			},
+		},
+	})
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "child-call-1",
+			Title:   "sleep 20",
+			Status:  "running",
+			Kind:    agenttypes.ToolKindExecute,
+			RawType: "tool_use",
+			Meta: map[string]any{
+				"parentToolUseId": "call_1",
+				"taskId":          "agent-open",
+				"subagentType":    "general-purpose",
+				"taskDescription": "Sleep",
+			},
+		},
+	})
+
+	// SendMessage reuses the still-open subagent; the reused prompt must be
+	// seeded as a user exchange even though the child stream never restarts.
+	if consumed := r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_2",
+			Title:   "SendMessage",
+			Status:  "completed",
+			Kind:    agenttypes.ToolKindOther,
+			RawType: "tool_use",
+			Meta: map[string]any{
+				"taskId": "agent-open",
+				"prompt": "Follow-up prompt",
+			},
+		},
+	}); consumed {
+		t.Fatal("parent SendMessage tool call should stay on parent")
+	}
+
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "Done", ParentToolUseID: "call_1", TaskID: "agent-open"},
+	})
+	r.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_1", TaskID: "agent-open"},
+	})
+	r.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created = %d, want 1", len(created))
+	}
+	loaded, err := manager.Get(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 {
+		t.Fatalf("child exchanges = %#v, want 3 (user1, user2, agent)", loaded.Exchanges)
+	}
+	if loaded.Exchanges[0].Role != "user" || loaded.Exchanges[0].Content != "First prompt" ||
+		loaded.Exchanges[1].Role != "user" || loaded.Exchanges[1].Content != "Follow-up prompt" ||
+		loaded.Exchanges[2].Role != "agent" || loaded.Exchanges[2].Content != "Done" {
+		t.Fatalf("unexpected child exchanges: %#v", loaded.Exchanges)
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("get child aux: %v", err)
+	}
+	agentSeq := loaded.Exchanges[2].Seq
+	foundToolCall := false
+	for seq, items := range auxBySeq {
+		for _, item := range items {
+			if item.ToolCall == nil || item.ToolCall.CallID != "child-call-1" {
+				continue
+			}
+			foundToolCall = true
+			if seq != agentSeq {
+				t.Fatalf("child tool call aux seq = %d, want agent seq %d", seq, agentSeq)
+			}
+		}
+	}
+	if !foundToolCall {
+		t.Fatalf("child tool call aux missing: %#v", auxBySeq)
+	}
+}
+
+func TestClaudeSubagentRouterRoutesChildToolUpdatesAcrossParentTurns(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	var created []*session.Session
+	newRouter := func() *claudeSubagentRouter {
+		return newClaudeSubagentRouter(subagentSessionInput{
+			RootID:    root.ID,
+			Parent:    parent,
+			Agent:     "claude",
+			Manager:   manager,
+			OnCreated: func(child *session.Session) { created = append(created, child) },
+		})
+	}
+
+	r1 := newRouter()
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_1",
+			Title:   "Sleep agent A",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "claude_task",
+			Meta: map[string]any{
+				"parentToolUseId": "call_1",
+				"taskId":          "agent-A",
+				"taskDescription": "Sleep agent A",
+				"prompt":          "Use Bash sleep 60",
+			},
+		},
+	})
+	childMeta := map[string]any{
+		"parentToolUseId": "call_1",
+		"taskId":          "agent-A",
+		"subagentType":    "general-purpose",
+		"taskDescription": "Sleep agent A",
+	}
+	r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID: "call-wait60",
+			Title:  "Wait 60 seconds",
+			Status: "running",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   childMeta,
+		},
+	})
+	if consumed := r1.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID: "call_2",
+			Title:  "SendMessage",
+			Status: "completed",
+			Kind:   agenttypes.ToolKindOther,
+			Meta: map[string]any{
+				"taskId": "agent-A",
+				"prompt": "Sleep again 30",
+			},
+		},
+	}); consumed {
+		t.Fatal("parent SendMessage tool call should stay on parent")
+	}
+
+	// A later parent turn creates a fresh router with an empty in-memory child
+	// map. The running child's completion update must still reach the child
+	// session instead of leaking into the parent exchange.
+	r2 := newRouter()
+	if consumed := r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID: "call-wait60",
+			Title:  "Wait 60 seconds",
+			Status: "completed",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   childMeta,
+		},
+	}); !consumed {
+		t.Fatal("child tool update on fresh router was not routed to the child")
+	}
+	if consumed := r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID: "call-wait30",
+			Title:  "Wait 30 seconds",
+			Status: "running",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   childMeta,
+		},
+	}); !consumed {
+		t.Fatal("second child tool call was not routed to the child")
+	}
+	if consumed := r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID: "call-wait30",
+			Title:  "Wait 30 seconds",
+			Status: "completed",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   childMeta,
+		},
+	}); !consumed {
+		t.Fatal("second child tool update was not routed to the child")
+	}
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "A done sleeping again", ParentToolUseID: "call_1", TaskID: "agent-A"},
+	})
+	r2.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_1", TaskID: "agent-A"},
+	})
+	r2.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created = %d, want 1", len(created))
+	}
+	loaded, err := manager.Get(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("get child: %v", err)
+	}
+	if len(loaded.Exchanges) != 3 {
+		t.Fatalf("child exchanges = %#v, want 3 (user1, user2, agent)", loaded.Exchanges)
+	}
+	if loaded.Exchanges[0].Content != "Use Bash sleep 60" ||
+		loaded.Exchanges[1].Content != "Sleep again 30" ||
+		loaded.Exchanges[2].Content != "A done sleeping again" {
+		t.Fatalf("unexpected child exchanges: %#v", loaded.Exchanges)
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatalf("get child aux: %v", err)
+	}
+	agentSeq := loaded.Exchanges[2].Seq
+	statuses := map[string]string{}
+	for seq, items := range auxBySeq {
+		for _, item := range items {
+			if item.ToolCall == nil {
+				continue
+			}
+			if seq != agentSeq {
+				t.Fatalf("child tool call %s aux seq = %d, want agent seq %d", item.ToolCall.CallID, seq, agentSeq)
+			}
+			statuses[item.ToolCall.CallID] = item.ToolCall.Status
+		}
+	}
+	if len(statuses) != 2 || statuses["call-wait60"] != "completed" || statuses["call-wait30"] != "completed" {
+		t.Fatalf("child tool calls = %#v, want both wait60 and wait30 completed", statuses)
+	}
+}
+
+func TestFoldPersistedToolUpdateUpdatesExistingAuxCard(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "root"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeAux(ctx, created.Key, session.ExchangeAux{
+		Seq: 2,
+		ToolCall: &agenttypes.ToolCall{
+			CallID:  "call-bg-1",
+			Title:   "run_command",
+			Status:  "in_progress",
+			Kind:    agenttypes.ToolKindExecute,
+			RawType: "run_command",
+		},
+	}); err != nil {
+		t.Fatalf("add aux: %v", err)
+	}
+	updated := agenttypes.ToolCall{
+		CallID:  "call-bg-1",
+		Title:   "Start-Sleep -Seconds 60",
+		Status:  "cancelled",
+		Kind:    agenttypes.ToolKindExecute,
+		RawType: "run_command",
+	}
+	if !foldPersistedToolUpdate(ctx, manager, created.Key, updated) {
+		t.Fatal("expected persisted card to be folded")
+	}
+	if foldPersistedToolUpdate(ctx, manager, created.Key, agenttypes.ToolCall{CallID: "call-unknown", Status: "complete"}) {
+		t.Fatal("unknown call id must not report folded")
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("get aux: %v", err)
+	}
+	items := auxBySeq[2]
+	if len(items) != 1 || items[0].ToolCall == nil {
+		t.Fatalf("aux[2] = %#v", items)
+	}
+	if items[0].ToolCall.Status != "cancelled" || items[0].ToolCall.Title != "Start-Sleep -Seconds 60" {
+		t.Fatalf("folded tool call = %#v", items[0].ToolCall)
 	}
 }
 

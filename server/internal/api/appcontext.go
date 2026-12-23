@@ -399,7 +399,7 @@ func (s *AppContext) RunAgentStage(ctx context.Context, exec kanban.AgentStageEx
 			hub.BroadcastSessionPending(exec.RootID, sessionKey, true)
 		},
 		OnOutOfTurnUpdate: func(update agenttypes.Event) {
-			s.BroadcastSessionUpdate(exec.RootID, sessionKey, update)
+			s.BroadcastOutOfTurnUpdate(exec.RootID, sessionKey, update)
 		},
 		OnOutOfTurnDone: func(err error) {
 			if err != nil {
@@ -1024,6 +1024,27 @@ func (s *AppContext) BroadcastSessionUpdate(rootID, sessionKey string, update ag
 	s.updateTaskAuxFlagsFromEvent(rootID, sessionKey, event)
 	s.notifyAskUserIfNeeded(rootID, sessionKey, event)
 	s.GetSessionStreamHub().BroadcastSessionStream(rootID, sessionKey, event)
+}
+
+// BroadcastSessionToolCallUpdated pushes an out-of-band tool-call state change
+// (e.g. a background command that settled while its session was idle) to all
+// connected clients without opening a stream turn.
+func (s *AppContext) BroadcastSessionToolCallUpdated(rootID, sessionKey string, toolCall agenttypes.ToolCall) {
+	s.GetSessionStreamHub().BroadcastSessionToolCallUpdated(rootID, sessionKey, toolCall)
+}
+
+// BroadcastOutOfTurnUpdate forwards an observer update that arrives outside a
+// user turn. Silent tool-call updates (a card from an earlier turn settling
+// while the session is idle) go out as session.tool_call.updated so clients
+// patch the existing card instead of appending a turn-less stream event.
+func (s *AppContext) BroadcastOutOfTurnUpdate(rootID, sessionKey string, update agenttypes.Event) {
+	if update.Silent && update.Type == agenttypes.EventTypeToolUpdate {
+		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+			s.BroadcastSessionToolCallUpdated(rootID, sessionKey, toolCall)
+			return
+		}
+	}
+	s.BroadcastSessionUpdate(rootID, sessionKey, update)
 }
 
 func (s *AppContext) BroadcastSessionError(rootID, sessionKey, message string) {

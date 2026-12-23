@@ -179,17 +179,17 @@ func TestConnectRPCQuotaSummary(t *testing.T) {
 
 func TestSessionStreamSubagentBackgroundTaskAndAskQuestion(t *testing.T) {
 	var (
-		mu                   sync.Mutex
-		parentStatus         = "CASCADE_RUN_STATUS_IDLE"
-		parentSteps          []TrajectoryStep
-		childStatus          = "CASCADE_RUN_STATUS_RUNNING"
-		childSteps           []TrajectoryStep
-		bgTasks              []map[string]any
-		answeredInteraction  map[string]any
-		planAnnotated        bool
-		parentWake           = make(chan struct{}, 8)
-		childWake            = make(chan struct{}, 8)
-		slashExpanded        bool
+		mu                  sync.Mutex
+		parentStatus        = "CASCADE_RUN_STATUS_IDLE"
+		parentSteps         []TrajectoryStep
+		childStatus         = "CASCADE_RUN_STATUS_RUNNING"
+		childSteps          []TrajectoryStep
+		bgTasks             []map[string]any
+		answeredInteraction map[string]any
+		planAnnotated       bool
+		parentWake          = make(chan struct{}, 8)
+		childWake           = make(chan struct{}, 8)
+		slashExpanded       bool
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -503,10 +503,10 @@ func TestSessionStreamSubagentBackgroundTaskAndAskQuestion(t *testing.T) {
 	defer sess.Close()
 
 	var (
-		evMu             sync.Mutex
-		events           []types.Event
-		askCallIDCh      = make(chan string, 1)
-		childDoneCh      = make(chan struct{}, 1)
+		evMu        sync.Mutex
+		events      []types.Event
+		askCallIDCh = make(chan string, 1)
+		childDoneCh = make(chan struct{}, 1)
 	)
 	sess.OnUpdate(func(ev types.Event) {
 		evMu.Lock()
@@ -586,12 +586,12 @@ func TestSessionStreamSubagentBackgroundTaskAndAskQuestion(t *testing.T) {
 
 	evMu.Lock()
 	var (
-		gotThought      bool
-		gotParentText   strings.Builder
-		gotChildText    strings.Builder
-		gotTaskUpdate   bool
-		gotContext      bool
-		gotParentDone   bool
+		gotThought    bool
+		gotParentText strings.Builder
+		gotChildText  strings.Builder
+		gotTaskUpdate bool
+		gotContext    bool
+		gotParentDone bool
 	)
 	for _, ev := range events {
 		switch ev.Type {
@@ -681,8 +681,10 @@ func TestImporterListImportAndForkPoint(t *testing.T) {
 					"trajectory": map[string]any{
 						"cascadeId": "sub-1",
 						"steps": []map[string]any{
-							{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": map[string]any{"userResponse": "Research X"}},
+							{"type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-22T01:00:00Z sender=root-1 priority=MESSAGE_PRIORITY_HIGH content=Research X\n</SYSTEM_MESSAGE>"},
 							{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": map[string]any{"response": "Found X"}},
+							{"type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-22T01:01:00Z sender=root-1 priority=MESSAGE_PRIORITY_HIGH content=Research Y\n</SYSTEM_MESSAGE>"},
+							{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": map[string]any{"response": "Found Y"}},
 						},
 					},
 				})
@@ -738,6 +740,14 @@ func TestImporterListImportAndForkPoint(t *testing.T) {
 	if len(imported.Subagents) != 1 || imported.Subagents[0].AgentSessionID != "sub-1" {
 		t.Fatalf("unexpected imported subagents: %#v", imported.Subagents)
 	}
+	subExchanges := imported.Subagents[0].Exchanges
+	if len(subExchanges) != 4 ||
+		subExchanges[0].Role != "user" || subExchanges[0].Content != "Research X" ||
+		subExchanges[1].Role != "agent" || subExchanges[1].Content != "Found X" ||
+		subExchanges[2].Role != "user" || subExchanges[2].Content != "Research Y" ||
+		subExchanges[3].Role != "agent" || subExchanges[3].Content != "Found Y" {
+		t.Fatalf("unexpected imported subagent exchanges: %#v", subExchanges)
+	}
 
 	fp, err := imp.ResolveForkPointByAgentTurnIndex(context.Background(), types.ResolveForkPointInput{
 		AgentSessionID: "root-1",
@@ -783,7 +793,6 @@ func TestDaemonDiscoveryCLIServerJSON(t *testing.T) {
 		t.Fatalf("unexpected discovery candidate: %#v", cands[0])
 	}
 }
-
 
 func TestAntigravityStepTrackerSendMessageReusesSubagent(t *testing.T) {
 	tracker := newStepTracker("parent-1", 0, subagentAttribution{})
@@ -1523,7 +1532,7 @@ func TestBackgroundTaskHandoffAvoidsCompletedFlash(t *testing.T) {
 	cascadeStatus := "CASCADE_RUN_STATUS_IDLE"
 	steps := []map[string]any{
 		{
-			"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+			"type":   "CORTEX_STEP_TYPE_RUN_COMMAND",
 			"status": "CORTEX_STEP_STATUS_RUNNING",
 			"runCommand": map[string]any{
 				"commandLine": "Start-Sleep 5",
@@ -1593,20 +1602,30 @@ func TestBackgroundTaskHandoffAvoidsCompletedFlash(t *testing.T) {
 	eventsMu.Unlock()
 
 	// 1. Background command step completes while cascade is still IDLE:
-	// must NOT emit a spurious empty MessageDone or start a phantom turn.
+	// must emit the tool-card completion update so the timeline card can show
+	// final status/output, but never a spurious MessageDone or phantom turn.
 	mu.Lock()
 	steps[0]["status"] = "CORTEX_STEP_STATUS_DONE"
 	mu.Unlock()
 	s.syncTrajectoryAndState(context.Background(), -1, "CASCADE_RUN_STATUS_IDLE")
 
 	eventsMu.Lock()
+	sawToolUpdate := false
 	for _, ev := range events {
-		if ev.Type == types.EventTypeMessageDone || ev.Type == types.EventTypeToolUpdate {
+		switch ev.Type {
+		case types.EventTypeMessageDone, types.EventTypeTurnStart:
 			eventsMu.Unlock()
-			t.Fatalf("unexpected event during IDLE background completion: %+v", ev)
+			t.Fatalf("unexpected turn event during IDLE background completion: %+v", ev)
+		case types.EventTypeToolUpdate:
+			if tc, ok := ev.Data.(types.ToolCall); ok && tc.Status == "completed" {
+				sawToolUpdate = true
+			}
 		}
 	}
 	eventsMu.Unlock()
+	if !sawToolUpdate {
+		t.Fatalf("expected completed ToolUpdate for the background command card")
+	}
 
 	// 2. ListBackgroundTasks now returns empty while cascade is still IDLE:
 	// handoff grace window must hold the amber bar (no empty background_tasks emitted yet).
@@ -1657,6 +1676,53 @@ func TestBackgroundTaskHandoffAvoidsCompletedFlash(t *testing.T) {
 	s.refreshBackgroundTasksWithHandoff(context.Background(), true)
 	if len(s.BackgroundTasks()) != 0 {
 		t.Fatalf("expected task cleared after grace expiry, got %d", len(s.BackgroundTasks()))
+	}
+}
+
+func TestBackgroundTaskToolUseIDResolvesTimelineCallID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, lsServicePath) {
+		case "ListBackgroundTasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tasks": []map[string]any{{
+					"conversationId": "cid-bg-id",
+					"task": map[string]any{
+						"taskId":      "bg-call-id",
+						"stepIndex":   0,
+						"toolName":    "run_command",
+						"toolSummary": "Dev server",
+					},
+				}},
+			})
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	var bgStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "toolu-bg-1", "name": "run_command"}}
+	}`), &bgStep); err != nil {
+		t.Fatalf("unmarshal step: %v", err)
+	}
+	s := &session{
+		inst:              &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:         "cid-bg-id",
+		backgroundDaemons: make(map[string]bool),
+		stepsCache:        []TrajectoryStep{bgStep},
+	}
+	s.refreshBackgroundTasks(context.Background())
+
+	tasks := s.BackgroundTasks()
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 background task, got %#v", tasks)
+	}
+	if tasks[0].ToolUseID != "toolu-bg-1" {
+		t.Fatalf("ToolUseID = %q, want timeline call id toolu-bg-1", tasks[0].ToolUseID)
 	}
 }
 
@@ -1759,6 +1825,249 @@ func TestActiveSubagentReflectedInParentBackgroundTasks(t *testing.T) {
 	}
 }
 
+func TestSubagentWatcherWaitsForTrailingFinalStepOnTerminalStatus(t *testing.T) {
+	var calls atomic.Int32
+	firstSteps := []map[string]any{
+		{
+			"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			"status":          "CORTEX_STEP_STATUS_DONE",
+			"plannerResponse": map[string]any{"response": "", "thinking": ""},
+		},
+	}
+	finalSteps := append(append([]map[string]any(nil), firstSteps...), map[string]any{
+		"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status":          "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": map[string]any{"response": "Both sleeps completed and reported to the parent agent."},
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, lsServicePath) {
+		case "GetCascadeTrajectory":
+			steps := firstSteps
+			if calls.Add(1) > 1 {
+				steps = finalSteps
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "CASCADE_RUN_STATUS_IDLE",
+				"trajectory": map[string]any{
+					"cascadeId":    "child-settle",
+					"trajectoryId": "traj-child-settle",
+					"steps":        steps,
+				},
+			})
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	var (
+		mu     sync.Mutex
+		events []types.Event
+	)
+	s := &session{
+		inst:               &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:          "parent-settle",
+		subagentStepsCount: make(map[string]int),
+		subagentTrackers:   make(map[string]*stepTracker),
+		activeSubagents:    make(map[string]types.BackgroundTask),
+		subagentGenOffsets: make(map[string]int),
+		streamCtx:          streamCtx,
+		streamCancel:       streamCancel,
+	}
+	s.OnUpdate(func(ev types.Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+
+	sub := dispatchedSubagent{
+		CallID:         "call-child-settle",
+		ConversationID: "child-settle",
+		TypeName:       "self",
+		Role:           "Sleeper Agent 1",
+	}
+	tracker := newStepTracker("child-settle", 0, subagentAttribution{
+		ParentToolUseID: sub.CallID,
+		TaskID:          sub.ConversationID,
+		SubagentType:    sub.TypeName,
+		TaskDescription: sub.Role,
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.watchSubagent(sub, tracker, 0)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchSubagent did not finish")
+	}
+
+	mu.Lock()
+	snapshot := append([]types.Event(nil), events...)
+	mu.Unlock()
+	var text strings.Builder
+	sawDone := false
+	for _, ev := range snapshot {
+		switch ev.Type {
+		case types.EventTypeMessageChunk:
+			if chunk, ok := ev.Data.(types.MessageChunk); ok {
+				text.WriteString(chunk.Content)
+			}
+		case types.EventTypeMessageDone:
+			sawDone = true
+		}
+	}
+	if !strings.Contains(text.String(), "Both sleeps completed") {
+		t.Fatalf("final child text missing from live events (calls=%d): %q, events=%#v", calls.Load(), text.String(), snapshot)
+	}
+	if !sawDone {
+		t.Fatal("expected MessageDone after trailing final step settled")
+	}
+	if calls.Load() < 3 {
+		t.Fatalf("GetCascadeTrajectory calls = %d, want settle re-polls", calls.Load())
+	}
+}
+
+func TestSubagentWatcherWaitsForChildBackgroundTaskBeforeFinishing(t *testing.T) {
+	var mu sync.Mutex
+	waitingSteps := []map[string]any{
+		{
+			"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			"status":          "CORTEX_STEP_STATUS_DONE",
+			"plannerResponse": map[string]any{"response": "Waiting for the first sleep task (task-2) to finish."},
+		},
+	}
+	steps := append([]map[string]any(nil), waitingSteps...)
+	tasks := []map[string]any{
+		{
+			"conversationId": "child-bg",
+			"task": map[string]any{
+				"taskId":      "child-bg/task-2",
+				"toolName":    "run_command",
+				"toolSummary": "Sleep for 15 seconds",
+				"stepIndex":   1,
+			},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, lsServicePath) {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			snapshot := append([]map[string]any(nil), steps...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "CASCADE_RUN_STATUS_IDLE",
+				"trajectory": map[string]any{
+					"cascadeId":    "child-bg",
+					"trajectoryId": "traj-child-bg",
+					"steps":        snapshot,
+				},
+			})
+		case "ListBackgroundTasks":
+			mu.Lock()
+			snapshot := append([]map[string]any(nil), tasks...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": snapshot})
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	var (
+		eventsMu sync.Mutex
+		events   []types.Event
+	)
+	s := &session{
+		inst:               &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:          "parent-bg",
+		subagentStepsCount: make(map[string]int),
+		subagentTrackers:   make(map[string]*stepTracker),
+		activeSubagents:    make(map[string]types.BackgroundTask),
+		subagentGenOffsets: make(map[string]int),
+		streamCtx:          streamCtx,
+		streamCancel:       streamCancel,
+	}
+	s.OnUpdate(func(ev types.Event) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	})
+
+	sub := dispatchedSubagent{
+		CallID:         "call-child-bg",
+		ConversationID: "child-bg",
+		TypeName:       "self",
+		Role:           "Sleeper Agent A",
+	}
+	tracker := newStepTracker("child-bg", 0, subagentAttribution{
+		ParentToolUseID: sub.CallID,
+		TaskID:          sub.ConversationID,
+		SubagentType:    sub.TypeName,
+		TaskDescription: sub.Role,
+	})
+
+	// The child cascade goes IDLE while its run_command is backgrounded, then
+	// resumes and finishes once the upstream task completes.
+	time.AfterFunc(350*time.Millisecond, func() {
+		mu.Lock()
+		tasks = nil
+		steps = append(steps, map[string]any{
+			"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			"status":          "CORTEX_STEP_STATUS_DONE",
+			"plannerResponse": map[string]any{"response": "All sleeps finished"},
+		})
+		mu.Unlock()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.watchSubagent(sub, tracker, 0)
+	}()
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("watchSubagent did not finish")
+	}
+
+	eventsMu.Lock()
+	snapshot := append([]types.Event(nil), events...)
+	eventsMu.Unlock()
+	var text strings.Builder
+	sawDone := false
+	for _, ev := range snapshot {
+		switch ev.Type {
+		case types.EventTypeMessageChunk:
+			if chunk, ok := ev.Data.(types.MessageChunk); ok {
+				text.WriteString(chunk.Content)
+			}
+		case types.EventTypeMessageDone:
+			sawDone = true
+		}
+	}
+	if !strings.Contains(text.String(), "All sleeps finished") {
+		t.Fatalf("child resumed text missing from live events: %q", text.String())
+	}
+	if !sawDone {
+		t.Fatal("expected MessageDone after child background task completed")
+	}
+}
+
 func TestStartCascadeIncludesTrajectorySource(t *testing.T) {
 	var payloads []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1787,6 +2096,21 @@ func TestStartCascadeIncludesTrajectorySource(t *testing.T) {
 	}
 	if payloads[1]["source"] != "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" {
 		t.Fatalf("empty workspace source = %v, want CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT", payloads[1]["source"])
+	}
+}
+
+func TestBuildToolCallFromStepSkipsGenericInvokeSubagent(t *testing.T) {
+	var step TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_GENERIC",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-invoke-1", "name": "invoke_subagent"}},
+		"generic": {"args": {"Role": "Sleeper Agent 1"}}
+	}`), &step); err != nil {
+		t.Fatalf("unmarshal step: %v", err)
+	}
+	if tc, ok := buildToolCallFromStep(step, 3); ok {
+		t.Fatalf("generic invoke_subagent must not emit a duplicate tool card: %#v", tc)
 	}
 }
 
@@ -2013,4 +2337,172 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 			t.Fatalf("done tool update should include args + result, got %#v", tc2.Content)
 		}
 	})
+}
+
+func TestSubagentBackgroundCommandListedWithAttribution(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "ListBackgroundTasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tasks": []map[string]any{
+					{
+						"conversationId": "cid-parent",
+						"task": map[string]any{
+							"taskId":      "bg-parent",
+							"stepIndex":   0,
+							"toolName":    "run_command",
+							"toolSummary": "Parent dev server",
+						},
+					},
+					{
+						"conversationId": "child-1",
+						"task": map[string]any{
+							"taskId":      "bg-child",
+							"stepIndex":   0,
+							"toolName":    "run_command",
+							"toolSummary": "Child background test",
+						},
+					},
+				},
+			})
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	var childStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "toolu-child-bg", "name": "run_command"}}
+	}`), &childStep); err != nil {
+		t.Fatalf("unmarshal step: %v", err)
+	}
+	childTracker := newStepTracker("child-1", 0, subagentAttribution{
+		ParentToolUseID: "subagent-child-1",
+		TaskID:          "child-1",
+		SubagentType:    "general-purpose",
+		TaskDescription: "Sleep Worker A",
+	})
+	s := &session{
+		inst:               &serverInstance{client: NewClient(srv.URL, "tok")},
+		cascadeID:          "cid-parent",
+		tracker:            newStepTracker("cid-parent", 0, subagentAttribution{}),
+		pendingAsks:        make(map[string]pendingAskQuestion),
+		backgroundDaemons:  make(map[string]bool),
+		subagentGenOffsets: make(map[string]int),
+		subagentTrackers:   map[string]*stepTracker{"child-1": childTracker},
+		subagentSteps:      map[string][]TrajectoryStep{"child-1": {childStep}},
+		subagentStepsCount: make(map[string]int),
+		activeSubagents:    make(map[string]types.BackgroundTask),
+	}
+	s.refreshBackgroundTasks(context.Background())
+
+	var childTask *types.BackgroundTask
+	for _, task := range s.BackgroundTasks() {
+		if task.TaskID == "bg-parent" && (task.ParentToolUseID != "" || task.SubagentTaskID != "") {
+			t.Fatalf("parent task unexpectedly attributed: %#v", task)
+		}
+		if task.TaskID == "bg-child" {
+			copy := task
+			childTask = &copy
+		}
+	}
+	if childTask == nil {
+		t.Fatalf("subagent background task missing: %#v", s.BackgroundTasks())
+	}
+	if childTask.ToolUseID != "toolu-child-bg" || childTask.TaskType != "run_command" {
+		t.Fatalf("task = %#v, want run_command toolu-child-bg", childTask)
+	}
+	if childTask.ParentToolUseID != "subagent-child-1" || childTask.SubagentTaskID != "child-1" {
+		t.Fatalf("attribution = %#v", childTask)
+	}
+	if childTask.SubagentDescription != "Sleep Worker A" {
+		t.Fatalf("SubagentDescription = %q, want Sleep Worker A", childTask.SubagentDescription)
+	}
+}
+
+func TestSubagentRunningCommandTrackedAsBackgroundTask(t *testing.T) {
+	s := &session{}
+	attr := subagentAttribution{
+		ParentToolUseID: "subagent-child-1",
+		TaskID:          "child-1",
+		SubagentType:    "general-purpose",
+		TaskDescription: "Sleep Worker A",
+	}
+	changed := s.recordSubagentToolBackgroundEvents(attr, []types.Event{{
+		Type: types.EventTypeToolCall,
+		Data: types.ToolCall{
+			CallID: "toolu-child-1",
+			Title:  "Sleep 5",
+			Status: "running",
+			Kind:   types.ToolKindExecute,
+		},
+	}})
+	if !changed {
+		t.Fatal("expected subagent tool call to add a background task")
+	}
+	s.mu.Lock()
+	task, ok := s.subagentToolTasks[subagentToolBackgroundTaskID("toolu-child-1")]
+	merged := s.mergeSubagentToolTasksLocked(nil)
+	s.mu.Unlock()
+	if !ok || len(merged) != 1 {
+		t.Fatalf("subagent tool tasks = %#v, want one entry", merged)
+	}
+	if task.TaskType != "run_command" || task.ToolUseID != "toolu-child-1" || task.Description != "Sleep 5" {
+		t.Fatalf("task = %#v", task)
+	}
+	if task.ParentToolUseID != "subagent-child-1" || task.SubagentTaskID != "child-1" || task.SubagentDescription != "Sleep Worker A" {
+		t.Fatalf("attribution = %#v", task)
+	}
+
+	changed = s.recordSubagentToolBackgroundEvents(attr, []types.Event{{
+		Type: types.EventTypeToolUpdate,
+		Data: types.ToolCall{
+			CallID: "toolu-child-1",
+			Status: "complete",
+			Kind:   types.ToolKindExecute,
+		},
+	}})
+	if !changed {
+		t.Fatal("expected terminal subagent tool update to clear the background task")
+	}
+	s.mu.Lock()
+	remaining := len(s.subagentToolTasks)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("subagent tool tasks remaining = %d, want 0", remaining)
+	}
+}
+
+func TestSubagentToolTaskDedupedAgainstUpstreamChildTask(t *testing.T) {
+	s := &session{
+		subagentToolTasks: map[string]types.BackgroundTask{
+			subagentToolBackgroundTaskID("toolu-child-1"): {
+				TaskID:          subagentToolBackgroundTaskID("toolu-child-1"),
+				ToolUseID:       "toolu-child-1",
+				TaskType:        "run_command",
+				Description:     "Sleep 15",
+				ParentToolUseID: "subagent-child-1",
+				SubagentTaskID:  "child-1",
+			},
+		},
+	}
+	raw := []types.BackgroundTask{{
+		TaskID:          "upstream-task-1",
+		ToolUseID:       "toolu-child-1",
+		TaskType:        "run_command",
+		Description:     "Sleep 15",
+		ParentToolUseID: "subagent-child-1",
+		SubagentTaskID:  "child-1",
+	}}
+	s.mu.Lock()
+	merged := s.mergeSubagentToolTasksLocked(append([]types.BackgroundTask(nil), raw...))
+	s.mu.Unlock()
+	if len(merged) != 1 || merged[0].TaskID != "upstream-task-1" {
+		t.Fatalf("merged tasks = %#v, want only upstream child task", merged)
+	}
 }

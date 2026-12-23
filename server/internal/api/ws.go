@@ -1051,7 +1051,7 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 			if updateToEvent(update) == nil {
 				return
 			}
-			h.AppContext.BroadcastSessionUpdate(rootID, key, update)
+			h.AppContext.BroadcastOutOfTurnUpdate(rootID, key, update)
 		},
 		OnOutOfTurnDone: func(err error) {
 			if err != nil {

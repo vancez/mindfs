@@ -1231,20 +1231,20 @@ func prependSwitchHint(in BuildPromptInput, prompt string) string {
 }
 
 type SendMessageInput struct {
-	RootID                 string
-	RuntimeRootPath        string
-	Key                    string
-	Agent                  string
-	Model                  string
-	Mode                   string
-	Effort                 string
-	FastService            string
-	PlanMode               *bool
-	Shell                  string
-	TerminalCols           int
-	Content                string
-	UserTimestamp          time.Time
-	ClientCtx              ClientContext
+	RootID                      string
+	RuntimeRootPath             string
+	Key                         string
+	Agent                       string
+	Model                       string
+	Mode                        string
+	Effort                      string
+	FastService                 string
+	PlanMode                    *bool
+	Shell                       string
+	TerminalCols                int
+	Content                     string
+	UserTimestamp               time.Time
+	ClientCtx                   ClientContext
 	OnStart                     func(MessageStart)
 	OnUpdate                    func(agenttypes.Event)
 	OnBackgroundTasks           func([]agenttypes.BackgroundTask)
@@ -1426,6 +1426,29 @@ func getQuestionAnswerLock(sessionKey string) *sync.Mutex {
 
 func activeTurnKey(rootID, sessionKey string) string {
 	return rootID + "::" + sessionKey
+}
+
+// liveSubagentChildren tracks child sessions created or reattached by the live
+// Claude subagent router. External transcript sync must not inject imported
+// exchanges into these sessions while the live stream owns their prompt
+// seeding and turn persistence; doing both duplicates user prompts and inserts
+// exchanges mid-turn, which mis-numbers persisted aux tool cards.
+var liveSubagentChildren sync.Map
+
+func markLiveSubagentChild(sessionKey string) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey != "" {
+		liveSubagentChildren.Store(sessionKey, struct{}{})
+	}
+}
+
+func isLiveSubagentChild(sessionKey string) bool {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		return false
+	}
+	_, ok := liveSubagentChildren.Load(sessionKey)
+	return ok
 }
 
 func registerActiveTurn(rootID, sessionKey string, cancel context.CancelFunc) {
@@ -2444,6 +2467,19 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			if claudeSubagents.Handle(context.Background(), update) {
 				return
 			}
+			// A tool update for a card persisted by an earlier turn (for
+			// example an Antigravity background command cancelled or finished
+			// while the user sends another message) must update that card
+			// instead of appending a duplicate block to the current turn.
+			foldedToolUpdate := false
+			if update.Type == agenttypes.EventTypeToolUpdate {
+				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+					callID := strings.TrimSpace(toolCall.CallID)
+					if callID != "" && !seenToolCalls[callID] {
+						foldedToolUpdate = foldPersistedToolUpdate(context.Background(), manager, current.Key, toolCall)
+					}
+				}
+			}
 			switch update.Type {
 			case agenttypes.EventTypeThoughtChunk:
 				if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -2491,7 +2527,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 						OnCreated:   in.OnSubSessionCreated,
 						OnUpdate:    in.OnSubSessionUpdate,
 					})
-					if shouldPersistToolCallAux(toolCall) {
+					if shouldPersistToolCallAux(toolCall) && !foldedToolUpdate {
 						toolCallCopy := toolCall
 						auxBuffer = append(auxBuffer, session.ExchangeAux{
 							Seq:      plannedAssistantSeq,
@@ -2858,6 +2894,10 @@ type claudeSyntheticSubagent struct {
 	closed          bool
 	activeToolUseID string
 	durableID       string
+	// streamedText accumulates text chunks forwarded to the child so the
+	// terminal task_notification summary is not appended when the subagent
+	// already streamed that final text itself.
+	streamedText string
 }
 
 func newClaudeSubagentRouter(in subagentSessionInput) *claudeSubagentRouter {
@@ -2964,7 +3004,9 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 		return false
 	}
 	if strings.TrimSpace(ref.ParentToolUseID) == "" && r.find(ref) == nil {
-		return false
+		if !r.hasExistingBinding(ctx, ref) {
+			return false
+		}
 	}
 	// Usage updates can arrive before the first text/tool chunk materializes
 	// the child. Consume them regardless so they never leak into the parent;
@@ -2976,9 +3018,15 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 	// A progress/result update alone never identifies a subagent: children are
 	// materialized from message or tool-call streams. Without this guard, a
 	// long-running tool's heartbeat (which keeps parent_tool_use_id) would
-	// create a phantom child session named after the tool.
+	// create a phantom child session named after the tool. However a fresh
+	// router (new parent turn or out-of-turn observer) has an empty in-memory
+	// map for a child that is still streaming; reattach its durable binding so
+	// completion updates reach the child instead of leaking into the parent
+	// exchange as duplicate tool cards.
 	if update.Type == agenttypes.EventTypeToolUpdate && r.find(ref) == nil {
-		return false
+		if !r.hasExistingBinding(ctx, ref) {
+			return false
+		}
 	}
 	child, err := r.ensure(ctx, ref, toolCallFromUpdate(update))
 	if err != nil {
@@ -3009,8 +3057,32 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 			return true
 		}
 	}
+	if update.Type == agenttypes.EventTypeMessageChunk {
+		if chunk, ok := update.Data.(agenttypes.MessageChunk); ok && chunk.Content != "" {
+			r.noteChildStreamedText(child, chunk.Content)
+		}
+	}
 	child.runtime.emit(update)
 	return true
+}
+
+func (r *claudeSubagentRouter) noteChildStreamedText(child *claudeSyntheticSubagent, content string) {
+	if r == nil || child == nil || content == "" {
+		return
+	}
+	r.mu.Lock()
+	child.streamedText += content
+	r.mu.Unlock()
+}
+
+func (r *claudeSubagentRouter) childStreamedContains(child *claudeSyntheticSubagent, text string) bool {
+	text = strings.TrimSpace(text)
+	if r == nil || child == nil || text == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Contains(strings.TrimSpace(child.streamedText), text)
 }
 
 func (r *claudeSubagentRouter) enrichRef(ref claudeSubagentRef) claudeSubagentRef {
@@ -3199,6 +3271,26 @@ func (r *claudeSubagentRouter) activateExistingChild(ctx context.Context, ref cl
 			}
 			return
 		}
+		// A live child reused by a new SendMessage/Agent(resume) invocation keeps
+		// its original subagent stream open, so ensure() does not run for the new
+		// parent tool call. Seed the new prompt here so the child transcript shows
+		// the reused conversation turn instead of only the streamed tool calls.
+		callID := strings.TrimSpace(ref.ParentToolUseID)
+		if callID != "" && callID != r.activeToolUseID(child) {
+			r.mu.Lock()
+			current := child.child
+			r.mu.Unlock()
+			if current != nil {
+				if latest, err := r.in.Manager.Get(ctx, child.key, 0); err == nil && latest != nil {
+					current = latest
+				}
+				current = r.seedPromptOnce(ctx, current, callID)
+				r.mu.Lock()
+				child.child = current
+				child.activeToolUseID = callID
+				r.mu.Unlock()
+			}
+		}
 		r.mu.Lock()
 		rt := child.runtime
 		r.mu.Unlock()
@@ -3302,6 +3394,7 @@ func (r *claudeSubagentRouter) reopen(ctx context.Context, child *claudeSyntheti
 	child.closed = false
 	child.activeToolUseID = strings.TrimSpace(ref.ParentToolUseID)
 	child.durableID = durable
+	child.streamedText = ""
 	for _, key := range ref.keys() {
 		if key != "" {
 			r.byRef[key] = child
@@ -3371,7 +3464,7 @@ func (r *claudeSubagentRouter) handleSubagentTerminalSummary(ctx context.Context
 	if child == nil || !r.markClosed(child) {
 		return false
 	}
-	if strings.TrimSpace(summary) != "" {
+	if strings.TrimSpace(summary) != "" && !r.childStreamedContains(child, summary) {
 		child.runtime.emit(agenttypes.Event{
 			Type:      agenttypes.EventTypeMessageChunk,
 			SessionID: update.SessionID,
@@ -3397,6 +3490,14 @@ func (r *claudeSubagentRouter) onlyOpenChild() *claudeSyntheticSubagent {
 		found = child
 	}
 	return found
+}
+
+func (r *claudeSubagentRouter) hasExistingBinding(ctx context.Context, ref claudeSubagentRef) bool {
+	if r == nil || r.in.Manager == nil {
+		return false
+	}
+	existing, err := r.lookupExistingBinding(ctx, ref)
+	return err == nil && existing != nil
 }
 
 func (r *claudeSubagentRouter) lookupExistingBinding(ctx context.Context, ref claudeSubagentRef) (*session.AgentBinding, error) {
@@ -3518,6 +3619,9 @@ func (r *claudeSubagentRouter) find(ref claudeSubagentRef) *claudeSyntheticSubag
 }
 
 func (r *claudeSubagentRouter) attach(child *session.Session, ref claudeSubagentRef) *claudeSyntheticSubagent {
+	if child != nil {
+		markLiveSubagentChild(child.Key)
+	}
 	// Prefer the durable TaskID (agentId) over ephemeral ParentToolUseID so
 	// finish() preserves the durable "claude-subagent:<agentId>" identity
 	// across resumed invocations and matches external session imports.
@@ -3903,16 +4007,25 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		}
 		contextWindow, tokenUsage := takeUsage()
 		exchangeCtx := session.WithExchangeTokenUsage(ctx, tokenUsage)
+		// A reused subagent prompt can be seeded into the child while its turn is
+		// still streaming, advancing MaxExchangeSeq after plannedAssistantSeq was
+		// captured. Anchor this turn's aux to the agent exchange's real seq so
+		// tool cards never attach to the freshly seeded user message.
+		agentSeq := session.MaxExchangeSeq(child.Exchanges) + 1
 		if err := in.Manager.AddExchangeForAgent(exchangeCtx, child, "agent", textToPersist, in.Agent, in.Mode, in.Effort, in.FastService); err != nil {
 			log.Printf("[subagent] persist.agent.error root=%s session=%s err=%v", in.RootID, child.Key, err)
 			return
 		}
 		for _, aux := range dedupeExchangeAuxBuffer(auxToPersist) {
 			aux = hydratePendingToolCallAux(ctx, in.Manager, child.Key, aux)
+			aux.Seq = agentSeq
 			if err := in.Manager.AddExchangeAux(ctx, child.Key, aux); err != nil {
 				log.Printf("[subagent] persist.aux.error root=%s session=%s err=%v", in.RootID, child.Key, err)
 				return
 			}
+		}
+		if refreshed, err := in.Manager.Get(ctx, child.Key, 0); err == nil && refreshed != nil {
+			child = refreshed
 		}
 		if contextWindow.TotalTokens > 0 {
 			if err := in.Manager.UpdateLastContextWindow(ctx, child, contextWindow); err != nil {

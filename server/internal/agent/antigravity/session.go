@@ -21,6 +21,11 @@ const (
 	bgTaskPollInterval     = 2500 * time.Millisecond
 	subagentPollInterval   = 1000 * time.Millisecond
 	subagentIdleGraceDelay = 1200 * time.Millisecond
+	// subagentTerminalSettleInterval waits briefly after a terminal cascade
+	// status so a trailing planner text step that lands one poll late is
+	// included in the child's final exchange instead of being lost or imported
+	// separately.
+	subagentTerminalSettleInterval = 150 * time.Millisecond
 )
 
 var (
@@ -63,13 +68,26 @@ type session struct {
 	backgroundDaemons  map[string]bool
 	bgHandoffUntil     time.Time
 	bgTasksUnsupported bool
+	// bgRefreshMu serializes background-task snapshot refreshes. Polls, child
+	// watchers and turn boundaries all trigger refreshes; running them
+	// concurrently lets an older upstream snapshot overwrite a newer one,
+	// making dock entries disappear and reappear one by one.
+	bgRefreshMu        sync.Mutex
 	genMetaOffset      int
 	genMetaInit        bool
 	genMetaUnsupported bool
 	subagentGenOffsets map[string]int
-	subagentTrackers    map[string]*stepTracker
-	activeSubagents     map[string]types.BackgroundTask
-	subagentStepsCount  map[string]int
+	subagentTrackers   map[string]*stepTracker
+	activeSubagents    map[string]types.BackgroundTask
+	subagentStepsCount map[string]int
+	// subagentSteps caches each child conversation's latest trajectory steps so
+	// background tasks launched inside a subagent can resolve their tool card
+	// call id and be located in the child session timeline.
+	subagentSteps map[string][]TrajectoryStep
+	// subagentToolTasks tracks commands currently running inside subagent
+	// conversations so the parent background-task dock can show and locate
+	// them in the child session timeline.
+	subagentToolTasks   map[string]types.BackgroundTask
 	activeTurn          *turnWaiter
 	outOfTurnActive     bool
 	outOfTurnSawContent bool
@@ -129,11 +147,11 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 	}
 
 	var (
-		cascadeID   string
-		initialStep int
+		cascadeID    string
+		initialStep  int
 		initialSteps []TrajectoryStep
-		trajID      string
-		lastCfg     json.RawMessage
+		trajID       string
+		lastCfg      json.RawMessage
 	)
 
 	switch {
@@ -192,32 +210,34 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 	streamCtx, streamCancel := context.WithCancel(parentCtx)
 
 	s := &session{
-		runtime:           r,
-		inst:              inst,
-		agentName:         strings.TrimSpace(opts.AgentName),
-		sessionKey:        opts.SessionKey,
-		rootPath:          strings.TrimSpace(opts.RootPath),
-		cascadeID:         cascadeID,
-		probe:             opts.Probe,
-		model:             modelID,
-		effort:            effort,
-		mode:              strings.TrimSpace(opts.Mode),
-		planMode:          opts.PlanMode,
-		lastCascadeConfig: lastCfg,
-		tracker:           newStepTracker(cascadeID, initialStep, subagentAttribution{}),
-		stepsCache:        initialSteps,
-		lastIdleSteps:     initialStep,
-		trajectoryID:      trajID,
+		runtime:            r,
+		inst:               inst,
+		agentName:          strings.TrimSpace(opts.AgentName),
+		sessionKey:         opts.SessionKey,
+		rootPath:           strings.TrimSpace(opts.RootPath),
+		cascadeID:          cascadeID,
+		probe:              opts.Probe,
+		model:              modelID,
+		effort:             effort,
+		mode:               strings.TrimSpace(opts.Mode),
+		planMode:           opts.PlanMode,
+		lastCascadeConfig:  lastCfg,
+		tracker:            newStepTracker(cascadeID, initialStep, subagentAttribution{}),
+		stepsCache:         initialSteps,
+		lastIdleSteps:      initialStep,
+		trajectoryID:       trajID,
 		pendingAsks:        make(map[string]pendingAskQuestion),
 		backgroundDaemons:  make(map[string]bool),
 		subagentGenOffsets: make(map[string]int),
 		subagentTrackers:   make(map[string]*stepTracker),
 		activeSubagents:    make(map[string]types.BackgroundTask),
 		subagentStepsCount: make(map[string]int),
-		streamCtx:         streamCtx,
-		streamCancel:      streamCancel,
-		streamDone:        make(chan struct{}),
-		debugLog:          logs.NewAgentLogger(opts.RootPath, opts.SessionKey, opts.AgentName),
+		subagentSteps:      make(map[string][]TrajectoryStep),
+		subagentToolTasks:  make(map[string]types.BackgroundTask),
+		streamCtx:          streamCtx,
+		streamCancel:       streamCancel,
+		streamDone:         make(chan struct{}),
+		debugLog:           logs.NewAgentLogger(opts.RootPath, opts.SessionKey, opts.AgentName),
 	}
 
 	if !opts.Probe {
@@ -850,7 +870,14 @@ func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hint
 	}
 	for _, ev := range diff.Events {
 		if skipOrphanTerminalEvents && hasAssistantOrToolEvent([]types.Event{ev}) {
-			continue
+			// Let tool-card status updates through: a background command (or
+			// subagent card) that finishes while the cascade is idle must still
+			// reach the timeline card with its final status/output. The
+			// out-of-turn observer folds updates for already-persisted calls
+			// into their aux record without opening a phantom turn.
+			if ev.Type != types.EventTypeToolUpdate {
+				continue
+			}
 		}
 		s.emit(ev)
 	}
@@ -1098,13 +1125,41 @@ func (s *session) mergeActiveSubagentTasksLocked(base []types.BackgroundTask) []
 	return base
 }
 
+// backgroundTaskCallID resolves the timeline tool-card call id for a
+// background task. ListBackgroundTasks reports the step index (0-based, though
+// some builds may report a 1-based index), so prefer the step whose tool name
+// matches and fall back to the positional index before the synthetic step id.
+func backgroundTaskCallID(steps []TrajectoryStep, stepIndex int, toolName string) string {
+	matches := func(idx int) bool {
+		if idx < 0 || idx >= len(steps) {
+			return false
+		}
+		return extractStepToolName(steps[idx]) != "" &&
+			(toolName == "" || strings.EqualFold(extractStepToolName(steps[idx]), toolName))
+	}
+	for _, idx := range []int{stepIndex, stepIndex - 1} {
+		if matches(idx) {
+			return stepCallID(steps[idx], idx)
+		}
+	}
+	for _, idx := range []int{stepIndex, stepIndex - 1} {
+		if idx >= 0 && idx < len(steps) {
+			return stepCallID(steps[idx], idx)
+		}
+	}
+	return fmt.Sprintf("step-%d", stepIndex)
+}
+
 func (s *session) refreshBackgroundTasksWithHandoff(ctx context.Context, allowHandoff bool) {
 	if s == nil || s.inst == nil || s.inst.client == nil {
 		return
 	}
+	s.bgRefreshMu.Lock()
+	defer s.bgRefreshMu.Unlock()
 	s.mu.Lock()
 	unsupported := s.bgTasksUnsupported
 	cid := s.cascadeID
+	steps := s.stepsCache
 	s.mu.Unlock()
 	if cid == "" {
 		return
@@ -1125,15 +1180,34 @@ func (s *session) refreshBackgroundTasksWithHandoff(ctx context.Context, allowHa
 			}
 		} else {
 			for _, t := range rawTasks {
-				if t.ConversationID != cid {
+				desc := firstNonEmpty(t.ToolSummary, t.Description, t.ToolName)
+				if t.ConversationID == cid {
+					next = append(next, types.BackgroundTask{
+						TaskID:      t.TaskID,
+						ToolUseID:   backgroundTaskCallID(steps, t.StepIndex, t.ToolName),
+						TaskType:    t.ToolName,
+						Description: desc,
+					})
+					if t.IsDaemon {
+						daemons[t.TaskID] = true
+					}
 					continue
 				}
-				desc := firstNonEmpty(t.ToolSummary, t.Description, t.ToolName)
+				// Background task launched inside a subagent conversation:
+				// surface it in the parent dock with subagent attribution so
+				// the user can identify and jump to the subagent's command.
+				subSteps, owner, ok := s.subagentBackgroundOwner(t.ConversationID)
+				if !ok {
+					continue
+				}
 				next = append(next, types.BackgroundTask{
-					TaskID:      t.TaskID,
-					ToolUseID:   fmt.Sprintf("step-%d", t.StepIndex),
-					TaskType:    t.ToolName,
-					Description: desc,
+					TaskID:              t.TaskID,
+					ToolUseID:           backgroundTaskCallID(subSteps, t.StepIndex, t.ToolName),
+					TaskType:            t.ToolName,
+					Description:         desc,
+					ParentToolUseID:     owner.ParentToolUseID,
+					SubagentTaskID:      owner.TaskID,
+					SubagentDescription: owner.Description,
 				})
 				if t.IsDaemon {
 					daemons[t.TaskID] = true
@@ -1147,6 +1221,8 @@ func (s *session) refreshBackgroundTasksWithHandoff(ctx context.Context, allowHa
 	changed := false
 	s.mu.Lock()
 	next = s.mergeActiveSubagentTasksLocked(next)
+	next = s.mergeSubagentToolTasksLocked(next)
+	next = stableBackgroundTaskOrder(next)
 	if allowHandoff && len(next) == 0 && s.activeTurn == nil && !s.outOfTurnActive && s.hasNonDaemonBackgroundTasksLocked() {
 		if s.bgHandoffUntil.IsZero() {
 			s.bgHandoffUntil = now.Add(bgHandoffGrace)
@@ -1176,6 +1252,195 @@ func (s *session) refreshBackgroundTasksWithHandoff(ctx context.Context, allowHa
 				Tasks: next,
 			},
 		})
+	}
+}
+
+// stableBackgroundTaskOrder keeps the upstream order deterministic so
+// unchanged snapshots never re-emit just because a poll returned rows in a
+// different order (which makes dock rows flicker).
+func stableBackgroundTaskOrder(tasks []types.BackgroundTask) []types.BackgroundTask {
+	if len(tasks) < 2 {
+		return tasks
+	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		leftOwner := 0
+		rightOwner := 0
+		if strings.TrimSpace(tasks[i].SubagentTaskID) != "" {
+			leftOwner = 1
+		}
+		if strings.TrimSpace(tasks[j].SubagentTaskID) != "" {
+			rightOwner = 1
+		}
+		if leftOwner != rightOwner {
+			return leftOwner < rightOwner
+		}
+		if tasks[i].TaskID != tasks[j].TaskID {
+			return tasks[i].TaskID < tasks[j].TaskID
+		}
+		return tasks[i].ToolUseID < tasks[j].ToolUseID
+	})
+	return tasks
+}
+
+type subagentBackgroundOwner struct {
+	ParentToolUseID string
+	TaskID          string
+	Description     string
+}
+
+// subagentBackgroundOwner resolves a child conversation to its subagent
+// attribution (parent invoke_subagent card call id, task id and label).
+func (s *session) subagentBackgroundOwner(conversationID string) ([]TrajectoryStep, subagentBackgroundOwner, bool) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, subagentBackgroundOwner{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tracker := s.subagentTrackers[conversationID]; tracker != nil {
+		attr := tracker.attr
+		owner := subagentBackgroundOwner{
+			ParentToolUseID: strings.TrimSpace(attr.ParentToolUseID),
+			TaskID:          strings.TrimSpace(attr.TaskID),
+			Description:     firstNonEmpty(attr.TaskDescription, attr.SubagentType),
+		}
+		if owner.TaskID == "" {
+			owner.TaskID = conversationID
+		}
+		return s.subagentSteps[conversationID], owner, true
+	}
+	if active, ok := s.activeSubagents[conversationID]; ok && strings.TrimSpace(active.TaskID) != "" {
+		owner := subagentBackgroundOwner{
+			ParentToolUseID: strings.TrimSpace(active.ToolUseID),
+			TaskID:          strings.TrimPrefix(strings.TrimSpace(active.TaskID), "subagent:"),
+			Description:     strings.TrimSpace(active.Description),
+		}
+		return s.subagentSteps[conversationID], owner, true
+	}
+	return nil, subagentBackgroundOwner{}, false
+}
+
+const subagentToolBackgroundTaskPrefix = "subagent-tool:"
+
+func subagentToolBackgroundTaskID(callID string) string {
+	return subagentToolBackgroundTaskPrefix + strings.TrimSpace(callID)
+}
+
+func isTerminalAntigravityToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "complete", "completed", "failed", "error", "canceled", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+// recordSubagentToolBackgroundEvents mirrors commands running inside a
+// subagent conversation into the parent background-task list, attributed to
+// that subagent so clients can label and jump to the child timeline card.
+func (s *session) recordSubagentToolBackgroundEvents(attr subagentAttribution, events []types.Event) bool {
+	if len(events) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subagentToolTasks == nil {
+		s.subagentToolTasks = make(map[string]types.BackgroundTask)
+	}
+	changed := false
+	for _, ev := range events {
+		tc, ok := ev.Data.(types.ToolCall)
+		if !ok {
+			continue
+		}
+		callID := strings.TrimSpace(tc.CallID)
+		if callID == "" {
+			continue
+		}
+		taskID := subagentToolBackgroundTaskID(callID)
+		switch ev.Type {
+		case types.EventTypeToolCall:
+			if tc.Kind != types.ToolKindExecute {
+				continue
+			}
+			task := types.BackgroundTask{
+				TaskID:              taskID,
+				ToolUseID:           callID,
+				TaskType:            "run_command",
+				Description:         firstNonEmpty(tc.Title, attr.TaskDescription, tc.RawType),
+				ParentToolUseID:     strings.TrimSpace(attr.ParentToolUseID),
+				SubagentTaskID:      firstNonEmpty(attr.TaskID, attr.ParentToolUseID),
+				SubagentDescription: firstNonEmpty(attr.TaskDescription, attr.SubagentType),
+			}
+			if prev, exists := s.subagentToolTasks[taskID]; !exists || prev != task {
+				s.subagentToolTasks[taskID] = task
+				changed = true
+			}
+		case types.EventTypeToolUpdate:
+			if !isTerminalAntigravityToolStatus(tc.Status) {
+				continue
+			}
+			if _, exists := s.subagentToolTasks[taskID]; exists {
+				delete(s.subagentToolTasks, taskID)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func (s *session) mergeSubagentToolTasksLocked(base []types.BackgroundTask) []types.BackgroundTask {
+	if len(s.subagentToolTasks) == 0 {
+		return base
+	}
+	extra := make([]types.BackgroundTask, 0, len(s.subagentToolTasks))
+	for _, task := range s.subagentToolTasks {
+		extra = append(extra, task)
+	}
+	sort.Slice(extra, func(i, j int) bool {
+		return extra[i].TaskID < extra[j].TaskID
+	})
+	seen := make(map[string]bool, len(base))
+	seenToolUse := make(map[string]bool, len(base))
+	seenRawSubagent := make(map[string]bool, len(base))
+	for _, task := range base {
+		seen[task.TaskID] = true
+		if callID := strings.TrimSpace(task.ToolUseID); callID != "" {
+			seenToolUse[callID] = true
+		}
+		// Track subagents that already have an upstream-reported task so the
+		// synthetic step mirror is not shown alongside it (even before the
+		// child steps cache resolves the upstream task's tool-call id).
+		if !strings.HasPrefix(task.TaskID, subagentToolBackgroundTaskPrefix) {
+			if subagentTaskID := strings.TrimSpace(task.SubagentTaskID); subagentTaskID != "" {
+				seenRawSubagent[subagentTaskID] = true
+			}
+		}
+	}
+	for _, task := range extra {
+		if seen[task.TaskID] {
+			continue
+		}
+		if callID := strings.TrimSpace(task.ToolUseID); callID != "" && seenToolUse[callID] {
+			continue
+		}
+		if subagentTaskID := strings.TrimSpace(task.SubagentTaskID); subagentTaskID != "" && seenRawSubagent[subagentTaskID] {
+			continue
+		}
+		base = append(base, task)
+	}
+	return base
+}
+
+func (s *session) clearSubagentToolTasksLocked(subagentTaskID string) {
+	if len(s.subagentToolTasks) == 0 {
+		return
+	}
+	subagentTaskID = strings.TrimSpace(subagentTaskID)
+	for id, task := range s.subagentToolTasks {
+		if strings.TrimSpace(task.SubagentTaskID) == subagentTaskID {
+			delete(s.subagentToolTasks, id)
+		}
 	}
 }
 
@@ -1232,18 +1497,28 @@ func (s *session) startSubagentWatcher(sub dispatchedSubagent) {
 	s.subagentWG.Add(1)
 	go func() {
 		defer s.subagentWG.Done()
-		defer func() {
-			s.mu.Lock()
-			delete(s.activeSubagents, sub.ConversationID)
-			s.mu.Unlock()
-			if s.streamCtx != nil && s.streamCtx.Err() == nil {
-				rCtx, rCancel := context.WithTimeout(s.streamCtx, 3*time.Second)
-				s.refreshBackgroundTasksWithHandoff(rCtx, true)
-				rCancel()
-			}
-		}()
 		s.watchSubagent(sub, tracker, prevSteps)
 	}()
+}
+
+func (s *session) subagentHasPendingBackgroundTasks(ctx context.Context, conversationID string) bool {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		return false
+	}
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return false
+	}
+	tasks, err := s.inst.client.ListBackgroundTasks(ctx)
+	if err != nil {
+		return false
+	}
+	for _, t := range tasks {
+		if strings.EqualFold(strings.TrimSpace(t.ConversationID), conversationID) && !t.IsDaemon {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, prevSteps int) {
@@ -1252,15 +1527,44 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		cwMu sync.Mutex
 		cw   types.ContextWindow
 	)
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			s.mu.Lock()
+			delete(s.activeSubagents, sub.ConversationID)
+			s.clearSubagentToolTasksLocked(sub.ConversationID)
+			s.mu.Unlock()
+			if s.streamCtx != nil && s.streamCtx.Err() == nil {
+				rCtx, rCancel := context.WithTimeout(s.streamCtx, 3*time.Second)
+				s.refreshBackgroundTasksWithHandoff(rCtx, true)
+				rCancel()
+			}
+		})
+	}
+	defer cleanup()
 	sawActivity := false
+	lastStepsLen := 0
+	stableTerminalPolls := 0
+	pendingBgWait := false
 
-	syncOnce := func() (done bool, failed bool) {
+	syncOnce := func() (done bool, failed bool, terminalPending bool) {
 		ctx, cancel := context.WithTimeout(s.streamCtx, 10*time.Second)
 		defer cancel()
 		resp, err := s.inst.client.GetCascadeTrajectory(ctx, sub.ConversationID)
 		if err != nil || resp == nil {
-			return false, false
+			return false, false, false
 		}
+		stepsLen := len(resp.Trajectory.Steps)
+		stepsGrew := stepsLen > lastStepsLen
+		if stepsGrew {
+			lastStepsLen = stepsLen
+		}
+		s.mu.Lock()
+		if s.subagentSteps == nil {
+			s.subagentSteps = make(map[string][]TrajectoryStep)
+		}
+		s.subagentSteps[sub.ConversationID] = append([]TrajectoryStep(nil), resp.Trajectory.Steps...)
+		s.mu.Unlock()
 		diff := tracker.processSteps(resp.Trajectory.TrajectoryID, resp.Trajectory.Steps)
 		status := strings.TrimSpace(resp.Status)
 		if len(diff.Events) > 0 || len(resp.Trajectory.Steps) > prevSteps || status == "CASCADE_RUN_STATUS_RUNNING" {
@@ -1270,6 +1574,13 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 			s.mu.Lock()
 			s.subagentStepsCount[sub.ConversationID] = len(resp.Trajectory.Steps)
 			s.mu.Unlock()
+		}
+		if s.recordSubagentToolBackgroundEvents(attr, diff.Events) && s.streamCtx != nil && s.streamCtx.Err() == nil {
+			go func() {
+				rCtx, rCancel := context.WithTimeout(s.streamCtx, 3*time.Second)
+				defer rCancel()
+				s.refreshBackgroundTasksWithHandoff(rCtx, false)
+			}()
 		}
 		for _, ev := range diff.Events {
 			s.emit(ev)
@@ -1288,9 +1599,34 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		}
 
 		if status != "" && isTerminalCascadeStatus(status) && sawActivity {
-			return true, status == "CASCADE_RUN_STATUS_ERROR"
+			failed := status == "CASCADE_RUN_STATUS_ERROR"
+			// A child that handed a command to the upstream background task
+			// runner goes IDLE while it waits for the task notification, then
+			// resumes. Do not treat that pause as completion while a task for
+			// this conversation is still listed upstream.
+			if s.subagentHasPendingBackgroundTasks(ctx, sub.ConversationID) {
+				pendingBgWait = true
+				stableTerminalPolls = 0
+				return false, failed, true
+			}
+			// Terminal status can become visible one poll before the trailing
+			// planner text step. Wait for a stable snapshot before finishing so
+			// the final reply stays inside the child's live exchange.
+			if len(diff.Events) > 0 || stepsGrew {
+				stableTerminalPolls = 0
+				return false, failed, true
+			}
+			// After a background-task pause, allow one extra poll for the
+			// resumed child run to transition back to RUNNING.
+			if pendingBgWait && stableTerminalPolls < 1 {
+				stableTerminalPolls++
+				return false, failed, true
+			}
+			return true, failed, false
 		}
-		return false, false
+		stableTerminalPolls = 0
+		pendingBgWait = false
+		return false, false, false
 	}
 
 	subCtx, cancelSub := context.WithCancel(s.streamCtx)
@@ -1349,6 +1685,7 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 	defer ticker.Stop()
 
 	finishChild := func(failed bool) {
+		cleanup()
 		cwMu.Lock()
 		finalCW := cw
 		cwMu.Unlock()
@@ -1391,8 +1728,37 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		}
 	}
 
-	if done, failed := syncOnce(); done {
-		finishChild(failed)
+	var settleTimer *time.Timer
+	var settleC <-chan time.Time
+	armSettle := func() {
+		if settleC != nil {
+			return
+		}
+		if settleTimer == nil {
+			settleTimer = time.NewTimer(subagentTerminalSettleInterval)
+		} else {
+			settleTimer.Reset(subagentTerminalSettleInterval)
+		}
+		settleC = settleTimer.C
+	}
+	defer func() {
+		if settleTimer != nil {
+			settleTimer.Stop()
+		}
+	}()
+	handleSync := func() bool {
+		done, failed, pending := syncOnce()
+		if done {
+			finishChild(failed)
+			return true
+		}
+		if pending {
+			armSettle()
+		}
+		return false
+	}
+
+	if handleSync() {
 		return
 	}
 
@@ -1401,13 +1767,16 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		case <-s.streamCtx.Done():
 			return
 		case <-wakeCh:
-			if done, failed := syncOnce(); done {
-				finishChild(failed)
+			if handleSync() {
 				return
 			}
 		case <-ticker.C:
-			if done, failed := syncOnce(); done {
-				finishChild(failed)
+			if handleSync() {
+				return
+			}
+		case <-settleC:
+			settleC = nil
+			if handleSync() {
 				return
 			}
 		}

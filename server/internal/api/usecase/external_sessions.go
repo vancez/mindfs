@@ -285,6 +285,12 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 	if err != nil {
 		return out, err
 	}
+	if isLiveSubagentChild(current.Key) {
+		// Live subagent children are persisted by the router's synthetic
+		// runtime; importing their external transcript deltas here duplicates
+		// replies and tool cards on every session open.
+		return out, nil
+	}
 	agentName := session.InferAgentFromSession(current)
 	if agentName == "" {
 		return out, nil
@@ -408,6 +414,7 @@ func syncImportedSubagentSessions(
 			var child *session.Session
 			start := 0
 			adoptedCtxSeq := -1
+			adoptedLive := false
 			if binding == nil {
 				adopted, lookupErr := findSubagentChildByParentToolCall(ctx, manager, parent, item.ParentToolCallID)
 				if lookupErr != nil {
@@ -416,13 +423,9 @@ func syncImportedSubagentSessions(
 				if seededLiveSubagent(adopted) {
 					// The live router already streamed this subagent into a
 					// child session. Bind it to the real external id instead of
-					// creating a second child for the same parent tool call, and
-					// only append imported history it does not have yet.
+					// creating a second child for the same parent tool call.
 					child = adopted
-					start = len(adopted.Exchanges)
-					if len(item.Exchanges) < start {
-						start = len(item.Exchanges)
-					}
+					adoptedLive = true
 					adoptedCtxSeq = len(item.Exchanges)
 				} else {
 					name := strings.TrimSpace(item.Title)
@@ -447,6 +450,36 @@ func syncImportedSubagentSessions(
 			}
 			if item.Unchanged && binding != nil {
 				sessionsByAgentID[agentSessionID] = child
+				progressed = true
+				continue
+			}
+			if adoptedLive || isLiveSubagentChild(child.Key) {
+				// Live router children own their prompt seeding and streamed turn
+				// persistence. Importing mid-turn transcript exchanges here
+				// duplicates the seeded prompt and inserts an empty agent
+				// exchange before the live reply, mis-numbering persisted aux.
+				// Keep the binding cursor at the live exchange count so a later
+				// delta can pick up only genuinely newer imported turns.
+				latest, err := manager.Get(ctx, child.Key, 0)
+				if err != nil {
+					return importedCount, err
+				}
+				nextCtxSeq := start
+				if !adoptedLive && len(latest.Exchanges) > nextCtxSeq {
+					nextCtxSeq = len(latest.Exchanges)
+				}
+				if adoptedCtxSeq > nextCtxSeq {
+					nextCtxSeq = adoptedCtxSeq
+				}
+				if err := manager.UpdateAgentState(ctx, latest, agentName, nextCtxSeq, agentSessionID); err != nil {
+					return importedCount, err
+				}
+				if item.Cursor.SourcePath != "" {
+					if err := manager.UpdateExternalSessionCursor(ctx, child.Key, agentName, item.Cursor); err != nil {
+						return importedCount, err
+					}
+				}
+				sessionsByAgentID[agentSessionID] = latest
 				progressed = true
 				continue
 			}

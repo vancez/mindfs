@@ -160,7 +160,38 @@ export type BackgroundTask = {
   toolUseId?: string;
   taskType?: string;
   description?: string;
+  parentToolUseId?: string;
+  subagentTaskId?: string;
+  subagentDescription?: string;
 };
+
+// The subagent itself already surfaces as its own timeline task card and child
+// session, so it is excluded from the background-task dock. Background tasks
+// launched inside a subagent are separate entries carrying subagent
+// attribution fields and stay visible.
+export function isSubagentBackgroundTask(
+  task: Partial<BackgroundTask> | null | undefined,
+): boolean {
+  if (!task) return false;
+  const type = `${task.taskType || ""}`.trim().toLowerCase();
+  const taskId = `${task.taskId || ""}`.trim();
+  return (
+    type === "subagent" ||
+    type === "local_agent" ||
+    taskId.startsWith("subagent:")
+  );
+}
+
+export function isSubagentOwnedBackgroundTask(
+  task: Partial<BackgroundTask> | null | undefined,
+): boolean {
+  if (!task) return false;
+  return Boolean(
+    `${task.parentToolUseId || ""}`.trim() ||
+      `${task.subagentTaskId || ""}`.trim() ||
+      `${task.subagentDescription || ""}`.trim(),
+  );
+}
 
 export type SessionSearchHit = {
   root_id?: string;
@@ -2393,9 +2424,13 @@ export async function setCachedSessionRelatedFiles(
 export async function syncSession(
   rootId: string,
   sessionKey: string,
-  options?: { full?: boolean },
+  options?: { full?: boolean; baseSession?: Session | null },
 ): Promise<SyncSessionResult> {
-  const base = await getCachedSession(rootId, sessionKey);
+  // Prefer the live in-memory session when the caller has one: it may carry
+  // out-of-band tool-call updates (session.tool_call.updated) that have not
+  // been written to the IndexedDB cache yet. Using the stale persisted copy
+  // as the merge base would silently revert those updates on the next sync.
+  const base = options?.baseSession || (await getCachedSession(rootId, sessionKey));
   const seq = getSessionMaxSeq(base);
   const incoming = options?.full
     ? await sessionService.syncExternalSession(rootId, sessionKey, seq, base?.history_revision || 0)

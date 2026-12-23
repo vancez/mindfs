@@ -9,6 +9,11 @@ assert.match(
 );
 assert.match(
   app,
+  /case "session\.tool_call\.updated":/,
+  "App should handle out-of-band session.tool_call.updated events",
+);
+assert.match(
+  app,
   /last\.persisted !== true &&\s*!\(typeof \(last as any\)\.seq === "number" && \(last as any\)\.seq > 0\)/,
   "out-of-turn assistant chunks must not merge into a previously persisted assistant exchange",
 );
@@ -42,6 +47,41 @@ assert.match(
   /data-mindfs-background-running="1"/,
   "SessionViewer should render a bottom background-running notice",
 );
+assert.match(
+  viewer,
+  /data-mindfs-background-task="1"/,
+  "SessionViewer should render each background task as a locatable row",
+);
+assert.match(
+  viewer,
+  /data-mindfs-background-toggle="1"/,
+  "SessionViewer should render an expand toggle for multiple background tasks",
+);
+assert.match(
+  viewer,
+  /data-mindfs-located-call=/,
+  "SessionViewer should highlight the located background task card",
+);
+assert.match(
+  viewer,
+  /data-mindfs-background-task-type=/,
+  "SessionViewer should label background tasks with their type (e.g. subagent)",
+);
+assert.match(
+  viewer,
+  /onOpenSubagentBackgroundTask/,
+  "SessionViewer should open the subagent session for subagent-owned background tasks",
+);
+assert.match(
+  viewer,
+  /reconciledToolCalls/,
+  "SessionViewer should reconcile stale running tool cards against the server",
+);
+assert.match(
+  app,
+  /baseSession: cachedBeforeSync/,
+  "restoreActiveSession must sync from the in-memory session base so silent tool updates are not reverted",
+);
 
 for (const locale of ["zh-CN", "en-US"]) {
   const source = readFileSync(
@@ -52,6 +92,9 @@ for (const locale of ["zh-CN", "en-US"]) {
   assert.match(source, /"sessionList\.backgroundRunningCount":/);
   assert.match(source, /"session\.backgroundRunning":/);
   assert.match(source, /"session\.backgroundRunningDetail":/);
+  assert.match(source, /"session\.backgroundTaskLocate":/);
+  assert.match(source, /"session\.backgroundTasksExpand":/);
+  assert.match(source, /"session\.backgroundTasksCollapse":/);
 }
 
 console.log("background tasks indicator guard passed");
