@@ -11,8 +11,10 @@ import {
   $getSelection,
   $isLineBreakNode,
   $isRangeSelection,
+  $isRootNode,
   $isTextNode,
   $setCompositionKey,
+  BEFORE_INPUT_COMMAND,
   COMMAND_PRIORITY_HIGH,
   KEY_BACKSPACE_COMMAND,
   KEY_DELETE_COMMAND,
@@ -387,9 +389,63 @@ function isKeyboardPasteInput(event: InputEvent): boolean {
   const data = event.data || "";
   return event.inputType === "insertFromPaste"
     || event.inputType === "insertFromPasteAsQuotation"
-    || !!event.dataTransfer
+    // insertReplacementText carries the replacement text in dataTransfer for
+    // autocorrect/dictation; leave it to Lexical so its targetRange is applied
+    // instead of pasting the text at the current selection.
+    || (!!event.dataTransfer && event.inputType !== "insertReplacementText")
     || data.includes("\n")
     || data.includes("\r");
+}
+
+const DICTATION_COMPOSITION_START_GRACE_MS = 200;
+
+function isPlainTextNodeInRoot(node: Node, root: HTMLElement): boolean {
+  if (node.nodeType !== Node.TEXT_NODE || !root.contains(node)) {
+    return false;
+  }
+  const parent = node.parentElement;
+  return parent?.closest("[data-mindfs-token-node='true']") == null;
+}
+
+// Dictation edits are left to the browser and Lexical rebuilds its model from
+// the input event, which only works when the target range stays inside one
+// plain text node.
+function getSinglePlainTextTargetRange(event: InputEvent, root: HTMLElement): StaticRange | null {
+  const targetRange = event.getTargetRanges?.()[0];
+  if (
+    !targetRange
+    || targetRange.startContainer !== targetRange.endContainer
+    || !isPlainTextNodeInRoot(targetRange.startContainer, root)
+  ) {
+    return null;
+  }
+  return targetRange;
+}
+
+const DICTATION_REVISION_INPUT_TYPES = new Set(["insertText", "insertReplacementText"]);
+
+// iOS dictation and autocorrect revise text they already inserted by firing a
+// beforeinput whose targetRange names the text to replace. Lexical only follows
+// the targetRange when the selection is collapsed, so a stale non-collapsed
+// selection left behind by dictation composition makes the revision overwrite
+// the wrong text and words disappear (facebook/lexical#6940). The targetRange
+// is authoritative, so apply it to the selection before Lexical handles input.
+function $applyDictationRevisionTargetRange(event: InputEvent): void {
+  if (!DICTATION_REVISION_INPUT_TYPES.has(event.inputType)) {
+    return;
+  }
+  const targetRange = event.getTargetRanges?.()[0];
+  if (!targetRange || targetRange.collapsed) {
+    return;
+  }
+  const selection = $getSelection();
+  if (
+    $isRangeSelection(selection)
+    && !selection.isCollapsed()
+    && !$isRootNode(selection.anchor.getNode())
+  ) {
+    selection.applyDOMRange(targetRange);
+  }
 }
 
 async function readClipboardTextFallback(): Promise<string> {
@@ -552,16 +608,97 @@ function EditorBridge({
       });
     };
     const handlePaste = (event: ClipboardEvent) => insertFromNativePaste(event);
+
+    // iOS WebKit dictation (iOS 26+) streams its hypothesis as a composition.
+    // replaceDictatedText first selects the previously dictated text, deletes
+    // it with a DeleteSelectionCommand (beforeinput "deleteContent") and then
+    // calls setComposition in the same task, producing compositionstart and
+    // insertCompositionText/deleteCompositionText/insertFromComposition events.
+    // Lexical emulates a prevented delete in a microtask and its composition
+    // handling then works from the stale DOM selection (inserting composition
+    // marker characters, or dropping the final committed text). Let WebKit
+    // apply these edits natively and let Lexical rebuild its text from the
+    // input events instead.
+    let dictationAwaitingCompositionStart = false;
+    let dictationAwaitingTimer: number | null = null;
+    let dictationSessionActive = false;
+    const clearDictationAwaiting = () => {
+      dictationAwaitingCompositionStart = false;
+      if (dictationAwaitingTimer !== null) {
+        window.clearTimeout(dictationAwaitingTimer);
+        dictationAwaitingTimer = null;
+      }
+    };
+    const endDictationSession = () => {
+      clearDictationAwaiting();
+      dictationSessionActive = false;
+    };
+    const handleCompositionStart = (event: CompositionEvent) => {
+      if (!dictationAwaitingCompositionStart) {
+        if (dictationSessionActive) {
+          // A new composition that did not start from the dictation delete is a
+          // regular IME composition; hand it back to Lexical.
+          endDictationSession();
+        }
+        return;
+      }
+      dictationSessionActive = true;
+      clearDictationAwaiting();
+      // Commit the model sync from the browser's native delete before setComposition
+      // reads the selection for its insertCompositionText command.
+      editor.update(() => {}, { discrete: true });
+      event.stopImmediatePropagation();
+    };
+    const handleCompositionEnd = (event: CompositionEvent) => {
+      if (!dictationSessionActive) {
+        return;
+      }
+      endDictationSession();
+      event.stopImmediatePropagation();
+    };
     const handleBeforeInput = (event: InputEvent) => {
+      const targetRange = getSinglePlainTextTargetRange(event, rootElement);
+      if (event.inputType === "deleteContent" && !event.isComposing && targetRange !== null && !targetRange.collapsed) {
+        clearDictationAwaiting();
+        dictationAwaitingCompositionStart = true;
+        dictationAwaitingTimer = window.setTimeout(
+          clearDictationAwaiting,
+          DICTATION_COMPOSITION_START_GRACE_MS
+        );
+        event.stopImmediatePropagation();
+        return;
+      }
+      // WebKit dictation also emits unclassified beforeinput events (empty
+      // inputType, null data) for dictated insertions. Lexical preventDefaults
+      // and drops them, so let the browser apply those natively as well.
+      if (
+        event.inputType === ""
+        && (event.data == null || event.data === "")
+        && !event.dataTransfer
+        && targetRange !== null
+      ) {
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (!event.isComposing) {
+        clearDictationAwaiting();
+      }
       if (isKeyboardPasteInput(event)) {
         insertFromNativePaste(event);
       }
     };
     rootElement.addEventListener("paste", handlePaste, { capture: true });
     rootElement.addEventListener("beforeinput", handleBeforeInput, { capture: true });
+    rootElement.addEventListener("compositionstart", handleCompositionStart, { capture: true });
+    rootElement.addEventListener("compositionend", handleCompositionEnd, { capture: true });
+    rootElement.addEventListener("blur", endDictationSession, { capture: true });
     return () => {
+      endDictationSession();
       rootElement.removeEventListener("paste", handlePaste, { capture: true });
       rootElement.removeEventListener("beforeinput", handleBeforeInput, { capture: true });
+      rootElement.removeEventListener("compositionstart", handleCompositionStart, { capture: true });
+      rootElement.removeEventListener("compositionend", handleCompositionEnd, { capture: true });
+      rootElement.removeEventListener("blur", endDictationSession, { capture: true });
     };
   }, [editor, rootElement]);
 
@@ -592,6 +729,17 @@ function EditorBridge({
         if ($insertPlainTextAtSelection(text)) {
           return true;
         }
+        return false;
+      },
+      COMMAND_PRIORITY_HIGH
+    );
+  }, [editor]);
+
+  useEffect(() => {
+    return editor.registerCommand(
+      BEFORE_INPUT_COMMAND,
+      (event) => {
+        $applyDictationRevisionTargetRange(event);
         return false;
       },
       COMMAND_PRIORITY_HIGH

@@ -68,7 +68,13 @@ live agent.
 `node --test tests/lexical-ime.e2e.test.mjs` boots the real `TokenEditor` from
 `tests/lexical-ime/` in a system Chromium via `playwright-core` and replays the
 iFlytek-style empty-`compositionend` commit sequence over CDP. It guards the
-Lexical 0.46.0 upgrade (upstream facebook/lexical#8701): committed English text
+Lexical 0.46.0 upgrade (upstream facebook/lexical#8701): committed English text.
+It also replays iOS dictation revisions (`insertText` / `insertReplacementText`
+with a non-collapsed targetRange over a stale selection) and the iOS 26
+dictation-as-composition session (`deleteContent` + `compositionstart` +
+`insertCompositionText` / `deleteCompositionText` / `insertFromComposition`)
+so revisions replace the targeted words instead of deleting or dropping text
+(facebook/lexical#6940).
 
 # Viewport rotation regression
 
