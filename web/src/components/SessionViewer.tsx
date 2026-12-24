@@ -42,7 +42,11 @@ import { ReplyInfoMenu } from "./ReplyInfoMenu";
 import { ForkSessionButton } from "./ForkSessionButton";
 import { SessionHeader, type SessionHeaderActions } from "./SessionHeader";
 import { SessionContentSearchBar } from "./SessionContentSearchBar";
-import { SearchHighlightedText } from "./SearchHighlight";
+import {
+  SESSION_SEARCH_HIT_ACTIVE_CLASS,
+  SESSION_SEARCH_HIT_CLASS,
+  SearchHighlightedText,
+} from "./SearchHighlight";
 import {
   computeProseMatchOccurrence,
   searchSessionTimeline,
@@ -3154,8 +3158,58 @@ function SessionViewerInner({
     [endTopBounceAbsorb, scrollNodeToCenter, stopScrollMomentum],
   );
 
+  // Center the active search highlight inside its scrollable ancestors (the
+  // capped thinking body or tool card body) and then inside the column-reverse
+  // transcript. A tall row (long thinking block or Markdown message) centered
+  // as a whole can still hide the matched word, so scroll the <mark> itself.
+  const scrollSearchMatchIntoView = useCallback(
+    (mark: HTMLElement) => {
+      const container = scrollRef.current;
+      if (!container) return false;
+      for (
+        let node = mark.parentElement;
+        node && node !== container;
+        node = node.parentElement
+      ) {
+        if (node.scrollHeight <= node.clientHeight + 1) continue;
+        const overflowY = window.getComputedStyle(node).overflowY;
+        if (overflowY !== "auto" && overflowY !== "scroll") continue;
+        const nodeRect = node.getBoundingClientRect();
+        const markRect = mark.getBoundingClientRect();
+        const delta =
+          markRect.top +
+          markRect.height / 2 -
+          (nodeRect.top + nodeRect.height / 2);
+        const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
+        const next = Math.max(0, Math.min(maxScroll, node.scrollTop + delta));
+        if (Math.abs(next - node.scrollTop) > 0.5) {
+          node.scrollTop = next;
+        }
+      }
+      const containerRect = container.getBoundingClientRect();
+      const markRect = mark.getBoundingClientRect();
+      const markCenter = markRect.top + markRect.height / 2;
+      const containerCenter = containerRect.top + container.clientHeight / 2;
+      const desired = clampReverseScrollTop(
+        container,
+        container.scrollTop + (markCenter - containerCenter),
+      );
+      if (Math.abs(desired - container.scrollTop) > 0.5) {
+        writeScrollTop(container, desired, "auto");
+      }
+      setShowJumpToLatest(
+        !effectiveWindowRef.current.attachedToTail || Math.max(0, -desired) > 40,
+      );
+      readingAnchorRef.current = captureReadingAnchor();
+      return true;
+    },
+    [captureReadingAnchor, writeScrollTop],
+  );
+
   // Scroll to the active in-session search match whenever it changes and
-  // re-arm card expansion so collapsed matches reveal their detail.
+  // re-arm card expansion so collapsed matches reveal their detail. After the
+  // jump mounts/expands the row, center the highlighted <mark> itself so a
+  // match deep inside a thinking block or tool output is actually visible.
   useEffect(() => {
     if (!sessionSearchOpen) {
       lastSessionSearchJumpKeyRef.current = "";
@@ -3171,7 +3225,40 @@ function SessionViewerInner({
     lastSessionSearchJumpKeyRef.current = key;
     setSessionSearchRevealToken((token) => token + 1);
     jumpToTimelineIndex(activeSessionSearchMatch.itemIndex);
-  }, [activeSessionSearchMatch, jumpToTimelineIndex, sessionSearchOpen]);
+    const targetIndex = activeSessionSearchMatch.itemIndex;
+    let cancelled = false;
+    let frame: number | null = null;
+    const deadline = performance.now() + 2000;
+    const reveal = () => {
+      if (cancelled) return;
+      const container = scrollRef.current;
+      const row = container?.querySelector<HTMLElement>(
+        `[data-timeline-index="${targetIndex}"]`,
+      );
+      const mark = row?.querySelector<HTMLElement>(
+        `mark.${SESSION_SEARCH_HIT_CLASS}.${SESSION_SEARCH_HIT_ACTIVE_CLASS}`,
+      );
+      if (mark) {
+        scrollSearchMatchIntoView(mark);
+        return;
+      }
+      if (performance.now() < deadline) {
+        frame = window.requestAnimationFrame(reveal);
+      }
+    };
+    frame = window.requestAnimationFrame(reveal);
+    return () => {
+      cancelled = true;
+      if (frame !== null) {
+        window.cancelAnimationFrame(frame);
+      }
+    };
+  }, [
+    activeSessionSearchMatch,
+    jumpToTimelineIndex,
+    scrollSearchMatchIntoView,
+    sessionSearchOpen,
+  ]);
 
   // Ctrl/Cmd+F opens the in-session search instead of the browser find bar;
   // F3 / Shift+F3 step through matches only while our search bar is open so

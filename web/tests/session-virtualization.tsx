@@ -3857,6 +3857,94 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
     () => !!activeToolRow.querySelector("mark.mindfs-session-search-hit"),
     "expanded tool output has no highlight mark",
   );
+
+  // A match deep inside a long collapsed thought expands the block and scrolls
+  // the 200px thinking body so the active highlight is actually visible;
+  // stepping between matches within the same thought scrolls the body again.
+  // The fixture does not load index.css, so apply the production body cap.
+  const thoughtStyle = document.createElement("style");
+  thoughtStyle.textContent = ".mindfs-thinking-body { max-height: 200px; }";
+  document.head.appendChild(thoughtStyle);
+  const thoughtMarker = "DEEP THOUGHT NEEDLE";
+  const thoughtText = [
+    "thought intro",
+    ...Array.from({ length: 40 }, (_, i) => `reasoning line ${i} filler filler filler`),
+    `${thoughtMarker} first`,
+    ...Array.from({ length: 20 }, (_, i) => `more reasoning ${i} filler`),
+    `${thoughtMarker} second`,
+    ...Array.from({ length: 20 }, (_, i) => `tail reasoning ${i} filler`),
+    `${thoughtMarker} third`,
+  ].join("\n");
+  (window as any).check.replaceSession({
+    key: "search-thought",
+    pending: false,
+    exchanges: [
+      { seq: 1, role: "user", content: "think deeply", timestamp: "2026-12-24T00:00:00Z" },
+      { seq: 2, role: "agent", content: "Done.", timestamp: "2026-12-24T00:00:01Z" },
+    ],
+    exchange_aux: {
+      2: [{ seq: 2, line: 0, thought: thoughtText, thought_id: "search-thought-1" }],
+    },
+  });
+  await settle(350);
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "session switch should close search before thought check");
+  const thoughtToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!thoughtToggle, "missing search toggle for thought session");
+  thoughtToggle!.click();
+  await settle(120);
+  const thoughtInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!thoughtInput, "missing search input for thought session");
+  const activeThoughtRow = () =>
+    document.querySelector<HTMLElement>('[data-mindfs-search-active="1"][data-thought-id="search-thought-1"]');
+  const activeThoughtMarkText = () =>
+    activeThoughtRow()?.querySelector("mark.mindfs-session-search-hit-active")?.textContent || "";
+  const activeThoughtMarkVisible = () => {
+    const row = activeThoughtRow();
+    if (!row) return false;
+    const body = row.querySelector<HTMLElement>(".mindfs-thinking-body");
+    const mark = row.querySelector<HTMLElement>("mark.mindfs-session-search-hit-active");
+    const transcript = [...document.querySelectorAll("div")].find(
+      (node) => getComputedStyle(node).overflowY === "auto" && node.querySelector("[data-timeline-index]"),
+    ) as HTMLElement | undefined;
+    if (!body || !mark || !transcript) return false;
+    const bodyRect = body.getBoundingClientRect();
+    const markRect = mark.getBoundingClientRect();
+    const viewRect = transcript.getBoundingClientRect();
+    return (
+      markRect.top >= bodyRect.top - 1 &&
+      markRect.bottom <= bodyRect.bottom + 1 &&
+      markRect.top >= viewRect.top - 1 &&
+      markRect.bottom <= viewRect.bottom + 1
+    );
+  };
+  setInputValue(thoughtInput!, thoughtMarker);
+  await waitFor(() => countText() === "1/3", `expected 1/3 for thought marker, got "${countText()}"`);
+  await waitFor(
+    () => !!activeThoughtRow()?.querySelector(".mindfs-thinking-body") && activeThoughtMarkText() === thoughtMarker,
+    "thought match did not expand the block with an active mark",
+  );
+  await waitFor(
+    activeThoughtMarkVisible,
+    "first deep thought match was not scrolled into view inside the thinking body",
+  );
+  pressKey(thoughtInput!, "Enter");
+  await waitFor(() => countText() === "2/3", `Enter did not reach 2/3 for thought marker (got "${countText()}")`);
+  await waitFor(
+    () => activeThoughtMarkText() === thoughtMarker && activeThoughtMarkVisible(),
+    "second deep thought match was not scrolled into view inside the thinking body",
+  );
+  pressKey(thoughtInput!, "Enter");
+  await waitFor(() => countText() === "3/3", `Enter did not reach 3/3 for thought marker (got "${countText()}")`);
+  await waitFor(
+    () => activeThoughtMarkText() === thoughtMarker && activeThoughtMarkVisible(),
+    "third deep thought match was not scrolled into view inside the thinking body",
+  );
+  pressKey(thoughtInput!, "Enter", { shiftKey: true });
+  await waitFor(() => countText() === "2/3", `Shift+Enter did not return to 2/3 for thought marker (got "${countText()}")`);
+  await waitFor(
+    () => activeThoughtMarkText() === thoughtMarker && activeThoughtMarkVisible(),
+    "returning to the second deep thought match did not scroll it back into view",
+  );
   return { passed: true };
 }});
 
