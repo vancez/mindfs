@@ -644,9 +644,18 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			run.responseText = appendResponseChunk(run.responseText, run.lastUpdateType, chunk.Content)
 			run.lastUpdateType = string(update.Type)
 		}
+	} else if update.Type == agenttypes.EventTypeContextUpdate {
+		// Compaction refreshes arrive as context_update before the run's
+		// message_done; keep the latest value so the persisted context window
+		// reflects the post-compact size.
+		if contextUpdate, ok := update.Data.(agenttypes.ContextUpdate); ok && contextUpdate.ContextWindow.TotalTokens > 0 {
+			run.lastContextWindow = contextUpdate.ContextWindow
+		}
 	} else if update.Type == agenttypes.EventTypeMessageDone {
 		if done, ok := update.Data.(agenttypes.MessageDone); ok {
-			run.lastContextWindow = done.ContextWindow
+			if done.ContextWindow.TotalTokens > 0 {
+				run.lastContextWindow = done.ContextWindow
+			}
 			run.turnTokenUsage = done.TokenUsage
 		}
 	} else if !foldedToolUpdate &&
@@ -695,6 +704,11 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 	if !hasContent {
 		log.Printf("[session/out_of_turn] silent_done root=%s session=%s agent=%s", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent)
 		o.cfg.Manager.ClearPendingExchangeAux(ctx, o.cfg.SessionKey)
+		if run.lastContextWindow.TotalTokens > 0 {
+			if err := o.cfg.Manager.UpdateLastContextWindow(ctx, run.session, run.lastContextWindow); err != nil {
+				log.Printf("[session/out_of_turn] persist.context_window.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+			}
+		}
 		if run.finishUse != nil {
 			run.finishUse()
 		}

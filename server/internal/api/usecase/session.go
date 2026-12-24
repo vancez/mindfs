@@ -2670,9 +2670,18 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					responseText = appendResponseChunk(responseText, lastResponseUpdateType, chunk.Content)
 					lastResponseUpdateType = string(update.Type)
 				}
+			} else if update.Type == agenttypes.EventTypeContextUpdate {
+				// Compaction refreshes arrive as context_update before the turn's
+				// message_done; keep the latest value so an aborted turn still
+				// persists the post-compact size instead of the stale one.
+				if contextUpdate, ok := update.Data.(agenttypes.ContextUpdate); ok && contextUpdate.ContextWindow.TotalTokens > 0 {
+					lastContextWindow = contextUpdate.ContextWindow
+				}
 			} else if update.Type == agenttypes.EventTypeMessageDone {
 				if done, ok := update.Data.(agenttypes.MessageDone); ok {
-					lastContextWindow = done.ContextWindow
+					if done.ContextWindow.TotalTokens > 0 {
+						lastContextWindow = done.ContextWindow
+					}
 					turnTokenUsage = done.TokenUsage
 				}
 			} else if update.Type == agenttypes.EventTypeThoughtChunk ||

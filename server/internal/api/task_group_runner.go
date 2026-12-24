@@ -4,8 +4,18 @@ import (
 	"context"
 	"errors"
 	"mindfs/server/internal/api/usecase"
+	agenttypes "mindfs/server/internal/agent/types"
 	"mindfs/server/internal/kanban"
 )
+
+// SessionContextWindow reports the latest known context usage for a task
+// session so task detail reads can surface it without a separate CLI call.
+func (s *AppContext) SessionContextWindow(ctx context.Context, rootID, sessionKey string) (agenttypes.ContextWindow, error) {
+	uc := &usecase.Service{Registry: s}
+	return uc.GetSessionContextWindow(ctx, usecase.GetSessionContextWindowInput{RootID: rootID, Key: sessionKey})
+}
+
+var _ kanban.SessionContextWindowProvider = (*AppContext)(nil)
 
 func (s *AppContext) ValidateGroupSession(ctx context.Context, root, key string) error {
 	uc := &usecase.Service{Registry: s}

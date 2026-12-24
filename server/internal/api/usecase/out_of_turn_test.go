@@ -235,6 +235,53 @@ func TestOutOfTurnObserverPersistsAndStreamsBackgroundContinuation(t *testing.T)
 	}
 }
 
+func TestOutOfTurnObserverPersistsPostCompactContextWindow(t *testing.T) {
+	root := rootfs.NewRootInfo("root-compact", "root-compact", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "claude",
+		Model: "sonnet",
+		Name:  "Compacting session",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	runtimeSess := &fakeUsecaseAgentSession{id: "claude-compact-1"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "claude",
+		Model:          "sonnet",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+	})
+	defer deactivateOutOfTurnObserver(context.Background(), created.Key)
+	obs.Start()
+
+	// A background continuation compacts and produces no visible output: the
+	// post-compact size arrives via context_update and must still be persisted
+	// even though the silent message_done carries no context window.
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeTurnStart})
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeContextUpdate,
+		Data: agenttypes.ContextUpdate{ContextWindow: agenttypes.ContextWindow{TotalTokens: 11462, ModelContextWindow: 1000000}},
+	})
+	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+
+	loaded, err := manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if loaded.LastContextWindow.TotalTokens != 11462 || loaded.LastContextWindow.ModelContextWindow != 1000000 {
+		t.Fatalf("LastContextWindow = %#v, want post-compact context", loaded.LastContextWindow)
+	}
+}
+
 type fakeBackgroundTrackedSession struct {
 	fakeUsecaseAgentSession
 }

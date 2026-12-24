@@ -302,7 +302,11 @@ func (s *Service) GetTask(ctx context.Context, rootID, taskID string) (TaskDetai
 	if err != nil {
 		return TaskDetail{}, err
 	}
-	return store.GetDetail(ctx, taskID)
+	detail, err := store.GetDetail(ctx, taskID)
+	if err == nil {
+		s.attachSessionUsage(ctx, &detail)
+	}
+	return detail, err
 }
 
 func (s *Service) UpdateCurrentInput(ctx context.Context, in UpdateTaskInput) (TaskDetail, error) {

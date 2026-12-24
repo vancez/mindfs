@@ -113,10 +113,19 @@ export type TaskEvent = {
   created_at: string;
 };
 
+export type TaskSessionUsage = {
+  session_key: string;
+  context_window: {
+    totalTokens: number;
+    modelContextWindow: number;
+  };
+};
+
 export type TaskDetail = {
   task: KanbanTask;
   stage_runs: StageRun[];
   events: TaskEvent[];
+  session_usage?: TaskSessionUsage[];
 };
 
 type CachedTaskRecord = {

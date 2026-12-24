@@ -160,7 +160,13 @@ func (s *Service) GroupGraph(ctx context.Context, root, id string) (GroupGraph, 
 		return graph, e
 	}
 	graph.MessageHistory, e = store.groupMessageHistory(ctx, graph.Group)
-	return graph, e
+	if e != nil {
+		return graph, e
+	}
+	for i := range graph.Tasks {
+		s.attachSessionUsage(ctx, &graph.Tasks[i])
+	}
+	return graph, nil
 }
 func (s *Service) groupChanged(g TaskGroup) {
 	if n, ok := s.Runner.(interface{ GroupUpdated(TaskGroup) }); ok {

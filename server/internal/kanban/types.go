@@ -3,6 +3,8 @@ package kanban
 import (
 	"context"
 	"time"
+
+	agenttypes "mindfs/server/internal/agent/types"
 )
 
 const (
@@ -148,9 +150,23 @@ type TaskEvent struct {
 }
 
 type TaskDetail struct {
-	Task      Task        `json:"task"`
-	StageRuns []StageRun  `json:"stage_runs"`
-	Events    []TaskEvent `json:"events"`
+	Task         Task               `json:"task"`
+	StageRuns    []StageRun         `json:"stage_runs"`
+	Events       []TaskEvent        `json:"events"`
+	SessionUsage []TaskSessionUsage `json:"session_usage,omitempty"`
+}
+
+// TaskSessionUsage is the latest known context window usage for one of the
+// task's execution sessions.
+type TaskSessionUsage struct {
+	SessionKey    string                   `json:"session_key"`
+	ContextWindow agenttypes.ContextWindow `json:"context_window"`
+}
+
+// SessionContextWindowProvider is optionally implemented by Runner so task
+// detail reads can include the context usage of task sessions.
+type SessionContextWindowProvider interface {
+	SessionContextWindow(ctx context.Context, rootID, sessionKey string) (agenttypes.ContextWindow, error)
 }
 
 type WorktreeInfo struct {
