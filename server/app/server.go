@@ -124,12 +124,33 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 	updateSvc := update.NewService("a9gent/mindfs", opts.Version, executable, opts.Args, 10*time.Minute)
 	updateSvc.Start(ctx)
 
+	reloadAgentConfig := func(reloadCtx context.Context) (agent.Config, error) {
+		localConfig, err := agent.LoadConfigWithExtra(opts.AgentConfigPath)
+		if err != nil {
+			return agent.Config{}, err
+		}
+		if !shouldSyncHostedAgentConfig(opts) {
+			return localConfig, nil
+		}
+		endpoint, err := hostedAgentsURL(relayBaseURL)
+		if err != nil {
+			return agent.Config{}, err
+		}
+		merged, err := fetchHostedAgentConfig(reloadCtx, endpoint, localConfig)
+		if err != nil {
+			log.Printf("[agents/hosted] refresh.error url=%s err=%v", endpoint, err)
+			return localConfig, nil
+		}
+		return merged, nil
+	}
+
 	services := &api.AppContext{
-		Dirs:   registry,
-		Agents: agentPool,
-		Prober: agentProber,
-		Update: updateSvc,
-		Prefs:  prefs,
+		Dirs:              registry,
+		Agents:            agentPool,
+		Prober:            agentProber,
+		ReloadAgentConfig: reloadAgentConfig,
+		Update:            updateSvc,
+		Prefs:             prefs,
 		E2EE: e2ee.NewManager(e2ee.Config{
 			Enabled:       opts.E2EEConfig.Enabled,
 			NodeID:        opts.E2EEConfig.NodeID,

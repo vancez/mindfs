@@ -74,7 +74,7 @@ assert.doesNotMatch(
 
 assert.match(
   app,
-  /import \{ fetchAgents, restartAgent, type AgentStatus \} from "\.\/services\/agents";/,
+  /import \{[^}]*\brestartAgent\b[^}]*\} from "\.\/services\/agents";/,
   "App should import the existing restartAgent service",
 );
 

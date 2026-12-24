@@ -15,6 +15,7 @@ export async function fetchCandidates(params: {
   type: CandidateType;
   query: string;
   agent?: string;
+  sessionKey?: string;
   limit?: number;
   signal?: AbortSignal;
 }): Promise<CandidateItem[]> {
@@ -26,6 +27,9 @@ export async function fetchCandidates(params: {
   }
   if (params.type === "skill" && params.agent) {
     search.set("agent", params.agent);
+  }
+  if (params.type === "skill" && params.sessionKey) {
+    search.set("session_key", params.sessionKey);
   }
   if (typeof params.limit === "number" && params.limit > 0) {
     search.set("limit", String(Math.trunc(params.limit)));

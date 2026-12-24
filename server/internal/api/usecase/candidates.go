@@ -9,8 +9,10 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"mindfs/server/internal/agent"
+	agenttypes "mindfs/server/internal/agent/types"
 	rootfs "mindfs/server/internal/fs"
 	"mindfs/server/internal/session"
 
@@ -34,11 +36,12 @@ type CandidateItem struct {
 }
 
 type SearchCandidatesInput struct {
-	RootID string
-	Type   CandidateType
-	Query  string
-	Agent  string
-	Limit  int
+	RootID     string
+	Type       CandidateType
+	Query      string
+	Agent      string
+	SessionKey string
+	Limit      int
 }
 
 type SearchCandidatesOutput struct {
@@ -53,6 +56,14 @@ const (
 type CandidateProvider interface {
 	Type() CandidateType
 	Search(ctx context.Context, root rootfs.RootInfo, agent, query string) ([]CandidateItem, error)
+}
+
+// SessionCandidateProvider is implemented by providers that can narrow results
+// to a live chat session's runtime, such as slash commands/skills loaded by the
+// session's own agent process.
+type SessionCandidateProvider interface {
+	CandidateProvider
+	SearchWithSession(ctx context.Context, root rootfs.RootInfo, agent, sessionKey, query string) ([]CandidateItem, error)
 }
 
 type LimitedCandidateProvider interface {
@@ -97,6 +108,24 @@ func (r *CandidateRegistry) SearchWithLimit(ctx context.Context, candidateType C
 	return provider.Search(ctx, root, agent, query)
 }
 
+// SearchWithSession prefers a provider that can resolve candidates against the
+// given chat session's live runtime, falling back to the regular lookup.
+func (r *CandidateRegistry) SearchWithSession(ctx context.Context, candidateType CandidateType, root rootfs.RootInfo, agent, sessionKey, query string, limit int) ([]CandidateItem, error) {
+	if r == nil {
+		return nil, errors.New("candidate registry not configured")
+	}
+	provider := r.providers[candidateType]
+	if provider == nil {
+		return nil, errors.New("candidate provider not found")
+	}
+	if strings.TrimSpace(sessionKey) != "" {
+		if sessionAware, ok := provider.(SessionCandidateProvider); ok {
+			return sessionAware.SearchWithSession(ctx, root, agent, sessionKey, query)
+		}
+	}
+	return r.SearchWithLimit(ctx, candidateType, root, agent, query, limit)
+}
+
 func (s *Service) SearchCandidates(ctx context.Context, in SearchCandidatesInput) (SearchCandidatesOutput, error) {
 	if err := s.ensureRegistry(); err != nil {
 		return SearchCandidatesOutput{}, err
@@ -118,13 +147,13 @@ func (s *Service) SearchCandidates(ctx context.Context, in SearchCandidatesInput
 		if err != nil {
 			return SearchCandidatesOutput{}, err
 		}
-		slashItems, err := registry.Search(ctx, CandidateTypeSlashCommand, root, in.Agent, in.Query)
+		slashItems, err := registry.SearchWithSession(ctx, CandidateTypeSlashCommand, root, in.Agent, in.SessionKey, in.Query, 0)
 		if err != nil {
 			return SearchCandidatesOutput{}, err
 		}
 		return SearchCandidatesOutput{Items: mergeCandidateItemsPreferSlash(slashItems, skillItems, in.Query)}, nil
 	}
-	items, err := registry.SearchWithLimit(ctx, in.Type, root, in.Agent, in.Query, in.Limit)
+	items, err := registry.SearchWithSession(ctx, in.Type, root, in.Agent, in.SessionKey, in.Query, in.Limit)
 	if err != nil {
 		return SearchCandidatesOutput{}, err
 	}
@@ -394,20 +423,36 @@ func isSkillDirectoryEntry(parent string, entry os.DirEntry) bool {
 	return info.IsDir()
 }
 
+const slashCommandSessionTimeout = 2 * time.Second
+
+// SessionCommandsFunc resolves slash commands from a live session runtime. It
+// returns ok=false when the session has no live runtime (for example a brand
+// new session or one whose process was released), so callers can fall back.
+type SessionCommandsFunc func(ctx context.Context, rootID, sessionKey, agentName string) ([]agenttypes.CommandInfo, bool)
+
 type SlashCommandCandidateProvider struct {
-	getStatus func(agentName string) (agent.Status, bool)
+	getStatus          func(agentName string) (agent.Status, bool)
+	getSessionCommands SessionCommandsFunc
 }
 
-func NewSlashCommandCandidateProvider(getStatus func(agentName string) (agent.Status, bool)) *SlashCommandCandidateProvider {
-	return &SlashCommandCandidateProvider{getStatus: getStatus}
+func NewSlashCommandCandidateProvider(getStatus func(agentName string) (agent.Status, bool), sessionCommands ...SessionCommandsFunc) *SlashCommandCandidateProvider {
+	provider := &SlashCommandCandidateProvider{getStatus: getStatus}
+	if len(sessionCommands) > 0 {
+		provider.getSessionCommands = sessionCommands[0]
+	}
+	return provider
 }
 
 func (p *SlashCommandCandidateProvider) Type() CandidateType {
 	return CandidateTypeSlashCommand
 }
 
-func (p *SlashCommandCandidateProvider) Search(ctx context.Context, _ rootfs.RootInfo, agentName, query string) ([]CandidateItem, error) {
-	if p == nil || p.getStatus == nil {
+func (p *SlashCommandCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo, agentName, query string) ([]CandidateItem, error) {
+	return p.SearchWithSession(ctx, root, agentName, "", query)
+}
+
+func (p *SlashCommandCandidateProvider) SearchWithSession(ctx context.Context, root rootfs.RootInfo, agentName, sessionKey, query string) ([]CandidateItem, error) {
+	if p == nil || (p.getStatus == nil && p.getSessionCommands == nil) {
 		return nil, nil
 	}
 	query = strings.TrimSpace(strings.ToLower(query))
@@ -428,16 +473,17 @@ func (p *SlashCommandCandidateProvider) Search(ctx context.Context, _ rootfs.Roo
 		})
 	}
 	appendSlash("plan", "open Plan mode")
-	if strings.TrimSpace(agentName) == "codex" {
+	trimmedAgent := strings.TrimSpace(agentName)
+	if trimmedAgent == "codex" {
 		appendSlash("status", "show Codex status")
 		appendSlash("login", "sign in to ChatGPT")
 	}
-	status, ok := p.getStatus(strings.TrimSpace(agentName))
-	if !ok || len(status.Commands) == 0 {
+	commands := p.resolveCommands(ctx, root, trimmedAgent, strings.TrimSpace(sessionKey))
+	if len(commands) == 0 {
 		sortCandidateItems(items, query)
 		return limitCandidateItems(items), nil
 	}
-	for _, command := range status.Commands {
+	for _, command := range commands {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -458,6 +504,24 @@ func (p *SlashCommandCandidateProvider) Search(ctx context.Context, _ rootfs.Roo
 	}
 	sortCandidateItems(items, query)
 	return limitCandidateItems(items), nil
+}
+
+func (p *SlashCommandCandidateProvider) resolveCommands(ctx context.Context, root rootfs.RootInfo, agentName, sessionKey string) []agenttypes.CommandInfo {
+	if sessionKey != "" && p.getSessionCommands != nil {
+		sessionCtx, cancel := context.WithTimeout(ctx, slashCommandSessionTimeout)
+		defer cancel()
+		if commands, ok := p.getSessionCommands(sessionCtx, root.ID, sessionKey, agentName); ok && len(commands) > 0 {
+			return commands
+		}
+	}
+	if p.getStatus == nil {
+		return nil
+	}
+	status, ok := p.getStatus(agentName)
+	if !ok {
+		return nil
+	}
+	return status.Commands
 }
 
 type PromptCandidateProvider struct {

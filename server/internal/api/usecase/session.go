@@ -1521,6 +1521,11 @@ func getActiveTurn(rootID, sessionKey string) *activeTurnState {
 	return activeTurns[activeTurnKey(rootID, sessionKey)]
 }
 
+// AgentPoolSessionKey returns the pool key that stores a session's agent runtime.
+func AgentPoolSessionKey(sessionKey, agentName string) string {
+	return agentPoolSessionKey(sessionKey, agentName)
+}
+
 func agentPoolSessionKey(sessionKey, agentName string) string {
 	trimmedSessionKey := strings.TrimSpace(sessionKey)
 	if trimmedSessionKey == "" {

@@ -53,6 +53,10 @@ type AppContext struct {
 	Scheduled *scheduled.Service
 	Kanban    *kanban.Service
 
+	// ReloadAgentConfig re-reads agents.json (including any extra/hosted agent
+	// config) and returns the effective agent configuration. Optional.
+	ReloadAgentConfig func(ctx context.Context) (agent.Config, error)
+
 	mu                       sync.RWMutex
 	sessionWorktreeMu        sync.Mutex
 	roots                    map[string]*RootContext // root id -> root context
@@ -1423,12 +1427,29 @@ func (s *AppContext) GetCandidateRegistry() *usecase.CandidateRegistry {
 			}
 			return usecase.ShellHistorySpec{}
 		}))
-		registry.Register(usecase.NewSlashCommandCandidateProvider(func(agentName string) (agent.Status, bool) {
-			if s.Prober == nil {
-				return agent.Status{}, false
-			}
-			return s.Prober.GetStatus(agentName)
-		}))
+		registry.Register(usecase.NewSlashCommandCandidateProvider(
+			func(agentName string) (agent.Status, bool) {
+				if s.Prober == nil {
+					return agent.Status{}, false
+				}
+				return s.Prober.GetStatus(agentName)
+			},
+			func(ctx context.Context, _ string, sessionKey, agentName string) ([]agenttypes.CommandInfo, bool) {
+				pool := s.GetAgentPool()
+				if pool == nil {
+					return nil, false
+				}
+				sess, ok := pool.Get(usecase.AgentPoolSessionKey(sessionKey, agentName))
+				if !ok || sess == nil {
+					return nil, false
+				}
+				commands, err := sess.ListCommands(ctx)
+				if err != nil || len(commands.Commands) == 0 {
+					return nil, false
+				}
+				return commands.Commands, true
+			},
+		))
 		s.candidateRegistry = registry
 	}
 	return s.candidateRegistry

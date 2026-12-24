@@ -835,7 +835,8 @@ export function ActionBar({
     availableEfforts.length > 0 && !!selectedModelInfo?.supportEffort;
   const supportsServiceTier = !!selectedAgent?.supports_fast_service;
   const planModeActive = (!!currentSession?.plan_mode || pendingPlanMode) && mode !== "command";
-  const planSessionKey = currentSession?.key || currentSession?.session_key || "";
+  const activeSessionKey = currentSession?.key || currentSession?.session_key || "";
+  const planSessionKey = activeSessionKey;
   const planRootId = currentSession?.root_id || currentRootId || "";
   const sessionHistoryKey = currentSession?.key || currentSession?.session_key || "";
 
@@ -919,6 +920,7 @@ export function ActionBar({
               : "skill",
         query: activeToken.query,
         agent: activeToken.type === "slash" && mode !== "command" ? agent : undefined,
+        sessionKey: activeToken.type === "slash" && mode !== "command" ? activeSessionKey : undefined,
         signal: controller.signal,
       })
         .then((items) => {
@@ -950,7 +952,7 @@ export function ActionBar({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeToken, currentRootId, agent, mode, promptCandidateRefresh]);
+  }, [activeToken, currentRootId, agent, mode, promptCandidateRefresh, activeSessionKey]);
 
   useEffect(() => {
     if (activeToken?.type === "prompt") {

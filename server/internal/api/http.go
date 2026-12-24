@@ -477,6 +477,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	// Agent status API
 	r.Get("/api/agents", h.protectedEndpoint(h.handleAgentsList))
 	r.Post("/api/agents/restart", h.protectedEndpoint(h.handleAgentRestart))
+	r.Post("/api/agents/refresh", h.protectedEndpoint(h.handleAgentRefresh))
 	r.Get("/api/agents/codex/rate-limits", h.protectedEndpoint(h.handleCodexRateLimitsGet))
 	r.Post("/api/agents/codex/rate-limit-reset", h.protectedEndpoint(h.handleCodexRateLimitReset))
 	r.Get("/api/agents/antigravity/quota", h.protectedEndpoint(h.handleAntigravityQuotaGet))
@@ -711,6 +712,7 @@ func (h *HTTPHandler) handleCandidates(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.URL.Query().Get("root"))
 	candidateType := usecase.CandidateType(strings.TrimSpace(r.URL.Query().Get("type")))
 	agent := strings.TrimSpace(r.URL.Query().Get("agent"))
+	sessionKey := strings.TrimSpace(r.URL.Query().Get("session_key"))
 	limit := 0
 	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
 		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
@@ -719,11 +721,12 @@ func (h *HTTPHandler) handleCandidates(w http.ResponseWriter, r *http.Request) {
 	}
 	uc := h.service()
 	out, err := uc.SearchCandidates(r.Context(), usecase.SearchCandidatesInput{
-		RootID: rootID,
-		Type:   candidateType,
-		Query:  r.URL.Query().Get("q"),
-		Agent:  agent,
-		Limit:  limit,
+		RootID:     rootID,
+		Type:       candidateType,
+		Query:      r.URL.Query().Get("q"),
+		Agent:      agent,
+		SessionKey: sessionKey,
+		Limit:      limit,
 	})
 	if err != nil {
 		status := http.StatusBadRequest

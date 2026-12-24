@@ -298,8 +298,18 @@ func (p *Prober) Stop() {
 }
 
 func (p *Prober) UpdateConfig(ctx context.Context, cfg *Config) {
+	installed := p.SetConfig(cfg)
+	if len(installed) > 0 {
+		go p.probeInstalledAgents(ctx, installed)
+	}
+}
+
+// SetConfig replaces the configured agent definitions and seeds statuses for
+// newly added agents. It returns newly added definitions that are installed;
+// callers decide whether to probe them now or asynchronously.
+func (p *Prober) SetConfig(cfg *Config) []Definition {
 	if p == nil || cfg == nil {
-		return
+		return nil
 	}
 	now := time.Now().UTC()
 	var installed []Definition
@@ -316,9 +326,7 @@ func (p *Prober) UpdateConfig(ctx context.Context, cfg *Config) {
 		}
 	}
 	p.mu.Unlock()
-	if len(installed) > 0 {
-		go p.probeInstalledAgents(ctx, installed)
-	}
+	return installed
 }
 
 // ProbeAll 探测所有配置的 Agent
@@ -328,6 +336,30 @@ func (p *Prober) ProbeAll(ctx context.Context) {
 		return
 	}
 	p.probeConfiguredAgents(ctx, defs)
+}
+
+// RefreshAll re-probes all configured agents and waits for the probes to finish
+// (unless an agent probe is already in flight). Only Claude is special-cased:
+// its probe session is reset first so a fresh CLI process re-discovers skills.
+// Other agents keep their regular probe behavior; server-based agents reload
+// via the regular agent restart flow.
+func (p *Prober) RefreshAll(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	defs := p.configuredDefinitions()
+	if len(defs) == 0 {
+		return
+	}
+	for _, def := range defs {
+		if agentDefinitionProtocol(def.Name, def) != ProtocolClaudeSDK {
+			continue
+		}
+		if err := p.ClearProbeSession(def.Name); err != nil {
+			log.Printf("[agent/probe] refresh.clear_session.error agent=%s err=%v", def.Name, err)
+		}
+	}
+	p.probeConfiguredAgentsWithWait(ctx, defs, true)
 }
 
 func (p *Prober) safeProbeAll(ctx context.Context) {
@@ -1034,13 +1066,17 @@ func (p *Prober) configuredDefinitions() []Definition {
 }
 
 func (p *Prober) probeConfiguredAgents(ctx context.Context, defs []Definition) {
+	p.probeConfiguredAgentsWithWait(ctx, defs, false)
+}
+
+func (p *Prober) probeConfiguredAgentsWithWait(ctx context.Context, defs []Definition, wait bool) {
 	if len(defs) == 0 {
 		return
 	}
-	p.runDefinitionsConcurrently(defs, func(_ int, def Definition) {
+	p.runDefinitionsConcurrentlyWithWait(defs, func(_ int, def Definition) {
 		status := safeProbeConfiguredAgentWithPool(ctx, def.Name, def, p.pool, p.probeSessions, probePhaseInitial)
 		p.setStatus(status)
-	})
+	}, wait)
 }
 
 func (p *Prober) probeInstallOnly(defs []Definition) {
@@ -1139,6 +1175,11 @@ func storeProbeSessionBinding(store *probeSessionStore, agentName, agentSessionI
 }
 
 func (p *Prober) runDefinitionsConcurrently(defs []Definition, fn func(i int, def Definition)) {
+	p.runDefinitionsConcurrentlyWithWait(defs, fn, false)
+}
+
+func (p *Prober) runDefinitionsConcurrentlyWithWait(defs []Definition, fn func(i int, def Definition), wait bool) {
+	var wg sync.WaitGroup
 	for i, def := range defs {
 		p.mu.Lock()
 		if _, running := p.inFlight[def.Name]; running {
@@ -1148,7 +1189,9 @@ func (p *Prober) runDefinitionsConcurrently(defs []Definition, fn func(i int, de
 		p.inFlight[def.Name] = struct{}{}
 		p.mu.Unlock()
 
+		wg.Add(1)
 		go func(i int, def Definition) {
+			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					status := unavailableStatus(def.Name, true, fmt.Sprintf("probe panic: %v", r), time.Now().UTC())
@@ -1161,6 +1204,9 @@ func (p *Prober) runDefinitionsConcurrently(defs []Definition, fn func(i int, de
 			}()
 			fn(i, def)
 		}(i, def)
+	}
+	if wait {
+		wg.Wait()
 	}
 }
 

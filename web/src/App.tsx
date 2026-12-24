@@ -216,7 +216,7 @@ import {
   ProjectAddPopover,
   type ProjectAddMode,
 } from "./components/ProjectAddPopover";
-import { fetchAgents, restartAgent, type AgentStatus } from "./services/agents";
+import { fetchAgents, refreshAgents, restartAgent, type AgentStatus } from "./services/agents";
 import { fetchCandidates, type CandidateItem } from "./services/candidates";
 import {
   createTask,
@@ -7841,6 +7841,13 @@ export function App({ onGoHome }: AppProps) {
 
   const handleRestartAgent = useCallback(async (agentName: string) => {
     await restartAgent(agentName);
+    const items = await fetchAgents(true);
+    setAvailableAgents(items);
+    setAgentsVersion((v) => v + 1);
+  }, []);
+
+  const handleRefreshAgents = useCallback(async () => {
+    await refreshAgents();
     const items = await fetchAgents(true);
     setAvailableAgents(items);
     setAgentsVersion((v) => v + 1);
@@ -16526,6 +16533,7 @@ export function App({ onGoHome }: AppProps) {
             onFontSizePreferencesChange={setFontSizePreferences}
             onRunAgentLifecycleCommand={handleRunAgentLifecycleCommand}
             onRestartAgent={handleRestartAgent}
+            onRefreshAgents={handleRefreshAgents}
             onGoHome={onGoHome}
           />
         }

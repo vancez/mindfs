@@ -2428,6 +2428,55 @@ func TestCodexSlashCandidatesIncludeTransientCommands(t *testing.T) {
 	}
 }
 
+func TestSlashCommandCandidateProviderPrefersSessionCommands(t *testing.T) {
+	statusCalls := 0
+	provider := NewSlashCommandCandidateProvider(
+		func(agentName string) (agent.Status, bool) {
+			statusCalls++
+			return agent.Status{
+				Name: "claude",
+				Commands: []agenttypes.CommandInfo{
+					{Name: "status-only", Description: "From probe status"},
+				},
+			}, true
+		},
+		func(ctx context.Context, rootID, sessionKey, agentName string) ([]agenttypes.CommandInfo, bool) {
+			if rootID != "root-1" || agentName != "claude" {
+				t.Fatalf("unexpected session lookup root=%q agent=%q", rootID, agentName)
+			}
+			if sessionKey != "sess-1" {
+				return nil, false
+			}
+			return []agenttypes.CommandInfo{
+				{Name: "project-skill", Description: "Project skill"},
+			}, true
+		},
+	)
+	root := rootfs.NewRootInfo("root-1", "root-1", t.TempDir())
+
+	items, err := provider.SearchWithSession(context.Background(), root, "claude", "sess-1", "project")
+	if err != nil {
+		t.Fatalf("SearchWithSession returned error: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "project-skill" || items[0].Type != CandidateTypeSlashCommand {
+		t.Fatalf("items = %#v, want project-skill slash command", items)
+	}
+	if statusCalls != 0 {
+		t.Fatalf("status fallback called %d times, want 0", statusCalls)
+	}
+
+	fallbackItems, err := provider.SearchWithSession(context.Background(), root, "claude", "sess-without-runtime", "status")
+	if err != nil {
+		t.Fatalf("SearchWithSession fallback returned error: %v", err)
+	}
+	if len(fallbackItems) != 1 || fallbackItems[0].Name != "status-only" {
+		t.Fatalf("fallback items = %#v, want status-only", fallbackItems)
+	}
+	if statusCalls != 1 {
+		t.Fatalf("status fallback called %d times, want 1", statusCalls)
+	}
+}
+
 func TestMergeCandidateItemsPreferSlash(t *testing.T) {
 	items := mergeCandidateItemsPreferSlash([]CandidateItem{
 		{Type: CandidateTypeSlashCommand, Name: "review", Description: "Slash review"},

@@ -244,6 +244,7 @@ type FileTreeProps = {
   onFontSizePreferencesChange?: (preferences: FontSizePreferences) => void;
   onRunAgentLifecycleCommand?: (agentName: string, action: AgentLifecycleCommandAction, commands: string[]) => void | Promise<void>;
   onRestartAgent?: (agentName: string) => void | Promise<void>;
+  onRefreshAgents?: () => void | Promise<void>;
   onGoHome?: () => void;
   footerTopContent?: React.ReactNode;
   searchRequestToken?: number;
@@ -1509,6 +1510,7 @@ export function FileTree({
   onFontSizePreferencesChange,
   onRunAgentLifecycleCommand,
   onRestartAgent,
+  onRefreshAgents,
   onGoHome,
   footerTopContent,
 }: FileTreeProps) {
@@ -1767,6 +1769,8 @@ export function FileTree({
   const [agentConfigConfirmMessage, setAgentConfigConfirmMessage] = React.useState("");
   const [agentConfigBusy, setAgentConfigBusy] = React.useState(false);
   const [agentConfigRestartingAgent, setAgentConfigRestartingAgent] = React.useState("");
+  const [refreshingAgents, setRefreshingAgents] = React.useState(false);
+  const [agentRefreshError, setAgentRefreshError] = React.useState("");
   const [agentConfigError, setAgentConfigError] = React.useState("");
   const [agentConfigNotice, setAgentConfigNotice] = React.useState("");
   const agentConfigFlowVersion = React.useRef(0);
@@ -2649,6 +2653,21 @@ export function FileTree({
     }
   }, [agentConfigRestartingAgent, onRestartAgent, t]);
 
+  const refreshAgentsFromMenu = React.useCallback(async () => {
+    if (!onRefreshAgents || refreshingAgents) {
+      return;
+    }
+    setRefreshingAgents(true);
+    setAgentRefreshError("");
+    try {
+      await onRefreshAgents();
+    } catch (error) {
+      setAgentRefreshError(error instanceof Error ? error.message : t("agentConfig.refreshFailed"));
+    } finally {
+      setRefreshingAgents(false);
+    }
+  }, [onRefreshAgents, refreshingAgents, t]);
+
   const chooseAgentForConfig = React.useCallback(async (agentName: string) => {
     setAgentConfigAgent(agentName);
     setAgentConfigError("");
@@ -3506,6 +3525,32 @@ export function FileTree({
                 >
                   <span>{t("fileTree.menu.agentInstallUpdate")}</span>
                 </button>
+                <button
+                  type="button"
+                  data-menu-category="agents"
+                  disabled={!onRefreshAgents || refreshingAgents}
+                  title={t("fileTree.menu.refreshAgentsTitle")}
+                  onClick={() => {
+                    void refreshAgentsFromMenu();
+                  }}
+                  style={{
+                    ...fileTreeMenuButtonStyle,
+                    justifyContent: "space-between",
+                    cursor: !onRefreshAgents || refreshingAgents ? "default" : "pointer",
+                    opacity: !onRefreshAgents || refreshingAgents ? 0.6 : 1,
+                  }}
+                >
+                  <span>{refreshingAgents ? t("fileTree.menu.refreshingAgents") : t("fileTree.menu.refreshAgents")}</span>
+                  {refreshingAgents ? <RestartSpinner /> : null}
+                </button>
+                {agentRefreshError ? (
+                  <div
+                    data-menu-category="agents"
+                    style={{ padding: "2px 10px 6px", fontSize: "11px", color: "#dc2626", whiteSpace: "normal" }}
+                  >
+                    {agentRefreshError}
+                  </div>
+                ) : null}
                 <button
                   type="button"
                   onClick={openSessionNaming}

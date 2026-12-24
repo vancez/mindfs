@@ -170,6 +170,28 @@ func (h *HTTPHandler) handleAgentRestart(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (h *HTTPHandler) handleAgentRefresh(w http.ResponseWriter, r *http.Request) {
+	if h.AppContext == nil || h.AppContext.GetProber() == nil {
+		respondError(w, http.StatusServiceUnavailable, errInvalidRequest("agent status not configured"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	if h.AppContext.ReloadAgentConfig != nil {
+		cfg, err := h.AppContext.ReloadAgentConfig(ctx)
+		if err != nil {
+			respondError(w, http.StatusBadRequest, errInvalidRequest("reload agent config failed: "+err.Error()))
+			return
+		}
+		if pool := h.AppContext.GetAgentPool(); pool != nil {
+			cfg = pool.UpdateConfig(cfg)
+		}
+		h.AppContext.GetProber().SetConfig(&cfg)
+	}
+	h.AppContext.GetProber().RefreshAll(ctx)
+	respondJSON(w, http.StatusOK, map[string]any{"refreshed": true})
+}
+
 var errAgentConfigConflict = errors.New("backup already exists")
 
 func createAgentConfigBackup(req agentConfigBackupRequest) (agentConfigManifestEntry, error) {

@@ -58,7 +58,7 @@ for (const mobile of [false, true]) test(`sidebar categories preserve settings a
 
     await openCategory("Agent 管理");
     assert.equal(await group("项目与文件").count(), 0, "opening another category collapses the previous category");
-    assert.deepEqual(await firstLabels(group("Agent 管理")), ["添加配置", "切换配置并重启", "安装和更新"]);
+    assert.deepEqual(await firstLabels(group("Agent 管理")), ["添加配置", "切换配置并重启", "安装和更新", "重新探测"]);
     await openCategory("会话与输入");
     assert.equal(await group("Agent 管理").count(), 0);
     assert.deepEqual(await firstLabels(group("会话与输入")), ["会话自动命名", "空闲会话释放", "多项目会话列表", "输入框蓝环手势", "回车键发送", "发送快捷键"]);

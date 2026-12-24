@@ -221,6 +221,12 @@ export async function restartAgent(agent: string): Promise<{ restarting: boolean
   });
 }
 
+export async function refreshAgents(): Promise<{ refreshed: boolean }> {
+  return protectedJSON<{ refreshed: boolean }>(appPath("/api/agents/refresh"), {
+    method: "POST",
+  });
+}
+
 export async function fetchShells(force = false): Promise<ShellStatus[]> {
   const data = await fetchAgentRuntime(force);
   return data.shells;
