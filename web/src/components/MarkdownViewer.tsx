@@ -11,7 +11,7 @@ import { openExternalURL } from "../services/platformNavigation";
 import { useI18n } from "../i18n";
 import { buildDiffCodeRows, type DiffCodeRow } from "./gitDiffModel";
 import { extractMarkdownOutline } from "./markdownOutline";
-import { remarkTrimQuotedAutolinks } from "./markdownAutolinks";
+import { remarkRepairAutolinks } from "./markdownAutolinks";
 import {
   isExternalHref,
   rehypeNormalizeLocalLinks,
@@ -956,7 +956,7 @@ function MarkdownViewerInner({
   const renderedMarkdown = useMemo(() => (
     <ReactMarkdown
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
-        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkTrimQuotedAutolinks]}
+        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkRepairAutolinks]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
         rehypePlugins={[rehypeRaw, rehypeNormalizeLocalLinks, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex, [rehypeHighlightSessionSearch, { query: normalizedSearchQuery, active: highlightActive, activeOccurrence: highlightActiveOccurrence }]]}
         urlTransform={transformMarkdownUrl}

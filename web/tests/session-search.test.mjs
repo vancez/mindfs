@@ -13,7 +13,7 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeKatex from "rehype-katex";
 import { createServer } from "vite";
-import { remarkTrimQuotedAutolinks } from "../src/components/markdownAutolinks.ts";
+import { remarkRepairAutolinks } from "../src/components/markdownAutolinks.ts";
 import { normalizeMarkdownMathDelimiters } from "../src/components/markdownMathDelimiters.ts";
 
 let server;
@@ -347,7 +347,7 @@ async function renderMarkedTree(source, query, activeOccurrence) {
     .use(remarkParse)
     .use(remarkGfm, { singleTilde: false })
     .use(remarkMath)
-    .use(remarkTrimQuotedAutolinks)
+    .use(remarkRepairAutolinks)
     .use(remarkRehype, { allowDangerousHtml: true })
     .use(rehypeRaw)
     .use(rehypeSanitize, defaultSchema)
