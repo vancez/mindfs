@@ -131,6 +131,9 @@ func (s *Service) ManagedAction(ctx context.Context, root, id, action string, in
 			if err = store.UpdateTask(ctx, t); err != nil {
 				return TaskDetail{}, err
 			}
+			if err = supersedeGroupNotices(ctx, store.db, t.ID, t.GroupID, now.Format(time.RFC3339Nano)); err != nil {
+				return TaskDetail{}, err
+			}
 			if stopper, ok := s.Runner.(interface {
 				StopTaskExecution(context.Context, Task) error
 			}); ok {
@@ -152,6 +155,11 @@ func (s *Service) ManagedAction(ctx context.Context, root, id, action string, in
 	}
 	if action == "to-task" {
 		if err = bumpGroup(ctx, tx, t.GroupID); err != nil {
+			return TaskDetail{}, err
+		}
+	}
+	if action == "to-task" || action == "cancel" {
+		if err = supersedeGroupNotices(ctx, tx, t.ID, t.GroupID, now.Format(time.RFC3339Nano)); err != nil {
 			return TaskDetail{}, err
 		}
 	}
@@ -502,6 +510,9 @@ func (s *Service) finishManagedRun(ctx context.Context, store *TaskStore, t Task
 			ev.Payload = eventPayload(map[string]string{"message": instruction, "result": message})
 		}
 	}
+	if e = supersedeGroupNotices(ctx, tx, t.ID, t.GroupID, t.UpdatedAt.Format(time.RFC3339Nano)); e != nil {
+		return e
+	}
 	if e = insertTaskEvent(ctx, tx, ev); e != nil {
 		return e
 	}
@@ -532,6 +543,9 @@ func (s *Service) recordManagedFailure(ctx context.Context, store *TaskStore, t 
 	}
 	defer tx.Rollback()
 	if e = updateTaskCore(ctx, tx, t); e != nil {
+		return e
+	}
+	if e = supersedeGroupNotices(ctx, tx, t.ID, t.GroupID, t.UpdatedAt.Format(time.RFC3339Nano)); e != nil {
 		return e
 	}
 	if e = insertTaskEvent(ctx, tx, TaskEvent{ID: newID("event"), TaskID: t.ID, ReceiverTaskID: t.GroupID, Type: "execution_fail", Payload: eventPayload(map[string]string{"message": message}), CreatedAt: t.UpdatedAt}); e != nil {
@@ -589,6 +603,9 @@ func (s *Service) nextManaged(ctx context.Context, in MoveInput) (TaskDetail, er
 	}
 	d, err := s.moveTo(ctx, store, t, tmpl, t.CurrentStageIndex+1, "user_approved", StageStatusApproved, in.Reason)
 	if err == nil {
+		if e := supersedeGroupNotices(ctx, store.db, t.ID, t.GroupID, time.Now().UTC().Format(time.RFC3339Nano)); e != nil {
+			return d, e
+		}
 		s.Schedule(in.RootID)
 		s.changed(ctx, store, t.ID)
 	}

@@ -50,6 +50,9 @@ func (s *TaskStore) recoverManaged() error {
 			_, e = tx.ExecContext(ctx, `UPDATE stage_runs SET status='fail' WHERE task_id=? AND status='running'`, t.ID)
 		}
 		if e == nil {
+			e = supersedeGroupNotices(ctx, tx, t.ID, t.GroupID, t.UpdatedAt.Format(time.RFC3339Nano))
+		}
+		if e == nil {
 			e = insertTaskEvent(ctx, tx, TaskEvent{ID: newID("event"), TaskID: t.ID, ReceiverTaskID: t.GroupID, Type: "execution_interrupted", Payload: eventPayload(map[string]string{"message": t.BlockReason}), CreatedAt: t.UpdatedAt})
 		}
 		if e != nil {

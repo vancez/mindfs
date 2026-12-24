@@ -153,6 +153,23 @@ func (s *TaskStore) Inbox(ctx context.Context, id string) ([]TaskEvent, error) {
 	return out, rows.Err()
 }
 
+// Lifecycle notices in a group inbox describe one execution outcome of a task.
+// When the task leaves that state, pending notices are superseded so they are
+// neither delivered late nor left blocking group completion.
+const groupNoticeTypes = `('execution_waiting','execution_fail','execution_interrupted','stage_confirmation_required')`
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func supersedeGroupNotices(ctx context.Context, db sqlExecer, taskID, groupID, handledAt string) error {
+	if groupID == "" {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `UPDATE task_events SET handled_at=? WHERE task_id=? AND receiver_task_id=? AND handled_at='' AND type IN `+groupNoticeTypes, handledAt, taskID, groupID)
+	return err
+}
+
 func (s *Service) Messages(ctx context.Context, root, id string) ([]TaskEvent, error) {
 	store, e := s.taskStore(root)
 	if e != nil {
