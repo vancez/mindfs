@@ -2571,6 +2571,47 @@ Object.assign(window, { runMarkdownOverflowChecks: async () => {
   };
 }});
 
+// A long uploaded filename inside a user bubble renders as an inline file
+// token pill. It must shrink to the bubble's content width with an ellipsis
+// rather than overflowing past the bubble's rounded background at phone width.
+Object.assign(window, { runUserFileTokenOverflowChecks: async () => {
+  const settle = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const filePath = '.mindfs/upload/2026-12-24/ScreenRecording_12-24-2026 19-18-02_1.mov';
+  (window as any).check.replaceSession({
+    key: 'user-file-token-overflow',
+    exchanges: [{ seq: 1, role: 'user', content: `现在的语音输入有点问题\n[file: ${filePath}]`, timestamp: '2026-12-24T00:00:00Z' }],
+    exchange_aux: {},
+  });
+  await settle(400);
+  const row = document.querySelector('[data-session-seq="1"]') as HTMLElement | null;
+  assert(!!row, 'missing user message row');
+  const token = row!.querySelector(`[title="${filePath}"]`) as HTMLElement | null;
+  assert(!!token, 'missing file token in user bubble');
+  const bubble = token!.parentElement as HTMLElement | null;
+  assert(!!bubble, 'missing user bubble');
+  const strip = token!.firstElementChild as HTMLElement | null;
+  const rowRect = row!.getBoundingClientRect();
+  const bubbleRect = bubble!.getBoundingClientRect();
+  const tokenRect = token!.getBoundingClientRect();
+  const overflow = Math.max(
+    tokenRect.right - bubbleRect.right,
+    bubbleRect.right - rowRect.right,
+  );
+  let scroller: HTMLElement | null = null;
+  for (let node = row!.parentElement; node; node = node.parentElement) {
+    if (getComputedStyle(node).overflowY === 'auto') { scroller = node; break; }
+  }
+  assert(!!scroller, 'missing transcript scroller');
+  const overflowX = Math.round(scroller!.scrollWidth - scroller!.clientWidth);
+  return {
+    passed: overflow <= 0.5 && overflowX <= 1,
+    overflow: Math.round(overflow * 10) / 10,
+    overflowX,
+    truncated: !!strip && strip.scrollWidth > strip.clientWidth,
+  };
+}});
+
 // A streaming turn increments streamVersion; when the turn completes,
 // sessionPending flips true -> false. Resetting streamVersion to 0 on that
 // flip used to make SessionViewer treat the completion rebuild as new streamed

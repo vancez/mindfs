@@ -53,6 +53,9 @@ export function InlineTokenText({
             style={{
               display: "inline-flex",
               alignItems: "center",
+              maxWidth: "100%",
+              minWidth: 0,
+              boxSizing: "border-box",
               padding: "1px 6px",
               margin: "0 1px",
               borderRadius: "8px",
@@ -73,12 +76,21 @@ export function InlineTokenText({
                 : "none",
             }}
           >
-            <SearchHighlightedText
-              text={displayText}
-              query={highlightQuery}
-              active={highlightActive}
-              activeOccurrence={localActiveOccurrence}
-            />
+            <span
+              style={{
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "pre",
+              }}
+            >
+              <SearchHighlightedText
+                text={displayText}
+                query={highlightQuery}
+                active={highlightActive}
+                activeOccurrence={localActiveOccurrence}
+              />
+            </span>
           </span>
         );
       })}

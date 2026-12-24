@@ -390,6 +390,22 @@ registerSessionViewerChecks([
     verify: (result) =>
       assert.ok(result.codeBlockScrolls, "long code block lines should scroll inside their own block"),
   },
+  // A long uploaded file token (such as a screen recording filename) in a
+  // user bubble is an unbreakable inline pill; at phone width it used to spill
+  // past the bubble's right edge and clip at the viewport. It must truncate
+  // with an ellipsis inside the bubble instead.
+  {
+    run: "runUserFileTokenOverflowChecks",
+    label: "long file tokens stay inside the user message bubble",
+    viewports: [
+      { ...MOBILE, hasTouch: true, userAgent: IPHONE_USER_AGENT },
+      { ...DESKTOP, hasTouch: true },
+    ],
+    verify: (result) => {
+      assert.ok(result.overflow <= 0.5, `file token spills ${result.overflow}px past the user bubble`);
+      assert.ok(result.overflowX <= 1, `transcript scrolls horizontally by ${result.overflowX}px`);
+    },
+  },
   // Expanding or collapsing a tall ThinkingBlock in column-reverse must
   // reconcile scrollTop synchronously before paint rather than waiting for rAF,
   // preventing a 1-frame upward jump and snap-back flash.
