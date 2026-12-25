@@ -473,6 +473,42 @@ test("BTW cache merge and user_message dedup prevent duplicate bubbles and strea
     ),
     2,
   );
+  // Incoming session.user_message for a repeated BTW question within 15s must not overwrite
+  // an earlier persisted user exchange, while still matching a pending_ack tail bubble
+  assert.equal(
+    btwMod.findDuplicateUserExchangeIndex(
+      completedTurn,
+      {
+        role: "user",
+        seq: 3,
+        content: "Explain this regex",
+        timestamp: "2026-12-25T06:00:04.123456789Z",
+      },
+      { isBTW: true, tailOrPendingOnly: true },
+    ),
+    -1,
+  );
+  assert.equal(
+    btwMod.findDuplicateUserExchangeIndex(
+      [
+        ...completedTurn,
+        {
+          role: "user",
+          content: "Explain this regex",
+          timestamp: "2026-12-25T06:00:04.000Z",
+          pending_ack: true,
+        },
+      ],
+      {
+        role: "user",
+        seq: 3,
+        content: "Explain this regex",
+        timestamp: "2026-12-25T06:00:04.123456789Z",
+      },
+      { isBTW: true, tailOrPendingOnly: true },
+    ),
+    2,
+  );
 
   // Race: session.user_message + streaming assistant chunk arrive before createBTWSession resolves
   const alreadyStreamed = {
@@ -586,9 +622,13 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   assert.match(appSrc, /onMergeBTWToMain=\{handleMergeBTWToMainAction\}/);
   assert.match(appSrc, /source: nextSource,\s*source_type: nextSourceType,/);
   // App.tsx captures BTW rollback snapshot synchronously from ref, clears pending_ack on accepted,
-  // uses tailOrPendingOnly for follow-up pre-send dedup, and cleans btwItemsByParent on remote detach
+  // uses tailOrPendingOnly for follow-up & session.user_message dedup, and cleans btwItemsByParent on remote detach
   assert.match(appSrc, /for \(const items of Object\.values\(btwItemsByParentRef\.current\)\)/);
   assert.match(appSrc, /tailOrPendingOnly: true/);
+  assert.match(
+    appSrc,
+    /case "session\.user_message":[\s\S]*?findDuplicateUserExchangeIndex\(\s*prevExchanges,\s*exchange,\s*\{\s*isBTW: isBTWSession\(cached\) \|\| isBTWSession\(sessionMeta\),\s*tailOrPendingOnly: true,\s*\},?\s*\)/,
+  );
   assert.match(appSrc, /pendingFollowUp\.optimisticContent[\s\S]*?pending_ack: false/);
   assert.match(appSrc, /const explicitlyDetachedFromBTW =/);
 
