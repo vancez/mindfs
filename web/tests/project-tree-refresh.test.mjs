@@ -19,8 +19,8 @@ assert.match(
 );
 assert.match(
   fileTree,
-  /flexShrink: 0, gap: 0, overflow: "visible"[\s\S]*?maxWidth: "calc\(100% - 56px\)", marginRight: "6px"/,
-  "refresh should keep a 6px tab gap while reclaiming refresh control width",
+  /flexShrink: 0, gap: 0, overflow: "visible"[\s\S]*?maxWidth: "calc\(100% - 78px\)", marginRight: "4px"/,
+  "refresh should keep a 4px tab gap while reserving width for header action buttons",
 );
 assert.match(
   fileTree,
