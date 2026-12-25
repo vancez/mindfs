@@ -14,6 +14,122 @@ function timeValue(value: string | null | undefined): number {
   return Date.parse(String(value || "")) || 0;
 }
 
+function validActivityTimestamp(value?: string | null): string | undefined {
+  if (typeof value !== "string" || !value || Number.isNaN(Date.parse(value))) {
+    return undefined;
+  }
+  return value;
+}
+
+// Session activity timestamps can arrive from local optimistic updates and from
+// server broadcasts in either order; never let an older timestamp move an
+// already-bumped session back down the sidebar list.
+export function laterActivityTimestamp(current: unknown, incoming?: string): string {
+  const currentValue = String(current || "");
+  const validIncoming = validActivityTimestamp(incoming);
+  if (!validIncoming) {
+    return currentValue;
+  }
+  const currentTime = Date.parse(currentValue) || 0;
+  const incomingTime = Date.parse(validIncoming) || 0;
+  if (incomingTime > currentTime) {
+    return validIncoming;
+  }
+  return currentValue || validIncoming;
+}
+
+export function applySessionPendingState<
+  T extends PinAwareSessionItem & { pending?: boolean },
+>(
+  items: T[],
+  targetKey: string,
+  pending: boolean,
+  updatedAt?: string,
+): T[] {
+  const activityAt = validActivityTimestamp(updatedAt);
+  let changed = false;
+  let timestampChanged = false;
+  const next = items.map((item) => {
+    if (sessionKey(item) !== targetKey) {
+      return item;
+    }
+    const nextUpdatedAt = activityAt
+      ? laterActivityTimestamp(item.updated_at, activityAt)
+      : item.updated_at;
+    const nextPending = pending;
+    if (Boolean(item.pending) === nextPending && nextUpdatedAt === item.updated_at) {
+      return item;
+    }
+    changed = true;
+    if (nextUpdatedAt !== item.updated_at) {
+      timestampChanged = true;
+    }
+    return {
+      ...item,
+      pending: nextPending,
+      updated_at: nextUpdatedAt,
+    };
+  });
+  if (!changed) {
+    return items;
+  }
+  return timestampChanged ? sortSessionItems(next) : next;
+}
+
+export function applyPendingToSessionGroups<
+  S extends PinAwareSessionItem & { pending?: boolean; background_tasks?: unknown },
+  G extends { rootId: string; latestSessionTime?: string; sessions: S[] },
+>(
+  groups: G[],
+  options: {
+    pendingByKey: Record<string, boolean>;
+    activityAtByKey?: Record<string, string>;
+    backgroundTasksByKey?: Record<string, unknown>;
+    makeKey: (rootId: string, key: string) => string;
+  },
+): G[] {
+  const { pendingByKey, activityAtByKey, backgroundTasksByKey, makeKey } = options;
+  const withSessions = groups.map((group) => {
+    let latest = timeValue(group.latestSessionTime);
+    const sessions = sortSessionItems(
+      group.sessions.map((session) => {
+        const key = makeKey(group.rootId, sessionKey(session));
+        const override = pendingByKey[key];
+        const bgOverride = backgroundTasksByKey?.[key];
+        const activityAt = activityAtByKey?.[key];
+        const baseTime = timeValue(session.updated_at);
+        const activityTime = timeValue(activityAt);
+        const nextUpdatedAt =
+          activityTime > baseTime ? activityAt : session.updated_at;
+        latest = Math.max(latest, timeValue(nextUpdatedAt));
+        return {
+          ...session,
+          // Server-reported pending covers sessions whose stream events only
+          // reach clients bound to them (for example subagent children).
+          // Local state is authoritative once received: an explicit false
+          // must clear a stale pending flag baked into an earlier list
+          // response, otherwise finished replies keep blinking.
+          pending:
+            typeof override === "boolean" ? override : !!session.pending,
+          background_tasks:
+            bgOverride !== undefined
+              ? bgOverride
+              : session.background_tasks,
+          updated_at: nextUpdatedAt,
+        };
+      }),
+    );
+    return { group: { ...group, sessions }, latest };
+  });
+  return withSessions
+    .sort(
+      (left, right) =>
+        right.latest - left.latest ||
+        left.group.rootId.localeCompare(right.group.rootId),
+    )
+    .map((entry) => entry.group);
+}
+
 export function mergeSessionItems<T extends PinAwareSessionItem>(
   current: T[],
   incoming: T[],

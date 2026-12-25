@@ -72,6 +72,7 @@ type SessionPendingState struct {
 	BaseExchangeSeq int
 	NextEventSeq    uint64
 	Summary         string
+	TurnStartedAt   time.Time
 	UpdatedAt       time.Time
 }
 
@@ -477,6 +478,7 @@ func (h *StreamHub) SetPendingUserAt(rootID, sessionKey, sessionTitle, agent, mo
 	}
 	state.NextEventSeq = 0
 	state.Summary = ""
+	state.TurnStartedAt = state.User.Timestamp
 	state.UpdatedAt = state.User.Timestamp
 	h.clearReplayStatesForSessionLocked(sessionKey)
 	return &PendingUserMessage{
@@ -552,8 +554,10 @@ func (h *StreamHub) reserveOrQueueSessionMessage(rootID, key, title string, item
 		return h.enqueueSessionMessageLocked(rootID, key, title, item), true
 	}
 	delete(h.completed, key)
+	now := time.Now().UTC()
 	state.RootID, state.SessionTitle, state.Active = rootID, title, true
-	state.UpdatedAt = time.Now().UTC()
+	state.TurnStartedAt = now
+	state.UpdatedAt = now
 	return nil, false
 }
 
@@ -682,9 +686,11 @@ func (h *StreamHub) PopQueuedSessionMessage(sessionKey, queueID string) (QueuedU
 		return QueuedUserMessage{}, cloneQueue(state.Queue), false
 	}
 	item := state.Queue[index]
+	now := time.Now().UTC()
 	state.Active = true
 	state.Queue = append(state.Queue[:index], state.Queue[index+1:]...)
-	state.UpdatedAt = time.Now().UTC()
+	state.TurnStartedAt = now
+	state.UpdatedAt = now
 	h.clearReplayStatesForSessionLocked(sessionKey)
 	return item, cloneQueue(state.Queue), true
 }
@@ -790,6 +796,7 @@ func (h *StreamHub) SetPendingReplyAt(rootID, sessionKey, sessionTitle string, b
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	state := h.ensurePendingSessionLocked(sessionKey)
+	wasActive := state.Active
 	delete(h.completed, sessionKey)
 	state.RootID = rootID
 	state.SessionTitle = strings.TrimSpace(sessionTitle)
@@ -797,8 +804,12 @@ func (h *StreamHub) SetPendingReplyAt(rootID, sessionKey, sessionTitle string, b
 	if baseExchangeSeq > 0 {
 		state.BaseExchangeSeq = baseExchangeSeq
 	}
+	now := time.Now().UTC()
+	if !wasActive || state.TurnStartedAt.IsZero() {
+		state.TurnStartedAt = now
+	}
 	if state.UpdatedAt.IsZero() {
-		state.UpdatedAt = time.Now().UTC()
+		state.UpdatedAt = now
 	}
 }
 
@@ -822,8 +833,10 @@ func (h *StreamHub) EnsurePendingReply(rootID, sessionKey, sessionTitle string) 
 		state.SessionTitle = trimmed
 	}
 	state.Active = true
+	now := time.Now().UTC()
+	state.TurnStartedAt = now
 	if state.UpdatedAt.IsZero() {
-		state.UpdatedAt = time.Now().UTC()
+		state.UpdatedAt = now
 	}
 	return true
 }
@@ -857,13 +870,17 @@ func (h *StreamHub) PendingSessionSnapshot(sessionKey string) PendingSessionSnap
 // pending session. The user message timestamp matches what the session's
 // persisted updated_at becomes once the turn completes, so every device ends
 // up with the same order. Runtimes without a pending user message (subagents,
-// out-of-turn work) fall back to the last state update.
+// out-of-turn work) fall back to the turn start timestamp so concurrent
+// streaming chunks never cause active sessions to fight for first place.
 func pendingUserActivityAt(state *SessionPendingState) time.Time {
 	if state == nil {
 		return time.Time{}
 	}
 	if state.User != nil && !state.User.Timestamp.IsZero() {
 		return state.User.Timestamp
+	}
+	if !state.TurnStartedAt.IsZero() {
+		return state.TurnStartedAt
 	}
 	return state.UpdatedAt
 }
@@ -1075,6 +1092,7 @@ func (h *StreamHub) ClearSessionPending(sessionKey string) {
 		state.User = nil
 		state.ReplyingList = nil
 		state.Summary = ""
+		state.TurnStartedAt = time.Time{}
 		state.UpdatedAt = time.Now().UTC()
 	} else {
 		delete(h.pendingSessions, sessionKey)

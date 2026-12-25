@@ -19,7 +19,13 @@ const sandbox = {
 };
 vm.runInNewContext(compiled, sandbox, { filename: sourcePath });
 
-const { applyPinnedSnapshotToSessions, mergeSessionItems, sortSessionItems } = sandbox.exports;
+const {
+  applyPendingToSessionGroups,
+  applyPinnedSnapshotToSessions,
+  applySessionPendingState,
+  mergeSessionItems,
+  sortSessionItems,
+} = sandbox.exports;
 
 const merged = mergeSessionItems(
   [
@@ -73,3 +79,91 @@ const resorted = sortSessionItems(
 );
 
 assert.equal(JSON.stringify(resorted.map((item) => item.key)), JSON.stringify(["pin-b", "pin-a", "old", "new"]));
+
+// Stream chunks without an explicit turn-start updatedAt must only toggle the
+// pending flag without bumping updated_at or reordering concurrent active
+// sessions (avoiding flicker as interleaved chunks arrive).
+const activeList = [
+  {
+    key: "sess-b",
+    session_key: "sess-b",
+    root_id: "root",
+    pending: true,
+    updated_at: "2026-07-30T12:01:00.000Z",
+  },
+  {
+    key: "sess-a",
+    session_key: "sess-a",
+    root_id: "root",
+    pending: false,
+    updated_at: "2026-07-30T12:00:00.000Z",
+  },
+];
+const markedA = applySessionPendingState(activeList, "sess-a", true);
+assert.equal(JSON.stringify(markedA.map((item) => item.key)), JSON.stringify(["sess-b", "sess-a"]));
+assert.equal(markedA[1].pending, true);
+assert.equal(markedA[1].updated_at, "2026-07-30T12:00:00.000Z");
+
+// Subsequent stream chunks on an already-pending session are a referential no-op.
+const repeatedStreamChunk = applySessionPendingState(markedA, "sess-a", true);
+assert.equal(repeatedStreamChunk, markedA);
+
+// An explicit newer turn-start timestamp moves the session to the top.
+const explicitTurnA = applySessionPendingState(markedA, "sess-a", true, "2026-07-30T12:05:00.000Z");
+assert.equal(JSON.stringify(explicitTurnA.map((item) => item.key)), JSON.stringify(["sess-a", "sess-b"]));
+
+// Multi-project groups stay stably ordered while sessions in different roots
+// stream concurrently, and only reorder when a newer turn-start timestamp lands.
+const initialGroups = [
+  {
+    rootId: "dir-a",
+    latestSessionTime: "2026-07-30T12:00:00.000Z",
+    sessions: [
+      {
+        key: "a1",
+        session_key: "a1",
+        root_id: "dir-a",
+        pending: true,
+        updated_at: "2026-07-30T12:00:00.000Z",
+      },
+    ],
+  },
+  {
+    rootId: "dir-b",
+    latestSessionTime: "2026-07-30T12:01:00.000Z",
+    sessions: [
+      {
+        key: "b1",
+        session_key: "b1",
+        root_id: "dir-b",
+        pending: true,
+        updated_at: "2026-07-30T12:01:00.000Z",
+      },
+    ],
+  },
+];
+const activityByKey = {
+  "dir-a::a1": "2026-07-30T12:00:00.000Z",
+  "dir-b::b1": "2026-07-30T12:01:00.000Z",
+};
+const pendingByKey = {
+  "dir-a::a1": true,
+  "dir-b::b1": true,
+};
+const orderedGroups1 = applyPendingToSessionGroups(initialGroups, {
+  pendingByKey,
+  activityAtByKey: activityByKey,
+  makeKey: (rootId, key) => `${rootId}::${key}`,
+});
+assert.equal(JSON.stringify(orderedGroups1.map((g) => g.rootId)), JSON.stringify(["dir-b", "dir-a"]));
+
+// Equal timestamps break ties deterministically by rootId.
+const tiedGroups = applyPendingToSessionGroups(initialGroups, {
+  pendingByKey,
+  activityAtByKey: {
+    "dir-a::a1": "2026-07-30T12:05:00.000Z",
+    "dir-b::b1": "2026-07-30T12:05:00.000Z",
+  },
+  makeKey: (rootId, key) => `${rootId}::${key}`,
+});
+assert.equal(JSON.stringify(tiedGroups.map((g) => g.rootId)), JSON.stringify(["dir-a", "dir-b"]));

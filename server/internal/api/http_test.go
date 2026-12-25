@@ -143,6 +143,24 @@ func TestSessionListResponseIncludesServerPendingState(t *testing.T) {
 		t.Fatalf("updated_at = %v, want activity %v while pending", got, pendingActivity)
 	}
 
+	// Streaming chunks must not advance the ordering timestamp of an active
+	// turn, otherwise concurrent sessions fight for first place on every chunk.
+	time.Sleep(5 * time.Millisecond)
+	app.GetSessionStreamHub().AppendReplyEvent(sess.Key, StreamEvent{
+		Type: "message_chunk",
+		Data: "chunk",
+	})
+	if got := app.GetSessionStreamHub().PendingActivityAt(sess.Key); !got.Equal(pendingActivity) {
+		t.Fatalf("PendingActivityAt drifted after stream event: got %v, want %v", got, pendingActivity)
+	}
+	if got := handler.sessionListResponse(sess)["updated_at"]; got != pendingActivity {
+		t.Fatalf("updated_at drifted after stream event: got %v, want %v", got, pendingActivity)
+	}
+	replying := app.GetSessionStreamHub().ListReplyingSessions()
+	if len(replying) != 1 || !replying[0].UpdatedAt.Equal(pendingActivity) {
+		t.Fatalf("ListReplyingSessions() = %+v, want UpdatedAt %v", replying, pendingActivity)
+	}
+
 	app.GetSessionStreamHub().SetPendingUserAt("root", sess.Key, sess.Name, "codex", "", "", "", "", false, "hello", userAt)
 	resp := handler.sessionListResponse(sess)
 	if got := resp["updated_at"]; got != userAt {

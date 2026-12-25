@@ -192,7 +192,10 @@ import {
 import { storeRelayNodes } from "./services/launcherNodeSync";
 import { isNativeShellRuntime } from "./services/runtime";
 import {
+  applyPendingToSessionGroups,
   applyPinnedSnapshotToSessions,
+  applySessionPendingState,
+  laterActivityTimestamp,
   mergeSessionItems,
   sortSessionItems,
 } from "./services/sessionListMerge";
@@ -288,22 +291,6 @@ function formatDocumentTitle(relayStatus: RelayStatusPayload | null): string {
 
 function isTopLevelSessionItem(session: SessionItem): boolean {
   return !String(session?.parent_session_key || "").trim();
-}
-
-// Session activity timestamps can arrive from local optimistic updates and from
-// server broadcasts in either order; never let an older timestamp move an
-// already-bumped session back down the sidebar list.
-function laterActivityTimestamp(current: unknown, incoming?: string): string {
-  const currentValue = String(current || "");
-  if (typeof incoming !== "string" || Number.isNaN(Date.parse(incoming))) {
-    return currentValue;
-  }
-  const currentTime = Date.parse(currentValue) || 0;
-  const incomingTime = Date.parse(incoming) || 0;
-  if (incomingTime > currentTime) {
-    return incoming;
-  }
-  return currentValue || incoming;
 }
 
 function firstUserInputTemplate(template: TaskTemplate | null): string {
@@ -1769,6 +1756,9 @@ export function App({ onGoHome }: AppProps) {
     return window.localStorage.getItem(MULTI_PROJECT_SESSION_STORAGE_KEY) === "1";
   });
   const [multiProjectSessionGroups, setMultiProjectSessionGroups] = useState<MultiProjectSessionGroup[]>([]);
+  const multiProjectSessionGroupsRef = useRef<MultiProjectSessionGroup[]>([]);
+  multiProjectSessionGroupsRef.current = multiProjectSessionGroups;
+  const lastForegroundSessionSyncAtRef = useRef<number>(0);
   const [projectSessionView, setProjectSessionView] = useProjectSessionView();
   const [multiProjectSessionsLoading, setMultiProjectSessionsLoading] = useState(false);
   const [multiProjectPendingByKey, setMultiProjectPendingByKey] = useState<Record<string, boolean>>({});
@@ -3726,46 +3716,13 @@ export function App({ onGoHome }: AppProps) {
     [rootSessionKey],
   );
   const applyPendingToMultiProjectGroups = useCallback(
-    (groups: MultiProjectSessionGroup[], pendingByKey: Record<string, boolean>) => {
-      const withSessions = groups.map((group) => {
-        let latest = Date.parse(String(group.latestSessionTime || "")) || 0;
-        const sessions = sortSessionItems(
-          group.sessions.map((session) => {
-            const key = rootSessionKey(group.rootId, session.key || session.session_key);
-            const override = pendingByKey[key];
-            const bgOverride = multiProjectBackgroundTasksRef.current[key];
-            const activityAt = multiProjectActivityAtRef.current[key];
-            const baseTime = Date.parse(String((session as any).updated_at || "")) || 0;
-            const activityTime = Date.parse(String(activityAt || "")) || 0;
-            const nextUpdatedAt =
-              activityTime > baseTime ? activityAt : (session as any).updated_at;
-            latest = Math.max(
-              latest,
-              Date.parse(String(nextUpdatedAt || "")) || 0,
-            );
-            return {
-              ...(session as any),
-              // Server-reported pending covers sessions whose stream events only
-              // reach clients bound to them (for example subagent children).
-              // Local state is authoritative once received: an explicit false
-              // must clear a stale pending flag baked into an earlier list
-              // response, otherwise finished replies keep blinking.
-              pending:
-                typeof override === "boolean" ? override : !!(session as any).pending,
-              background_tasks:
-                bgOverride !== undefined
-                  ? bgOverride
-                  : (session as any).background_tasks,
-              updated_at: nextUpdatedAt,
-            } as SessionItem;
-          }),
-        );
-        return { group: { ...group, sessions }, latest };
-      });
-      return withSessions
-        .sort((left, right) => right.latest - left.latest)
-        .map((entry) => entry.group);
-    },
+    (groups: MultiProjectSessionGroup[], pendingByKey: Record<string, boolean>) =>
+      applyPendingToSessionGroups(groups, {
+        pendingByKey,
+        activityAtByKey: multiProjectActivityAtRef.current,
+        backgroundTasksByKey: multiProjectBackgroundTasksRef.current,
+        makeKey: rootSessionKey,
+      }),
     [rootSessionKey],
   );
   const setMultiProjectSessionPending = useCallback(
@@ -3784,15 +3741,18 @@ export function App({ onGoHome }: AppProps) {
       const activityAt =
         typeof updatedAt === "string" && !Number.isNaN(Date.parse(updatedAt))
           ? updatedAt
-          : pending
-            ? new Date().toISOString()
-            : "";
+          : "";
+      let activityAdvanced = false;
       if (activityAt) {
         const previousTime =
           Date.parse(String(multiProjectActivityAtRef.current[key] || "")) || 0;
         if (Date.parse(activityAt) > previousTime) {
           multiProjectActivityAtRef.current[key] = activityAt;
+          activityAdvanced = true;
         }
+      }
+      if (multiProjectPendingRef.current[key] === pending && !activityAdvanced) {
+        return;
       }
       setMultiProjectPendingByKey((prev) => {
         const next = { ...prev, [key]: pending };
@@ -5930,26 +5890,28 @@ export function App({ onGoHome }: AppProps) {
     try {
       const cachedGroups = await getCachedMultiRootSessionList();
       if (cachedGroups?.length) {
-        setMultiProjectSessionGroups(
-          applyPendingToMultiProjectGroups(
-            cachedGroups.map((group): MultiProjectSessionGroup => ({
-              rootId: group.rootId,
-              rootName: group.rootName || managedRootByIdRef.current[group.rootId]?.display_name || group.rootId,
-              latestSessionTime: group.latestSessionTime,
-              sessions: applyPinnedSnapshotToSessions(
-                mergeSessionItems(
-                  [],
-                  [...group.items, ...group.pinnedItems]
-                    .map((item) => toSessionItem(group.rootId, { ...(item as any), root_id: group.rootId }))
-                    .filter((item): item is SessionItem => !!item),
-                ),
-                group.rootId,
-                group.pinnedKeys,
+        setMultiProjectSessionGroups((prev) =>
+          prev.length > 0
+            ? prev
+            : applyPendingToMultiProjectGroups(
+                cachedGroups.map((group): MultiProjectSessionGroup => ({
+                  rootId: group.rootId,
+                  rootName: group.rootName || managedRootByIdRef.current[group.rootId]?.display_name || group.rootId,
+                  latestSessionTime: group.latestSessionTime,
+                  sessions: applyPinnedSnapshotToSessions(
+                    mergeSessionItems(
+                      [],
+                      [...group.items, ...group.pinnedItems]
+                        .map((item) => toSessionItem(group.rootId, { ...(item as any), root_id: group.rootId }))
+                        .filter((item): item is SessionItem => !!item),
+                    ),
+                    group.rootId,
+                    group.pinnedKeys,
+                  ),
+                  totalCount: group.totalCount,
+                })),
+                multiProjectPendingRef.current,
               ),
-              totalCount: group.totalCount,
-            })),
-            multiProjectPendingRef.current,
-          ),
         );
       }
       const groups = await sessionService.fetchMultiRootSessions(MULTI_PROJECT_SESSION_LIMIT);
@@ -7870,25 +7832,27 @@ export function App({ onGoHome }: AppProps) {
       };
       if (sendSessionKey) {
         const targetSessionKey = sendSessionKey;
-        setMultiProjectSessionPending(activeRoot, targetSessionKey, true);
+        setMultiProjectSessionPending(activeRoot, targetSessionKey, true, now);
         setSessions((prev) =>
-          prev.map((item) => {
-            const itemKey = item.key || item.session_key;
-            if (itemKey !== targetSessionKey) {
-              return item;
-            }
-            return {
-              ...(item as any),
-              pending: true,
-              updated_at: now,
-              agent: effectiveAgent,
-              model: effectiveModel,
-              mode: effectiveAgentMode,
-              effort: effectiveEffort,
-              fast_service: effectiveFastService,
-              shell: effectiveShell,
-            } as SessionItem;
-          }),
+          sortSessionItems(
+            prev.map((item) => {
+              const itemKey = item.key || item.session_key;
+              if (itemKey !== targetSessionKey) {
+                return item;
+              }
+              return {
+                ...(item as any),
+                pending: true,
+                updated_at: now,
+                agent: effectiveAgent,
+                model: effectiveModel,
+                mode: effectiveAgentMode,
+                effort: effectiveEffort,
+                fast_service: effectiveFastService,
+                shell: effectiveShell,
+              } as SessionItem;
+            }),
+          ),
         );
       }
       pendingRequestRef.current[requestId] = {
@@ -7933,7 +7897,7 @@ export function App({ onGoHome }: AppProps) {
           updated_at: now,
         } as Session;
         if (tempSessionKey) {
-          setMultiProjectSessionPending(activeRoot, tempSessionKey, true);
+          setMultiProjectSessionPending(activeRoot, tempSessionKey, true, now);
           sessionCacheRef.current[rootSessionKey(activeRoot, tempSessionKey)] =
             draftSession;
           const draftItem = toSessionItem(activeRoot, {
@@ -8201,56 +8165,45 @@ export function App({ onGoHome }: AppProps) {
   const markSessionPending = useCallback(
     (rootID: string, sessionKey: string, updatedAt?: string) => {
       if (!rootID || !sessionKey) return;
-      const requestedAt =
+      const activityAt =
         typeof updatedAt === "string" && !Number.isNaN(Date.parse(updatedAt))
           ? updatedAt
-          : new Date().toISOString();
+          : undefined;
       const cacheKey = rootSessionKey(rootID, sessionKey);
       const cached = sessionCacheRef.current[cacheKey];
       if (cached) {
-        sessionCacheRef.current[cacheKey] = {
-          ...(cached as any),
-          pending: true,
-          updated_at: laterActivityTimestamp(
-            (cached as any).updated_at,
-            requestedAt,
-          ),
-        } as Session;
-        bumpCacheVersion();
+        const nextUpdatedAt = activityAt
+          ? laterActivityTimestamp((cached as any).updated_at, activityAt)
+          : (cached as any).updated_at;
+        if (!(cached as any).pending || nextUpdatedAt !== (cached as any).updated_at) {
+          sessionCacheRef.current[cacheKey] = {
+            ...(cached as any),
+            pending: true,
+            updated_at: nextUpdatedAt,
+          } as Session;
+          bumpCacheVersion();
+        }
       }
       setSelectedPendingByKey(sessionKey, true);
       const drawer = drawerSessionByRootRef.current[rootID];
       if (drawer && (drawer.key || (drawer as any).session_key) === sessionKey) {
-        setDrawerSessionForRoot(rootID, {
-          ...(drawer as any),
-          pending: true,
-          updated_at: laterActivityTimestamp(
-            (drawer as any).updated_at,
-            requestedAt,
-          ),
-        } as Session);
+        const nextDrawerUpdatedAt = activityAt
+          ? laterActivityTimestamp((drawer as any).updated_at, activityAt)
+          : (drawer as any).updated_at;
+        if (!(drawer as any).pending || nextDrawerUpdatedAt !== (drawer as any).updated_at) {
+          setDrawerSessionForRoot(rootID, {
+            ...(drawer as any),
+            pending: true,
+            updated_at: nextDrawerUpdatedAt,
+          } as Session);
+        }
       }
       if (currentRootIdRef.current === rootID) {
         setSessions((prev) =>
-          sortSessionItems(
-            prev.map((item) => {
-              const itemKey = item.key || item.session_key;
-              if (itemKey !== sessionKey) {
-                return item;
-              }
-              return {
-                ...(item as any),
-                pending: true,
-                updated_at: laterActivityTimestamp(
-                  (item as any).updated_at,
-                  requestedAt,
-                ),
-              } as SessionItem;
-            }),
-          ),
+          applySessionPendingState(prev, sessionKey, true, activityAt),
         );
       }
-      setMultiProjectSessionPending(rootID, sessionKey, true, requestedAt);
+      setMultiProjectSessionPending(rootID, sessionKey, true, activityAt);
     },
     [bumpCacheVersion, rootSessionKey, setDrawerSessionForRoot, setMultiProjectSessionPending, setSelectedPendingByKey],
   );
@@ -8464,8 +8417,8 @@ export function App({ onGoHome }: AppProps) {
       });
       const isCurrentlyPending = !!(target as any)?.pending || !!cachedSession?.pending;
       const requestId = sessionService.createRequestId("queue-send-now");
+      const now = new Date().toISOString();
       if (supportsSteer && isCurrentlyPending && targetQueueItem?.content) {
-        const now = new Date().toISOString();
         pendingSteersByRequestRef.current[requestId] = {
           id: requestId,
           rootId: activeRoot,
@@ -8482,7 +8435,7 @@ export function App({ onGoHome }: AppProps) {
           requestId,
         });
       }
-      markSessionPending(activeRoot, sessionKey);
+      markSessionPending(activeRoot, sessionKey, now);
       const sent = await sessionService.sendQueuedMessageNow(
         activeRoot,
         sessionKey,
@@ -12373,7 +12326,7 @@ export function App({ onGoHome }: AppProps) {
               sessionKey: acceptedSessionKey,
             };
             setMultiProjectSessionPending(pending.rootId, pending.tempKey, false);
-            setMultiProjectSessionPending(pending.rootId, acceptedSessionKey, true);
+            setMultiProjectSessionPending(pending.rootId, acceptedSessionKey, true, acceptedTimestamp);
             promotePendingSessionForRoot(
               pending.rootId,
               pending.tempKey,
@@ -12518,12 +12471,12 @@ export function App({ onGoHome }: AppProps) {
                   }
                 }
               } else if (payload?.started === true && pendingSteer.content) {
+                const now = new Date().toISOString();
                 const cached = sessionCacheRef.current[ck];
                 if (cached) {
                   const prevEx = Array.isArray((cached as any).exchanges)
                     ? ((cached as any).exchanges as Exchange[])
                     : [];
-                  const now = new Date().toISOString();
                   const startedUser: Exchange = {
                     role: "user",
                     content: pendingSteer.content,
@@ -12545,7 +12498,7 @@ export function App({ onGoHome }: AppProps) {
                     bumpCacheVersion();
                   }
                 }
-                markSessionPending(rootID, sessionKey);
+                markSessionPending(rootID, sessionKey, now);
               }
             }
           }
@@ -12842,6 +12795,33 @@ export function App({ onGoHome }: AppProps) {
           } else {
             handleSessionStreamDone(rootID, sessionKey, updatedAt);
           }
+          // If an older or newly created session becomes active/finishes on
+          // another device while not yet in this device's loaded list, fetch
+          // the head so it immediately appears at the top here as well.
+          if (
+            currentRootIdRef.current === rootID &&
+            !sessionsRef.current.some(
+              (item) => (item.key || item.session_key) === sessionKey,
+            )
+          ) {
+            const newest = sessionsRef.current[0]?.updated_at || "";
+            void loadSessionsForRoot(
+              rootID,
+              newest ? { afterTime: newest } : { replace: true },
+            );
+          }
+          if (
+            multiProjectSessionsEnabled &&
+            !multiProjectSessionGroupsRef.current.some(
+              (group) =>
+                group.rootId === rootID &&
+                group.sessions.some(
+                  (item) => (item.key || item.session_key) === sessionKey,
+                ),
+            )
+          ) {
+            void loadMultiProjectSessionGroups();
+          }
           break;
         }
         case "session.background_tasks.updated": {
@@ -12904,10 +12884,12 @@ export function App({ onGoHome }: AppProps) {
           ) {
             const rootID = payload.root_id;
             const sessionKey = payload.session_key;
-            setSelectedPendingByKey(sessionKey, true);
-            setMultiProjectSessionPending(rootID, sessionKey, true);
             const exchange = payload.exchange;
             const sessionMeta = payload.session;
+            const userMessageAt =
+              sessionMeta?.updated_at || exchange?.timestamp || undefined;
+            setSelectedPendingByKey(sessionKey, true);
+            setMultiProjectSessionPending(rootID, sessionKey, true, userMessageAt);
             const cacheKey = rootSessionKey(rootID, sessionKey);
             console.info("[session/ws] user_message", {
               rootID,
@@ -13697,6 +13679,7 @@ export function App({ onGoHome }: AppProps) {
     void loadTaskTemplates();
     void loadKanbanTasks(currentRootIdRef.current);
     if (multiProjectSessionsEnabled) {
+      void refreshMultiProjectReplyingSessions();
       void loadMultiProjectSessionGroups();
     }
   }, [
@@ -13705,6 +13688,63 @@ export function App({ onGoHome }: AppProps) {
     loadMultiProjectSessionGroups,
     loadTaskTemplates,
     multiProjectSessionsEnabled,
+    refreshMultiProjectReplyingSessions,
+  ]);
+
+  // Keep freshly resumed PWAs and background tabs in sync with sessions that
+  // started or finished on other devices while this window was hidden.
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof document === "undefined" ||
+      bootstrapState.phase !== "ready"
+    ) {
+      return;
+    }
+    const syncListsOnResume = () => {
+      if (document.visibilityState !== "visible" || !protectedAPIReady()) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastForegroundSessionSyncAtRef.current < 1500) {
+        return;
+      }
+      lastForegroundSessionSyncAtRef.current = now;
+      const activeRoot = currentRootIdRef.current;
+      if (activeRoot) {
+        const newest = sessionsRef.current[0]?.updated_at || "";
+        void loadSessionsForRoot(
+          activeRoot,
+          newest ? { afterTime: newest } : { replace: true },
+        );
+      }
+      if (multiProjectSessionsEnabled) {
+        void refreshMultiProjectReplyingSessions();
+        void loadMultiProjectSessionGroups();
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncListsOnResume();
+      }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncListsOnResume();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [
+    bootstrapState.phase,
+    loadMultiProjectSessionGroups,
+    loadSessionsForRoot,
+    multiProjectSessionsEnabled,
+    refreshMultiProjectReplyingSessions,
   ]);
 
   const describeE2EEPromptError = useCallback((err: unknown) => {

@@ -20,6 +20,7 @@ import (
 	stdpath "path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -530,21 +531,26 @@ func (h *HTTPHandler) handleSessions(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = sessionListPageSize
 	}
+	topLevelOnly := truthyQuery(r, "top_level")
 	uc := h.service()
 	out, err := uc.ListSessions(r.Context(), usecase.ListSessionsInput{
 		RootID:          rootID,
 		BeforeTime:      beforeTime,
 		AfterTime:       afterTime,
 		Limit:           limit,
-		TopLevelOnly:    truthyQuery(r, "top_level"),
+		TopLevelOnly:    topLevelOnly,
 		IncludeChildren: truthyQuery(r, "include_children"),
 	})
 	if err != nil {
 		respondError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	payload := make([]map[string]any, 0, len(out.Sessions))
-	for _, s := range out.Sessions {
+	sessions := out.Sessions
+	if beforeTime.IsZero() {
+		sessions = h.includePendingSessionsForRoot(r.Context(), rootID, sessions, topLevelOnly, afterTime)
+	}
+	payload := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
 		payload = append(payload, h.sessionListResponse(s))
 	}
 	pinnedPayload := make([]map[string]any, 0, len(out.PinnedSessions))
@@ -575,10 +581,20 @@ func (h *HTTPHandler) handleMultiRootSessions(w http.ResponseWriter, r *http.Req
 		respondError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	groups := make([]map[string]any, 0, len(out.Groups))
+	type multiRootGroupPayload struct {
+		rootID     string
+		latestTime time.Time
+		body       map[string]any
+	}
+	entries := make([]multiRootGroupPayload, 0, len(out.Groups))
 	for _, group := range out.Groups {
-		items := make([]map[string]any, 0, len(group.Sessions))
-		for _, s := range group.Sessions {
+		sessions := h.includePendingSessionsForRoot(r.Context(), group.RootID, group.Sessions, true, time.Time{})
+		latestTime := group.LatestSessionTime
+		items := make([]map[string]any, 0, len(sessions))
+		for _, s := range sessions {
+			if activityAt := h.sessionActivityUpdatedAt(s); activityAt.After(latestTime) {
+				latestTime = activityAt
+			}
 			item := h.sessionListResponse(s)
 			item["root_id"] = group.RootID
 			items = append(items, item)
@@ -589,17 +605,114 @@ func (h *HTTPHandler) handleMultiRootSessions(w http.ResponseWriter, r *http.Req
 			item["root_id"] = group.RootID
 			pinnedItems = append(pinnedItems, item)
 		}
-		groups = append(groups, map[string]any{
-			"root_id":             group.RootID,
-			"root_name":           group.RootName,
-			"latest_session_time": group.LatestSessionTime,
-			"items":               items,
-			"pinned_items":        pinnedItems,
-			"pinned_keys":         group.PinnedKeys,
-			"total_count":         group.TotalCount,
+		entries = append(entries, multiRootGroupPayload{
+			rootID:     group.RootID,
+			latestTime: latestTime,
+			body: map[string]any{
+				"root_id":             group.RootID,
+				"root_name":           group.RootName,
+				"latest_session_time": latestTime,
+				"items":               items,
+				"pinned_items":        pinnedItems,
+				"pinned_keys":         group.PinnedKeys,
+				"total_count":         group.TotalCount,
+			},
 		})
 	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if !entries[i].latestTime.Equal(entries[j].latestTime) {
+			return entries[i].latestTime.After(entries[j].latestTime)
+		}
+		return entries[i].rootID < entries[j].rootID
+	})
+	groups := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		groups = append(groups, entry.body)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+// includePendingSessionsForRoot ensures in-flight pending sessions are present
+// and sorted by their live turn-start activity time even before the turn is
+// persisted to SQLite (so freshly opened PWAs and other devices see active
+// sessions at the top even when their stored updated_at was outside LIMIT).
+func (h *HTTPHandler) includePendingSessionsForRoot(
+	ctx context.Context,
+	rootID string,
+	sessions []*session.Session,
+	topLevelOnly bool,
+	afterTime time.Time,
+) []*session.Session {
+	if h == nil || h.AppContext == nil || strings.TrimSpace(rootID) == "" {
+		return sessions
+	}
+	hub := h.AppContext.GetSessionStreamHub()
+	if hub == nil {
+		return sessions
+	}
+	replying := hub.ListReplyingSessions()
+	if len(replying) == 0 {
+		return sessions
+	}
+	seen := make(map[string]struct{}, len(sessions))
+	for _, s := range sessions {
+		if s != nil && s.Key != "" {
+			seen[s.Key] = struct{}{}
+		}
+	}
+	hasPendingForRoot := false
+	var manager *session.Manager
+	var managerErr error
+	merged := sessions
+	for _, item := range replying {
+		if item.RootID != rootID || strings.TrimSpace(item.SessionKey) == "" {
+			continue
+		}
+		hasPendingForRoot = true
+		if _, exists := seen[item.SessionKey]; exists {
+			continue
+		}
+		if !afterTime.IsZero() && !item.UpdatedAt.After(afterTime) {
+			continue
+		}
+		if manager == nil && managerErr == nil {
+			manager, managerErr = h.AppContext.GetSessionManager(rootID)
+		}
+		if manager == nil {
+			continue
+		}
+		sess, err := manager.Get(ctx, item.SessionKey, 0)
+		if err != nil || sess == nil {
+			continue
+		}
+		if topLevelOnly && strings.TrimSpace(sess.ParentSessionKey) != "" {
+			continue
+		}
+		if merged == nil || len(merged) == len(sessions) {
+			copied := make([]*session.Session, len(sessions), len(sessions)+1)
+			copy(copied, sessions)
+			merged = copied
+		}
+		merged = append(merged, sess)
+		seen[sess.Key] = struct{}{}
+	}
+	if !hasPendingForRoot || len(merged) <= 1 {
+		return merged
+	}
+	if len(merged) == len(sessions) {
+		copied := make([]*session.Session, len(sessions))
+		copy(copied, sessions)
+		merged = copied
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		leftTime := h.sessionActivityUpdatedAt(merged[i])
+		rightTime := h.sessionActivityUpdatedAt(merged[j])
+		if !leftTime.Equal(rightTime) {
+			return leftTime.After(rightTime)
+		}
+		return merged[i].Key < merged[j].Key
+	})
+	return merged
 }
 
 func (h *HTTPHandler) handleSessionChildren(w http.ResponseWriter, r *http.Request) {

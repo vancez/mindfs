@@ -1132,6 +1132,11 @@ func (s *AppContext) completeSession(rootID, sessionKey, requestID string, notif
 	hub := s.GetSessionStreamHub()
 	pending := hub.PendingSessionSnapshot(sessionKey)
 	activityAt := hub.PendingActivityAt(sessionKey)
+	if manager, err := s.GetSessionManager(rootID); err == nil {
+		if sess, getErr := manager.Get(context.Background(), sessionKey, 0); getErr == nil && sess != nil && sess.UpdatedAt.After(activityAt) {
+			activityAt = sess.UpdatedAt
+		}
+	}
 	if notifyDone {
 		sendSessionDoneNotification(s, rootID, sessionKey, requestID, pending)
 	}
