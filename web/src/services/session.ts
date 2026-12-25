@@ -951,6 +951,9 @@ class SessionService {
             : "";
       if (requestId) {
         this.pendingMessages.delete(requestId);
+        if (type === "session.accepted" && this.btwCreateRequests.has(requestId)) {
+          this.resolveBTWCreateRequest(requestId, payload as unknown as BTWCreateResponse);
+        }
       }
     } else if (type === "session.btw.created") {
       const requestId =
@@ -1476,6 +1479,14 @@ class SessionService {
     pending.resolve(result);
   }
 
+  private cancelBTWCreateRequest(requestId: string) {
+    if (!requestId) return;
+    const pending = this.btwCreateRequests.get(requestId);
+    if (!pending) return;
+    this.btwCreateRequests.delete(requestId);
+    window.clearTimeout(pending.timer);
+  }
+
   private rejectBTWCreateRequest(requestId: string, code: string, message: string) {
     if (!requestId) return;
     const pending = this.btwCreateRequests.get(requestId);
@@ -1523,7 +1534,7 @@ class SessionService {
       if (sent) {
         return responsePromise;
       }
-      this.rejectBTWCreateRequest(requestId, "ws_send_failed", "Failed to send BTW request");
+      this.cancelBTWCreateRequest(requestId);
     }
 
     const res = await protectedFetch(appURL("/api/sessions/btw"), {

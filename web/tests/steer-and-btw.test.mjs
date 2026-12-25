@@ -148,9 +148,12 @@ test("resolveEmptyEnterAction branches cleanly for steer-capable vs non-steer ag
   }
 });
 
-test("resolveQueueActionMode maps steer capability to queue action semantics", () => {
+test("resolveQueueActionMode maps steer capability and pending state to queue action semantics", () => {
   assert.equal(steerMod.resolveQueueActionMode(true), "steer");
+  assert.equal(steerMod.resolveQueueActionMode(true, true), "steer");
+  assert.equal(steerMod.resolveQueueActionMode(true, false), "interrupt");
   assert.equal(steerMod.resolveQueueActionMode(false), "interrupt");
+  assert.equal(steerMod.resolveQueueActionMode(false, true), "interrupt");
 });
 
 test("optimistic steer exchange lifecycle handles append, confirm, withdraw, and turn-end cleanup", () => {
@@ -205,6 +208,26 @@ test("optimistic steer exchange lifecycle handles append, confirm, withdraw, and
     line: 1,
   });
   assert.equal(deduped.length, 3);
+
+  // Confirm matches pending steer by queueId when server uses queue item ID as steer.id
+  const withQueuePending = steerMod.appendPendingSteerExchange(initial, {
+    id: "queue-send-now-9",
+    content: "Queued steer item",
+    timestamp: "2026-01-01T00:00:01Z",
+    queueId: "q-item-42",
+    requestId: "queue-send-now-9",
+  });
+  const confirmedByQueueId = steerMod.confirmSteerExchange(withQueuePending, {
+    id: "q-item-42",
+    content: "Queued steer item (slightly normalized)",
+    status: "sent",
+    timestamp: "2026-01-01T00:00:02Z",
+    seq: 2,
+    line: 2,
+  });
+  assert.equal(confirmedByQueueId.length, 3);
+  assert.equal(confirmedByQueueId[2].steerUser.id, "q-item-42");
+  assert.equal(confirmedByQueueId[2].steerUser.status, "sent");
 
   // Clearing allPending on session.done keeps confirmed steers and drops only unconfirmed ones
   const withSecondPending = steerMod.appendPendingSteerExchange(confirmed, {
@@ -317,7 +340,12 @@ test("BTW helpers parse source JSON, command syntax, agent support, and anchor g
   assert.equal(btwMod.isBTWAgentSupported("claude"), true);
   assert.equal(btwMod.isBTWAgentSupported("codex"), true);
   assert.equal(btwMod.isBTWAgentSupported("antigravity"), true);
+  assert.equal(btwMod.isBTWAgentSupported("custom-claude", "claude-sdk"), true);
+  assert.equal(btwMod.isBTWAgentSupported("custom-codex", "codex-sdk"), true);
+  assert.equal(btwMod.isBTWAgentSupported("custom-ag", "antigravity-rpc"), true);
   assert.equal(btwMod.isBTWAgentSupported("acp-custom", "acp"), false);
+  assert.equal(btwMod.isBTWAgentSupported("claude", "acp"), false);
+  assert.equal(btwMod.isBTWAgentSupported("unknown", "custom-proto"), false);
   assert.equal(btwMod.isBTWAgentSupported(""), false);
 
   assert.deepEqual(btwMod.parseBTWCommand("/btw"), { isBTW: true, question: "" });
@@ -361,10 +389,89 @@ test("BTW helpers parse source JSON, command syntax, agent support, and anchor g
   assert.equal(grouped.get(5)?.[0]?.session.key, "btw-b");
 });
 
+test("BTW cache merge and user_message dedup prevent duplicate bubbles and streaming clobber", () => {
+  // Go RFC3339Nano vs JS ISO ms timestamps within 15s dedup cleanly for BTW sessions
+  const existing = [
+    {
+      role: "user",
+      content: "Explain this regex",
+      timestamp: "2026-12-25T06:00:00.123Z",
+    },
+  ];
+  assert.equal(
+    btwMod.findDuplicateUserExchangeIndex(
+      existing,
+      {
+        role: "user",
+        content: "Explain this regex",
+        timestamp: "2026-12-25T06:00:00.456789123Z",
+      },
+      { isBTW: true },
+    ),
+    0,
+  );
+  // Non-BTW without pending_ack requires exact match
+  assert.equal(
+    btwMod.findDuplicateUserExchangeIndex(
+      existing,
+      {
+        role: "user",
+        content: "Explain this regex",
+        timestamp: "2026-12-25T06:00:00.456789123Z",
+      },
+      { isBTW: false },
+    ),
+    -1,
+  );
+
+  // Race: session.user_message + streaming assistant chunk arrive before createBTWSession resolves
+  const alreadyStreamed = {
+    key: "btw-1",
+    root_id: "r1",
+    type: "chat",
+    name: "Explain",
+    created_at: "2026-12-25T06:00:00.100Z",
+    updated_at: "2026-12-25T06:00:01.000Z",
+    pending: true,
+    exchanges: [
+      { role: "user", content: "Explain this regex", timestamp: "2026-12-25T06:00:00.150Z" },
+      { role: "assistant", content: "It matches ISO dates...", timestamp: "2026-12-25T06:00:01.000Z" },
+    ],
+  };
+  const merged = btwMod.mergeBTWCreatedSession(
+    alreadyStreamed,
+    {
+      key: "btw-1",
+      type: "chat",
+      agent: "claude",
+      source: JSON.stringify({ type: "btw", anchor: { seq: 2 } }),
+      source_type: "btw",
+      created_at: "2026-12-25T06:00:00.100Z",
+      updated_at: "2026-12-25T06:00:00.100Z",
+      exchanges: [],
+    },
+    {
+      rootId: "r1",
+      parentKey: "parent-1",
+      btwSessionKey: "btw-1",
+      question: "Explain this regex",
+      now: "2026-12-25T06:00:01.200Z",
+    },
+  );
+  assert.equal(merged.exchanges.length, 2);
+  assert.equal(merged.exchanges[0].content, "Explain this regex");
+  assert.equal(merged.exchanges[1].content, "It matches ISO dates...");
+  assert.equal(merged.agent, "claude");
+  assert.equal(merged.source_type, "btw");
+});
+
 test("UI regression checks: no interrupt button on steer-capable agents, jump list & BTW badges wired", () => {
   const actionBarSrc = readSrc("components/ActionBar.tsx");
   const sessionViewerSrc = readSrc("components/SessionViewer.tsx");
   const sessionListSrc = readSrc("components/SessionList.tsx");
+  const sessionServiceSrc = readSrc("services/session.ts");
+  const appSrc = readSrc("App.tsx");
+  const btwDrawerSrc = readSrc("components/BTWDrawer.tsx");
 
   // ActionBar hides stop button & Escape cancel when supportsSteer is true
   assert.match(actionBarSrc, /const showCancel = !supportsSteer &&/);
@@ -372,6 +479,27 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   assert.match(actionBarSrc, /action\.queueSteerNow/);
   assert.match(actionBarSrc, /data-queue-action=\{queueActionMode\}/);
   assert.match(actionBarSrc, /data-btw-mode-pill="1"/);
+  // Queue action mode respects currentSession.pending
+  assert.match(actionBarSrc, /resolveQueueActionMode\(\s*supportsSteer,\s*!!currentSession\?\.pending/);
+  // Failed /btw send preserves draft & BTW mode; attachments & unready session report clear errors
+  assert.match(actionBarSrc, /const ok = await onSendBTW\?\./);
+  assert.match(actionBarSrc, /if \(ok !== false\)/);
+  assert.match(actionBarSrc, /btw\.errorAttachmentsUnsupported/);
+  assert.match(actionBarSrc, /btw\.errorSessionRequired/);
+
+  // BTWDrawer preserves follow-up draft on failure
+  assert.match(btwDrawerSrc, /const ok = await onSendFollowUp\(/);
+  assert.match(btwDrawerSrc, /if \(ok !== false\)/);
+
+  // SessionService HTTP fallback cancels timer without unhandled rejection & accepts duplicate session.accepted
+  assert.match(sessionServiceSrc, /this\.cancelBTWCreateRequest\(requestId\);/);
+  assert.match(sessionServiceSrc, /type === "session\.accepted" && this\.btwCreateRequests\.has\(requestId\)/);
+
+  // App.tsx uses stable memo props (EMPTY_BTW_ITEMS, stable callbacks) and clears source on detach
+  assert.match(appSrc, /const EMPTY_BTW_ITEMS: BTWSessionListItem\[\] = \[\];/);
+  assert.match(appSrc, /onStartBTWFromMessage=\{handleStartBTWFromMessage\}/);
+  assert.match(appSrc, /onMergeBTWToMain=\{handleMergeBTWToMainAction\}/);
+  assert.match(appSrc, /source: nextSource,\s*source_type: nextSourceType,/);
 
   // SessionViewer jump list includes steer_user and renders steer bubble with withdraw for pending
   assert.match(sessionViewerSrc, /item\.type === "user_text" \|\| item\.type === "steer_user"/);

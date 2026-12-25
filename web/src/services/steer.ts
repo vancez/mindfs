@@ -124,8 +124,11 @@ export function resolveEmptyEnterAction(input: EmptyEnterInput): EmptyEnterActio
 
 export type QueueActionMode = "steer" | "interrupt";
 
-export function resolveQueueActionMode(supportsSteer: boolean): QueueActionMode {
-  return supportsSteer ? "steer" : "interrupt";
+export function resolveQueueActionMode(
+  supportsSteer: boolean,
+  isPending = true,
+): QueueActionMode {
+  return supportsSteer && isPending ? "steer" : "interrupt";
 }
 
 export type SteerExchangeItem = {
@@ -212,7 +215,7 @@ export function confirmSteerExchange<T extends SteerExchangeItem>(
       (item) =>
         item.role === "steer_user" &&
         item.steerUser?.status === "pending" &&
-        item.steerUser?.id === steerId,
+        (item.steerUser?.id === steerId || item.steerUser?.queueId === steerId),
     );
   }
   if (pendingIndex < 0) {
