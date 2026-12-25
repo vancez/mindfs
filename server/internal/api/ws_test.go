@@ -256,7 +256,7 @@ func TestFreshReplayFoldsPendingTurnIntoBlockSnapshots(t *testing.T) {
 	}
 }
 
-func TestReplayAfterCursorKeepsRawDeltas(t *testing.T) {
+func TestReplayAfterCursorFoldsRemainingDeltas(t *testing.T) {
 	hub := NewStreamHub(nil)
 	hub.SetPendingUserAt("root", "sess-1", "title", "codex", "", "", "", "", false, "prompt", time.Now(), 8)
 	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "first"}})
@@ -268,14 +268,47 @@ func TestReplayAfterCursorKeepsRawDeltas(t *testing.T) {
 	}
 
 	step := hub.collectReplayStep("client", "sess-1")
-	if len(step.events) != 2 {
-		t.Fatalf("cursor replay emitted %d events, want raw deltas: %#v", len(step.events), step.events)
+	if len(step.events) != 1 {
+		t.Fatalf("cursor replay emitted %d events, want one folded chunk: %#v", len(step.events), step.events)
 	}
-	if chunk, ok := step.events[0].Data.(agenttypes.MessageChunk); !ok || chunk.Content != "second" || step.events[0].EventCursor != "8:2" {
-		t.Fatalf("first cursor delta = %#v, want second chunk", step.events[0])
+	if chunk, ok := step.events[0].Data.(agenttypes.MessageChunk); !ok || chunk.Content != "secondthird" || step.events[0].EventCursor != "8:3" {
+		t.Fatalf("folded cursor chunk = %#v, want secondthird at cursor 8:3", step.events[0])
 	}
-	if chunk, ok := step.events[1].Data.(agenttypes.MessageChunk); !ok || chunk.Content != "third" || step.events[1].EventCursor != "8:3" {
-		t.Fatalf("second cursor delta = %#v, want third chunk", step.events[1])
+	if next := hub.collectReplayStep("client", "sess-1"); !next.live {
+		t.Fatalf("cursor replay did not switch to live after snapshot: %#v", next)
+	}
+}
+
+func TestReplayAfterCursorFoldsBacklogPerBlock(t *testing.T) {
+	hub := NewStreamHub(nil)
+	hub.SetPendingUserAt("root", "sess-1", "title", "codex", "", "", "", "", false, "prompt", time.Now(), 8)
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "ab"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "message_chunk", Data: agenttypes.MessageChunk{Content: "cd"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "thought_chunk", Data: agenttypes.ThoughtChunk{ID: "t1", Content: "th"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "thought_chunk", Data: agenttypes.ThoughtChunk{ID: "t1", Content: "ink"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "tool_call", Data: agenttypes.ToolCall{CallID: "c1", Title: "run", Status: "running"}})
+	hub.AppendReplyEvent("sess-1", StreamEvent{Type: "tool_call_update", Data: agenttypes.ToolCall{CallID: "c1", Status: "complete"}})
+	// A client that saw the first chunk before disconnecting resumes from it.
+	hub.replayStates[pendingClientKey("client", "sess-1")] = &ClientReplayState{
+		Status:       ClientStreamStatusReplay,
+		LastEventSeq: 1,
+	}
+
+	step := hub.collectReplayStep("client", "sess-1")
+	if len(step.events) != 3 {
+		t.Fatalf("cursor replay emitted %d events, want 3 folded blocks: %#v", len(step.events), step.events)
+	}
+	if chunk, ok := step.events[0].Data.(agenttypes.MessageChunk); !ok || chunk.Content != "cd" || step.events[0].EventCursor != "8:2" {
+		t.Fatalf("folded text suffix = %#v, want cd at cursor 8:2", step.events[0])
+	}
+	if thought, ok := step.events[1].Data.(agenttypes.ThoughtChunk); !ok || thought.ID != "t1" || thought.Content != "think" || step.events[1].EventCursor != "8:4" {
+		t.Fatalf("folded thought = %#v, want think at cursor 8:4", step.events[1])
+	}
+	if tool, ok := step.events[2].Data.(agenttypes.ToolCall); !ok || tool.CallID != "c1" || tool.Status != "complete" || step.events[2].EventCursor != "8:6" {
+		t.Fatalf("folded tool = %#v, want complete c1 at cursor 8:6", step.events[2])
+	}
+	if next := hub.collectReplayStep("client", "sess-1"); !next.live {
+		t.Fatalf("cursor replay did not switch to live after snapshot: %#v", next)
 	}
 }
 

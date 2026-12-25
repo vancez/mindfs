@@ -1397,12 +1397,12 @@ func (h *StreamHub) nextReplayStepLocked(clientID, sessionKey string) replayStep
 		replay.Status = ClientStreamStatusLive
 		return replayStep{live: true}
 	}
-	// A client that subscribes without a usable cursor (a new device opening a
-	// running session) has none of this turn's events yet. Hand it the current
-	// state of each timeline block instead of every accumulated delta, so the
-	// viewer renders the latest transcript at once rather than fast-forwarding
-	// through the whole turn.
-	freshSubscribe := replay.LastEventSeq == 0
+	// Fold everything the subscriber missed into the current state of each
+	// timeline block instead of replaying every accumulated delta. This covers
+	// both cursorless subscribers (a new device opening a running session) and
+	// subscribers resuming from a cursor behind the in-flight turn (for example
+	// a phone reconnecting after screen-off), so the viewer catches up to the
+	// latest transcript at once rather than fast-forwarding through the turn.
 	events := make([]StreamEvent, 0, len(state.ReplyingList))
 	maxEventSeq := replay.LastEventSeq
 	for _, event := range state.ReplyingList {
@@ -1424,18 +1424,18 @@ func (h *StreamHub) nextReplayStepLocked(clientID, sessionKey string) replayStep
 		_, right, _ := parseEventCursor(events[j].EventCursor)
 		return left < right
 	})
-	if freshSubscribe {
-		events = foldReplayEvents(events)
-	}
+	events = foldReplayEvents(events)
 	replay.LastEventSeq = maxEventSeq
 	return replayStep{events: events}
 }
 
-// foldReplayEvents collapses the deltas accumulated for an in-flight turn into
+// foldReplayEvents collapses the replayed deltas for an in-flight turn into
 // the current state of each timeline block. Consecutive events of the same
 // block are merged with the same rules the web client applies per event, so a
-// fresh subscriber ends up with the same transcript as replaying every raw
-// delta. Block boundaries, ordering, and non-timeline events (message_done,
+// subscriber catching up ends up with the same transcript as replaying every
+// raw delta. A subscriber resuming from a cursor merges the folded block
+// suffix into the block it already has with those same rules. Block
+// boundaries, ordering, and non-timeline events (message_done,
 // context_update, recovery, error) are preserved.
 func foldReplayEvents(events []StreamEvent) []StreamEvent {
 	out := make([]StreamEvent, 0, len(events))
