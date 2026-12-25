@@ -751,14 +751,15 @@ func buildCascadeConfig(entry modelEntry, base json.RawMessage) map[string]any {
 	if checkpointCfg == nil {
 		checkpointCfg = make(map[string]any)
 	}
+	// Never hardcode or carry stale per-model token limits across turns or
+	// model switches; let the language server apply its own default for the
+	// active model.
+	delete(checkpointCfg, "maxTokenLimit")
+	delete(checkpointCfg, "tokenThreshold")
 	if entry.Provider == "claude" {
-		checkpointCfg["maxTokenLimit"] = 160000
-		checkpointCfg["tokenThreshold"] = 50000
 		checkpointCfg["isSync"] = false
 		checkpointCfg["useLastPlannerModel"] = false
 	} else {
-		checkpointCfg["maxTokenLimit"] = 256000
-		checkpointCfg["tokenThreshold"] = 140000
 		checkpointCfg["isSync"] = true
 		checkpointCfg["useLastPlannerModel"] = true
 	}

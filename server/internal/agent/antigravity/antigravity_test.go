@@ -134,8 +134,50 @@ func TestModelCatalogEffortResolutionAndCascadeConfig(t *testing.T) {
 	}
 	cfg := buildCascadeConfig(claudeEntry, nil)
 	cp := cfg["checkpointConfig"].(map[string]any)
-	if cp["maxTokenLimit"] != 160000 {
-		t.Fatalf("claude maxTokenLimit = %v, want 160000", cp["maxTokenLimit"])
+	if _, exists := cp["maxTokenLimit"]; exists {
+		t.Fatalf("claude config should not hardcode maxTokenLimit, got %v", cp["maxTokenLimit"])
+	}
+	if _, exists := cp["tokenThreshold"]; exists {
+		t.Fatalf("claude config should not hardcode tokenThreshold, got %v", cp["tokenThreshold"])
+	}
+	if cp["isSync"] != false || cp["useLastPlannerModel"] != false {
+		t.Fatalf("claude checkpoint flags = %#v, want isSync=false useLastPlannerModel=false", cp)
+	}
+
+	// Non-Claude models must also omit maxTokenLimit/tokenThreshold so the
+	// language server applies its own default (e.g. 512K).
+	geminiCfg := buildCascadeConfig(resolved, nil)
+	geminiCP := geminiCfg["checkpointConfig"].(map[string]any)
+	if _, exists := geminiCP["maxTokenLimit"]; exists {
+		t.Fatalf("fresh gemini config should not hardcode maxTokenLimit, got %v", geminiCP["maxTokenLimit"])
+	}
+	if _, exists := geminiCP["tokenThreshold"]; exists {
+		t.Fatalf("fresh gemini config should not hardcode tokenThreshold, got %v", geminiCP["tokenThreshold"])
+	}
+	if geminiCP["isSync"] != true || geminiCP["useLastPlannerModel"] != true {
+		t.Fatalf("fresh gemini checkpoint flags = %#v, want isSync=true useLastPlannerModel=true", geminiCP)
+	}
+
+	// Stale per-model limits in base (e.g. 256K from an older turn or 512K before
+	// switching to Claude) are stripped so the server always uses the active model's default.
+	staleGeminiBase := json.RawMessage(`{"checkpointConfig":{"maxTokenLimit":512000,"tokenThreshold":280000}}`)
+	switchedClaudeCfg := buildCascadeConfig(claudeEntry, staleGeminiBase)
+	switchedClaudeCP := switchedClaudeCfg["checkpointConfig"].(map[string]any)
+	if _, exists := switchedClaudeCP["maxTokenLimit"]; exists {
+		t.Fatalf("switching to claude should strip stale maxTokenLimit, got %v", switchedClaudeCP["maxTokenLimit"])
+	}
+	if _, exists := switchedClaudeCP["tokenThreshold"]; exists {
+		t.Fatalf("switching to claude should strip stale tokenThreshold, got %v", switchedClaudeCP["tokenThreshold"])
+	}
+
+	staleOldBase := json.RawMessage(`{"checkpointConfig":{"maxTokenLimit":256000,"tokenThreshold":140000}}`)
+	healedGeminiCfg := buildCascadeConfig(resolved, staleOldBase)
+	healedGeminiCP := healedGeminiCfg["checkpointConfig"].(map[string]any)
+	if _, exists := healedGeminiCP["maxTokenLimit"]; exists {
+		t.Fatalf("gemini config should strip stale maxTokenLimit, got %v", healedGeminiCP["maxTokenLimit"])
+	}
+	if _, exists := healedGeminiCP["tokenThreshold"]; exists {
+		t.Fatalf("gemini config should strip stale tokenThreshold, got %v", healedGeminiCP["tokenThreshold"])
 	}
 }
 
