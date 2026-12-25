@@ -424,6 +424,56 @@ test("BTW cache merge and user_message dedup prevent duplicate bubbles and strea
     -1,
   );
 
+  // tailOrPendingOnly prevents suppressing a repeated follow-up within 15s after an assistant reply
+  const completedTurn = [
+    {
+      role: "user",
+      content: "Explain this regex",
+      timestamp: "2026-12-25T06:00:00.123Z",
+      pending_ack: false,
+    },
+    {
+      role: "assistant",
+      content: "It matches ISO dates.",
+      timestamp: "2026-12-25T06:00:01.000Z",
+    },
+  ];
+  assert.equal(
+    btwMod.findDuplicateUserExchangeIndex(
+      completedTurn,
+      {
+        role: "user",
+        content: "Explain this regex",
+        timestamp: "2026-12-25T06:00:03.000Z",
+        pending_ack: true,
+      },
+      { isBTW: true, tailOrPendingOnly: true },
+    ),
+    -1,
+  );
+  // Still deduplicates if the matching user exchange is at the tail (already echoed via WS)
+  assert.equal(
+    btwMod.findDuplicateUserExchangeIndex(
+      [
+        ...completedTurn,
+        {
+          role: "user",
+          content: "Explain this regex",
+          timestamp: "2026-12-25T06:00:03.100Z",
+          pending_ack: false,
+        },
+      ],
+      {
+        role: "user",
+        content: "Explain this regex",
+        timestamp: "2026-12-25T06:00:03.000Z",
+        pending_ack: true,
+      },
+      { isBTW: true, tailOrPendingOnly: true },
+    ),
+    2,
+  );
+
   // Race: session.user_message + streaming assistant chunk arrive before createBTWSession resolves
   const alreadyStreamed = {
     key: "btw-1",
@@ -463,6 +513,41 @@ test("BTW cache merge and user_message dedup prevent duplicate bubbles and strea
   assert.equal(merged.exchanges[1].content, "It matches ISO dates...");
   assert.equal(merged.agent, "claude");
   assert.equal(merged.source_type, "btw");
+
+  // Early error before createBTWSession resolves: existing.pending === false with no assistant reply must stay false
+  const erroredBeforeCreate = {
+    key: "btw-err",
+    root_id: "r1",
+    type: "chat",
+    name: "Failed",
+    created_at: "2026-12-25T06:00:00.100Z",
+    updated_at: "2026-12-25T06:00:00.500Z",
+    pending: false,
+    exchanges: [
+      { role: "user", content: "Will fail", timestamp: "2026-12-25T06:00:00.150Z" },
+    ],
+  };
+  const mergedErrored = btwMod.mergeBTWCreatedSession(
+    erroredBeforeCreate,
+    {
+      key: "btw-err",
+      type: "chat",
+      agent: "claude",
+      source: JSON.stringify({ type: "btw", anchor: { seq: 2 } }),
+      source_type: "btw",
+      created_at: "2026-12-25T06:00:00.100Z",
+      updated_at: "2026-12-25T06:00:00.100Z",
+      exchanges: [],
+    },
+    {
+      rootId: "r1",
+      parentKey: "parent-1",
+      btwSessionKey: "btw-err",
+      question: "Will fail",
+      now: "2026-12-25T06:00:00.600Z",
+    },
+  );
+  assert.equal(mergedErrored.pending, false);
 });
 
 test("UI regression checks: no interrupt button on steer-capable agents, jump list & BTW badges wired", () => {
@@ -500,6 +585,12 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   assert.match(appSrc, /onStartBTWFromMessage=\{handleStartBTWFromMessage\}/);
   assert.match(appSrc, /onMergeBTWToMain=\{handleMergeBTWToMainAction\}/);
   assert.match(appSrc, /source: nextSource,\s*source_type: nextSourceType,/);
+  // App.tsx captures BTW rollback snapshot synchronously from ref, clears pending_ack on accepted,
+  // uses tailOrPendingOnly for follow-up pre-send dedup, and cleans btwItemsByParent on remote detach
+  assert.match(appSrc, /for \(const items of Object\.values\(btwItemsByParentRef\.current\)\)/);
+  assert.match(appSrc, /tailOrPendingOnly: true/);
+  assert.match(appSrc, /pendingFollowUp\.optimisticContent[\s\S]*?pending_ack: false/);
+  assert.match(appSrc, /const explicitlyDetachedFromBTW =/);
 
   // SessionViewer jump list includes steer_user and renders steer bubble with withdraw for pending
   assert.match(sessionViewerSrc, /item\.type === "user_text" \|\| item\.type === "steer_user"/);
