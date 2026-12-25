@@ -128,7 +128,7 @@ export function BTWDrawer({
         right: 0,
         bottom: 0,
         width: "min(460px, 100vw)",
-        background: "var(--content-bg)",
+        background: "var(--menu-bg)",
         borderLeft: "1px solid var(--border-color)",
         boxShadow: "-12px 0 36px rgba(15, 23, 42, 0.16)",
         zIndex: 60,
@@ -411,7 +411,7 @@ export function BTWDrawer({
           alignItems: "flex-end",
           gap: "8px",
           flexShrink: 0,
-          background: "var(--content-bg)",
+          background: "transparent",
         }}
       >
         <textarea
