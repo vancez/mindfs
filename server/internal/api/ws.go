@@ -413,10 +413,12 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 	}
 	pending := false
 	var backgroundTasks []agenttypes.BackgroundTask
+	supportsSteer := false
 	if h.AppContext != nil {
 		hub := h.AppContext.GetSessionStreamHub()
 		pending = hub.SessionPending(sess.Key)
 		backgroundTasks = hub.SessionBackgroundTasks(sess.Key)
+		supportsSteer = h.AppContext.SessionSupportsSteer(rootID, sess)
 	}
 	resp := WSResponse{
 		Type: "session.meta.updated",
@@ -436,6 +438,7 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 				"effort":              session.InferEffortFromSession(sess),
 				"fast_service":        session.InferFastServiceFromSession(sess),
 				"plan_mode":           sess.PlanMode,
+				"supports_steer":      supportsSteer,
 				"related_worktree":    sess.RelatedWorktree,
 				"pinned_at":           sess.PinnedAt,
 				"pending":             pending,
@@ -1435,11 +1438,15 @@ func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn
 		SteerID:       steerID,
 		UserTimestamp: userTimestamp,
 	})
+	fallbackReason := string(out.Fallback)
 	if err != nil {
-		h.sendWSError(conn, clientID, req.ID, "session.steer_failed", err.Error())
-		return
-	}
-	if out.Steered {
+		log.Printf("[ws] session.steer.error root=%s session=%s request=%s fallback_to_queue=%t err=%v", rootID, key, requestID, fallbackToQueue, err)
+		if !fallbackToQueue {
+			h.sendWSError(conn, clientID, req.ID, "session.steer_failed", err.Error())
+			return
+		}
+		fallbackReason = "steer_failed"
+	} else if out.Steered {
 		h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
 			Type: agenttypes.EventTypeSteerUser,
 			Data: out.Steer,
@@ -1449,7 +1456,7 @@ func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn
 		return
 	}
 	if !fallbackToQueue {
-		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, false, false, string(out.Fallback), nil)
+		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, false, false, fallbackReason, nil)
 		requestSucceeded = true
 		return
 	}
@@ -1510,7 +1517,7 @@ func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn
 		ClientCtx:       clientCtx,
 		ExcludeClientID: clientID,
 	})
-	h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, queued, !queued, string(out.Fallback), nil)
+	h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, queued, !queued, fallbackReason, nil)
 	requestSucceeded = true
 }
 
@@ -1562,7 +1569,7 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 	uc := &usecase.Service{Registry: h.AppContext}
 
 	if streamHub.IsSessionReplying(key) && uc.SupportsSteer(rootID, key, "") {
-		item, remainingQueue, ok := streamHub.TakeQueuedSessionMessage(key, queueID)
+		item, _, ok := streamHub.TakeQueuedSessionMessage(key, queueID)
 		if !ok {
 			h.releaseRequest(reservation)
 			h.sendWSError(conn, clientID, req.ID, "not_found", "queued message not found")
@@ -1585,7 +1592,10 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 			return
 		}
 		if out.Steered {
-			streamHub.BroadcastSessionQueueUpdated(rootID, key, remainingQueue)
+			// Broadcast a fresh queue snapshot so messages enqueued while the
+			// steer RPC was in flight are never overwritten on clients.
+			_, latestQueue, _ := streamHub.queueSnapshot(key)
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, latestQueue)
 			h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
 				Type: agenttypes.EventTypeSteerUser,
 				Data: out.Steer,
@@ -1597,8 +1607,13 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 		}
 		// Steer returned a safe fallback: restore item at queue head so it is never lost.
 		restored := streamHub.PrependQueuedSessionMessage(rootID, key, item)
-		streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
 		if out.Fallback == usecase.SteerFallbackNoActiveTurn {
+			if !streamHub.IsSessionReplying(key) {
+				if promoted, promotedOK := streamHub.PromoteQueuedSessionMessage(key, item.ID); promotedOK {
+					restored = promoted
+				}
+			}
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
 			if req.ID != "" {
 				h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, false, string(out.Fallback), nil)
 			}
@@ -1608,6 +1623,10 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 			return
 		}
 		// Steer unsupported at runtime: fall back to legacy interrupt + promote.
+		if promoted, promotedOK := streamHub.PromoteQueuedSessionMessage(key, item.ID); promotedOK {
+			restored = promoted
+		}
+		streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
 		if req.ID != "" {
 			h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, true, string(out.Fallback), nil)
 		}

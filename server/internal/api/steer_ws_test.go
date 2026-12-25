@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ type wsTestSteerSession struct {
 	mu            sync.Mutex
 	supportsSteer bool
 	steerErr      error
+	onSteerCall   func()
 	steered       []string
 	canceled      int
 }
@@ -63,9 +65,16 @@ func (s *wsTestSteerSession) SupportsSteer() bool {
 }
 func (s *wsTestSteerSession) SteerMessage(_ context.Context, content string) error {
 	s.mu.Lock()
+	hook := s.onSteerCall
+	steerErr := s.steerErr
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.steerErr != nil {
-		return s.steerErr
+	if steerErr != nil {
+		return steerErr
 	}
 	s.steered = append(s.steered, content)
 	return nil
@@ -363,9 +372,11 @@ func TestWSSessionSteerAndQueueSendNowSemantics(t *testing.T) {
 		t.Fatalf("idle steer fallback = %q, want no_active_turn", fb)
 	}
 
-	// 5. session.queue.send_now when SteerMessage returns ErrSteerNoActiveTurn restores the queued item at the head (zero loss).
+	// 5. session.queue.send_now when SteerMessage returns ErrSteerNoActiveTurn restores the queued item at the head (zero loss) and preserves QueueFrozen.
 	raceSess := &wsTestSteerSession{supportsSteer: true, steerErr: agenttypes.ErrSteerNoActiveTurn}
-	cleanupRace := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", raceSess, nil)
+	cleanupRace := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", raceSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
 	defer cleanupRace()
 
 	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
@@ -375,6 +386,7 @@ func TestWSSessionSteerAndQueueSendNowSemantics(t *testing.T) {
 			Content: "must not drop",
 		},
 	})
+	hub.FreezeQueuedSessionMessages(created.Key)
 	if err := conn.WriteJSON(WSRequest{
 		ID:   "req-sendnow-race",
 		Type: "session.queue.send_now",
@@ -395,12 +407,105 @@ func TestWSSessionSteerAndQueueSendNowSemantics(t *testing.T) {
 	if fb, _ := raceResp.Payload["fallback"].(string); fb != "no_active_turn" {
 		t.Fatalf("race send_now fallback = %q, want no_active_turn", fb)
 	}
-	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 1 || q[0].ID != "q-race-1" {
-		t.Fatalf("queued item was lost on ErrSteerNoActiveTurn fallback: %#v", q)
+	if _, q, frozen := hub.queueSnapshot(created.Key); len(q) != 1 || q[0].ID != "q-race-1" || !frozen {
+		t.Fatalf("queued item or frozen state lost on ErrSteerNoActiveTurn fallback: queue=%#v frozen=%v", q, frozen)
 	}
+	hub.UnfreezeQueuedSessionMessages(created.Key)
 	// Clear queue before next case.
 	hub.RemoveQueuedSessionMessage(created.Key, "q-race-1")
 	cleanupRace()
+
+	// 5b. session.queue.send_now broadcasts the fresh queue snapshot (not stale pre-RPC snapshot) when another message is enqueued during steer RPC.
+	concSess := &wsTestSteerSession{
+		supportsSteer: true,
+		onSteerCall: func() {
+			hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+				ID: "q-concurrent-2",
+				PendingUserMessage: PendingUserMessage{
+					Agent:   "codex",
+					Content: "arrived during steer rpc",
+				},
+			})
+		},
+	}
+	cleanupConc := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", concSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	defer cleanupConc()
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID: "q-concurrent-1",
+		PendingUserMessage: PendingUserMessage{
+			Agent:   "codex",
+			Content: "steer me now",
+		},
+	})
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-sendnow-conc",
+		Type: "session.queue.send_now",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"queue_id":    "q-concurrent-1",
+		},
+	}); err != nil {
+		t.Fatalf("write concurrent send_now: %v", err)
+	}
+	var gotConcQueue, gotConcAccepted bool
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for !gotConcQueue || !gotConcAccepted {
+		var resp WSResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("read concurrent send_now resp: %v", err)
+		}
+		if resp.Type == "session.queue.updated" {
+			if qRaw, ok := resp.Payload["queue"].([]any); ok && len(qRaw) == 1 {
+				if item, ok := qRaw[0].(map[string]any); ok && item["id"] == "q-concurrent-2" {
+					gotConcQueue = true
+				}
+			}
+		}
+		if resp.Type == "session.accepted" && resp.ID == "req-sendnow-conc" {
+			gotConcAccepted = true
+		}
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "q-concurrent-2")
+	cleanupConc()
+
+	// 5c. session.steer non-sentinel transport error with default fallback_to_queue=true queues the message instead of dropping it.
+	errSess := &wsTestSteerSession{supportsSteer: true, steerErr: errors.New("broken transport")}
+	cleanupErr := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", errSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	defer cleanupErr()
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-steer-err-fallback",
+		Type: "session.steer",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"content":     "must queue on transport error",
+			"agent":       "codex",
+		},
+	}); err != nil {
+		t.Fatalf("write err fallback session.steer: %v", err)
+	}
+	errFbResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-steer-err-fallback" && r.Type == "session.steer.accepted"
+	})
+	if steered, _ := errFbResp.Payload["steered"].(bool); steered {
+		t.Fatalf("err fallback expected steered=false, got %#v", errFbResp.Payload)
+	}
+	if queued, _ := errFbResp.Payload["queued"].(bool); !queued {
+		t.Fatalf("err fallback expected queued=true, got %#v", errFbResp.Payload)
+	}
+	if fb, _ := errFbResp.Payload["fallback"].(string); fb != "steer_failed" {
+		t.Fatalf("err fallback reason = %q, want steer_failed", fb)
+	}
+	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 1 || q[0].Content != "must queue on transport error" {
+		t.Fatalf("expected message in queue after transport error fallback, got %#v", q)
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "req-steer-err-fallback")
+	cleanupErr()
 
 	// 6. session.steer with default fallback_to_queue (true) on an unsupported ACP active turn queues the message instead of dropping it.
 	cleanupACP2 := usecase.RegisterTestActiveTurn(rootID, created.Key, "acp", &wsTestACPOnlySession{}, nil)
@@ -473,6 +578,19 @@ func TestSupportsSteerExposedInSessionResponses(t *testing.T) {
 	cmdDetail := httpHandler.sessionListResponse(cmdSess)
 	if got, _ := cmdDetail["supports_steer"].(bool); got {
 		t.Fatalf("command sessionListResponse supports_steer = %v, want false", cmdDetail["supports_steer"])
+	}
+
+	// Verify WS broadcastSessionMetaUpdated also includes supports_steer.
+	wsHandler := &WSHandler{AppContext: appCtx}
+	conn, closeWS := dialTestWS(t, wsHandler)
+	defer closeWS()
+	wsHandler.broadcastSessionMetaUpdated(rootID, chatSess)
+	metaResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.Type == "session.meta.updated"
+	})
+	sessPayload, _ := metaResp.Payload["session"].(map[string]any)
+	if got, _ := sessPayload["supports_steer"].(bool); !got {
+		t.Fatalf("WS broadcastSessionMetaUpdated supports_steer = %#v, want true", sessPayload["supports_steer"])
 	}
 
 	// Verify agent.Status JSON carries supports_steer.

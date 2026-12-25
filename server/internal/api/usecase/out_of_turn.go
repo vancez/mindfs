@@ -52,9 +52,11 @@ var (
 
 type outOfTurnRun struct {
 	mu                    sync.Mutex
+	persistMu             sync.Mutex
 	session               *session.Session
 	plannedAssistantSeq   int
 	persisted             bool
+	willNotPersist        bool
 	persistedAssistantSeq int
 	responseText          string
 	auxBuffer             []session.ExchangeAux
@@ -455,7 +457,6 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 	baseSeq := session.MaxExchangeSeq(current.Exchanges)
 	_, turnCancel := context.WithCancel(context.Background())
 	registerActiveTurn(o.cfg.RootID, o.cfg.SessionKey, turnCancel)
-	setActiveTurnSession(o.cfg.RootID, o.cfg.SessionKey, o.cfg.Runtime)
 
 	finishUse := func() {}
 	if o.cfg.Pool != nil {
@@ -487,8 +488,14 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		done:                make(chan struct{}),
 	}
 	o.run = run
+	// Install meta/onSteer before exposing the runtime session so SteerMessage
+	// never observes an active session without its steer persistence hook.
 	setActiveTurnMeta(o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, func(steer session.SteerUserAux) (int, int, bool) {
 		run.mu.Lock()
+		if run.willNotPersist {
+			run.mu.Unlock()
+			return 0, 0, false
+		}
 		flushOutOfTurnThoughtLocked(run)
 		line := currentAssistantLine(run.responseText)
 		isPersisted := run.persisted
@@ -508,6 +515,8 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		if finalSeq <= 0 || o.cfg.Manager == nil {
 			return finalSeq, line, false
 		}
+		run.persistMu.Lock()
+		defer run.persistMu.Unlock()
 		if err := o.cfg.Manager.AddExchangeAux(context.Background(), o.cfg.SessionKey, session.ExchangeAux{
 			Seq:       finalSeq,
 			Line:      line,
@@ -518,6 +527,7 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		}
 		return finalSeq, line, true
 	})
+	setActiveTurnSession(o.cfg.RootID, o.cfg.SessionKey, o.cfg.Runtime)
 
 	if o.cfg.OnStart != nil {
 		o.cfg.OnStart(OutOfTurnStart{
@@ -755,8 +765,12 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 	finalContextWindow := run.lastContextWindow
 	finalTokenUsage := run.turnTokenUsage
 	hasContent := strings.TrimSpace(finalResponseText) != "" || len(run.auxBuffer) > 0 || finalTokenUsage != nil
+	if !hasContent {
+		run.willNotPersist = true
+	}
 	run.mu.Unlock()
 	if !hasContent {
+		unregisterActiveTurn(o.cfg.RootID, o.cfg.SessionKey)
 		log.Printf("[session/out_of_turn] silent_done root=%s session=%s agent=%s", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent)
 		o.cfg.Manager.ClearPendingExchangeAux(ctx, o.cfg.SessionKey)
 		if finalContextWindow.TotalTokens > 0 {
@@ -767,7 +781,6 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 		if run.finishUse != nil {
 			run.finishUse()
 		}
-		unregisterActiveTurn(o.cfg.RootID, o.cfg.SessionKey)
 		o.completeRun(run)
 		if o.cfg.OnSilentDone != nil {
 			o.cfg.OnSilentDone()
@@ -790,11 +803,14 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 		persistErr = err
 	}
 	actualSeq := session.MaxExchangeSeq(run.session.Exchanges)
+	run.persistMu.Lock()
 	run.mu.Lock()
 	flushOutOfTurnThoughtLocked(run)
 	if persistErr == nil {
 		run.persisted = true
 		run.persistedAssistantSeq = actualSeq
+	} else {
+		run.willNotPersist = true
 	}
 	auxToPersist := append([]session.ExchangeAux(nil), run.auxBuffer...)
 	run.mu.Unlock()
@@ -816,6 +832,7 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 			}
 		}
 	}
+	run.persistMu.Unlock()
 	if persistErr == nil {
 		if err := o.cfg.Manager.UpdateAgentState(ctx, run.session, o.cfg.Agent, contextLineCount(run.session.Exchanges), o.cfg.Runtime.SessionID()); err != nil {
 			log.Printf("[session/out_of_turn] persist.agent_state.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)

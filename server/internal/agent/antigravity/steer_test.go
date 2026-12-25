@@ -113,6 +113,17 @@ func TestAntigravitySteerMessageUsesNextInvocationWithoutCanceling(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for initial SendUserCascadeMessage")
 	}
+	// Wait for SendMessage to mark waiter.sent=true after SendUserCascadeMessage returns.
+	sentDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sentDeadline) {
+		sess.mu.Lock()
+		sent := sess.activeTurn != nil && sess.activeTurn.sent
+		sess.mu.Unlock()
+		if sent {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	// Sync once so the waiter observes RUNNING before the steer arrives.
 	sess.syncTrajectoryAndState(context.Background(), -1, "")
 
@@ -171,7 +182,14 @@ func TestAntigravitySteerMessageReturnsNoActiveTurnWhenIdleOrCanceled(t *testing
 	}
 
 	sess.mu.Lock()
-	sess.activeTurn = &turnWaiter{canceled: true, done: make(chan error, 1)}
+	sess.activeTurn = &turnWaiter{sent: false, done: make(chan error, 1)}
+	sess.mu.Unlock()
+	if err := sess.SteerMessage(context.Background(), "before initial send"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("unsent err = %v, want ErrSteerNoActiveTurn", err)
+	}
+
+	sess.mu.Lock()
+	sess.activeTurn = &turnWaiter{sent: true, canceled: true, done: make(chan error, 1)}
 	sess.mu.Unlock()
 	if err := sess.SteerMessage(context.Background(), "hello"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
 		t.Fatalf("canceled err = %v, want ErrSteerNoActiveTurn", err)

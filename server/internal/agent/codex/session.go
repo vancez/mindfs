@@ -256,7 +256,13 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 }
 
 func (s *session) SupportsSteer() bool {
-	return s != nil && (s.thread != nil || s.steerFn != nil)
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	ok := s.thread != nil || s.steerFn != nil
+	s.mu.RUnlock()
+	return ok
 }
 
 // SteerMessage injects a user message into the currently active Codex turn via
@@ -268,19 +274,32 @@ func (s *session) SteerMessage(ctx context.Context, content string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s.steerFn == nil && s.thread == nil {
+	s.mu.RLock()
+	steerFn := s.steerFn
+	thread := s.thread
+	s.mu.RUnlock()
+	if steerFn == nil && thread == nil {
 		return types.ErrSteerUnsupported
 	}
 	log.Printf("[agent/codex] steer.input session=%s content=%q", s.sessionKey, preview(content))
 	var err error
-	if s.steerFn != nil {
-		err = s.steerFn(ctx, content)
+	if steerFn != nil {
+		err = steerFn(ctx, content)
 	} else {
-		_, err = s.thread.Steer(ctx, content)
+		_, err = thread.Steer(ctx, content)
 	}
 	if err != nil {
 		if codexsdk.IsNoActiveTurnError(err) {
 			return fmt.Errorf("%w: %w", types.ErrSteerNoActiveTurn, err)
+		}
+		var rpcErr *codexsdk.RPCError
+		if errors.As(err, &rpcErr) {
+			if rpcErr.Code == -32601 {
+				return fmt.Errorf("%w: %w", types.ErrSteerUnsupported, err)
+			}
+			if strings.Contains(strings.ToLower(rpcErr.Message), "closed") {
+				return fmt.Errorf("%w: %w", types.ErrSteerNoActiveTurn, err)
+			}
 		}
 		return err
 	}

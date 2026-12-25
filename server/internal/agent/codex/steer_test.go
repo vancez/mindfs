@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	types "mindfs/server/internal/agent/types"
@@ -47,6 +48,22 @@ func TestCodexSteerMessageAndFallbackErrors(t *testing.T) {
 		t.Fatalf("err = %v, want ErrSteerNoActiveTurn for -32600", err)
 	}
 
+	// JSON-RPC -32601 (method not found) maps to types.ErrSteerUnsupported.
+	s.steerFn = func(_ context.Context, _ string) error {
+		return &codexsdk.RPCError{Code: -32601, Message: "Method not found"}
+	}
+	if err := s.SteerMessage(context.Background(), "old server"); !errors.Is(err, types.ErrSteerUnsupported) {
+		t.Fatalf("err = %v, want ErrSteerUnsupported for -32601", err)
+	}
+
+	// Closed app-server RPCError maps to types.ErrSteerNoActiveTurn.
+	s.steerFn = func(_ context.Context, _ string) error {
+		return &codexsdk.RPCError{Message: "app server exec is closed"}
+	}
+	if err := s.SteerMessage(context.Background(), "closed server"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("err = %v, want ErrSteerNoActiveTurn for closed rpc error", err)
+	}
+
 	// Non-fallback error propagates as-is.
 	wantErr := errors.New("transport broken")
 	s.steerFn = func(_ context.Context, _ string) error {
@@ -64,4 +81,29 @@ func TestCodexSteerMessageAndFallbackErrors(t *testing.T) {
 	if err := empty.SteerMessage(context.Background(), "hi"); !errors.Is(err, types.ErrSteerUnsupported) {
 		t.Fatalf("empty err = %v, want ErrSteerUnsupported", err)
 	}
+}
+
+func TestCodexSupportsSteerConcurrentThreadSwapIsRaceFree(t *testing.T) {
+	s := &session{sessionKey: "codex-race-test"}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			s.mu.Lock()
+			if i%2 == 0 {
+				s.steerFn = func(context.Context, string) error { return nil }
+			} else {
+				s.steerFn = nil
+			}
+			s.mu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = s.SupportsSteer()
+		}
+	}()
+	wg.Wait()
 }

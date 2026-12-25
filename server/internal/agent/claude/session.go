@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -236,6 +237,7 @@ type session struct {
 	sendMu          sync.Mutex
 	turnMu          sync.Mutex
 	turns           []chan error
+	turnPromptSent  bool
 	turnInterrupted bool
 
 	closeOnce sync.Once
@@ -324,11 +326,18 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 
 	waiter := make(chan error, 1)
 	s.enqueueTurn(waiter)
-	if err := s.stream.Send(turnCtx, content); err != nil {
-		s.dequeueTurn(waiter)
-		log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, err)
-		return err
+	var sendErr error
+	if s.sendWithOptions != nil {
+		sendErr = s.sendWithOptions(turnCtx, content, claudeagent.StreamSendOptions{})
+	} else {
+		sendErr = s.stream.SendWithOptions(turnCtx, content, claudeagent.StreamSendOptions{})
 	}
+	if sendErr != nil {
+		s.dequeueTurn(waiter)
+		log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, sendErr)
+		return sendErr
+	}
+	s.markTurnPromptSent(waiter)
 
 	select {
 	case err := <-waiter:
@@ -477,13 +486,23 @@ func (s *session) SteerMessage(ctx context.Context, content string) error {
 		},
 	}
 	log.Printf("[agent/claude] steer.input session=%s content=%q", s.sessionKey, preview(content))
+	var err error
 	if s.sendWithOptions != nil {
-		return s.sendWithOptions(ctx, content, opts)
+		err = s.sendWithOptions(ctx, content, opts)
+	} else {
+		if s.stream == nil {
+			return types.ErrSteerNoActiveTurn
+		}
+		err = s.stream.SendWithOptions(ctx, content, opts)
 	}
-	if s.stream == nil {
-		return errors.New("claude session not initialized")
+	if err != nil {
+		var closedErr *claudeagent.ErrTransportClosed
+		if errors.As(err, &closedErr) || errors.Is(err, io.EOF) {
+			return fmt.Errorf("%w: %w", types.ErrSteerNoActiveTurn, err)
+		}
+		return err
 	}
-	return s.stream.SendWithOptions(ctx, content, opts)
+	return nil
 }
 
 func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer) error {
@@ -883,6 +902,7 @@ func (s *session) consumeMessages() {
 	}
 
 	if s.isOutOfTurnActive() && !s.hasPendingTurn() {
+		s.setOutOfTurnActive(false)
 		s.flushAllDeltas()
 		contextWindow, _ := s.ContextWindow(context.Background())
 		s.emit(types.Event{
@@ -890,7 +910,6 @@ func (s *session) consumeMessages() {
 			SessionID: s.SessionID(),
 			Data:      types.MessageDone{ContextWindow: contextWindow},
 		})
-		s.setOutOfTurnActive(false)
 	}
 	s.failPendingTurns(errors.New("response stream ended unexpectedly"))
 }
@@ -925,6 +944,9 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 	s.updateContextWindow(m)
 	contextWindow, _ := s.ContextWindow(context.Background())
 	tokenUsage := claudeTokenUsage(m)
+	// Clear outOfTurnActive before emitting MessageDone so a concurrent steer
+	// cannot race into the observer's finishRun persistence phase.
+	s.setOutOfTurnActive(false)
 	s.emit(types.Event{
 		Type:      types.EventTypeMessageDone,
 		SessionID: s.SessionID(),
@@ -4893,7 +4915,19 @@ func claudeTokenUsage(msg claudeagent.ResultMessage) *types.TokenUsage {
 func (s *session) enqueueTurn(waiter chan error) {
 	s.turnMu.Lock()
 	s.turns = append(s.turns, waiter)
+	s.turnPromptSent = false
 	s.turnMu.Unlock()
+}
+
+func (s *session) markTurnPromptSent(waiter chan error) {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	for _, ch := range s.turns {
+		if ch == waiter {
+			s.turnPromptSent = true
+			return
+		}
+	}
 }
 
 func (s *session) markTurnInterrupted() {
@@ -4917,6 +4951,7 @@ func (s *session) dequeueTurn(waiter chan error) {
 		}
 		s.turns = append(s.turns[:i], s.turns[i+1:]...)
 		if len(s.turns) == 0 {
+			s.turnPromptSent = false
 			s.turnInterrupted = false
 		}
 		return
@@ -4932,6 +4967,9 @@ func (s *session) completeTurn(err error) {
 	}
 	waiter := s.turns[0]
 	s.turns = s.turns[1:]
+	if len(s.turns) == 0 {
+		s.turnPromptSent = false
+	}
 	s.turnMu.Unlock()
 
 	if interrupted && err != nil {
@@ -4961,7 +4999,7 @@ func (s *session) isOutOfTurnActive() bool {
 func (s *session) hasActiveTurn() bool {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
-	return len(s.turns) > 0 || s.outOfTurnActive
+	return (len(s.turns) > 0 && s.turnPromptSent) || s.outOfTurnActive
 }
 
 func (s *session) failPendingTurns(err error) {
@@ -4970,6 +5008,7 @@ func (s *session) failPendingTurns(err error) {
 	s.turnMu.Lock()
 	pending := s.turns
 	s.turns = nil
+	s.turnPromptSent = false
 	s.turnInterrupted = false
 	s.turnMu.Unlock()
 	for _, ch := range pending {
