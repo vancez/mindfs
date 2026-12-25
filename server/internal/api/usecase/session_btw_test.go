@@ -1487,6 +1487,164 @@ func TestCreateBTWSessionSteeredSplitNativeTurnBoundaries(t *testing.T) {
 			t.Fatalf("busy steered anchor = %+v, want seq=%d turn=2 (must not absorb in-flight turn 3)", outBusy.Source.Anchor, turn1Seq)
 		}
 	})
+
+	t.Run("steer_user_aux_folds_aux_only_subturn_while_active_and_blocks_toctou_idle_swallow", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Model: "claude-sonnet-4-6", Name: "Steer Aux"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m.AddExchangeForAgent(ctx, parent, "user", "refactor parser", "claude", "", "", "")
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "updated parser", "claude", "", "", "")
+		firstSeq := parent.Exchanges[len(parent.Exchanges)-1].Seq
+		// Out-of-turn background reply merged into Turn 1 carries a second steer aux.
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "background check done", "claude", "", "", "")
+		mergedSeq := parent.Exchanges[len(parent.Exchanges)-1].Seq
+		if err := m.AddExchangeAux(ctx, parent.Key, session.ExchangeAux{
+			Seq: firstSeq,
+			SteerUser: &session.SteerUserAux{
+				ID:        "steer-1",
+				Content:   "steer: run gofmt only",
+				Timestamp: time.Now().UTC(),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AddExchangeAux(ctx, parent.Key, session.ExchangeAux{
+			Seq: mergedSeq,
+			SteerUser: &session.SteerUserAux{
+				ID:        "steer-2",
+				Content:   "steer: also run vet",
+				Timestamp: time.Now().UTC(),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = m.UpdateAgentState(ctx, parent, "claude", len(parent.Exchanges), "native-steer-aux")
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "claude", Protocol: agent.ProtocolClaudeSDK}})
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			return &mockBTWAgentSession{sessionID: "btw-steer-aux-" + in.SessionKey, model: in.Model}, nil
+		})
+		imp := &mockBTWImporter{
+			agentName: "claude",
+			importFn: func(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				// Turn 1 -> Steer 1 (aux-only / empty agent text) -> Steer 2 (aux-only / empty agent text) ->
+				// Turn 4 (brand-new turn started after snapshot, MUST NOT be absorbed even when parent appears idle).
+				return agenttypes.ImportedExternalSession{
+					Agent:          "claude",
+					AgentSessionID: in.AgentSessionID,
+					Exchanges: []agenttypes.ImportedExchange{
+						{Role: "user", Content: "refactor parser"},
+						{Role: "agent", Content: "updated parser"},
+						{Role: "user", Content: "steer: run gofmt only"},
+						{Role: "agent", Content: "", Aux: []agenttypes.ImportedExchangeAux{{ToolCall: &agenttypes.ToolCall{CallID: "tc-gofmt", Title: "gofmt"}}}},
+						{Role: "user", Content: "steer: also run vet"},
+						{Role: "agent", Content: "", Aux: []agenttypes.ImportedExchangeAux{{ToolCall: &agenttypes.ToolCall{CallID: "tc-vet", Title: "go vet"}}}},
+						{Role: "user", Content: "new turn started after snapshot"},
+						{Role: "agent", Content: "in-flight output from new turn"},
+					},
+				}, nil
+			},
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:              agenttypes.ForkPointClaudeMessageUUID,
+					AgentSessionID:    in.AgentSessionID,
+					ClaudeMessageUUID: fmt.Sprintf("uuid-turn-%d", in.AgentTurnIndex),
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"claude": imp},
+		}}
+
+		// 1) Parent appears IDLE at snapshot time (TOCTOU: new turn 4 started before ImportExternalSession):
+		// must fold BOTH aux-only steer sub-turns (up to native turn 3) and NEVER swallow native turn 4.
+		outIdleTOCTOU, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "TOCTOU idle check?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession idle TOCTOU failed: %v", err)
+		}
+		if outIdleTOCTOU.Source.Anchor.Seq != mergedSeq || outIdleTOCTOU.Source.Anchor.AgentTurnIndex != 3 {
+			t.Fatalf("idle TOCTOU anchor = %+v, want seq=%d turn=3", outIdleTOCTOU.Source.Anchor, mergedSeq)
+		}
+
+		// 2) Parent is actively running Turn 4: same boundary (native turn 3).
+		_, cancel := context.WithCancel(ctx)
+		registerActiveTurn(root.ID, parent.Key, cancel)
+		defer unregisterActiveTurn(root.ID, parent.Key)
+
+		outActive, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Active parent aux-only steer check?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession active aux-only steer failed: %v", err)
+		}
+		if outActive.Source.Anchor.Seq != mergedSeq || outActive.Source.Anchor.AgentTurnIndex != 3 {
+			t.Fatalf("active aux-only steer anchor = %+v, want seq=%d turn=3", outActive.Source.Anchor, mergedSeq)
+		}
+	})
+
+	t.Run("trailing_empty_agent_exchange_verified_by_native_alignment_handles_tool_only_persist_gap", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent := seedParentTurns(t, ctx, m, "codex", "gpt-5.4", "", "", "", false, 1)
+		// Simulate persist gap: Turn 2 is a completed tool-only turn whose empty agent exchange
+		// is persisted, but AddExchangeAux has not yet flushed when GetSnapshotWithAux runs.
+		_ = m.AddExchangeForAgent(ctx, parent, "user", "run database migration", "codex", "", "", "")
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "", "codex", "", "", "")
+		toolOnlySeq := parent.Exchanges[len(parent.Exchanges)-1].Seq
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "codex", Protocol: agent.ProtocolCodexSDK}})
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			return &mockBTWAgentSession{sessionID: "btw-gap-" + in.SessionKey, model: in.Model}, nil
+		})
+		imp := &mockBTWImporter{
+			agentName: "codex",
+			importFn: func(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				return agenttypes.ImportedExternalSession{
+					Agent:          "codex",
+					AgentSessionID: in.AgentSessionID,
+					Exchanges: []agenttypes.ImportedExchange{
+						{Role: "user", Content: "main question 1"},
+						{Role: "agent", Content: "main answer 1"},
+						{Role: "user", Content: "run database migration"},
+						{Role: "agent", Content: "", Aux: []agenttypes.ImportedExchangeAux{{ToolCall: &agenttypes.ToolCall{CallID: "tc-migrate", Title: "migrate"}}}},
+					},
+				}, nil
+			},
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:             agenttypes.ForkPointCodexUserOrdinal,
+					AgentSessionID:   in.AgentSessionID,
+					CodexUserOrdinal: in.AgentTurnIndex,
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"codex": imp},
+		}}
+
+		out, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Did migration succeed?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession across persist gap failed: %v", err)
+		}
+		if out.Source.Anchor.Seq != toolOnlySeq || out.Source.Anchor.AgentTurnIndex != 2 {
+			t.Fatalf("persist gap anchor = %+v, want seq=%d turn=2", out.Source.Anchor, toolOnlySeq)
+		}
+	})
 }
 
 func TestCreateBTWSessionAlignmentResilienceAndErrorPropagation(t *testing.T) {
