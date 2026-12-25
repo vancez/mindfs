@@ -25,6 +25,22 @@ import type {
   SessionViewportController,
 } from "./services/sessionReturn";
 import { BackToSessionButton } from "./components/BackToSessionButton";
+import { BTWDrawer } from "./components/BTWDrawer";
+import {
+  appendPendingSteerExchange,
+  confirmSteerExchange,
+  removePendingSteerExchange,
+  resolveSupportsSteer,
+  type SteerUserAux,
+  type SteerUserEvent,
+} from "./services/steer";
+import {
+  isBTWAgentSupported,
+  isBTWSession,
+  parseBTWSource,
+  type BTWModeState,
+  type BTWSessionListItem,
+} from "./services/btw";
 import { getViewModeSystemPrompt } from "./renderer/viewCatalog";
 import { Renderer } from "./renderer/Renderer";
 import {
@@ -406,6 +422,8 @@ export type SessionItem = {
   model?: string;
   shell?: string;
   source?: string;
+  source_type?: string;
+  supports_steer?: boolean;
   task_id?: string;
   mode?: string;
   effort?: string;
@@ -563,6 +581,12 @@ function toSessionItem(
         ? session.parent_tool_call_id
         : undefined,
     source: typeof session?.source === "string" ? session.source : undefined,
+    source_type:
+      typeof session?.source_type === "string" ? session.source_type : undefined,
+    supports_steer:
+      typeof session?.supports_steer === "boolean"
+        ? session.supports_steer
+        : undefined,
     task_id: typeof session?.task_id === "string" ? session.task_id : undefined,
     agent:
       typeof session?.agent === "string" && session.agent.trim()
@@ -742,6 +766,7 @@ type Exchange = {
   tasksUpdate?: any;
   planUpdate?: any;
   compactNotice?: any;
+  steerUser?: SteerUserAux;
   pending_ack?: boolean;
 };
 type PendingSend = {
@@ -1847,6 +1872,29 @@ export function App({ onGoHome }: AppProps) {
     "main",
   );
   const [agentsVersion, setAgentsVersion] = useState(0);
+  const [btwMode, setBTWMode] = useState<BTWModeState | null>(null);
+  const [btwItemsByParent, setBTWItemsByParent] = useState<
+    Record<string, BTWSessionListItem[]>
+  >({});
+  const [activeBTWDrawerTarget, setActiveBTWDrawerTarget] = useState<{
+    rootId: string;
+    sessionKey: string;
+  } | null>(null);
+  const activeBTWDrawerTargetRef = useRef(activeBTWDrawerTarget);
+  activeBTWDrawerTargetRef.current = activeBTWDrawerTarget;
+  const pendingSteersByRequestRef = useRef<
+    Record<
+      string,
+      {
+        id: string;
+        rootId: string;
+        sessionKey: string;
+        queueId?: string;
+        queueItem?: SessionQueueItem;
+        content: string;
+      }
+    >
+  >({});
   const [codexRateLimitsRefreshToken, setCodexRateLimitsRefreshToken] = useState(0);
   const [antigravityQuotaRefreshToken, setAntigravityQuotaRefreshToken] = useState(0);
   const [actionBarOverlayHeight, setActionBarOverlayHeight] = useState(20);
@@ -4953,6 +5001,129 @@ export function App({ onGoHome }: AppProps) {
     [rootSessionKey, bumpCacheVersion],
   );
 
+  const addPendingSteerForSession = useCallback(
+    (
+      rootID: string,
+      sessionKey: string,
+      steer: {
+        id: string;
+        content: string;
+        timestamp: string;
+        queueId?: string;
+        requestId?: string;
+      },
+    ) => {
+      if (!rootID || !sessionKey || !steer.content.trim()) return;
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      if (!cached) return;
+      const nextExchanges = appendPendingSteerExchange(
+        ((cached as any).exchanges || []) as Exchange[],
+        steer,
+      );
+      if (nextExchanges === (cached as any).exchanges) return;
+      const nextSession = {
+        ...(cached as any),
+        exchanges: nextExchanges,
+        updated_at: steer.timestamp,
+      } as Session;
+      sessionCacheRef.current[cacheKey] = nextSession;
+      if (drawerSessionByRootRef.current[rootID]?.key === sessionKey) {
+        setDrawerSessionForRoot(rootID, nextSession);
+      }
+      bumpCacheVersion();
+    },
+    [rootSessionKey, bumpCacheVersion, setDrawerSessionForRoot],
+  );
+
+  const confirmSteerForSession = useCallback(
+    (
+      rootID: string,
+      sessionKey: string,
+      steer: SteerUserEvent,
+      matchRequestId?: string,
+    ) => {
+      if (!rootID || !sessionKey || !steer?.content) return;
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const cached =
+        sessionCacheRef.current[cacheKey] ||
+        ({
+          key: sessionKey,
+          type: "chat",
+          agent: "",
+          name: "",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          exchanges: [],
+        } as any);
+      const nextExchanges = confirmSteerExchange(
+        ((cached as any).exchanges || []) as Exchange[],
+        steer,
+        matchRequestId,
+      );
+      if (nextExchanges === (cached as any).exchanges) return;
+      const nextSession = {
+        ...(cached as any),
+        exchanges: nextExchanges,
+        updated_at: steer.timestamp || new Date().toISOString(),
+      } as Session;
+      sessionCacheRef.current[cacheKey] = nextSession;
+      if (drawerSessionByRootRef.current[rootID]?.key === sessionKey) {
+        setDrawerSessionForRoot(rootID, nextSession);
+      }
+      bumpCacheVersion();
+    },
+    [rootSessionKey, bumpCacheVersion, setDrawerSessionForRoot],
+  );
+
+  const removePendingSteerForSession = useCallback(
+    (
+      rootID: string,
+      sessionKey: string,
+      matcher: {
+        id?: string;
+        requestId?: string;
+        queueId?: string;
+        allPending?: boolean;
+      },
+    ) => {
+      if (!rootID || !sessionKey) return;
+      const cacheKey = rootSessionKey(rootID, sessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      if (!cached) return;
+      const nextExchanges = removePendingSteerExchange(
+        ((cached as any).exchanges || []) as Exchange[],
+        matcher,
+      );
+      if (nextExchanges === (cached as any).exchanges) return;
+      const nextSession = {
+        ...(cached as any),
+        exchanges: nextExchanges,
+      } as Session;
+      sessionCacheRef.current[cacheKey] = nextSession;
+      if (drawerSessionByRootRef.current[rootID]?.key === sessionKey) {
+        setDrawerSessionForRoot(rootID, nextSession);
+      }
+      bumpCacheVersion();
+    },
+    [rootSessionKey, bumpCacheVersion, setDrawerSessionForRoot],
+  );
+
+  const loadBTWSessionsForParent = useCallback(
+    async (rootID: string, parentSessionKey: string) => {
+      if (!rootID || !parentSessionKey || parentSessionKey.startsWith("pending-")) {
+        return;
+      }
+      const parentCacheKey = rootSessionKey(rootID, parentSessionKey);
+      const items = await sessionService.listBTWSessions(rootID, parentSessionKey);
+      setBTWItemsByParent((prev) => ({
+        ...prev,
+        [parentCacheKey]: items,
+      }));
+    },
+    [rootSessionKey],
+  );
+
   const attachContextWindowToLatestAssistant = useCallback(
     (
       rootID: string,
@@ -6603,6 +6774,36 @@ export function App({ onGoHome }: AppProps) {
         setDrawerSessionForRoot(rootID, null);
         setDrawerOpenForRoot(rootID, false);
       }
+      setBTWItemsByParent((prev) => {
+        let changed = false;
+        const next: Record<string, BTWSessionListItem[]> = {};
+        for (const [parentCacheKey, items] of Object.entries(prev)) {
+          if (parentCacheKey.startsWith(`${rootID}::`)) {
+            const pKey = parentCacheKey.slice(`${rootID}::`.length);
+            if (deletedKeys.has(pKey)) {
+              changed = true;
+              continue;
+            }
+            const filtered = items.filter(
+              (item) => !deletedKeys.has(item.session.key || item.session.session_key || ""),
+            );
+            if (filtered.length !== items.length) {
+              changed = true;
+            }
+            next[parentCacheKey] = filtered;
+          } else {
+            next[parentCacheKey] = items;
+          }
+        }
+        return changed ? next : prev;
+      });
+      if (
+        activeBTWDrawerTargetRef.current &&
+        activeBTWDrawerTargetRef.current.rootId === rootID &&
+        deletedKeys.has(activeBTWDrawerTargetRef.current.sessionKey)
+      ) {
+        setActiveBTWDrawerTarget(null);
+      }
       setMultiProjectSessionGroups((prev) =>
         prev.map((group) => {
           if (group.rootId !== rootID) {
@@ -6806,6 +7007,24 @@ export function App({ onGoHome }: AppProps) {
       setSelectedSession(prev => prev && matches(prev) ? { ...prev, ...metadata } : prev);
       const drawer = drawerSessionByRootRef.current[rootID];
       if (drawer?.key === sessionKey) setDrawerSessionForRoot(rootID, { ...drawer, ...metadata });
+      setBTWItemsByParent((prev) => {
+        let changed = false;
+        const next: Record<string, BTWSessionListItem[]> = {};
+        for (const [parentCacheKey, items] of Object.entries(prev)) {
+          const filtered = items.filter(
+            (item) => (item.session.key || item.session.session_key) !== sessionKey,
+          );
+          if (filtered.length !== items.length) changed = true;
+          next[parentCacheKey] = filtered;
+        }
+        return changed ? next : prev;
+      });
+      if (
+        activeBTWDrawerTargetRef.current?.rootId === rootID &&
+        activeBTWDrawerTargetRef.current?.sessionKey === sessionKey
+      ) {
+        setActiveBTWDrawerTarget(null);
+      }
       bumpCacheVersion();
       void loadSessionsForRoot(rootID, { replace: true, force: true });
     } catch (error) {
@@ -8100,6 +8319,7 @@ export function App({ onGoHome }: AppProps) {
       if (!activeRoot || !sessionKey || !queueId) return;
       const cacheKey = rootSessionKey(activeRoot, sessionKey);
       const previousQueue = queuedMessagesBySessionRef.current[cacheKey] || [];
+      const targetQueueItem = previousQueue.find((item) => item.id === queueId);
       const nextQueue = previousQueue.filter((item) => item.id !== queueId);
       queuedMessagesBySessionRef.current[cacheKey] = nextQueue;
       if (!optimisticDequeuedIdsRef.current[cacheKey]) {
@@ -8107,15 +8327,427 @@ export function App({ onGoHome }: AppProps) {
       }
       optimisticDequeuedIdsRef.current[cacheKey].add(queueId);
       setQueueVersion((v) => v + 1);
+      const cachedSession = sessionCacheRef.current[cacheKey];
+      const targetAgentName =
+        (target as any)?.agent || (cachedSession as any)?.agent || "";
+      const targetAgentStatus = availableAgents.find(
+        (item) => item.name === targetAgentName,
+      );
+      const supportsSteer = resolveSupportsSteer({
+        session: cachedSession || (target as any),
+        agent: targetAgentStatus,
+        mode: (target as any)?.type || cachedSession?.type,
+      });
+      const isCurrentlyPending = !!(target as any)?.pending || !!cachedSession?.pending;
+      const requestId = sessionService.createRequestId("queue-send-now");
+      if (supportsSteer && isCurrentlyPending && targetQueueItem?.content) {
+        const now = new Date().toISOString();
+        pendingSteersByRequestRef.current[requestId] = {
+          id: requestId,
+          rootId: activeRoot,
+          sessionKey,
+          queueId,
+          queueItem: targetQueueItem,
+          content: targetQueueItem.content,
+        };
+        addPendingSteerForSession(activeRoot, sessionKey, {
+          id: requestId,
+          content: targetQueueItem.content,
+          timestamp: now,
+          queueId,
+          requestId,
+        });
+      }
       markSessionPending(activeRoot, sessionKey);
-      const sent = await sessionService.sendQueuedMessageNow(activeRoot, sessionKey, queueId);
+      const sent = await sessionService.sendQueuedMessageNow(
+        activeRoot,
+        sessionKey,
+        queueId,
+        requestId,
+      );
       if (!sent) {
+        delete pendingSteersByRequestRef.current[requestId];
+        removePendingSteerForSession(activeRoot, sessionKey, {
+          requestId,
+          id: requestId,
+        });
         optimisticDequeuedIdsRef.current[cacheKey]?.delete(queueId);
         queuedMessagesBySessionRef.current[cacheKey] = previousQueue;
         setQueueVersion((v) => v + 1);
       }
     },
-    [getInputSession, markSessionPending, rootSessionKey],
+    [
+      getInputSession,
+      markSessionPending,
+      rootSessionKey,
+      availableAgents,
+      addPendingSteerForSession,
+      removePendingSteerForSession,
+    ],
+  );
+
+  const handleCancelPendingSteer = useCallback(
+    (steer: { id?: string; requestId?: string; queueId?: string }) => {
+      const reqKey =
+        steer.requestId ||
+        Object.keys(pendingSteersByRequestRef.current).find((key) => {
+          const entry = pendingSteersByRequestRef.current[key];
+          return (
+            (steer.id && entry.id === steer.id) ||
+            (steer.queueId && entry.queueId === steer.queueId)
+          );
+        }) ||
+        "";
+      const pending = reqKey ? pendingSteersByRequestRef.current[reqKey] : undefined;
+      if (reqKey) {
+        sessionService.cancelPendingMessage(reqKey);
+        delete pendingSteersByRequestRef.current[reqKey];
+      }
+      const targetRoot = pending?.rootId || currentRootIdRef.current || "";
+      const targetSessionKey =
+        pending?.sessionKey ||
+        selectedSessionRef.current?.key ||
+        selectedSessionRef.current?.session_key ||
+        "";
+      if (targetRoot && targetSessionKey) {
+        removePendingSteerForSession(targetRoot, targetSessionKey, {
+          id: steer.id || pending?.id,
+          requestId: reqKey || steer.requestId,
+          queueId: steer.queueId || pending?.queueId,
+        });
+        const queueId = steer.queueId || pending?.queueId;
+        if (queueId) {
+          const cacheKey = rootSessionKey(targetRoot, targetSessionKey);
+          optimisticDequeuedIdsRef.current[cacheKey]?.delete(queueId);
+          if (pending?.queueItem) {
+            const currentQueue = queuedMessagesBySessionRef.current[cacheKey] || [];
+            if (!currentQueue.some((item) => item.id === queueId)) {
+              queuedMessagesBySessionRef.current[cacheKey] = [
+                pending.queueItem,
+                ...currentQueue,
+              ];
+              setQueueVersion((v) => v + 1);
+            }
+          }
+        }
+      }
+    },
+    [removePendingSteerForSession, rootSessionKey],
+  );
+
+  const handleEnterBTWMode = useCallback(
+    (anchorSeq?: number, quote?: string) => {
+      const target = getInputSession();
+      const parentKey = target?.key || target?.session_key || "";
+      if (!parentKey || parentKey.startsWith("pending-")) return;
+      setBTWMode({
+        active: true,
+        parentSessionKey: parentKey,
+        anchorSeq: anchorSeq && anchorSeq > 0 ? anchorSeq : undefined,
+        quote: quote?.trim() ? quote.trim() : undefined,
+      });
+    },
+    [getInputSession],
+  );
+
+  const handleExitBTWMode = useCallback(() => {
+    setBTWMode(null);
+  }, []);
+
+  const handleSendBTW = useCallback(
+    async (
+      question: string,
+      options?: { anchorSeq?: number; quote?: string },
+    ) => {
+      const activeRoot = currentRootIdRef.current;
+      const target = getInputSession();
+      const parentKey = target?.key || target?.session_key || "";
+      const trimmed = question.trim();
+      if (!activeRoot || !parentKey || !trimmed) return;
+      try {
+        const res = await sessionService.createBTWSession({
+          rootId: activeRoot,
+          sessionKey: parentKey,
+          question: trimmed,
+          anchorSeq: options?.anchorSeq,
+          quote: options?.quote,
+        });
+        const btwSessionKey = res.session_key || res.session?.key || "";
+        if (!btwSessionKey) return;
+        const now = new Date().toISOString();
+        const btwCacheKey = rootSessionKey(activeRoot, btwSessionKey);
+        const seededSession: Session = {
+          ...(res.session || {
+            key: btwSessionKey,
+            type: "chat",
+            name: trimmed.slice(0, 60),
+            created_at: now,
+            updated_at: now,
+          }),
+          key: btwSessionKey,
+          root_id: activeRoot,
+          parent_session_key: parentKey,
+          source_type: res.session?.source_type || "btw",
+          pending: true,
+          exchanges: [
+            {
+              role: "user",
+              content: trimmed,
+              timestamp: now,
+            },
+          ],
+        };
+        sessionCacheRef.current[btwCacheKey] = seededSession;
+        bumpCacheVersion();
+        const parsedBTW =
+          parseBTWSource(seededSession.source, seededSession.source_type) || {
+            type: "btw" as const,
+            anchor: res.anchor,
+          };
+        const parentCacheKey = rootSessionKey(activeRoot, parentKey);
+        const newListItem: BTWSessionListItem = {
+          session: seededSession,
+          btw: parsedBTW,
+          pending: true,
+          exchange_count: 1,
+          last_question: trimmed,
+          last_answer: "",
+        };
+        setBTWItemsByParent((prev) => {
+          const existing = prev[parentCacheKey] || [];
+          const filtered = existing.filter(
+            (item) => (item.session.key || item.session.session_key) !== btwSessionKey,
+          );
+          return {
+            ...prev,
+            [parentCacheKey]: [...filtered, newListItem],
+          };
+        });
+        const newest = sessionsRef.current[0]?.updated_at || "";
+        void loadSessionsForRoot(
+          activeRoot,
+          newest ? { afterTime: newest } : { replace: true },
+        );
+      } catch (err: any) {
+        const code = String(err?.code || "");
+        const message =
+          code === "btw_unsupported"
+            ? t("btw.errorUnsupported")
+            : code === "btw_no_completed_turn"
+              ? t("btw.errorNoCompletedTurn")
+              : code === "btw_busy"
+                ? t("btw.errorBusy")
+                : `${t("btw.errorCreateFailed")}: ${err?.message || String(err)}`;
+        reportError("session.create_failed", message);
+      }
+    },
+    [getInputSession, rootSessionKey, bumpCacheVersion, loadSessionsForRoot, t],
+  );
+
+  const handleOpenBTWDrawer = useCallback(
+    (btwSessionKey: string) => {
+      const activeRoot =
+        selectedSessionRef.current?.root_id || currentRootIdRef.current || "";
+      if (!activeRoot || !btwSessionKey) return;
+      setActiveBTWDrawerTarget({ rootId: activeRoot, sessionKey: btwSessionKey });
+      const cacheKey = rootSessionKey(activeRoot, btwSessionKey);
+      if (!sessionService.isSessionStreaming(btwSessionKey)) {
+        void syncSession(activeRoot, btwSessionKey, {
+          baseSession: sessionCacheRef.current[cacheKey] || null,
+        })
+          .then((result) => {
+            if (result.session) {
+              sessionCacheRef.current[cacheKey] = result.session;
+              bumpCacheVersion();
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [rootSessionKey, bumpCacheVersion],
+  );
+
+  const handleFollowUpBTW = useCallback(
+    async (btwSessionKey: string, question: string) => {
+      const targetRoot =
+        activeBTWDrawerTargetRef.current?.rootId ||
+        selectedSessionRef.current?.root_id ||
+        currentRootIdRef.current ||
+        "";
+      const trimmed = question.trim();
+      if (!targetRoot || !btwSessionKey || !trimmed) return;
+      const cacheKey = rootSessionKey(targetRoot, btwSessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      const now = new Date().toISOString();
+      const agentName =
+        cached?.agent || selectedSessionRef.current?.agent || "";
+      const nextSession: Session = {
+        ...(cached || {
+          key: btwSessionKey,
+          root_id: targetRoot,
+          type: "chat",
+          name: trimmed.slice(0, 60),
+          created_at: now,
+          updated_at: now,
+          source_type: "btw",
+        }),
+        pending: true,
+        updated_at: now,
+        exchanges: [
+          ...((cached?.exchanges || []) as Exchange[]),
+          {
+            role: "user",
+            content: trimmed,
+            timestamp: now,
+          },
+        ],
+      };
+      sessionCacheRef.current[cacheKey] = nextSession;
+      bumpCacheVersion();
+      setBTWItemsByParent((prev) => {
+        let changed = false;
+        const next: Record<string, BTWSessionListItem[]> = {};
+        for (const [parentCacheKey, items] of Object.entries(prev)) {
+          next[parentCacheKey] = items.map((item) => {
+            if ((item.session.key || item.session.session_key) !== btwSessionKey) {
+              return item;
+            }
+            changed = true;
+            return {
+              ...item,
+              pending: true,
+              last_question: trimmed,
+              last_answer: "",
+              session: { ...item.session, pending: true },
+            };
+          });
+        }
+        return changed ? next : prev;
+      });
+      await sessionService.sendMessage(
+        targetRoot,
+        btwSessionKey,
+        trimmed,
+        "chat",
+        agentName,
+        cached?.model || undefined,
+        cached?.mode || undefined,
+        cached?.effort || undefined,
+        cached?.fast_service || undefined,
+      );
+    },
+    [rootSessionKey, bumpCacheVersion],
+  );
+
+  const handleMergeBTWToMain = useCallback(
+    async (btwSessionKey: string) => {
+      const targetRoot =
+        activeBTWDrawerTargetRef.current?.rootId ||
+        selectedSessionRef.current?.root_id ||
+        currentRootIdRef.current ||
+        "";
+      if (!targetRoot || !btwSessionKey) return;
+      try {
+        const qa = await sessionService.getBTWQA(targetRoot, btwSessionKey, {
+          forMerge: true,
+        });
+        const mergeText = String(qa?.merge_text || "").trim();
+        if (!mergeText) {
+          reportError("session.sync_failed", t("btw.errorMergeFailed"));
+          return;
+        }
+        setEditDraftRequest({
+          id: Date.now(),
+          content: mergeText,
+          mode: "append",
+        });
+        setActiveBTWDrawerTarget(null);
+      } catch (err: any) {
+        const code = String(err?.code || "");
+        const msg =
+          code === "btw_busy"
+            ? t("btw.errorBusy")
+            : `${t("btw.errorMergeFailed")}: ${err?.message || String(err)}`;
+        reportError("session.sync_failed", msg);
+      }
+    },
+    [t],
+  );
+
+  const handleDetachBTW = useCallback(
+    async (btwSessionKey: string) => {
+      const targetRoot =
+        activeBTWDrawerTargetRef.current?.rootId ||
+        selectedSessionRef.current?.root_id ||
+        currentRootIdRef.current ||
+        "";
+      if (!targetRoot || !btwSessionKey) return;
+      const cacheKey = rootSessionKey(targetRoot, btwSessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      const listMatch = sessionsRef.current.find(
+        (item) => (item.key || item.session_key) === btwSessionKey,
+      );
+      const btwListMatch = Object.values(btwItemsByParent)
+        .flat()
+        .find((item) => (item.session.key || item.session.session_key) === btwSessionKey);
+      const sessionItem =
+        listMatch ||
+        toSessionItem(targetRoot, cached || btwListMatch?.session);
+      if (!sessionItem) return;
+      await handleDetachSession(sessionItem);
+    },
+    [btwItemsByParent, handleDetachSession, rootSessionKey],
+  );
+
+  const handleDeleteBTW = useCallback(
+    (btwSessionKey: string) => {
+      const targetRoot =
+        activeBTWDrawerTargetRef.current?.rootId ||
+        selectedSessionRef.current?.root_id ||
+        currentRootIdRef.current ||
+        "";
+      if (!targetRoot || !btwSessionKey) return;
+      const cacheKey = rootSessionKey(targetRoot, btwSessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      const listMatch = sessionsRef.current.find(
+        (item) => (item.key || item.session_key) === btwSessionKey,
+      );
+      const btwListMatch = Object.values(btwItemsByParent)
+        .flat()
+        .find((item) => (item.session.key || item.session.session_key) === btwSessionKey);
+      const sessionItem =
+        listMatch ||
+        toSessionItem(targetRoot, cached || btwListMatch?.session);
+      if (!sessionItem) return;
+      handleDeleteSession(sessionItem);
+    },
+    [btwItemsByParent, handleDeleteSession, rootSessionKey],
+  );
+
+  const handleOpenBTWSession = useCallback(
+    (btwSessionKey: string) => {
+      const targetRoot =
+        activeBTWDrawerTargetRef.current?.rootId ||
+        selectedSessionRef.current?.root_id ||
+        currentRootIdRef.current ||
+        "";
+      if (!targetRoot || !btwSessionKey) return;
+      const cacheKey = rootSessionKey(targetRoot, btwSessionKey);
+      const cached = sessionCacheRef.current[cacheKey];
+      const listMatch = sessionsRef.current.find(
+        (item) => (item.key || item.session_key) === btwSessionKey,
+      );
+      const btwListMatch = Object.values(btwItemsByParent)
+        .flat()
+        .find((item) => (item.session.key || item.session.session_key) === btwSessionKey);
+      const sessionItem =
+        listMatch ||
+        toSessionItem(targetRoot, cached || btwListMatch?.session);
+      if (!sessionItem) return;
+      setActiveBTWDrawerTarget(null);
+      void handleSelectSession(sessionItem);
+    },
+    [btwItemsByParent, handleSelectSession, rootSessionKey],
   );
 
   const currentSelectionSource = useMemo(() => {
@@ -10535,10 +11167,12 @@ export function App({ onGoHome }: AppProps) {
       // draft: doing so switches the main view to that older session and
       // leaves the new session without the optimistic user exchange.
       const pending = pendingBySessionRef.current[ck];
+      const cachedStreamSession = sessionCacheRef.current[ck];
+      const isBTWStream = isBTWSession(cachedStreamSession);
       const boundKey = boundSessionByRootRef.current[activeRoot] || "";
       const suppressedAutoBindKey =
         suppressedAutoBindSessionByRootRef.current[activeRoot] || "";
-      if (streamKey !== suppressedAutoBindKey && !boundKey) {
+      if (!isBTWStream && streamKey !== suppressedAutoBindKey && !boundKey) {
         if (suppressedAutoBindKey && streamKey !== suppressedAutoBindKey) {
           suppressedAutoBindSessionByRootRef.current[activeRoot] = null;
         }
@@ -10657,6 +11291,49 @@ export function App({ onGoHome }: AppProps) {
 	                }
               : undefined,
           );
+          {
+            const latestBTW = sessionCacheRef.current[ck];
+            const btwParentKey = latestBTW?.parent_session_key || "";
+            if (latestBTW && btwParentKey && isBTWSession(latestBTW)) {
+              const exchanges = Array.isArray(latestBTW.exchanges)
+                ? latestBTW.exchanges
+                : [];
+              let latestAnswer = "";
+              for (let i = exchanges.length - 1; i >= 0; i -= 1) {
+                const ex = exchanges[i];
+                if (ex?.role === "assistant" || ex?.role === "agent") {
+                  latestAnswer = String(ex.content || "");
+                  break;
+                }
+              }
+              const parentCk = rootSessionKey(activeRoot, btwParentKey);
+              setBTWItemsByParent((prev) => {
+                const list = prev[parentCk];
+                if (!list || list.length === 0) return prev;
+                let changed = false;
+                const nextList = list.map((item) => {
+                  if ((item.session.key || item.session.session_key) !== streamKey) {
+                    return item;
+                  }
+                  if (item.last_answer === latestAnswer && item.pending === true) {
+                    return item;
+                  }
+                  changed = true;
+                  return {
+                    ...item,
+                    pending: true,
+                    last_answer: latestAnswer,
+                    session: { ...item.session, pending: true },
+                  };
+                });
+                return changed ? { ...prev, [parentCk]: nextList } : prev;
+              });
+            }
+          }
+          updateDrawerIfShowingStream();
+          break;
+        case "steer_user":
+          confirmSteerForSession(activeRoot, streamKey, event.data || {});
           updateDrawerIfShowingStream();
           break;
         case "thought_chunk":
@@ -11284,6 +11961,39 @@ export function App({ onGoHome }: AppProps) {
         case "session.accepted": {
           const requestId =
             typeof payload?.request_id === "string" ? payload.request_id : "";
+          const pendingSteer = requestId
+            ? pendingSteersByRequestRef.current[requestId]
+            : undefined;
+          if (pendingSteer) {
+            delete pendingSteersByRequestRef.current[requestId];
+            if (payload?.steered === true && payload?.steer) {
+              confirmSteerForSession(
+                pendingSteer.rootId,
+                pendingSteer.sessionKey,
+                payload.steer,
+              );
+            } else {
+              removePendingSteerForSession(
+                pendingSteer.rootId,
+                pendingSteer.sessionKey,
+                {
+                  id: pendingSteer.id,
+                  requestId,
+                  queueId: pendingSteer.queueId,
+                },
+              );
+              if (pendingSteer.queueId) {
+                const ck = rootSessionKey(
+                  pendingSteer.rootId,
+                  pendingSteer.sessionKey,
+                );
+                optimisticDequeuedIdsRef.current[ck]?.delete(
+                  pendingSteer.queueId,
+                );
+              }
+            }
+            break;
+          }
           const pending = pendingRequestRef.current[requestId];
           if (!requestId || !pending) {
             console.warn("[session/ws] accepted_without_pending", { requestId, payloadSessionKey: typeof payload?.session_key === "string" ? payload.session_key : null });
@@ -11361,9 +12071,77 @@ export function App({ onGoHome }: AppProps) {
           }
           break;
         }
+        case "session.steer.accepted": {
+          const requestId =
+            typeof payload?.request_id === "string" ? payload.request_id : "";
+          const pendingSteer = requestId
+            ? pendingSteersByRequestRef.current[requestId]
+            : undefined;
+          if (pendingSteer) {
+            delete pendingSteersByRequestRef.current[requestId];
+          }
+          const rootID =
+            (typeof payload?.root_id === "string" && payload.root_id) ||
+            pendingSteer?.rootId ||
+            "";
+          const sessionKey =
+            (typeof payload?.session_key === "string" && payload.session_key) ||
+            pendingSteer?.sessionKey ||
+            "";
+          if (rootID && sessionKey) {
+            if (payload?.steered === true && payload?.steer) {
+              confirmSteerForSession(rootID, sessionKey, payload.steer);
+            } else if (pendingSteer) {
+              removePendingSteerForSession(rootID, sessionKey, {
+                id: pendingSteer.id,
+                requestId,
+                queueId: pendingSteer.queueId,
+              });
+            }
+          }
+          break;
+        }
         case "session.error": {
           const requestId =
             typeof payload?.request_id === "string" ? payload.request_id : "";
+          const pendingSteer = requestId
+            ? pendingSteersByRequestRef.current[requestId]
+            : undefined;
+          if (pendingSteer) {
+            delete pendingSteersByRequestRef.current[requestId];
+            removePendingSteerForSession(
+              pendingSteer.rootId,
+              pendingSteer.sessionKey,
+              {
+                id: pendingSteer.id,
+                requestId,
+                queueId: pendingSteer.queueId,
+              },
+            );
+            if (pendingSteer.queueId) {
+              const ck = rootSessionKey(
+                pendingSteer.rootId,
+                pendingSteer.sessionKey,
+              );
+              optimisticDequeuedIdsRef.current[ck]?.delete(
+                pendingSteer.queueId,
+              );
+              if (pendingSteer.queueItem) {
+                const currentQueue = queuedMessagesBySessionRef.current[ck] || [];
+                if (!currentQueue.some((item) => item.id === pendingSteer.queueId)) {
+                  queuedMessagesBySessionRef.current[ck] = [
+                    pendingSteer.queueItem,
+                    ...currentQueue,
+                  ];
+                  setQueueVersion((v) => v + 1);
+                }
+              }
+            }
+            if (typeof payload?.error_message === "string" && payload.error_message) {
+              reportError("session.sync_failed", payload.error_message);
+            }
+            break;
+          }
           const pending = requestId
             ? pendingRequestRef.current[requestId]
             : null;
@@ -11453,7 +12231,42 @@ export function App({ onGoHome }: AppProps) {
               playCompletionSound();
             }
             setMultiProjectSessionPending(rootID, sessionKey, false);
+            removePendingSteerForSession(rootID, sessionKey, { allPending: true });
             handleSessionStreamDone(rootID, sessionKey);
+            if (cachedSession && isBTWSession(cachedSession) && cachedSession.parent_session_key) {
+              const parentKey = String(cachedSession.parent_session_key);
+              const parentCk = rootSessionKey(rootID, parentKey);
+              setBTWItemsByParent((prev) => {
+                const list = prev[parentCk];
+                if (!list) return prev;
+                return {
+                  ...prev,
+                  [parentCk]: list.map((item) =>
+                    (item.session.key || item.session.session_key) === sessionKey
+                      ? { ...item, pending: false, session: { ...item.session, pending: false } }
+                      : item,
+                  ),
+                };
+              });
+              if (!replayedDone) {
+                void loadBTWSessionsForParent(rootID, parentKey);
+                if (
+                  activeBTWDrawerTargetRef.current?.rootId === rootID &&
+                  activeBTWDrawerTargetRef.current?.sessionKey === sessionKey
+                ) {
+                  void syncSession(rootID, sessionKey, {
+                    baseSession: sessionCacheRef.current[doneCacheKey] || null,
+                  })
+                    .then((res) => {
+                      if (res.session) {
+                        sessionCacheRef.current[doneCacheKey] = res.session;
+                        bumpCacheVersion();
+                      }
+                    })
+                    .catch(() => {});
+                }
+              }
+            }
             if (!replayedDone) {
               // The turn is persisted by now. Re-sync the visible session so
               // streamed (seq-less) messages get their server seqs; otherwise
@@ -11859,6 +12672,14 @@ export function App({ onGoHome }: AppProps) {
                   typeof payload.session.source === "string"
                     ? payload.session.source
                     : (cached as any).source,
+                source_type:
+                  typeof payload.session.source_type === "string"
+                    ? payload.session.source_type
+                    : (cached as any).source_type,
+                supports_steer:
+                  typeof payload.session.supports_steer === "boolean"
+                    ? payload.session.supports_steer
+                    : (cached as any).supports_steer,
                 task_id:
                   typeof payload.session.task_id === "string"
                     ? payload.session.task_id
@@ -11925,6 +12746,14 @@ export function App({ onGoHome }: AppProps) {
                         typeof payload.session.source === "string"
                           ? payload.session.source
                           : (prev as any).source,
+                      source_type:
+                        typeof payload.session.source_type === "string"
+                          ? payload.session.source_type
+                          : (prev as any).source_type,
+                      supports_steer:
+                        typeof payload.session.supports_steer === "boolean"
+                          ? payload.session.supports_steer
+                          : (prev as any).supports_steer,
                       task_id:
                         typeof payload.session.task_id === "string"
                           ? payload.session.task_id
@@ -11947,6 +12776,36 @@ export function App({ onGoHome }: AppProps) {
               if (latest) {
                 setDrawerSessionForRoot(rootID, latest);
               }
+            }
+            if (
+              isBTWSession(payload.session) &&
+              typeof payload.session.parent_session_key === "string" &&
+              payload.session.parent_session_key &&
+              typeof payload.session.pending === "boolean"
+            ) {
+              const parentCk = rootSessionKey(
+                rootID,
+                payload.session.parent_session_key,
+              );
+              const nextPending = payload.session.pending;
+              setBTWItemsByParent((prev) => {
+                const list = prev[parentCk];
+                if (!list) return prev;
+                let changed = false;
+                const nextList = list.map((item) => {
+                  if ((item.session.key || item.session.session_key) !== sessionKey) {
+                    return item;
+                  }
+                  if (item.pending === nextPending) return item;
+                  changed = true;
+                  return {
+                    ...item,
+                    pending: nextPending,
+                    session: { ...item.session, pending: nextPending },
+                  };
+                });
+                return changed ? { ...prev, [parentCk]: nextList } : prev;
+              });
             }
             const relatedWorktreePath =
               typeof payload.session.related_worktree?.path === "string"
@@ -12070,6 +12929,9 @@ export function App({ onGoHome }: AppProps) {
     appendTaskUpdateForSession,
     appendPlanUpdateForSession,
     appendCompactNoticeForSession,
+    confirmSteerForSession,
+    removePendingSteerForSession,
+    loadBTWSessionsForParent,
     applyLiveContextWindow,
     clearSessionStale,
     markSessionPending,
@@ -12462,6 +13324,25 @@ export function App({ onGoHome }: AppProps) {
     if (attachedFileContextRef.current?.pinned) return;
     handleClearFileContext();
   }, [actionBarSessionKey, handleClearFileContext]);
+
+  useEffect(() => {
+    setBTWMode((prev) => {
+      if (!prev) return prev;
+      if (!actionBarSessionKey || prev.parentSessionKey !== actionBarSessionKey) {
+        return null;
+      }
+      return prev;
+    });
+  }, [actionBarSessionKey]);
+
+  const actionBarSessionSnapshot = useMemo(() => {
+    void cacheVersion;
+    if (!actionBarSession) return null;
+    const root =
+      ((actionBarSession as any)?.root_id as string | undefined) ||
+      currentRootId;
+    return getSessionSnapshot(root, actionBarSession as any) || actionBarSession;
+  }, [actionBarSession, cacheVersion, currentRootId, getSessionSnapshot]);
 
   const actionBarInputHistory = sessionInputHistory(
     getSessionSnapshot(
@@ -13277,6 +14158,52 @@ export function App({ onGoHome }: AppProps) {
     return changed ? next : sessions;
   }, [sessions, taskWorktreeByTaskId]);
   const selectedSessionRootId = selectedSession?.root_id || currentRootId || "";
+  const selectedSessionKey =
+    selectedSessionSnapshot?.key ||
+    selectedSessionSnapshot?.session_key ||
+    selectedSession?.key ||
+    selectedSession?.session_key ||
+    "";
+  const selectedSessionParentCacheKey =
+    selectedSessionRootId && selectedSessionKey
+      ? rootSessionKey(selectedSessionRootId, selectedSessionKey)
+      : "";
+  const selectedSessionBTWItems = selectedSessionParentCacheKey
+    ? btwItemsByParent[selectedSessionParentCacheKey] || []
+    : [];
+  const selectedSessionSupportsBTW = Boolean(
+    selectedSessionSnapshot &&
+      normalizeMode(selectedSessionSnapshot.type) === "chat" &&
+      !isBTWSession(selectedSessionSnapshot) &&
+      isBTWAgentSupported(selectedSessionSnapshot.agent),
+  );
+  useEffect(() => {
+    if (
+      !selectedSessionRootId ||
+      !selectedSessionKey ||
+      selectedSessionKey.startsWith("pending-")
+    ) {
+      return;
+    }
+    if (
+      normalizeMode(selectedSessionSnapshot?.type || selectedSession?.type) !==
+        "chat" ||
+      isBTWSession(selectedSessionSnapshot || selectedSession)
+    ) {
+      return;
+    }
+    void loadBTWSessionsForParent(selectedSessionRootId, selectedSessionKey);
+  }, [
+    selectedSessionRootId,
+    selectedSessionKey,
+    selectedSessionSnapshot?.type,
+    selectedSessionSnapshot?.source,
+    selectedSessionSnapshot?.source_type,
+    selectedSession?.type,
+    selectedSession?.source,
+    selectedSession?.source_type,
+    loadBTWSessionsForParent,
+  ]);
   const selectedSessionForViewer = useMemo(() => {
     if (!selectedSessionSnapshot) return null;
     if (selectedSessionSnapshot.related_worktree?.path) {
@@ -13329,7 +14256,12 @@ export function App({ onGoHome }: AppProps) {
       onOpenSubagentBackgroundTask={handleOpenSubagentBackgroundTask}
       onRenameSession={selectedSessionSnapshot ? (name) => handleRenameSession(selectedSessionSnapshot, name) : undefined}
       onDeleteSession={selectedSessionSnapshot ? () => void handleDeleteSession(selectedSessionSnapshot) : undefined}
-      onDetachSession={selectedSessionSnapshot?.parent_session_key ? () => void handleDetachSession(selectedSessionSnapshot) : undefined}
+      onDetachSession={
+        selectedSessionSnapshot?.parent_session_key &&
+        !(isBTWSession(selectedSessionSnapshot) && selectedSessionSnapshot.pending)
+          ? () => void handleDetachSession(selectedSessionSnapshot)
+          : undefined
+      }
       onHandoffPack={selectedSessionSnapshot ? () => handleHandoffPack(selectedSessionSnapshot) : undefined}
       onScheduledTask={selectedSessionSnapshot ? () => openSessionScheduledTask(selectedSessionSnapshot) : undefined}
       agents={availableAgents}
@@ -13380,6 +14312,14 @@ export function App({ onGoHome }: AppProps) {
           independent,
         )
       }
+      onCancelPendingSteer={handleCancelPendingSteer}
+      supportsBTW={selectedSessionSupportsBTW}
+      btwItems={selectedSessionBTWItems}
+      onStartBTWFromMessage={(seq, quote) => handleEnterBTWMode(seq, quote)}
+      onOpenBTWDrawer={handleOpenBTWDrawer}
+      onOpenBTWSession={handleOpenBTWSession}
+      onMergeBTWToMain={(sessionKey) => void handleMergeBTWToMain(sessionKey)}
+      onDeleteBTW={handleDeleteBTW}
       viewportControllerRef={mainSessionViewportRef}
       pendingViewportRestore={pendingMainSessionRestore}
       onViewportRestoreApplied={handleMainSessionRestoreApplied}
@@ -16613,6 +17553,8 @@ export function App({ onGoHome }: AppProps) {
                 const root = currentRootIdRef.current;
                 if (!root) return;
                 setPendingPlanMode(false);
+                setBTWMode(null);
+                setActiveBTWDrawerTarget(null);
                 selectedSessionRef.current = null;
                 currentSessionRef.current = null;
                 selectedSessionByRootRef.current[root] = null;
@@ -16685,7 +17627,27 @@ export function App({ onGoHome }: AppProps) {
               onOverlayHeightChange={setActionBarOverlayHeight}
               currentRootId={currentRootId}
               currentRootIsGitRepo={managedRootByIdRef.current[currentRootId || ""]?.is_git_repo === true}
-              currentSession={actionBarSession ? { ...actionBarSession, name: actionBarSession.name || "", type: normalizeMode(actionBarSession.type), agent: actionBarSession.agent || "" } : null}
+              currentSession={
+                actionBarSessionSnapshot
+                  ? {
+                      ...actionBarSessionSnapshot,
+                      key:
+                        (actionBarSessionSnapshot as any).key ||
+                        (actionBarSessionSnapshot as any).session_key ||
+                        "",
+                      name: actionBarSessionSnapshot.name || "",
+                      type: normalizeMode(actionBarSessionSnapshot.type),
+                      agent: actionBarSessionSnapshot.agent || "",
+                      supports_steer: (actionBarSessionSnapshot as any).supports_steer,
+                      source: (actionBarSessionSnapshot as any).source,
+                      source_type: (actionBarSessionSnapshot as any).source_type,
+                    }
+                  : null
+              }
+              btwMode={btwMode}
+              onEnterBTWMode={handleEnterBTWMode}
+              onExitBTWMode={handleExitBTWMode}
+              onSendBTW={handleSendBTW}
               pendingPlanMode={pendingPlanMode}
               attachedFileContext={attachedFileContext}
               editDraftRequest={editDraftRequest}
@@ -16783,6 +17745,32 @@ export function App({ onGoHome }: AppProps) {
                     independent,
                   )
                 }
+                onCancelPendingSteer={handleCancelPendingSteer}
+                supportsBTW={Boolean(
+                  drawerSessionSnapshot &&
+                    normalizeMode(drawerSessionSnapshot.type) === "chat" &&
+                    !isBTWSession(drawerSessionSnapshot) &&
+                    isBTWAgentSupported(drawerSessionSnapshot.agent),
+                )}
+                btwItems={
+                  currentRootId &&
+                  (drawerSessionSnapshot?.key || drawerSessionSnapshot?.session_key)
+                    ? btwItemsByParent[
+                        rootSessionKey(
+                          currentRootId,
+                          String(
+                            drawerSessionSnapshot.key ||
+                              drawerSessionSnapshot.session_key,
+                          ),
+                        )
+                      ] || []
+                    : []
+                }
+                onStartBTWFromMessage={(seq, quote) => handleEnterBTWMode(seq, quote)}
+                onOpenBTWDrawer={handleOpenBTWDrawer}
+                onOpenBTWSession={handleOpenBTWSession}
+                onMergeBTWToMain={(sessionKey) => void handleMergeBTWToMain(sessionKey)}
+                onDeleteBTW={handleDeleteBTW}
               />
             ) : (
               <div style={{ padding: "40px", textAlign: "center" }}>
@@ -16800,6 +17788,38 @@ export function App({ onGoHome }: AppProps) {
         onClose={closeDeleteSessionDialog}
         onConfirm={(keepChildren) => performDeleteSession(deleteSessionTarget, keepChildren)}
       />}
+      <BTWDrawer
+        open={Boolean(activeBTWDrawerTarget)}
+        rootId={activeBTWDrawerTarget?.rootId || currentRootId}
+        session={
+          activeBTWDrawerTarget
+            ? ((void cacheVersion,
+                sessionCacheRef.current[
+                  rootSessionKey(
+                    activeBTWDrawerTarget.rootId,
+                    activeBTWDrawerTarget.sessionKey,
+                  )
+                ]) || null)
+            : null
+        }
+        btwItem={
+          activeBTWDrawerTarget
+            ? Object.values(btwItemsByParent)
+                .flat()
+                .find(
+                  (item) =>
+                    (item.session.key || item.session.session_key) ===
+                    activeBTWDrawerTarget.sessionKey,
+                ) || null
+            : null
+        }
+        onClose={() => setActiveBTWDrawerTarget(null)}
+        onSendFollowUp={handleFollowUpBTW}
+        onDetach={handleDetachBTW}
+        onMergeToMain={handleMergeBTWToMain}
+        onDelete={handleDeleteBTW}
+        onOpenAsSession={handleOpenBTWSession}
+      />
       <HandoffPackDialog
         session={handoffPackSession}
         onClose={() => setHandoffPackSession(null)}

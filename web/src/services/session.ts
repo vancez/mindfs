@@ -2,6 +2,12 @@ import { appURL, wsURL } from "./base";
 import { protectedAPIReady, protectedFetch, protectedJSON } from "./api";
 import { bootstrapService } from "./bootstrap";
 import { e2eeService } from "./e2ee";
+import type { SteerUserAux, SteerUserEvent } from "./steer";
+import type {
+  BTWCreateResponse,
+  BTWQAResponse,
+  BTWSessionListItem,
+} from "./btw";
 
 // Session service for managing agent sessions
 
@@ -97,6 +103,7 @@ export type ExchangeAux = {
   tasks?: TaskListUpdate | null;
   plan?: PlanUpdate | null;
   compact?: CompactNotice | null;
+  steer_user?: SteerUserAux | null;
 };
 
 export type Session = {
@@ -108,6 +115,8 @@ export type Session = {
   parent_session_key?: string;
   parent_tool_call_id?: string;
   source?: string;
+  source_type?: string;
+  supports_steer?: boolean;
   task_id?: string;
   agent?: string;
   model?: string;
@@ -151,6 +160,7 @@ export type Session = {
     tasksUpdate?: TaskListUpdate;
     planUpdate?: PlanUpdate;
     compactNotice?: CompactNotice;
+    steerUser?: SteerUserAux;
     pending_ack?: boolean;
   }>;
 };
@@ -200,6 +210,7 @@ export type SessionSearchHit = {
   parent_session_key?: string;
   parent_tool_call_id?: string;
   source?: string;
+  source_type?: string;
   task_id?: string;
   agent?: string;
   model?: string;
@@ -290,6 +301,7 @@ export type StreamEvent = { event_cursor?: string } & (
   | { type: "task_update"; data: TaskListUpdate }
   | { type: "plan_update"; data: PlanUpdate }
   | { type: "compact_notice"; data: CompactNotice }
+  | { type: "steer_user"; data: SteerUserEvent }
   | { type: "recovery"; data: { message: string } }
   | {
       type: "context_update";
@@ -377,6 +389,12 @@ type PendingAnswerQuestionRequest = {
   timer: number;
 };
 
+type PendingBTWCreateRequest = {
+  resolve: (result: BTWCreateResponse) => void;
+  reject: (err: Error & { code?: string }) => void;
+  timer: number;
+};
+
 class SessionService {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<SessionEventHandler>>();
@@ -385,6 +403,7 @@ class SessionService {
   private eventCursors = new Map<string, string>();
   private pendingMessages = new Map<string, PendingMessage>();
   private answerQuestionRequests = new Map<string, PendingAnswerQuestionRequest>();
+  private btwCreateRequests = new Map<string, PendingBTWCreateRequest>();
   private listeners = new Set<(event: SessionServiceEvent) => void>();
   private reconnectTimer: number | null = null;
   private connectTimeoutTimer: number | null = null;
@@ -669,6 +688,9 @@ class SessionService {
       for (const requestId of Array.from(this.answerQuestionRequests.keys())) {
         this.resolveAnswerQuestionRequest(requestId, false);
       }
+      for (const requestId of Array.from(this.btwCreateRequests.keys())) {
+        this.rejectBTWCreateRequest(requestId, "ws_closed", "WebSocket connection closed");
+      }
       const openedAt = this.socketOpenedAt;
       this.socketOpenedAt = 0;
       // Only reset the backoff for connections that stayed up long enough to
@@ -920,7 +942,7 @@ class SessionService {
       this.resolveAnswerQuestionRequest(requestId, true);
       return;
     }
-    if (type === "session.accepted") {
+    if (type === "session.accepted" || type === "session.steer.accepted") {
       const requestId =
         typeof payload.request_id === "string"
           ? payload.request_id
@@ -930,10 +952,29 @@ class SessionService {
       if (requestId) {
         this.pendingMessages.delete(requestId);
       }
+    } else if (type === "session.btw.created") {
+      const requestId =
+        typeof payload.request_id === "string"
+          ? payload.request_id
+          : typeof msg.id === "string"
+            ? msg.id
+            : "";
+      if (requestId) {
+        this.resolveBTWCreateRequest(requestId, payload as unknown as BTWCreateResponse);
+      }
     } else if (type === "session.error" && typeof msg.id === "string") {
       this.resolveAnswerQuestionRequest(msg.id, false);
+      const errCode = typeof msg.error?.code === "string" ? msg.error.code : "";
+      const errMessage = typeof msg.error?.message === "string" ? msg.error.message : "Request failed";
+      this.rejectBTWCreateRequest(msg.id, errCode, errMessage);
       this.pendingMessages.delete(msg.id);
       payload.request_id = msg.id;
+      if (errCode) {
+        payload.error_code = errCode;
+      }
+      if (errMessage) {
+        payload.error_message = errMessage;
+      }
     }
     this.emitDecrypted(type, sessionKey, payload, msg);
   }
@@ -1352,19 +1393,210 @@ class SessionService {
     });
   }
 
-  async sendQueuedMessageNow(rootId: string, sessionKey: string, queueId: string): Promise<boolean> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !rootId || !sessionKey || !queueId) {
+  async sendQueuedMessageNow(
+    rootId: string,
+    sessionKey: string,
+    queueId?: string,
+    requestId?: string,
+  ): Promise<boolean> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !rootId || !sessionKey) {
       return false;
     }
-    return this.sendWSMessage({
+    const message: Record<string, unknown> = {
       id: this.createRequestId("queue-send-now"),
       type: "session.queue.send_now",
       payload: {
         root_id: rootId,
         session_key: sessionKey,
-        queue_id: queueId,
+        ...(queueId ? { queue_id: queueId } : {}),
       },
+    };
+    if (requestId) {
+      message.id = requestId;
+    }
+    return this.sendWSMessage(message);
+  }
+
+  cancelPendingMessage(requestId: string): boolean {
+    if (!requestId) return false;
+    return this.pendingMessages.delete(requestId);
+  }
+
+  async steerMessage(
+    rootId: string,
+    sessionKey: string,
+    content: string,
+    options?: {
+      agent?: string;
+      model?: string;
+      agentMode?: string;
+      effort?: string;
+      fastService?: string;
+      type?: SessionType;
+      context?: Record<string, unknown>;
+      fallbackToQueue?: boolean;
+      requestId?: string;
+    },
+  ): Promise<{ sent: boolean; requestId: string }> {
+    const requestId = options?.requestId || this.createRequestId("steer");
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !rootId || !sessionKey || !content.trim()) {
+      return { sent: false, requestId };
+    }
+    const msg = {
+      id: requestId,
+      type: "session.steer",
+      payload: {
+        root_id: rootId,
+        session_key: sessionKey,
+        content,
+        agent: options?.agent,
+        model: options?.model,
+        agent_mode: options?.agentMode,
+        effort: options?.effort,
+        fast_service: options?.fastService,
+        type: options?.type,
+        context: options?.context,
+        fallback_to_queue: options?.fallbackToQueue ?? true,
+      },
+    };
+    this.pendingMessages.set(requestId, { id: requestId, message: msg });
+    const sent = await this.sendWSMessage(msg);
+    if (!sent) {
+      this.pendingMessages.delete(requestId);
+    }
+    return { sent, requestId };
+  }
+
+  private resolveBTWCreateRequest(requestId: string, result: BTWCreateResponse) {
+    if (!requestId) return;
+    const pending = this.btwCreateRequests.get(requestId);
+    if (!pending) return;
+    this.btwCreateRequests.delete(requestId);
+    window.clearTimeout(pending.timer);
+    pending.resolve(result);
+  }
+
+  private rejectBTWCreateRequest(requestId: string, code: string, message: string) {
+    if (!requestId) return;
+    const pending = this.btwCreateRequests.get(requestId);
+    if (!pending) return;
+    this.btwCreateRequests.delete(requestId);
+    window.clearTimeout(pending.timer);
+    const err = new Error(message || code || "btw_failed") as Error & { code?: string };
+    if (code) err.code = code;
+    pending.reject(err);
+  }
+
+  async createBTWSession(params: {
+    rootId: string;
+    sessionKey: string;
+    question: string;
+    anchorSeq?: number;
+    quote?: string;
+    selection?: Record<string, unknown>;
+  }): Promise<BTWCreateResponse> {
+    const payload = {
+      root_id: params.rootId,
+      session_key: params.sessionKey,
+      question: params.question,
+      ...(params.anchorSeq && params.anchorSeq > 0 ? { anchor_seq: params.anchorSeq } : {}),
+      ...(params.quote ? { quote: params.quote } : {}),
+      ...(params.selection ? { selection: params.selection } : {}),
+    };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const requestId = this.createRequestId("btw");
+      const msg = {
+        id: requestId,
+        type: "session.btw.create",
+        payload,
+      };
+      const responsePromise = new Promise<BTWCreateResponse>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          this.btwCreateRequests.delete(requestId);
+          const err = new Error("BTW request timed out") as Error & { code?: string };
+          err.code = "timeout";
+          reject(err);
+        }, 20000);
+        this.btwCreateRequests.set(requestId, { resolve, reject, timer });
+      });
+      const sent = await this.sendWSMessage(msg);
+      if (sent) {
+        return responsePromise;
+      }
+      this.rejectBTWCreateRequest(requestId, "ws_send_failed", "Failed to send BTW request");
+    }
+
+    const res = await protectedFetch(appURL("/api/sessions/btw"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
     });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(
+        typeof body?.error === "string"
+          ? body.error
+          : typeof body?.message === "string"
+            ? body.message
+            : `HTTP ${res.status}`,
+      ) as Error & { code?: string; status?: number };
+      if (typeof body?.code === "string") err.code = body.code;
+      err.status = res.status;
+      throw err;
+    }
+    return body as BTWCreateResponse;
+  }
+
+  async listBTWSessions(
+    rootId: string,
+    parentSessionKey: string,
+    options?: { limit?: number; beforeTime?: string },
+  ): Promise<BTWSessionListItem[]> {
+    if (!rootId || !parentSessionKey) return [];
+    try {
+      const params = new URLSearchParams({ root: rootId });
+      if (typeof options?.limit === "number" && options.limit > 0) {
+        params.set("limit", String(options.limit));
+      }
+      if (options?.beforeTime) {
+        params.set("before_time", options.beforeTime);
+      }
+      const data = await protectedJSON<{ items?: BTWSessionListItem[] }>(
+        appURL(`/api/sessions/${encodeURIComponent(parentSessionKey)}/btw`, params),
+      );
+      return Array.isArray(data?.items) ? data.items : [];
+    } catch (err) {
+      console.error("[Session] Failed to list BTW sessions:", err);
+      return [];
+    }
+  }
+
+  async getBTWQA(
+    rootId: string,
+    sessionKey: string,
+    options?: { forMerge?: boolean },
+  ): Promise<BTWQAResponse> {
+    const params = new URLSearchParams({ root: rootId });
+    if (options?.forMerge) {
+      params.set("for_merge", "1");
+    }
+    const res = await protectedFetch(
+      appURL(`/api/sessions/${encodeURIComponent(sessionKey)}/btw/qa`, params),
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(
+        typeof body?.error === "string"
+          ? body.error
+          : typeof body?.message === "string"
+            ? body.message
+            : `HTTP ${res.status}`,
+      ) as Error & { code?: string; status?: number };
+      if (typeof body?.code === "string") err.code = body.code;
+      err.status = res.status;
+      throw err;
+    }
+    return body as BTWQAResponse;
   }
 
   async answerQuestion(
@@ -1525,7 +1757,7 @@ class SessionService {
   async fetchChildSessions(
     rootId: string,
     parentSessionKey: string,
-    options?: { beforeTime?: string; limit?: number; throwOnError?: boolean },
+    options?: { beforeTime?: string; limit?: number; sourceType?: string; throwOnError?: boolean },
   ): Promise<Session[]> {
     try {
       const params = new URLSearchParams({
@@ -1537,6 +1769,9 @@ class SessionService {
       }
       if (typeof options?.limit === "number" && options.limit > 0) {
         params.set("limit", String(options.limit));
+      }
+      if (options?.sourceType) {
+        params.set("source_type", options.sourceType);
       }
       const data = await protectedJSON<any[]>(appURL("/api/sessions/children", params));
       return Array.isArray(data) ? data : [];
@@ -2209,6 +2444,11 @@ function withSessionMeta(
       typeof (incoming as any).plan_mode === "boolean"
         ? (incoming as any).plan_mode
         : !!(base as any).plan_mode,
+    supports_steer:
+      typeof incoming.supports_steer === "boolean"
+        ? incoming.supports_steer
+        : base.supports_steer,
+    source_type: preferIncomingText(incoming.source_type, base.source_type),
     name: preferIncomingText(incoming.name, base.name) || "",
     exchanges: Array.isArray(incoming.exchanges) ? [...incoming.exchanges] : [],
     exchange_aux: cloneExchangeAux(incoming.exchange_aux || base.exchange_aux),

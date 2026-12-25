@@ -58,6 +58,8 @@ import {
   getLastFocusRegion,
   isFocusRegionTrackingInstalled,
 } from "../services/focusRegion";
+import { groupBTWItemsByAnchor, type BTWSessionListItem } from "../services/btw";
+import { BTWInlineCard } from "./BTWInlineCard";
 
 type SessionItem = {
   key?: string;
@@ -91,6 +93,8 @@ type SessionItem = {
   }>;
   closed_at?: string;
   source?: string;
+  source_type?: string;
+  supports_steer?: boolean;
   parent_session_key?: string;
   related_files?: RelatedFile[];
   related_worktree?: RelatedWorktree | null;
@@ -135,6 +139,18 @@ type SessionViewerProps = SessionHeaderActions & {
   }) => boolean | void | Promise<boolean | void>;
   onEditUserMessage?: (content: string) => void;
   onForkAgentMessage?: (seq: number, independent: boolean) => void | Promise<void>;
+  onCancelPendingSteer?: (steer: {
+    id?: string;
+    requestId?: string;
+    queueId?: string;
+  }) => void;
+  supportsBTW?: boolean;
+  btwItems?: BTWSessionListItem[];
+  onStartBTWFromMessage?: (seq: number, quote?: string) => void;
+  onOpenBTWDrawer?: (sessionKey: string) => void;
+  onOpenBTWSession?: (sessionKey: string) => void;
+  onMergeBTWToMain?: (sessionKey: string) => void;
+  onDeleteBTW?: (sessionKey: string) => void;
   targetSeqRequestKey?: string | number;
   agents?: AgentStatus[];
   composerOverlayInset?: number;
@@ -1770,6 +1786,14 @@ function SessionViewerInner({
   onAskUserAnswer,
   onEditUserMessage,
   onForkAgentMessage,
+  onCancelPendingSteer,
+  supportsBTW = false,
+  btwItems,
+  onStartBTWFromMessage,
+  onOpenBTWDrawer,
+  onOpenBTWSession,
+  onMergeBTWToMain,
+  onDeleteBTW,
   agents,
   composerOverlayInset = 0,
   onRenameSession,
@@ -3849,16 +3873,22 @@ function SessionViewerInner({
     });
   }, [timeline]);
 
+  const btwCardsByTimelineIndex = useMemo(
+    () => groupBTWItemsByAnchor(btwItems || [], timeline),
+    [btwItems, timeline],
+  );
+
   const userMessageSummaries = useMemo(
     () =>
       timeline
         .filter(
-          (item): item is TimelineItem & { type: "user_text"; id: string; content: string } =>
-            item.type === "user_text",
+          (item): item is TimelineItem & { type: "user_text" | "steer_user"; id: string; content: string } =>
+            item.type === "user_text" || item.type === "steer_user",
         )
         .map((item, index) => ({
           id: item.id || `user-${index}`,
           index: index + 1,
+          isSteer: item.type === "steer_user",
           summary: normalizeUserMessageSummary(item.content || "", t("session.emptyMessage")),
         })),
     [timeline, t],
@@ -5291,6 +5321,130 @@ function SessionViewerInner({
         </div>
       );
     }
+    if (item.type === "steer_user") {
+      const isPendingSteer = item.status === "pending";
+      const steerTime = formatTime(item.timestamp, locale);
+      return (
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          data-user-message-index={entry?.userIndex}
+          data-steer-user="1"
+          data-steer-status={item.status}
+          style={{
+            marginTop: spacing,
+            alignSelf: "flex-start",
+            width: "fit-content",
+            maxWidth: "min(92%, 640px)",
+            minWidth: 0,
+            ...(searchRowStyle || {}),
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+              padding: "7px 11px",
+              borderRadius: "10px",
+              border: isPendingSteer
+                ? "1px dashed color-mix(in srgb, var(--accent-color) 45%, transparent)"
+                : "1px solid color-mix(in srgb, var(--accent-color) 26%, transparent)",
+              borderLeft: isPendingSteer
+                ? "3px dashed color-mix(in srgb, var(--accent-color) 70%, transparent)"
+                : "3px solid var(--accent-color)",
+              background: isPendingSteer
+                ? "color-mix(in srgb, var(--accent-color) 5%, var(--panel-bg))"
+                : "color-mix(in srgb, var(--accent-color) 9%, var(--panel-bg))",
+              opacity: isPendingSteer ? 0.88 : 1,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                flexWrap: "wrap",
+                fontSize: "11px",
+                lineHeight: 1.2,
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "3px",
+                  padding: "1px 6px",
+                  borderRadius: "999px",
+                  background: "color-mix(in srgb, var(--accent-color) 16%, transparent)",
+                  color: "var(--accent-color)",
+                  fontWeight: 700,
+                }}
+              >
+                <span aria-hidden="true">↪</span>
+                <span>{t("session.steerBadge")}</span>
+              </span>
+              {isPendingSteer ? (
+                <span
+                  style={{
+                    color: "var(--text-secondary)",
+                    fontWeight: 600,
+                  }}
+                >
+                  {t("session.steerPending")}
+                </span>
+              ) : steerTime ? (
+                <span style={{ color: "var(--text-secondary)", fontVariantNumeric: "tabular-nums" }}>
+                  {steerTime}
+                </span>
+              ) : null}
+              {isPendingSteer && onCancelPendingSteer ? (
+                <button
+                  type="button"
+                  data-steer-withdraw="1"
+                  onClick={() =>
+                    onCancelPendingSteer({
+                      id: item.steerId,
+                      requestId: item.requestId,
+                      queueId: item.queueId,
+                    })
+                  }
+                  style={{
+                    marginLeft: "auto",
+                    height: "20px",
+                    padding: "0 7px",
+                    borderRadius: "6px",
+                    border: "1px solid var(--border-color)",
+                    background: "var(--content-bg)",
+                    color: "var(--text-secondary)",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("session.steerWithdraw")}
+                </button>
+              ) : null}
+            </div>
+            <div
+              style={{
+                fontSize: "13.5px",
+                lineHeight: 1.55,
+                color: "var(--text-primary)",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              <InlineTokenText
+                content={stripImageAttachmentTokens(item.content || "")}
+                highlightQuery={itemSearchQuery}
+                highlightActive={isActiveSessionSearchMatch}
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
     const isUser = item.type === "user_text";
     const assistantHighlightOccurrence =
       !isUser &&
@@ -5377,6 +5531,13 @@ function SessionViewerInner({
       item.persisted === true &&
       Number(item.seq || 0) > 0 &&
       !!onForkAgentMessage;
+    const canStartBTWFromMessage =
+      !isUser &&
+      item.persisted === true &&
+      Number(item.seq || 0) > 0 &&
+      !!supportsBTW &&
+      !!onStartBTWFromMessage;
+    const btwCardsForRow = !isUser ? btwCardsByTimelineIndex.get(idx) : undefined;
     const canEditInPlace = isUser && idx === latestUserIndex && !item.pendingAck && !!item.timestamp && session?.type === "chat" && !(session as any)?.closed_at;
     const isEditing = isUser && editingMessage?.timestamp === item.timestamp && editingMessage?.original === item.content;
     return (
@@ -5894,6 +6055,49 @@ function SessionViewerInner({
                       <ForkIcon />
                     </ForkSessionButton>
                   ) : null}
+                  {canStartBTWFromMessage ? (
+                    <button
+                      type="button"
+                      data-btw-anchor-action="1"
+                      onClick={() => {
+                        const seq = Number(item.seq || 0);
+                        if (seq > 0) {
+                          const quote = assistantMarkdownContent
+                            .replace(/\s+/g, " ")
+                            .trim()
+                            .slice(0, 160);
+                          onStartBTWFromMessage?.(seq, quote || undefined);
+                        }
+                      }}
+                      style={{
+                        ...userMetaButtonStyle,
+                        width: "auto",
+                        padding: "0 5px",
+                        gap: "3px",
+                        fontSize: "10.5px",
+                        fontWeight: 600,
+                      }}
+                      aria-label={t("btw.askFromMessage")}
+                      title={t("btw.askFromMessage")}
+                    >
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                        <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                        <line x1="12" y1="17" x2="12.01" y2="17" />
+                      </svg>
+                      <span>{t("btw.askFromMessage")}</span>
+                    </button>
+                  ) : null}
                   {visibleReplyInfo.agent && <AgentIcon
                     agentName={item.agent || ""}
                     style={{ width: "12px", height: "12px", flexShrink: 0, opacity: 0.5 }}
@@ -5968,6 +6172,20 @@ function SessionViewerInner({
                 )}
               </span>
             )}
+            {btwCardsForRow && btwCardsForRow.length > 0 ? (
+              <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: "6px", marginTop: "2px" }}>
+                {btwCardsForRow.map((btwItem) => (
+                  <BTWInlineCard
+                    key={btwItem.session.key || btwItem.session.session_key}
+                    item={btwItem}
+                    onExpand={(key) => onOpenBTWDrawer?.(key)}
+                    onOpenSession={onOpenBTWSession}
+                    onMergeToMain={onMergeBTWToMain}
+                    onDelete={onDeleteBTW}
+                  />
+                ))}
+              </div>
+            ) : null}
           </div>
         )}
       </div>
@@ -7213,17 +7431,44 @@ function SessionViewerInner({
                               <span
                                 title={item.summary}
                                 style={{
-                                  display: "block",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "5px",
                                   minWidth: 0,
                                   fontSize: "12px",
                                   lineHeight: "18px",
                                   color: "var(--text-primary)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
                                 }}
                               >
-                                {item.summary}
+                                {item.isSteer ? (
+                                  <span
+                                    aria-label={t("session.steerBadge")}
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      padding: "0 4px",
+                                      borderRadius: "4px",
+                                      background: "color-mix(in srgb, var(--accent-color) 14%, transparent)",
+                                      color: "var(--accent-color)",
+                                      fontSize: "10px",
+                                      fontWeight: 700,
+                                      lineHeight: "15px",
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    ↪
+                                  </span>
+                                ) : null}
+                                <span
+                                  style={{
+                                    minWidth: 0,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {item.summary}
+                                </span>
                               </span>
                             </button>
                           );
@@ -7336,5 +7581,13 @@ export const SessionViewer = memo(
     prev.onViewportRestoreApplied === next.onViewportRestoreApplied &&
     prev.locateToolCallRequest === next.locateToolCallRequest &&
     prev.onLocateToolCallHandled === next.onLocateToolCallHandled &&
-    prev.onOpenSubagentBackgroundTask === next.onOpenSubagentBackgroundTask,
+    prev.onOpenSubagentBackgroundTask === next.onOpenSubagentBackgroundTask &&
+    prev.supportsBTW === next.supportsBTW &&
+    prev.btwItems === next.btwItems &&
+    prev.onStartBTWFromMessage === next.onStartBTWFromMessage &&
+    prev.onOpenBTWDrawer === next.onOpenBTWDrawer &&
+    prev.onOpenBTWSession === next.onOpenBTWSession &&
+    prev.onMergeBTWToMain === next.onMergeBTWToMain &&
+    prev.onDeleteBTW === next.onDeleteBTW &&
+    prev.onCancelPendingSteer === next.onCancelPendingSteer,
 );

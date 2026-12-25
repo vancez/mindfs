@@ -10,6 +10,7 @@ import {
   type ToolCall,
   type TokenUsage,
 } from "../services/session";
+import type { SteerUserAux } from "../services/steer";
 import { translateNow } from "../i18n";
 
 export type ExchangeSelectionLike = {
@@ -42,6 +43,7 @@ type ExchangeLike = {
   tasksUpdate?: TaskListUpdate;
   planUpdate?: PlanUpdate;
   compactNotice?: CompactNotice;
+  steerUser?: SteerUserAux;
   pending_ack?: boolean;
   persisted?: boolean;
 };
@@ -74,7 +76,20 @@ export type TimelineItem =
   | { id: string; type: "todo"; todoUpdate: TodoUpdate; timestamp?: string }
   | { id: string; type: "tasks"; tasksUpdate: TaskListUpdate; timestamp?: string }
   | { id: string; type: "plan"; planUpdate: PlanUpdate; timestamp?: string }
-  | { id: string; type: "compact"; compactNotice: CompactNotice; timestamp?: string };
+  | { id: string; type: "compact"; compactNotice: CompactNotice; timestamp?: string }
+  | {
+      id: string;
+      type: "steer_user";
+      content: string;
+      status: "pending" | "sent";
+      steerId?: string;
+      requestId?: string;
+      queueId?: string;
+      selection?: ExchangeSelectionLike;
+      timestamp?: string;
+      seq?: number;
+      line?: number;
+    };
 
 type UseSessionStreamResult = {
   timeline: TimelineItem[];
@@ -334,6 +349,33 @@ function buildAssistantTimeline(
         timestamp: ex.timestamp,
       });
       segmentIndex += 1;
+    } else if (aux.steer_user) {
+      const steerContent = String(aux.steer_user.content || "");
+      if (steerContent.trim()) {
+        const steerId = aux.steer_user.id || undefined;
+        out.push({
+          id: steerId
+            ? exchangeScopedID("steer", index, steerId)
+            : stableTimelineID(
+                "steer",
+                index * 1000 + segmentIndex,
+                steerContent,
+                aux.steer_user.timestamp || ex.timestamp,
+                ex.agent,
+              ),
+          type: "steer_user",
+          content: steerContent,
+          status: aux.steer_user.status === "pending" ? "pending" : "sent",
+          steerId,
+          requestId: aux.steer_user.requestId,
+          queueId: aux.steer_user.queueId,
+          selection: aux.steer_user.selection,
+          timestamp: aux.steer_user.timestamp || ex.timestamp,
+          seq: ex.seq,
+          line: aux.line,
+        });
+        segmentIndex += 1;
+      }
     } else if (aux.toolcall) {
       const normalizedTool = settleToolCall(normalizeToolCall(aux.toolcall));
       if (!isTaskListToolCall(normalizedTool)) {
@@ -384,7 +426,7 @@ function buildAssistantTimeline(
   return out;
 }
 
-function buildBaseTimeline(
+export function buildBaseTimeline(
   exchanges: ExchangeLike[],
   exchangeAux: ExchangeAuxMapLike,
 ): TimelineItem[] {
@@ -506,6 +548,34 @@ function buildBaseTimeline(
         type: "compact",
         compactNotice: ex.compactNotice,
         timestamp: ex.timestamp,
+      });
+      continue;
+    }
+    if (role === "steer_user") {
+      const steer = ex.steerUser;
+      const steerContent = String(steer?.content || content || "");
+      if (!steerContent.trim()) continue;
+      const steerId = steer?.id || undefined;
+      out.push({
+        id: steerId
+          ? exchangeScopedID("steer", index, steerId)
+          : stableTimelineID(
+              "steer",
+              index,
+              steerContent,
+              steer?.timestamp || ex.timestamp,
+              ex.agent,
+            ),
+        type: "steer_user",
+        content: steerContent,
+        status: steer?.status === "pending" ? "pending" : "sent",
+        steerId,
+        requestId: steer?.requestId,
+        queueId: steer?.queueId,
+        selection: steer?.selection || ex.selection,
+        timestamp: steer?.timestamp || ex.timestamp,
+        seq: steer?.seq ?? ex.seq,
+        line: steer?.line,
       });
     }
   }
