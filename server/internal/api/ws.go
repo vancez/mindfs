@@ -846,9 +846,6 @@ func (h *WSHandler) handleSessionMessage(ctx context.Context, conn *websocket.Co
 			}
 		}
 	}
-	if requestID != "" {
-		h.sendWSAcceptedAt(conn, clientID, requestID, rootID, key, userTimestamp)
-	}
 	if h.AppContext != nil {
 		streamHub.BindSessionClient(key, clientID)
 	}
@@ -876,13 +873,27 @@ func (h *WSHandler) handleSessionMessage(ctx context.Context, conn *websocket.Co
 		ClientCtx:       clientCtx,
 		ExcludeClientID: clientID,
 	}
-	h.submitSessionMessage(job)
+	// session.accepted is sent with the server's actual queue decision: the
+	// sender's local pending flag may be stale at a turn boundary, so it needs
+	// to know whether the message was queued or started a turn directly.
+	h.submitSessionMessageWithDecision(job, func(queued bool) {
+		if requestID != "" {
+			h.sendWSAcceptedMessage(conn, clientID, requestID, rootID, key, userTimestamp, queued)
+		}
+	})
 	requestSucceeded = true
 }
 
 // Both transports use the same queue and execution lifecycle. The HTTP request
 // context must not cancel the agent turn when the accepted response is sent.
 func (h *WSHandler) submitSessionMessage(job sessionMessageJob) bool {
+	return h.submitSessionMessageWithDecision(job, nil)
+}
+
+// submitSessionMessageWithDecision is submitSessionMessage with an optional
+// onDecision callback invoked once with the queue decision right before the
+// message is either queued behind an active turn or starts a new turn.
+func (h *WSHandler) submitSessionMessageWithDecision(job sessionMessageJob, onDecision func(queued bool)) bool {
 	streamHub := h.AppContext.GetSessionStreamHub()
 	if job.SessionType != session.TypeCommand {
 		queue, queued := streamHub.reserveOrQueueSessionMessage(job.RootID, job.Key, job.SessionName, QueuedUserMessage{
@@ -890,11 +901,17 @@ func (h *WSHandler) submitSessionMessage(job sessionMessageJob) bool {
 		})
 		if queued {
 			streamHub.BroadcastSessionQueueUpdated(job.RootID, job.Key, queue)
+			if onDecision != nil {
+				onDecision(true)
+			}
 			return true
 		}
 	}
 	if queue, changed := streamHub.UnfreezeQueuedSessionMessages(job.Key); changed {
 		streamHub.BroadcastSessionQueueUpdated(job.RootID, job.Key, queue)
+	}
+	if onDecision != nil {
+		onDecision(false)
 	}
 	go h.runSessionMessage(job)
 	return false
@@ -1757,6 +1774,26 @@ func (h *WSHandler) sendWSAcceptedAt(conn *websocket.Conn, clientID, requestID, 
 		"request_id":  requestID,
 		"root_id":     rootID,
 		"session_key": sessionKey,
+	}
+	if !timestamp.IsZero() {
+		payload["timestamp"] = timestamp.UTC()
+	}
+	resp := WSResponse{
+		ID:      requestID,
+		Type:    "session.accepted",
+		Payload: payload,
+	}
+	_ = h.writeWSJSON(clientID, conn, resp)
+}
+
+// sendWSAcceptedMessage reports the server's queue decision for a
+// session.message request in addition to the accepted acknowledgement.
+func (h *WSHandler) sendWSAcceptedMessage(conn *websocket.Conn, clientID, requestID, rootID, sessionKey string, timestamp time.Time, queued bool) {
+	payload := map[string]any{
+		"request_id":  requestID,
+		"root_id":     rootID,
+		"session_key": sessionKey,
+		"queued":      queued,
 	}
 	if !timestamp.IsZero() {
 		payload["timestamp"] = timestamp.UTC()

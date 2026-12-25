@@ -787,6 +787,7 @@ type PendingSend = {
   requestId?: string;
   sessionKey?: string;
   tempKey?: string;
+  queueSend?: boolean;
 };
 type SessionQueueItem = QueuedUserMessage;
 type ViewerSelection = {
@@ -7836,6 +7837,7 @@ export function App({ onGoHome }: AppProps) {
         requestId,
         sessionKey: sendSessionKey || undefined,
         tempKey,
+        queueSend: isQueueSend,
       };
       if (sendSessionKey && !isQueueSend) {
         const ck = rootSessionKey(activeRoot, sendSessionKey);
@@ -12277,23 +12279,68 @@ export function App({ onGoHome }: AppProps) {
               sessionCacheRef.current[cacheKey] || null,
             );
           }
+          const serverQueued =
+            typeof payload?.queued === "boolean" ? payload.queued : undefined;
+          const dropOptimisticUser =
+            serverQueued === true && pending.queueSend === false;
           const markAccepted = (
             sess: Session | SessionItem | null | undefined,
           ): Session | null => {
             if (!sess) return null;
-            const exchanges = Array.isArray((sess as any).exchanges)
-              ? ((sess as any).exchanges as Exchange[]).map((exchange) =>
-                  exchange.pending_ack === true &&
-                  exchange.content === pending.message &&
-                  exchange.timestamp === pending.timestamp
-                    ? {
-                        ...exchange,
-                        timestamp: acceptedTimestamp,
-                        pending_ack: false,
-                      }
-                    : exchange,
-                )
+            let exchanges = Array.isArray((sess as any).exchanges)
+              ? ((sess as any).exchanges as Exchange[])
+                  .filter(
+                    (exchange) =>
+                      !(
+                        dropOptimisticUser &&
+                        exchange.role === "user" &&
+                        exchange.pending_ack === true &&
+                        exchange.content === pending.message &&
+                        exchange.timestamp === pending.timestamp
+                      ),
+                  )
+                  .map((exchange) =>
+                    exchange.pending_ack === true &&
+                    exchange.content === pending.message &&
+                    exchange.timestamp === pending.timestamp
+                      ? {
+                          ...exchange,
+                          timestamp: acceptedTimestamp,
+                          pending_ack: false,
+                        }
+                      : exchange,
+                  )
               : [];
+            if (
+              serverQueued === false &&
+              pending.queueSend === true &&
+              !exchanges.some(
+                (exchange) =>
+                  exchange.role === "user" &&
+                  exchange.content === pending.message &&
+                  exchange.timestamp === acceptedTimestamp,
+              )
+            ) {
+              // The client skipped its optimistic bubble because it believed
+              // the session was still busy, but the previous turn had just
+              // finished and the server started this message directly. The
+              // sender is excluded from the echoed session.user_message, so
+              // append the accepted user exchange locally to keep it visible.
+              exchanges = [
+                ...exchanges,
+                {
+                  role: "user",
+                  agent: pending.agent,
+                  model: pending.model || "",
+                  mode: pending.agentMode || "",
+                  effort: pending.effort || "",
+                  fast_service: pending.fastService || "",
+                  content: pending.message,
+                  timestamp: acceptedTimestamp,
+                  pending_ack: false,
+                } as Exchange,
+              ];
+            }
             return {
               ...(sess as any),
               exchanges,

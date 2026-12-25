@@ -641,6 +641,12 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   assert.match(sessionViewerSrc, /steerImageAttachments\.map\(\(attachment\) =>/);
   assert.match(sessionViewerSrc, /data-btw-anchor-action="1"/);
 
+  // session.accepted reports the server's queue decision so a send at the
+  // turn boundary keeps its user bubble (or drops a false optimistic one)
+  assert.match(appSrc, /queueSend: isQueueSend/);
+  assert.match(appSrc, /serverQueued === false[\s\S]{0,200}pending\.queueSend === true/);
+  assert.match(appSrc, /dropOptimisticUser =[\s\S]{0,120}serverQueued === true && pending\.queueSend === false/);
+
   // SessionList renders BTW badge and disables detach while BTW is pending
   assert.match(sessionListSrc, /data-session-btw-badge="1"/);
   assert.match(sessionListSrc, /disabled=\{isBTWSess && !!session\.pending\}/);
