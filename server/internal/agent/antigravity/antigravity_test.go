@@ -2506,3 +2506,49 @@ func TestSubagentToolTaskDedupedAgainstUpstreamChildTask(t *testing.T) {
 		t.Fatalf("merged tasks = %#v, want only upstream child task", merged)
 	}
 }
+
+func TestResolveStepIndexForTurnOutOfRangeAndInProgress(t *testing.T) {
+	completedSteps := []TrajectoryStep{
+		{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_RUNNING"},
+	}
+
+	// Turn 1 is completed even while turn 2 is running.
+	stepIdx, err := resolveStepIndexForTurn(completedSteps, 1)
+	if err != nil {
+		t.Fatalf("turn 1 err: %v", err)
+	}
+	if stepIdx != 1 {
+		t.Fatalf("turn 1 stepIdx = %d, want 1", stepIdx)
+	}
+
+	// Turn 2 is still running and must error rather than clamping to the tail.
+	if _, err := resolveStepIndexForTurn(completedSteps, 2); err == nil {
+		t.Fatal("expected error for in-progress final turn 2, got nil")
+	}
+
+	// Turn 3 is out of range and must error rather than clamping to len(steps)-1.
+	if _, err := resolveStepIndexForTurn(completedSteps, 3); err == nil {
+		t.Fatal("expected error for out-of-range turn 3, got nil")
+	}
+
+	// Trajectory with no user turns must error rather than clamping.
+	noUserSteps := []TrajectoryStep{
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_DONE"},
+	}
+	if _, err := resolveStepIndexForTurn(noUserSteps, 1); err == nil {
+		t.Fatal("expected error for trajectory without user turns, got nil")
+	}
+
+	// Once turn 2 completes, resolving turn 2 returns step 3.
+	completedSteps[3].Status = "CORTEX_STEP_STATUS_DONE"
+	stepIdx, err = resolveStepIndexForTurn(completedSteps, 2)
+	if err != nil {
+		t.Fatalf("completed turn 2 err: %v", err)
+	}
+	if stepIdx != 3 {
+		t.Fatalf("completed turn 2 stepIdx = %d, want 3", stepIdx)
+	}
+}

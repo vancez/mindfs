@@ -53,14 +53,20 @@ type WSHandler struct {
 }
 
 type requestReservation struct {
-	key   string
-	token uint64
-	at    time.Time
+	key         string
+	token       uint64
+	at          time.Time
+	done        chan struct{}
+	lookupKey   string
+	lookupToken uint64
 }
 
 type requestReservationEntry struct {
-	at    time.Time
-	token uint64
+	at       time.Time
+	token    uint64
+	done     chan struct{}
+	doneOnce *sync.Once
+	response *WSResponse
 }
 
 type StreamEvent struct {
@@ -1254,8 +1260,8 @@ func sessionRuntimeRootPath(current *session.Session) string {
 	if current == nil {
 		return ""
 	}
-	if btwSrc, ok := usecase.ParseBTWSource(current.Source); ok && strings.TrimSpace(btwSrc.RuntimeRootPath) != "" {
-		return strings.TrimSpace(btwSrc.RuntimeRootPath)
+	if btwRoot := usecase.BTWRuntimeRootPath(current.Source); btwRoot != "" {
+		return btwRoot
 	}
 	if current.RelatedWorktree == nil {
 		return ""
@@ -1498,12 +1504,63 @@ func (h *WSHandler) reserveRequest(clientID string, req WSRequest) (requestReser
 		}
 	}
 	if entry, exists := h.requests[key]; exists {
-		return requestReservation{at: entry.at}, false
+		return requestReservation{
+			at:          entry.at,
+			done:        entry.done,
+			lookupKey:   key,
+			lookupToken: entry.token,
+		}, false
 	}
 	h.requestToken++
-	reservation := requestReservation{key: key, token: h.requestToken, at: now}
-	h.requests[key] = requestReservationEntry{at: now, token: reservation.token}
+	done := make(chan struct{})
+	reservation := requestReservation{
+		key:         key,
+		token:       h.requestToken,
+		at:          now,
+		done:        done,
+		lookupKey:   key,
+		lookupToken: h.requestToken,
+	}
+	h.requests[key] = requestReservationEntry{
+		at:       now,
+		token:    reservation.token,
+		done:     done,
+		doneOnce: &sync.Once{},
+	}
 	return reservation, true
+}
+
+// completeRequestResponse caches the terminal response for a reserved request
+// and unblocks any concurrent duplicate waiters with the same request ID.
+func (h *WSHandler) completeRequestResponse(reservation requestReservation, resp WSResponse) {
+	if reservation.key == "" {
+		return
+	}
+	h.requestMu.Lock()
+	defer h.requestMu.Unlock()
+	entry, exists := h.requests[reservation.key]
+	if !exists || entry.token != reservation.token {
+		return
+	}
+	copied := resp
+	entry.response = &copied
+	h.requests[reservation.key] = entry
+	if entry.doneOnce != nil && entry.done != nil {
+		entry.doneOnce.Do(func() { close(entry.done) })
+	}
+}
+
+func (h *WSHandler) cachedRequestResponse(reservation requestReservation) (WSResponse, bool) {
+	if reservation.lookupKey == "" {
+		return WSResponse{}, false
+	}
+	h.requestMu.Lock()
+	defer h.requestMu.Unlock()
+	entry, exists := h.requests[reservation.lookupKey]
+	if !exists || entry.token != reservation.lookupToken || entry.response == nil {
+		return WSResponse{}, false
+	}
+	return *entry.response, true
 }
 
 // releaseRequest removes a failed request's reservation so a retry with the
@@ -1519,6 +1576,9 @@ func (h *WSHandler) releaseRequest(reservation requestReservation) {
 		return
 	}
 	delete(h.requests, reservation.key)
+	if entry.doneOnce != nil && entry.done != nil {
+		entry.doneOnce.Do(func() { close(entry.done) })
+	}
 }
 
 func (h *WSHandler) writeWSJSON(clientID string, conn *websocket.Conn, resp WSResponse) error {

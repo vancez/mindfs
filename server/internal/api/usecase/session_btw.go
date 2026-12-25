@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	SessionSourceTypeBTW = "btw"
+	SessionSourceTypeBTW         = "btw"
+	SessionSourceTypeBTWDetached = "btw_detached"
 
 	maxBTWQuoteRunes = 4000
 	maxBTWNameRunes  = 80
@@ -56,6 +57,14 @@ type BTWSource struct {
 }
 
 func ParseBTWSource(source string) (BTWSource, bool) {
+	parsed, ok := parseAnyBTWSource(source)
+	if !ok || strings.TrimSpace(parsed.Type) != SessionSourceTypeBTW {
+		return BTWSource{}, false
+	}
+	return parsed, true
+}
+
+func parseAnyBTWSource(source string) (BTWSource, bool) {
 	trimmed := strings.TrimSpace(source)
 	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
 		return BTWSource{}, false
@@ -64,10 +73,12 @@ func ParseBTWSource(source string) (BTWSource, bool) {
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
 		return BTWSource{}, false
 	}
-	if strings.TrimSpace(parsed.Type) != SessionSourceTypeBTW {
+	switch strings.TrimSpace(parsed.Type) {
+	case SessionSourceTypeBTW, SessionSourceTypeBTWDetached:
+		return parsed, true
+	default:
 		return BTWSource{}, false
 	}
-	return parsed, true
 }
 
 func IsBTWSession(s *session.Session) bool {
@@ -78,21 +89,42 @@ func IsBTWSession(s *session.Session) bool {
 	return ok
 }
 
+// IsBTWOrDetachedSession reports whether s originated as a /btw fork (whether
+// still attached or already promoted via DetachSession). Both skip external
+// delta sync so parent history and parent subagents never backfill into them.
+func IsBTWOrDetachedSession(s *session.Session) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := parseAnyBTWSource(s.Source)
+	return ok
+}
+
+// BTWRuntimeRootPath returns the inherited worktree runtime root path stored
+// in a /btw (or detached /btw) session's Source JSON, if any.
+func BTWRuntimeRootPath(source string) string {
+	parsed, ok := parseAnyBTWSource(source)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(parsed.RuntimeRootPath)
+}
+
+func detachBTWSource(source string) (string, bool) {
+	parsed, ok := ParseBTWSource(source)
+	if !ok {
+		return "", false
+	}
+	parsed.Type = SessionSourceTypeBTWDetached
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
 func ParseSessionSourceType(source string) string {
-	trimmed := strings.TrimSpace(source)
-	if trimmed == "" {
-		return ""
-	}
-	if strings.HasPrefix(trimmed, "{") {
-		var parsed struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
-			return strings.TrimSpace(parsed.Type)
-		}
-		return ""
-	}
-	return trimmed
+	return session.ParseSourceType(source)
 }
 
 type CreateBTWSessionInput struct {
@@ -135,23 +167,23 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 	if err != nil {
 		return CreateBTWSessionOutput{}, err
 	}
-	parent, err := manager.Get(ctx, parentKey, 0)
+	parent, err := manager.GetSnapshot(ctx, parentKey, 0)
 	if err != nil {
 		return CreateBTWSessionOutput{}, err
 	}
 	if parent.Type != session.TypeChat {
 		return CreateBTWSessionOutput{}, errors.New("btw requires a chat session")
 	}
-	target, agentTurnIndex, err := resolveBTWAnchor(parent, in.AnchorSeq)
+	if parent.ClosedAt != nil {
+		return CreateBTWSessionOutput{}, errors.New("btw requires an open chat session")
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, parent.Key, 0)
 	if err != nil {
 		return CreateBTWSessionOutput{}, err
 	}
-	agentName := strings.TrimSpace(target.Agent)
-	if agentName == "" {
-		agentName = strings.TrimSpace(session.InferAgentFromSession(parent))
-	}
-	if agentName == "" {
-		return CreateBTWSessionOutput{}, errors.New("agent not found for btw parent session")
+	agentName, err := resolveBTWParentAgent(parent, auxBySeq, in.AnchorSeq)
+	if err != nil {
+		return CreateBTWSessionOutput{}, err
 	}
 	pool := s.Registry.GetAgentPool()
 	if pool == nil {
@@ -176,11 +208,17 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 		return CreateBTWSessionOutput{}, fmt.Errorf("agent %q does not support fork point resolution: %w", agentName, ErrBTWUnsupported)
 	}
 	runtimeRoot := resolveParentRuntimeRootPath(root.RootPath, parent)
-	forkPoint, err := resolver.ResolveForkPointByAgentTurnIndex(ctx, agenttypes.ResolveForkPointInput{
-		RootPath:       runtimeRoot,
-		AgentSessionID: binding.AgentSessionID,
-		AgentTurnIndex: agentTurnIndex,
-	})
+	target, agentTurnIndex, forkPoint, err := resolveBTWAnchorAndForkPoint(
+		ctx,
+		parent,
+		auxBySeq,
+		agentName,
+		in.AnchorSeq,
+		runtimeRoot,
+		binding.AgentSessionID,
+		importer,
+		resolver,
+	)
 	if err != nil {
 		return CreateBTWSessionOutput{}, err
 	}
@@ -272,8 +310,10 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 		_ = manager.Delete(ctx, created.Key)
 		return CreateBTWSessionOutput{}, err
 	}
-	out, err := manager.Get(ctx, created.Key, 0)
+	out, err := manager.GetSnapshot(ctx, created.Key, 0)
 	if err != nil {
+		pool.Close(poolSessionKey)
+		_ = manager.Delete(ctx, created.Key)
 		return CreateBTWSessionOutput{}, err
 	}
 	log.Printf("[session/btw] created root=%s parent=%s child=%s agent=%s anchor_seq=%d turn=%d source_agent_session=%s fork_agent_session=%s",
@@ -314,32 +354,355 @@ func validateBTWAgentSupport(pool *agent.Pool, agentName string) error {
 	}
 }
 
-func resolveBTWAnchor(parent *session.Session, anchorSeq int) (session.Exchange, int, error) {
+type btwAnchorCandidate struct {
+	SubstantiveTurnIndex int
+	NativeTurnIndex      int
+	LatestExchange       session.Exchange
+	Exchanges            []session.Exchange
+	UserContent          string
+	AgentContent         string
+}
+
+type nativeCompletedTurn struct {
+	TurnIndex    int
+	UserContent  string
+	AgentContent string
+}
+
+func resolveBTWParentAgent(parent *session.Session, auxBySeq map[int][]session.ExchangeAux, anchorSeq int) (string, error) {
 	if parent == nil {
-		return session.Exchange{}, 0, errors.New("session required")
+		return "", errors.New("session required")
 	}
 	if anchorSeq > 0 {
-		return resolveForkTarget(parent, anchorSeq)
-	}
-	latestAgentSeq := 0
-	for i := len(parent.Exchanges) - 1; i >= 0; i-- {
-		ex := parent.Exchanges[i]
-		if ex.Seq > 0 && isAgentExchangeRole(ex.Role) {
-			latestAgentSeq = ex.Seq
-			break
+		found := false
+		var target session.Exchange
+		for _, ex := range parent.Exchanges {
+			if ex.Seq == anchorSeq {
+				target = ex
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", errors.New("message not found")
+		}
+		if !isAgentExchangeRole(target.Role) {
+			return "", errors.New("fork target must be an agent message")
+		}
+		if agentName := strings.TrimSpace(target.Agent); agentName != "" {
+			return agentName, nil
 		}
 	}
-	if latestAgentSeq <= 0 {
-		return session.Exchange{}, 0, ErrBTWNoCompletedTurn
+	for i := len(parent.Exchanges) - 1; i >= 0; i-- {
+		ex := parent.Exchanges[i]
+		if !isAgentExchangeRole(ex.Role) || !isSubstantiveAgentExchange(ex, auxBySeq) {
+			continue
+		}
+		if agentName := strings.TrimSpace(ex.Agent); agentName != "" {
+			return agentName, nil
+		}
 	}
-	return resolveForkTarget(parent, latestAgentSeq)
+	if agentName := strings.TrimSpace(session.InferAgentFromSession(parent)); agentName != "" {
+		return agentName, nil
+	}
+	return "", ErrBTWNoCompletedTurn
+}
+
+func isSubstantiveAgentExchange(ex session.Exchange, auxBySeq map[int][]session.ExchangeAux) bool {
+	if !isAgentExchangeRole(ex.Role) {
+		return false
+	}
+	if strings.TrimSpace(ex.Content) != "" {
+		return true
+	}
+	return len(auxBySeq[ex.Seq]) > 0
+}
+
+// buildBTWAnchorCandidates extracts substantive agent turns for agentName from
+// parent's exchanges, skipping empty/failed agent exchanges (no text and no
+// persisted aux) and grouping consecutive agent exchanges with no intervening
+// user message (such as out-of-turn background replies) into a single turn to
+// mirror native importer turn boundaries.
+func buildBTWAnchorCandidates(parent *session.Session, auxBySeq map[int][]session.ExchangeAux, agentName string) []btwAnchorCandidate {
+	if parent == nil {
+		return nil
+	}
+	agentName = strings.TrimSpace(agentName)
+	candidates := make([]btwAnchorCandidate, 0)
+	sawUserSinceLastAgent := true
+	lastUserContent := ""
+	for _, ex := range parent.Exchanges {
+		role := strings.ToLower(strings.TrimSpace(ex.Role))
+		if role == "user" {
+			sawUserSinceLastAgent = true
+			lastUserContent = strings.TrimSpace(ex.Content)
+			continue
+		}
+		if !isAgentExchangeRole(role) {
+			continue
+		}
+		exAgent := strings.TrimSpace(ex.Agent)
+		if agentName != "" && exAgent != "" && exAgent != agentName {
+			continue
+		}
+		if !isSubstantiveAgentExchange(ex, auxBySeq) {
+			continue
+		}
+		content := strings.TrimSpace(ex.Content)
+		if len(candidates) > 0 && !sawUserSinceLastAgent {
+			last := &candidates[len(candidates)-1]
+			last.LatestExchange = ex
+			last.Exchanges = append(last.Exchanges, ex)
+			if content != "" {
+				if last.AgentContent == "" {
+					last.AgentContent = content
+				} else {
+					last.AgentContent = strings.TrimSpace(last.AgentContent + "\n\n" + content)
+				}
+			}
+			continue
+		}
+		candidates = append(candidates, btwAnchorCandidate{
+			SubstantiveTurnIndex: len(candidates) + 1,
+			LatestExchange:       ex,
+			Exchanges:            []session.Exchange{ex},
+			UserContent:          lastUserContent,
+			AgentContent:         content,
+		})
+		sawUserSinceLastAgent = false
+	}
+	return candidates
+}
+
+func extractNativeCompletedTurns(exchanges []agenttypes.ImportedExchange) []nativeCompletedTurn {
+	turns := make([]nativeCompletedTurn, 0)
+	sawUserSinceLastAgent := true
+	lastUserContent := ""
+	for _, ex := range exchanges {
+		role := strings.ToLower(strings.TrimSpace(ex.Role))
+		if role == "user" {
+			sawUserSinceLastAgent = true
+			lastUserContent = strings.TrimSpace(ex.Content)
+			continue
+		}
+		if !isAgentExchangeRole(role) {
+			continue
+		}
+		content := strings.TrimSpace(ex.Content)
+		if content == "" && len(ex.Aux) == 0 {
+			continue
+		}
+		if len(turns) > 0 && !sawUserSinceLastAgent {
+			last := &turns[len(turns)-1]
+			if content != "" {
+				if last.AgentContent == "" {
+					last.AgentContent = content
+				} else {
+					last.AgentContent = strings.TrimSpace(last.AgentContent + "\n\n" + content)
+				}
+			}
+			continue
+		}
+		turns = append(turns, nativeCompletedTurn{
+			TurnIndex:    len(turns) + 1,
+			UserContent:  lastUserContent,
+			AgentContent: content,
+		})
+		sawUserSinceLastAgent = false
+	}
+	return turns
+}
+
+func normalizeBTWMatchText(text string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+}
+
+func btwCandidateMatchScore(cand btwAnchorCandidate, native nativeCompletedTurn) int {
+	candAgent := normalizeBTWMatchText(cand.AgentContent)
+	natAgent := normalizeBTWMatchText(native.AgentContent)
+	candUser := normalizeBTWMatchText(cand.UserContent)
+	natUser := normalizeBTWMatchText(native.UserContent)
+
+	agentScore := 0
+	if candAgent != "" && natAgent != "" {
+		if candAgent == natAgent {
+			agentScore = 4
+		} else if strings.Contains(natAgent, candAgent) || strings.Contains(candAgent, natAgent) {
+			agentScore = 2
+		}
+	}
+	userScore := 0
+	if candUser != "" && natUser != "" {
+		if candUser == natUser {
+			userScore = 2
+		} else if strings.Contains(natUser, candUser) || strings.Contains(candUser, natUser) {
+			userScore = 1
+		}
+	}
+	if agentScore > 0 {
+		return agentScore + userScore
+	}
+	// Aux-only turns have empty text on one or both sides; allow user-text alignment.
+	if (candAgent == "" || natAgent == "") && userScore > 0 {
+		return userScore
+	}
+	return 0
+}
+
+// alignBTWCandidatesWithNativeTurns maps MindFS substantive turn candidates to
+// 1-based native completed turn indices using monotonic LCS-style matching.
+// Unmatched MindFS candidates (e.g. canceled turns that never reached the
+// native transcript) receive NativeTurnIndex == 0.
+func alignBTWCandidatesWithNativeTurns(candidates []btwAnchorCandidate, nativeTurns []nativeCompletedTurn) {
+	m := len(candidates)
+	n := len(nativeTurns)
+	if m == 0 || n == 0 {
+		return
+	}
+	// dp[i][j] holds best score matching candidates[i:] against nativeTurns[j:].
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			best := dp[i+1][j]
+			if dp[i][j+1] > best {
+				best = dp[i][j+1]
+			}
+			if score := btwCandidateMatchScore(candidates[i], nativeTurns[j]); score > 0 {
+				if withMatch := score + dp[i+1][j+1]; withMatch > best {
+					best = withMatch
+				}
+			}
+			dp[i][j] = best
+		}
+	}
+	if dp[0][0] == 0 {
+		// Fallback when native text differs synthetically from MindFS text:
+		// map prefix up to len(nativeTurns) and leave trailing excess unmatched.
+		limit := m
+		if n < limit {
+			limit = n
+		}
+		for i := 0; i < limit; i++ {
+			candidates[i].NativeTurnIndex = nativeTurns[i].TurnIndex
+		}
+		return
+	}
+	i, j := 0, 0
+	for i < m && j < n {
+		score := btwCandidateMatchScore(candidates[i], nativeTurns[j])
+		if score > 0 && dp[i][j] == score+dp[i+1][j+1] {
+			candidates[i].NativeTurnIndex = nativeTurns[j].TurnIndex
+			i++
+			j++
+			continue
+		}
+		if dp[i+1][j] >= dp[i][j+1] {
+			i++
+		} else {
+			j++
+		}
+	}
+}
+
+func resolveBTWAnchorAndForkPoint(
+	ctx context.Context,
+	parent *session.Session,
+	auxBySeq map[int][]session.ExchangeAux,
+	agentName string,
+	anchorSeq int,
+	runtimeRoot string,
+	agentSessionID string,
+	importer agenttypes.ExternalSessionImporter,
+	resolver agenttypes.ForkPointResolver,
+) (session.Exchange, int, agenttypes.ResolveForkPointOutput, error) {
+	candidates := buildBTWAnchorCandidates(parent, auxBySeq, agentName)
+	if len(candidates) == 0 {
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
+	}
+
+	hasNativeAlignment := false
+	if importer != nil {
+		imported, err := importer.ImportExternalSession(ctx, agenttypes.ImportExternalSessionInput{
+			RootPath:       runtimeRoot,
+			Agent:          agentName,
+			AgentSessionID: agentSessionID,
+		})
+		if err == nil && len(imported.Exchanges) > 0 {
+			nativeTurns := extractNativeCompletedTurns(imported.Exchanges)
+			if len(nativeTurns) == 0 {
+				return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
+			}
+			alignBTWCandidatesWithNativeTurns(candidates, nativeTurns)
+			hasNativeAlignment = true
+		}
+	}
+
+	if anchorSeq > 0 {
+		for _, cand := range candidates {
+			for _, ex := range cand.Exchanges {
+				if ex.Seq != anchorSeq {
+					continue
+				}
+				turnIdx := cand.SubstantiveTurnIndex
+				if hasNativeAlignment {
+					turnIdx = cand.NativeTurnIndex
+				}
+				if turnIdx <= 0 {
+					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d has no completed native turn: %w", anchorSeq, ErrBTWNoCompletedTurn)
+				}
+				fp, err := resolver.ResolveForkPointByAgentTurnIndex(ctx, agenttypes.ResolveForkPointInput{
+					RootPath:       runtimeRoot,
+					AgentSessionID: agentSessionID,
+					AgentTurnIndex: turnIdx,
+				})
+				if err != nil {
+					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %v: %w", anchorSeq, turnIdx, err, ErrBTWNoCompletedTurn)
+				}
+				return ex, turnIdx, fp, nil
+			}
+		}
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d is not a completed agent turn: %w", anchorSeq, ErrBTWNoCompletedTurn)
+	}
+
+	var lastErr error
+	for i := len(candidates) - 1; i >= 0; i-- {
+		cand := candidates[i]
+		turnIdx := cand.SubstantiveTurnIndex
+		if hasNativeAlignment {
+			turnIdx = cand.NativeTurnIndex
+		}
+		if turnIdx <= 0 {
+			continue
+		}
+		fp, err := resolver.ResolveForkPointByAgentTurnIndex(ctx, agenttypes.ResolveForkPointInput{
+			RootPath:       runtimeRoot,
+			AgentSessionID: agentSessionID,
+			AgentTurnIndex: turnIdx,
+		})
+		if err == nil {
+			return cand.LatestExchange, turnIdx, fp, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("no valid completed turn for fork: %v: %w", lastErr, ErrBTWNoCompletedTurn)
+	}
+	return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
 }
 
 func resolveParentRuntimeRootPath(defaultRootPath string, parent *session.Session) string {
-	if parent != nil && parent.RelatedWorktree != nil {
-		if strings.TrimSpace(parent.TaskID) != "" || strings.TrimSpace(parent.Source) == "worktree" {
-			if wtPath := strings.TrimSpace(parent.RelatedWorktree.Path); wtPath != "" {
-				return wtPath
+	if parent != nil {
+		if btwRoot := BTWRuntimeRootPath(parent.Source); btwRoot != "" {
+			return btwRoot
+		}
+		if parent.RelatedWorktree != nil {
+			if strings.TrimSpace(parent.TaskID) != "" || strings.TrimSpace(parent.Source) == "worktree" {
+				if wtPath := strings.TrimSpace(parent.RelatedWorktree.Path); wtPath != "" {
+					return wtPath
+				}
 			}
 		}
 	}
@@ -456,7 +819,7 @@ func (s *Service) GetBTWQA(ctx context.Context, in GetBTWQAInput) (GetBTWQAOutpu
 	if err != nil {
 		return GetBTWQAOutput{}, err
 	}
-	current, err := manager.Get(ctx, key, 0)
+	current, err := manager.GetSnapshot(ctx, key, 0)
 	if err != nil {
 		return GetBTWQAOutput{}, err
 	}

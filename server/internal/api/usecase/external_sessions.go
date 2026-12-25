@@ -300,6 +300,13 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 		// replies and tool cards on every session open.
 		return out, nil
 	}
+	if IsBTWOrDetachedSession(current) {
+		// /btw sessions (and detached /btw sessions) fork from a native parent
+		// transcript whose history and subagent invocations intentionally stay
+		// out of MindFS's exchange log; their own turns are persisted directly
+		// by SendMessage and out-of-turn observers.
+		return out, nil
+	}
 	agentName := session.InferAgentFromSession(current)
 	if agentName == "" {
 		return out, nil
@@ -321,17 +328,14 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 	if err != nil {
 		return out, err
 	}
-	isBTW := IsBTWSession(current)
 	importInput := agenttypes.ImportExternalSessionInput{
 		RootPath:       root.RootPath,
 		Agent:          agentName,
 		AgentSessionID: binding.AgentSessionID,
 	}
-	if !in.Full || isBTW {
+	if !in.Full {
 		importInput.AfterTimestamp = lastTimestamp
-		if !in.Full {
-			importInput.Cursor = binding.ExternalCursor()
-		}
+		importInput.Cursor = binding.ExternalCursor()
 		importInput.LookupCursor = func(agentSessionID string) (agenttypes.ExternalSessionCursor, error) {
 			childBinding, err := manager.FindAgentBindingByAgentSession(ctx, agentName, agentSessionID)
 			if err != nil || childBinding == nil {
@@ -346,7 +350,7 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 	}
 
 	delta := imported.Exchanges
-	if in.Full && !isBTW {
+	if in.Full {
 		delta = externalSessionDeltaAfterCtxSeq(imported.Exchanges, binding.AgentCtxSeq)
 	}
 	importedCount := 0

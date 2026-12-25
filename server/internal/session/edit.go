@@ -19,13 +19,7 @@ func (m *Manager) EditSnapshot(key string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	snapshot := *s
-	snapshot.Exchanges = append([]Exchange{}, s.Exchanges...)
-	snapshot.AgentCtxSeq = make(map[string]int, len(s.AgentCtxSeq))
-	for name, seq := range s.AgentCtxSeq {
-		snapshot.AgentCtxSeq[name] = seq
-	}
-	return &snapshot, nil
+	return cloneSessionSnapshot(s), nil
 }
 
 // ReplaceHistoryBefore keeps the session identity while discarding the edited
