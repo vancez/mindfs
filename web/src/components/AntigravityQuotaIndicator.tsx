@@ -10,8 +10,12 @@ import {
   type AntigravityQuotaStatus,
 } from "../services/antigravityQuota";
 
-const FOCUS_REFRESH_MAX_AGE_MS = 30 * 60 * 1000;
+const FOCUS_REFRESH_MAX_AGE_MS = 60 * 1000;
 const RESET_REFRESH_GRACE_MS = 5_000;
+// The upstream quota snapshot can lag behind the advertised reset time, so
+// keep polling briefly when a fetched bucket still carries an elapsed reset.
+const RESET_RETRY_INTERVAL_MS = 5_000;
+const RESET_RETRY_MAX_ATTEMPTS = 36;
 const MAX_TIMEOUT_DELAY_MS = 2_147_000_000;
 const THIRD_PARTY_MODEL_PATTERN = /(claude|gpt|openai|anthropic|\bo1\b|\bo3\b|\bo4\b)/i;
 
@@ -117,6 +121,20 @@ function formatResetTime(unixSeconds: number | undefined): string {
   }).format(new Date(unixSeconds * 1000));
 }
 
+// Returns the earliest reset timestamp that is already in the past, which
+// means the fetched quota snapshot has not rolled over yet.
+export function findOverdueResetAt(status: AntigravityQuotaStatus | null, nowMs: number): number {
+  let earliest = 0;
+  for (const group of status?.groups || []) {
+    for (const bucket of group.buckets || []) {
+      const ts = bucket.resets_at || 0;
+      if (ts <= 0 || ts * 1000 > nowMs) continue;
+      if (earliest === 0 || ts < earliest) earliest = ts;
+    }
+  }
+  return earliest;
+}
+
 function formatResetCountdown(unixSeconds: number | undefined, nowMs: number): string {
   if (!unixSeconds) return "";
   const diffMs = unixSeconds * 1000 - nowMs;
@@ -172,7 +190,6 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const requestRef = useRef(0);
   const activeRequestsRef = useRef(0);
   const lastSuccessfulFetchAtRef = useRef(0);
-  const prevRefreshTokenRef = useRef(refreshToken);
   const lastTriggeredResetAtRef = useRef(0);
   const pendingExpiryResetAtRef = useRef(0);
 
@@ -214,8 +231,6 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   }, []);
 
   useEffect(() => {
-    const tokenChanged = refreshToken !== prevRefreshTokenRef.current;
-    prevRefreshTokenRef.current = refreshToken;
     if (!active) {
       requestRef.current += 1;
       lastSuccessfulFetchAtRef.current = 0;
@@ -230,22 +245,59 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
       return;
     }
     if (!apiReady) return;
-    void refresh(tokenChanged);
+    void refresh(true);
     // Keep message_done-triggered refresh alongside focus staleness checks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, agent, apiReady, refreshToken]);
 
   useEffect(() => {
     if (!active || !apiReady) return;
-    const onFocus = () => {
+    const maybeRefreshOnReturn = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       const age = Date.now() - lastSuccessfulFetchAtRef.current;
       if (age < FOCUS_REFRESH_MAX_AGE_MS || activeRequestsRef.current > 0) return;
       void refresh(true);
     };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    window.addEventListener("focus", maybeRefreshOnReturn);
+    document.addEventListener("visibilitychange", maybeRefreshOnReturn);
+    return () => {
+      window.removeEventListener("focus", maybeRefreshOnReturn);
+      document.removeEventListener("visibilitychange", maybeRefreshOnReturn);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, agent, apiReady]);
+
+  const overdueResetAt = useMemo(() => findOverdueResetAt(status, Date.now()), [status]);
+
+  useEffect(() => {
+    if (!active || !apiReady || !overdueResetAt) return;
+    let cancelled = false;
+    let attempts = 0;
+    let timer: number | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled || attempts >= RESET_RETRY_MAX_ATTEMPTS) return;
+      attempts += 1;
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        if (activeRequestsRef.current > 0) {
+          scheduleNext();
+          return;
+        }
+        void refresh(true);
+        scheduleNext();
+      }, RESET_RETRY_INTERVAL_MS);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+    // Poll until the fetched quota no longer reports an elapsed reset
+    // boundary. The effect only re-runs when the overdue boundary changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, agent, apiReady, overdueResetAt]);
 
   useEffect(() => {
     if (!open) return;
