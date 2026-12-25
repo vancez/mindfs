@@ -321,14 +321,17 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 	if err != nil {
 		return out, err
 	}
+	isBTW := IsBTWSession(current)
 	importInput := agenttypes.ImportExternalSessionInput{
 		RootPath:       root.RootPath,
 		Agent:          agentName,
 		AgentSessionID: binding.AgentSessionID,
 	}
-	if !in.Full {
+	if !in.Full || isBTW {
 		importInput.AfterTimestamp = lastTimestamp
-		importInput.Cursor = binding.ExternalCursor()
+		if !in.Full {
+			importInput.Cursor = binding.ExternalCursor()
+		}
 		importInput.LookupCursor = func(agentSessionID string) (agenttypes.ExternalSessionCursor, error) {
 			childBinding, err := manager.FindAgentBindingByAgentSession(ctx, agentName, agentSessionID)
 			if err != nil || childBinding == nil {
@@ -343,7 +346,7 @@ func (s *Service) SyncExternalSessionDelta(ctx context.Context, in SyncExternalS
 	}
 
 	delta := imported.Exchanges
-	if in.Full {
+	if in.Full && !isBTW {
 		delta = externalSessionDeltaAfterCtxSeq(imported.Exchanges, binding.AgentCtxSeq)
 	}
 	importedCount := 0

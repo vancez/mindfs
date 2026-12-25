@@ -406,7 +406,10 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/sessions/import", h.protectedEndpoint(h.handleExternalSessionImport))
 	r.Post("/api/sessions/import/batch", h.protectedEndpoint(h.handleExternalSessionImportBatch))
 	r.Post("/api/sessions/fork", h.protectedEndpoint(h.handleSessionFork))
+	r.Post("/api/sessions/btw", h.protectedEndpoint(h.handleSessionBTWCreate))
 	r.Post("/api/sessions/edit", h.protectedEndpoint(h.handleSessionEdit))
+	r.Get("/api/sessions/{key}/btw", h.protectedEndpoint(h.handleSessionBTWList))
+	r.Get("/api/sessions/{key}/btw/qa", h.protectedEndpoint(h.handleSessionBTWQA))
 	r.Get("/api/sessions/{key}/toolcalls/{callID}", h.protectedEndpoint(h.handleSessionToolCallGet))
 	r.Post("/api/sessions/{key}/sync", h.protectedEndpoint(h.handleSessionSync))
 	r.Get("/api/sessions/{key}", h.protectedEndpoint(h.handleSessionGet))
@@ -620,11 +623,13 @@ func (h *HTTPHandler) handleSessionChildren(w http.ResponseWriter, r *http.Reque
 	} else if limit > childSessionMaxLimit {
 		limit = childSessionMaxLimit
 	}
+	sourceType := strings.TrimSpace(r.URL.Query().Get("source_type"))
 	out, err := h.service().ListChildSessions(r.Context(), usecase.ListChildSessionsInput{
 		RootID:           rootID,
 		ParentSessionKey: parentSessionKey,
 		BeforeTime:       beforeTime,
 		Limit:            limit,
+		SourceType:       sourceType,
 	})
 	if err != nil {
 		respondError(w, http.StatusServiceUnavailable, err)
@@ -1213,8 +1218,19 @@ func (h *HTTPHandler) handleSessionDetach(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusBadRequest, errInvalidRequest("session key required"))
 		return
 	}
-	updated, err := h.service().DetachSession(r.Context(), usecase.DetachSessionInput{RootID: rootID, Key: key})
+	uc := h.service()
+	if current, getErr := uc.GetSession(r.Context(), usecase.GetSessionInput{RootID: rootID, Key: key}); getErr == nil && current != nil {
+		if usecase.IsBTWSession(current) && (h.sessionPending(current) || usecase.SessionTurnActive(rootID, current.Key)) {
+			respondError(w, http.StatusConflict, usecase.ErrBTWBusy)
+			return
+		}
+	}
+	updated, err := uc.DetachSession(r.Context(), usecase.DetachSessionInput{RootID: rootID, Key: key})
 	if err != nil {
+		if errors.Is(err, usecase.ErrBTWBusy) {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
 		respondError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1318,6 +1334,7 @@ func (h *HTTPHandler) sessionResponse(
 		}
 		auxPayload[strconv.Itoa(seq)] = append([]session.ExchangeAux(nil), items...)
 	}
+	mode, effort, fastService := sessionDisplaySettings(s)
 	return map[string]any{
 		"key":                 s.Key,
 		"type":                s.Type,
@@ -1326,12 +1343,13 @@ func (h *HTTPHandler) sessionResponse(
 		"parent_session_key":  s.ParentSessionKey,
 		"parent_tool_call_id": s.ParentToolCallID,
 		"source":              s.Source,
+		"source_type":         usecase.ParseSessionSourceType(s.Source),
 		"task_id":             s.TaskID,
 		"agent":               session.InferAgentFromSession(s),
 		"model":               s.Model,
-		"mode":                session.InferModeFromSession(s),
-		"effort":              session.InferEffortFromSession(s),
-		"fast_service":        session.InferFastServiceFromSession(s),
+		"mode":                mode,
+		"effort":              effort,
+		"fast_service":        fastService,
 		"plan_mode":           s.PlanMode,
 		"shell":               h.commandShellForResponse(s, exchangeAux),
 		"name":                s.Name,
@@ -1352,6 +1370,7 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 	if s == nil {
 		return map[string]any{}
 	}
+	mode, effort, fastService := sessionDisplaySettings(s)
 	return map[string]any{
 		"key":                 s.Key,
 		"type":                s.Type,
@@ -1360,12 +1379,13 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"parent_session_key":  s.ParentSessionKey,
 		"parent_tool_call_id": s.ParentToolCallID,
 		"source":              s.Source,
+		"source_type":         usecase.ParseSessionSourceType(s.Source),
 		"task_id":             s.TaskID,
 		"agent":               session.InferAgentFromSession(s),
 		"model":               s.Model,
-		"mode":                session.InferModeFromSession(s),
-		"effort":              session.InferEffortFromSession(s),
-		"fast_service":        session.InferFastServiceFromSession(s),
+		"mode":                mode,
+		"effort":              effort,
+		"fast_service":        fastService,
 		"plan_mode":           s.PlanMode,
 		"shell":               h.commandShellForSession(s),
 		"name":                s.Name,

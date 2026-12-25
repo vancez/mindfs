@@ -32,9 +32,10 @@ type Pool struct {
 	antigravityQuota *antigravityQuotaStore
 	runtimeLocksMu   sync.Mutex
 	runtimeLocks     map[runtimeGroup]*sync.Mutex
-	memoryMu         sync.RWMutex
-	memoryCollectMu  sync.Mutex
-	memorySnapshot   MemorySnapshot
+	memoryMu            sync.RWMutex
+	memoryCollectMu     sync.Mutex
+	memorySnapshot      MemorySnapshot
+	openSessionOverride func(ctx context.Context, protocol Protocol, def Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error)
 }
 
 type sessionEntry struct {
@@ -366,7 +367,20 @@ func (p *Pool) StartIdleReleaseLoop(ctx context.Context, idleFor func() time.Dur
 	}()
 }
 
+// SetOpenSessionOverride installs a custom opener for tests. Pass nil to restore default behavior.
+func (p *Pool) SetOpenSessionOverride(fn func(ctx context.Context, protocol Protocol, def Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error)) {
+	p.mu.Lock()
+	p.openSessionOverride = fn
+	p.mu.Unlock()
+}
+
 func (p *Pool) openSession(ctx context.Context, protocol Protocol, def Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+	p.mu.Lock()
+	opener := p.openSessionOverride
+	p.mu.Unlock()
+	if opener != nil {
+		return opener(ctx, protocol, def, in)
+	}
 	switch protocol {
 	case ProtocolClaudeSDK:
 		return p.claude.OpenSession(ctx, claude.OpenOptions{
