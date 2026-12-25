@@ -50,12 +50,12 @@ github.com/tklauser/go-sysconf v0.3.16 h1:frioLaCQSsF5Cy1jgRBrzr6t502KIIwQ0MArYI
 github.com/tklauser/go-sysconf v0.3.16/go.mod h1:/qNL9xxDhc7tx3HSRsLWNnuzbVfh3e7gh/BmM179nYI=
 github.com/tklauser/numcpus v0.11.0 h1:nSTwhKH5e1dMNsCdVBukSZrURJRoHbSEQjdEbY+9RXw=
 github.com/tklauser/numcpus v0.11.0/go.mod h1:z+LwcLq54uWZTX0u/bGobaV34u6V7KNlTZejzM6/3MQ=
+github.com/vancez/claude-agent-sdk-go v0.0.0-20261225055040-fb0e580d40d9 h1:Fr/ugmXGOiiYpI6m0aSm4SYlQS/a8PVm3MeD+uK5ZdA=
+github.com/vancez/claude-agent-sdk-go v0.0.0-20261225055040-fb0e580d40d9/go.mod h1:F0UH/dW/gpCuTfWRWa2qwT18HeiYwUTSd+Q6KSFHIjo=
+github.com/vancez/codex-go-sdk v0.0.0-20261225055046-6f05c247f6c2 h1:cIpaRPLCc0yJ0eM8HfqFNsuN9Q9gBgaCTI7dgo+ZmqU=
+github.com/vancez/codex-go-sdk v0.0.0-20261225055046-6f05c247f6c2/go.mod h1:YTvQqlQmaABafBpZf5dftTiLj03hBgoR8a9UTZR/TNQ=
 github.com/yandc/acp-go-sdk v0.0.0-20260709074204-a1ec7b200d08 h1:LRTQubOsvE3qqfmXFL1LXgZdAaYr6fwIoyHEdsHpyC4=
 github.com/yandc/acp-go-sdk v0.0.0-20260709074204-a1ec7b200d08/go.mod h1:yKzM/3R9uELp4+nBAwwtkS0aN1FOFjo11CNPy37yFko=
-github.com/yandc/claude-agent-sdk-go v0.0.0-20261013070940-2ec07cb10268 h1:Tghiv6sowxVyXT2+zLZuWVL/TxWdyuG8sHzKkyl45MM=
-github.com/yandc/claude-agent-sdk-go v0.0.0-20261013070940-2ec07cb10268/go.mod h1:F0UH/dW/gpCuTfWRWa2qwT18HeiYwUTSd+Q6KSFHIjo=
-github.com/yandc/codex-go-sdk v0.0.0-20261208150323-c6006f68fcf3 h1:13LMLIOerch0BF6hG6zDqvhUDJE7I3KgYC54TFf8do8=
-github.com/yandc/codex-go-sdk v0.0.0-20261208150323-c6006f68fcf3/go.mod h1:YTvQqlQmaABafBpZf5dftTiLj03hBgoR8a9UTZR/TNQ=
 github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
 github.com/yusufpapurcu/wmi v1.2.4/go.mod h1:SBZ9tNy3G9/m5Oi98Zks0QjeHVDvuK0qfxQmPyzfmi0=

@@ -1,0 +1,483 @@
+package api
+
+import (
+	"context"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mindfs/server/internal/agent"
+	agenttypes "mindfs/server/internal/agent/types"
+	"mindfs/server/internal/api/usecase"
+	rootfs "mindfs/server/internal/fs"
+	"mindfs/server/internal/session"
+
+	"github.com/gorilla/websocket"
+)
+
+type wsTestSteerSession struct {
+	mu            sync.Mutex
+	supportsSteer bool
+	steerErr      error
+	steered       []string
+	canceled      int
+}
+
+func (s *wsTestSteerSession) SendMessage(context.Context, string) error { return nil }
+func (s *wsTestSteerSession) AnswerQuestion(context.Context, agenttypes.AskUserAnswer) error {
+	return nil
+}
+func (s *wsTestSteerSession) CurrentModel() string                   { return "codex-model" }
+func (s *wsTestSteerSession) SetModel(context.Context, string) error { return nil }
+func (s *wsTestSteerSession) ListModels(context.Context) (agenttypes.ModelList, error) {
+	return agenttypes.ModelList{}, nil
+}
+func (s *wsTestSteerSession) SetMode(context.Context, string) error   { return nil }
+func (s *wsTestSteerSession) SetPlanMode(context.Context, bool) error { return nil }
+func (s *wsTestSteerSession) ListModes(context.Context) (agenttypes.ModeList, error) {
+	return agenttypes.ModeList{}, nil
+}
+func (s *wsTestSteerSession) ListCommands(context.Context) (agenttypes.CommandList, error) {
+	return agenttypes.CommandList{}, nil
+}
+func (s *wsTestSteerSession) CancelCurrentTurn() error {
+	s.mu.Lock()
+	s.canceled++
+	s.mu.Unlock()
+	return nil
+}
+func (s *wsTestSteerSession) OnUpdate(func(agenttypes.Event)) {}
+func (s *wsTestSteerSession) SessionID() string               { return "ws-steer-sid" }
+func (s *wsTestSteerSession) ContextWindow(context.Context) (agenttypes.ContextWindow, error) {
+	return agenttypes.ContextWindow{}, nil
+}
+func (s *wsTestSteerSession) Close() error { return nil }
+func (s *wsTestSteerSession) SupportsSteer() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.supportsSteer
+}
+func (s *wsTestSteerSession) SteerMessage(_ context.Context, content string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.steerErr != nil {
+		return s.steerErr
+	}
+	s.steered = append(s.steered, content)
+	return nil
+}
+
+type wsTestACPOnlySession struct {
+	mu       sync.Mutex
+	canceled int
+}
+
+func (s *wsTestACPOnlySession) SendMessage(context.Context, string) error { return nil }
+func (s *wsTestACPOnlySession) AnswerQuestion(context.Context, agenttypes.AskUserAnswer) error {
+	return nil
+}
+func (s *wsTestACPOnlySession) CurrentModel() string                   { return "acp-model" }
+func (s *wsTestACPOnlySession) SetModel(context.Context, string) error { return nil }
+func (s *wsTestACPOnlySession) ListModels(context.Context) (agenttypes.ModelList, error) {
+	return agenttypes.ModelList{}, nil
+}
+func (s *wsTestACPOnlySession) SetMode(context.Context, string) error   { return nil }
+func (s *wsTestACPOnlySession) SetPlanMode(context.Context, bool) error { return nil }
+func (s *wsTestACPOnlySession) ListModes(context.Context) (agenttypes.ModeList, error) {
+	return agenttypes.ModeList{}, nil
+}
+func (s *wsTestACPOnlySession) ListCommands(context.Context) (agenttypes.CommandList, error) {
+	return agenttypes.CommandList{}, nil
+}
+func (s *wsTestACPOnlySession) CancelCurrentTurn() error {
+	s.mu.Lock()
+	s.canceled++
+	s.mu.Unlock()
+	return nil
+}
+func (s *wsTestACPOnlySession) OnUpdate(func(agenttypes.Event)) {}
+func (s *wsTestACPOnlySession) SessionID() string               { return "acp-only-sid" }
+func (s *wsTestACPOnlySession) ContextWindow(context.Context) (agenttypes.ContextWindow, error) {
+	return agenttypes.ContextWindow{}, nil
+}
+func (s *wsTestACPOnlySession) Close() error { return nil }
+
+func newSteerTestAppContext(t *testing.T) (*AppContext, string) {
+	t.Helper()
+	base := t.TempDir()
+	rootDir := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatalf("mkdir test root: %v", err)
+	}
+	dirs := rootfs.NewRegistry(filepath.Join(base, "registry.json"))
+	info, err := dirs.Upsert(rootDir)
+	if err != nil {
+		t.Fatalf("upsert test root: %v", err)
+	}
+	return &AppContext{Dirs: dirs}, info.ID
+}
+
+func dialTestWS(t *testing.T, handler *WSHandler) (*websocket.Conn, func()) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?client_id=test-client"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		srv.Close()
+		t.Fatalf("dial ws: %v", err)
+	}
+	return conn, func() {
+		_ = conn.Close()
+		srv.Close()
+	}
+}
+
+func readWSResponseMatching(t *testing.T, conn *websocket.Conn, match func(WSResponse) bool) WSResponse {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	_ = conn.SetReadDeadline(deadline)
+	for {
+		var resp WSResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("read ws response: %v", err)
+		}
+		if match(resp) {
+			return resp
+		}
+	}
+}
+
+func TestStreamHubReplayPreservesSteerUserOrderAndResetsSummary(t *testing.T) {
+	hub := NewStreamHub(nil)
+	hub.SetPendingReplyAt("root-1", "sess-1", "Demo", 2)
+	hub.AppendReplyEvent("sess-1", StreamEvent{
+		Type: string(agenttypes.EventTypeMessageChunk),
+		Data: agenttypes.MessageChunk{Content: "before"},
+	})
+	hub.AppendReplyEvent("sess-1", StreamEvent{
+		Type: string(agenttypes.EventTypeSteerUser),
+		Data: agenttypes.SteerUser{ID: "st-1", Content: "change course", Status: "sent", Seq: 2, Line: 1},
+	})
+	hub.AppendReplyEvent("sess-1", StreamEvent{
+		Type: string(agenttypes.EventTypeMessageChunk),
+		Data: agenttypes.MessageChunk{Content: "after"},
+	})
+
+	snap := hub.PendingSessionSnapshot("sess-1")
+	if snap.Summary != "after" {
+		t.Fatalf("summary = %q, want %q", snap.Summary, "after")
+	}
+	hub.mu.RLock()
+	replyingList := append([]StreamEvent(nil), hub.pendingSessions["sess-1"].ReplyingList...)
+	hub.mu.RUnlock()
+	folded := foldReplayEvents(replyingList)
+	if len(folded) != 3 {
+		t.Fatalf("folded replay events = %d, want 3: %#v", len(folded), folded)
+	}
+	if folded[0].Type != "message_chunk" || folded[1].Type != "steer_user" || folded[2].Type != "message_chunk" {
+		t.Fatalf("unexpected folded order: %s, %s, %s", folded[0].Type, folded[1].Type, folded[2].Type)
+	}
+}
+
+func TestWSSessionSteerAndQueueSendNowSemantics(t *testing.T) {
+	appCtx, rootID := newSteerTestAppContext(t)
+	manager, err := appCtx.GetSessionManager(rootID)
+	if err != nil {
+		t.Fatalf("get session manager: %v", err)
+	}
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Name:  "WS Steer Session",
+		Agent: "codex",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(context.Background(), created, "user", "hi", "codex", "", "", ""); err != nil {
+		t.Fatalf("seed user exchange: %v", err)
+	}
+
+	// Register an active steerable turn directly via usecase test helper hook.
+	steerable := &wsTestSteerSession{supportsSteer: true}
+	cleanupTurn := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", steerable, func(steer session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	defer cleanupTurn()
+
+	hub := appCtx.GetSessionStreamHub()
+	hub.SetPendingReplyAt(rootID, created.Key, created.Name, 1)
+
+	wsHandler := &WSHandler{AppContext: appCtx}
+	conn, closeWS := dialTestWS(t, wsHandler)
+	defer closeWS()
+
+	// 1. Direct session.steer succeeds without canceling.
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-steer-1",
+		Type: "session.steer",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"content":     "focus on unit tests",
+			"agent":       "codex",
+		},
+	}); err != nil {
+		t.Fatalf("write session.steer: %v", err)
+	}
+
+	var gotAccepted, gotStream bool
+	deadline := time.Now().Add(3 * time.Second)
+	_ = conn.SetReadDeadline(deadline)
+	for !gotAccepted || !gotStream {
+		var resp WSResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("read ws resp: %v", err)
+		}
+		if resp.Type == "session.steer.accepted" && resp.ID == "req-steer-1" {
+			if steered, _ := resp.Payload["steered"].(bool); !steered {
+				t.Fatalf("expected steered=true, got %#v", resp.Payload)
+			}
+			gotAccepted = true
+		}
+		if resp.Type == "session.stream" {
+			if ev, ok := resp.Payload["event"].(map[string]any); ok && ev["type"] == "steer_user" {
+				gotStream = true
+			}
+		}
+	}
+	if steerable.canceled != 0 {
+		t.Fatalf("CancelCurrentTurn called %d times on session.steer, want 0", steerable.canceled)
+	}
+
+	// 2. session.queue.send_now on steerable agent steers head message without canceling (even with empty queue_id).
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID: "q-1",
+		PendingUserMessage: PendingUserMessage{
+			Agent:   "codex",
+			Content: "queued steer item",
+		},
+	})
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-sendnow-1",
+		Type: "session.queue.send_now",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+		},
+	}); err != nil {
+		t.Fatalf("write session.queue.send_now: %v", err)
+	}
+	resp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-sendnow-1" && r.Type == "session.accepted"
+	})
+	if steered, _ := resp.Payload["steered"].(bool); !steered {
+		t.Fatalf("queue send_now expected steered=true, got %#v", resp.Payload)
+	}
+	if interrupted, _ := resp.Payload["interrupted"].(bool); interrupted {
+		t.Fatalf("queue send_now expected interrupted=false, got %#v", resp.Payload)
+	}
+	if steerable.canceled != 0 {
+		t.Fatalf("CancelCurrentTurn called %d times on steerable queue.send_now, want 0", steerable.canceled)
+	}
+	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 0 {
+		t.Fatalf("queue should be empty after steer, got %#v", q)
+	}
+
+	// 3. session.queue.send_now on non-steerable (ACP) agent still cancels the active turn.
+	cleanupTurn()
+	acpSess := &wsTestACPOnlySession{}
+	cleanupACP := usecase.RegisterTestActiveTurn(rootID, created.Key, "acp", acpSess, nil)
+	defer cleanupACP()
+
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID: "q-acp-1",
+		PendingUserMessage: PendingUserMessage{
+			Agent:   "acp",
+			Content: "interrupt acp",
+		},
+	})
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-sendnow-acp",
+		Type: "session.queue.send_now",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"queue_id":    "q-acp-1",
+		},
+	}); err != nil {
+		t.Fatalf("write acp send_now: %v", err)
+	}
+	acpResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-sendnow-acp" && r.Type == "session.accepted"
+	})
+	if steered, _ := acpResp.Payload["steered"].(bool); steered {
+		t.Fatalf("ACP queue send_now expected steered=false, got %#v", acpResp.Payload)
+	}
+	if interrupted, _ := acpResp.Payload["interrupted"].(bool); !interrupted {
+		t.Fatalf("ACP queue send_now expected interrupted=true, got %#v", acpResp.Payload)
+	}
+	// Cancel runs right after accepted is written; poll briefly.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		acpSess.mu.Lock()
+		c := acpSess.canceled
+		acpSess.mu.Unlock()
+		if c > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	acpSess.mu.Lock()
+	acpCanceled := acpSess.canceled
+	acpSess.mu.Unlock()
+	if acpCanceled != 1 {
+		t.Fatalf("ACP CancelCurrentTurn count = %d, want 1", acpCanceled)
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "q-acp-1")
+
+	// 4. session.steer with fallback_to_queue=false on idle turn returns fallback without queuing.
+	cleanupACP()
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-steer-idle",
+		Type: "session.steer",
+		Payload: map[string]any{
+			"root_id":           rootID,
+			"session_key":       created.Key,
+			"content":           "no turn running",
+			"fallback_to_queue": false,
+		},
+	}); err != nil {
+		t.Fatalf("write idle session.steer: %v", err)
+	}
+	idleResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-steer-idle" && r.Type == "session.steer.accepted"
+	})
+	if steered, _ := idleResp.Payload["steered"].(bool); steered {
+		t.Fatalf("idle steer expected steered=false, got %#v", idleResp.Payload)
+	}
+	if fb, _ := idleResp.Payload["fallback"].(string); fb != "no_active_turn" {
+		t.Fatalf("idle steer fallback = %q, want no_active_turn", fb)
+	}
+
+	// 5. session.queue.send_now when SteerMessage returns ErrSteerNoActiveTurn restores the queued item at the head (zero loss).
+	raceSess := &wsTestSteerSession{supportsSteer: true, steerErr: agenttypes.ErrSteerNoActiveTurn}
+	cleanupRace := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", raceSess, nil)
+	defer cleanupRace()
+
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID: "q-race-1",
+		PendingUserMessage: PendingUserMessage{
+			Agent:   "codex",
+			Content: "must not drop",
+		},
+	})
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-sendnow-race",
+		Type: "session.queue.send_now",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"queue_id":    "q-race-1",
+		},
+	}); err != nil {
+		t.Fatalf("write race send_now: %v", err)
+	}
+	raceResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-sendnow-race" && r.Type == "session.accepted"
+	})
+	if steered, _ := raceResp.Payload["steered"].(bool); steered {
+		t.Fatalf("race send_now expected steered=false, got %#v", raceResp.Payload)
+	}
+	if fb, _ := raceResp.Payload["fallback"].(string); fb != "no_active_turn" {
+		t.Fatalf("race send_now fallback = %q, want no_active_turn", fb)
+	}
+	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 1 || q[0].ID != "q-race-1" {
+		t.Fatalf("queued item was lost on ErrSteerNoActiveTurn fallback: %#v", q)
+	}
+	// Clear queue before next case.
+	hub.RemoveQueuedSessionMessage(created.Key, "q-race-1")
+	cleanupRace()
+
+	// 6. session.steer with default fallback_to_queue (true) on an unsupported ACP active turn queues the message instead of dropping it.
+	cleanupACP2 := usecase.RegisterTestActiveTurn(rootID, created.Key, "acp", &wsTestACPOnlySession{}, nil)
+	defer cleanupACP2()
+	// Mark session as active in hub so submitSessionMessage queues instead of launching a live agent turn.
+	hub.SetPendingReplyAt(rootID, created.Key, created.Name, 1)
+	defer hub.ClearSessionPending(created.Key)
+
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-steer-acp-fallback",
+		Type: "session.steer",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"content":     "queued via steer fallback",
+			"agent":       "acp",
+		},
+	}); err != nil {
+		t.Fatalf("write acp fallback session.steer: %v", err)
+	}
+	fbResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-steer-acp-fallback" && r.Type == "session.steer.accepted"
+	})
+	if steered, _ := fbResp.Payload["steered"].(bool); steered {
+		t.Fatalf("acp fallback steer expected steered=false, got %#v", fbResp.Payload)
+	}
+	if queued, _ := fbResp.Payload["queued"].(bool); !queued {
+		t.Fatalf("acp fallback steer expected queued=true, got %#v", fbResp.Payload)
+	}
+	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 1 || q[0].Content != "queued via steer fallback" {
+		t.Fatalf("expected steer fallback message in queue, got %#v", q)
+	}
+}
+
+func TestSupportsSteerExposedInSessionResponses(t *testing.T) {
+	appCtx, rootID := newSteerTestAppContext(t)
+	manager, err := appCtx.GetSessionManager(rootID)
+	if err != nil {
+		t.Fatalf("get session manager: %v", err)
+	}
+	chatSess, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Name:  "Chat Steer Cap",
+		Agent: "codex",
+	})
+	if err != nil {
+		t.Fatalf("create chat session: %v", err)
+	}
+	cmdSess, err := manager.Create(context.Background(), session.CreateInput{
+		Type: session.TypeCommand,
+		Name: "Shell",
+	})
+	if err != nil {
+		t.Fatalf("create command session: %v", err)
+	}
+
+	steerable := &wsTestSteerSession{supportsSteer: true}
+	cleanup := usecase.RegisterTestActiveTurn(rootID, chatSess.Key, "codex", steerable, nil)
+	defer cleanup()
+
+	httpHandler := &HTTPHandler{AppContext: appCtx}
+	detail := httpHandler.sessionResponse(chatSess, nil, agenttypes.ContextWindow{}, nil)
+	if _, exists := detail["supports_steer"]; !exists {
+		t.Fatalf("sessionResponse missing supports_steer field: %#v", detail)
+	}
+	if got, _ := detail["supports_steer"].(bool); !got {
+		t.Fatalf("chat sessionResponse supports_steer = %v, want true", detail["supports_steer"])
+	}
+
+	cmdDetail := httpHandler.sessionListResponse(cmdSess)
+	if got, _ := cmdDetail["supports_steer"].(bool); got {
+		t.Fatalf("command sessionListResponse supports_steer = %v, want false", cmdDetail["supports_steer"])
+	}
+
+	// Verify agent.Status JSON carries supports_steer.
+	st := agent.Status{Name: "codex", SupportsSteer: true}
+	if !st.SupportsSteer {
+		t.Fatal("agent.Status.SupportsSteer expected true")
+	}
+}

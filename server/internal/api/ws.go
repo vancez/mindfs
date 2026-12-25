@@ -466,6 +466,7 @@ func (h *WSHandler) broadcastAgentStatusChange(status agent.Status) {
 			"supports_api_provider_switch":     status.SupportsAPIProviderSwitch,
 			"supported_api_provider_protocols": status.SupportedAPIProviderProtocols,
 			"supports_fast_service":            status.SupportsFastService,
+			"supports_steer":                   status.SupportsSteer,
 			"efforts":                          status.Efforts,
 			"models":                           status.Models,
 			"modes":                            status.Modes,
@@ -531,6 +532,8 @@ func (h *WSHandler) handleWSRequest(ctx context.Context, conn *websocket.Conn, c
 		h.handleClientFocus(clientID, req)
 	case "session.message":
 		go h.handleSessionMessage(ctx, conn, clientID, req)
+	case "session.steer":
+		go h.handleSessionSteer(ctx, conn, clientID, req)
 	case "session.slash_command.run":
 		go h.handleSessionSlashCommandRun(ctx, conn, clientID, req)
 	case "session.plan_mode.set":
@@ -546,7 +549,7 @@ func (h *WSHandler) handleWSRequest(ctx context.Context, conn *websocket.Conn, c
 	case "session.queue.update":
 		h.handleSessionQueueUpdate(ctx, conn, clientID, req)
 	case "session.queue.send_now":
-		h.handleSessionQueueSendNow(ctx, conn, clientID, req)
+		go h.handleSessionQueueSendNow(ctx, conn, clientID, req)
 	default:
 		h.sendWSError(conn, clientID, req.ID, "method_not_found", "method not found")
 	}
@@ -1157,6 +1160,11 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 		OnAgentDefaultsChanged: func(agentName string) {
 			h.AppContext.BroadcastAgentStatusChanged(agentName)
 		},
+		OnRuntimeCapabilitiesChanged: func() {
+			if updated, getErr := uc.GetSession(context.Background(), usecase.GetSessionInput{RootID: rootID, Key: key}); getErr == nil && updated != nil {
+				h.broadcastSessionMetaUpdated(rootID, updated)
+			}
+		},
 		OnSubSessionCreated: func(created *session.Session) {
 			if created != nil {
 				streamHub.SetPendingReply(rootID, created.Key, created.Name)
@@ -1371,12 +1379,166 @@ func (h *WSHandler) handleSessionQueueUpdate(_ context.Context, conn *websocket.
 	}
 }
 
+func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn, clientID string, req WSRequest) {
+	rootID := getString(req.Payload, "root_id")
+	key := getString(req.Payload, "session_key")
+	requestID := strings.TrimSpace(req.ID)
+	content := getString(req.Payload, "content")
+	agentName := getString(req.Payload, "agent")
+	model := getString(req.Payload, "model")
+	agentMode := getString(req.Payload, "agent_mode")
+	effort := getString(req.Payload, "effort")
+	fastService := normalizeFastServiceValue(getString(req.Payload, "fast_service"))
+	sessionType := getString(req.Payload, "type")
+	fallbackToQueue := getOptionalBool(req.Payload, "fallback_to_queue", true)
+	if rootID == "" || key == "" || strings.TrimSpace(content) == "" {
+		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key and content required")
+		return
+	}
+
+	reservation, reserved := h.reserveRequest(clientID, req)
+	userTimestamp := reservation.at
+	if !reserved {
+		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, true, false, false, "", nil)
+		return
+	}
+	requestSucceeded := false
+	defer func() {
+		if !requestSucceeded {
+			h.releaseRequest(reservation)
+		}
+	}()
+
+	streamHub := h.AppContext.GetSessionStreamHub()
+	streamHub.BindSessionClient(key, clientID)
+	clientCtx := parseClientContext(req.Payload, rootID)
+	uc := &usecase.Service{Registry: h.AppContext}
+	steerID := requestID
+	if steerID == "" {
+		steerID = "steer-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	out, err := uc.SteerMessage(ctx, usecase.SteerMessageInput{
+		RootID:        rootID,
+		Key:           key,
+		Content:       content,
+		Agent:         agentName,
+		ClientCtx:     clientCtx,
+		SteerID:       steerID,
+		UserTimestamp: userTimestamp,
+	})
+	if err != nil {
+		h.sendWSError(conn, clientID, req.ID, "session.steer_failed", err.Error())
+		return
+	}
+	if out.Steered {
+		h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
+			Type: agenttypes.EventTypeSteerUser,
+			Data: out.Steer,
+		})
+		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, true, false, false, "", &out.Steer)
+		requestSucceeded = true
+		return
+	}
+	if !fallbackToQueue {
+		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, false, false, string(out.Fallback), nil)
+		requestSucceeded = true
+		return
+	}
+
+	sessionName := ""
+	runtimeRootPath := ""
+	planMode := false
+	if current, getErr := uc.GetSession(ctx, usecase.GetSessionInput{RootID: rootID, Key: key}); getErr == nil && current != nil {
+		if sessionType == "" {
+			sessionType = current.Type
+		}
+		sessionName = current.Name
+		planMode = current.PlanMode
+		runtimeRootPath = sessionRuntimeRootPath(current)
+		if agentName == "" {
+			agentName = strings.TrimSpace(session.InferAgentFromSession(current))
+		}
+		if model == "" {
+			model = strings.TrimSpace(current.Model)
+		}
+		if agentMode == "" {
+			agentMode = strings.TrimSpace(session.InferModeFromSession(current))
+		}
+		if effort == "" {
+			effort = strings.TrimSpace(session.InferEffortFromSession(current))
+		}
+		if fastService == "" {
+			fastService = strings.TrimSpace(session.InferFastServiceFromSession(current))
+		}
+	}
+	if sessionType == "" {
+		sessionType = session.TypeChat
+	}
+	if agentName == "" {
+		agentName = strings.TrimSpace(out.Agent)
+	}
+	if agentName == "" && sessionType != session.TypeCommand {
+		h.sendWSError(conn, clientID, req.ID, "invalid_request", "agent required for steer fallback")
+		return
+	}
+	queued := h.submitSessionMessage(sessionMessageJob{
+		RootID:          rootID,
+		RuntimeRootPath: runtimeRootPath,
+		Key:             key,
+		RequestID:       requestID,
+		SessionType:     sessionType,
+		SessionName:     sessionName,
+		User: PendingUserMessage{
+			Agent:       agentName,
+			Model:       model,
+			Mode:        agentMode,
+			Effort:      effort,
+			FastService: fastService,
+			PlanMode:    planMode,
+			Content:     content,
+			Timestamp:   userTimestamp,
+		},
+		ClientCtx:       clientCtx,
+		ExcludeClientID: clientID,
+	})
+	h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, queued, !queued, string(out.Fallback), nil)
+	requestSucceeded = true
+}
+
+func (h *WSHandler) sendSessionSteerAccepted(
+	conn *websocket.Conn,
+	clientID, requestID, rootID, sessionKey string,
+	steered, queued, started bool,
+	fallback string,
+	steer *agenttypes.SteerUser,
+) {
+	payload := map[string]any{
+		"request_id":  requestID,
+		"root_id":     rootID,
+		"session_key": sessionKey,
+		"steered":     steered,
+		"queued":      queued,
+		"started":     started,
+	}
+	if fallback != "" {
+		payload["fallback"] = fallback
+	}
+	if steer != nil {
+		payload["steer"] = *steer
+	}
+	_ = h.writeWSJSON(clientID, conn, WSResponse{
+		ID:      requestID,
+		Type:    "session.steer.accepted",
+		Payload: payload,
+	})
+}
+
 func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websocket.Conn, clientID string, req WSRequest) {
 	rootID := getString(req.Payload, "root_id")
 	key := getString(req.Payload, "session_key")
 	queueID := strings.TrimSpace(getString(req.Payload, "queue_id"))
-	if rootID == "" || key == "" || queueID == "" {
-		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id, session_key and queue_id required")
+	if rootID == "" || key == "" {
+		h.sendWSError(conn, clientID, req.ID, "invalid_request", "root_id and session_key required")
 		return
 	}
 	reservation, reserved := h.reserveRequest(clientID, req)
@@ -1388,6 +1550,68 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 	}
 	streamHub := h.AppContext.GetSessionStreamHub()
 	streamHub.BindSessionClient(key, clientID)
+	uc := &usecase.Service{Registry: h.AppContext}
+
+	if streamHub.IsSessionReplying(key) && uc.SupportsSteer(rootID, key, "") {
+		item, remainingQueue, ok := streamHub.TakeQueuedSessionMessage(key, queueID)
+		if !ok {
+			h.releaseRequest(reservation)
+			h.sendWSError(conn, clientID, req.ID, "not_found", "queued message not found")
+			return
+		}
+		out, err := uc.SteerMessage(ctx, usecase.SteerMessageInput{
+			RootID:        rootID,
+			Key:           key,
+			Content:       item.Content,
+			Agent:         item.Agent,
+			ClientCtx:     item.ClientCtx,
+			SteerID:       item.ID,
+			UserTimestamp: item.Timestamp,
+		})
+		if err != nil {
+			restored := streamHub.PrependQueuedSessionMessage(rootID, key, item)
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
+			h.releaseRequest(reservation)
+			h.sendWSError(conn, clientID, req.ID, "session.steer_failed", err.Error())
+			return
+		}
+		if out.Steered {
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, remainingQueue)
+			h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
+				Type: agenttypes.EventTypeSteerUser,
+				Data: out.Steer,
+			})
+			if req.ID != "" {
+				h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, true, false, "", &out.Steer)
+			}
+			return
+		}
+		// Steer returned a safe fallback: restore item at queue head so it is never lost.
+		restored := streamHub.PrependQueuedSessionMessage(rootID, key, item)
+		streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
+		if out.Fallback == usecase.SteerFallbackNoActiveTurn {
+			if req.ID != "" {
+				h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, false, string(out.Fallback), nil)
+			}
+			if !streamHub.IsSessionReplying(key) {
+				h.startNextQueuedSessionMessage(rootID, key)
+			}
+			return
+		}
+		// Steer unsupported at runtime: fall back to legacy interrupt + promote.
+		if req.ID != "" {
+			h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, true, string(out.Fallback), nil)
+		}
+		if !streamHub.IsSessionReplying(key) {
+			h.startNextQueuedSessionMessage(rootID, key)
+			return
+		}
+		if cancelErr := uc.CancelSessionTurn(ctx, usecase.CancelSessionTurnInput{RootID: rootID, Key: key}); cancelErr != nil {
+			log.Printf("[ws] session.queue.send_now.cancel.error root=%s session=%s request=%s err=%v", rootID, key, req.ID, cancelErr)
+		}
+		return
+	}
+
 	queue, ok := streamHub.PromoteQueuedSessionMessage(key, queueID)
 	if !ok {
 		h.releaseRequest(reservation)
@@ -1395,17 +1619,46 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 		return
 	}
 	streamHub.BroadcastSessionQueueUpdated(rootID, key, queue)
-	if req.ID != "" {
-		h.sendWSAccepted(conn, clientID, req.ID, rootID, key)
-	}
 	if !streamHub.IsSessionReplying(key) {
+		if req.ID != "" {
+			h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, false, "", nil)
+		}
 		h.startNextQueuedSessionMessage(rootID, key)
 		return
 	}
-	uc := &usecase.Service{Registry: h.AppContext}
+	if req.ID != "" {
+		h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, true, "", nil)
+	}
 	if err := uc.CancelSessionTurn(ctx, usecase.CancelSessionTurnInput{RootID: rootID, Key: key}); err != nil {
 		log.Printf("[ws] session.queue.send_now.cancel.error root=%s session=%s request=%s err=%v", rootID, key, req.ID, err)
 	}
+}
+
+func (h *WSHandler) sendQueueSendNowAccepted(
+	conn *websocket.Conn,
+	clientID, requestID, rootID, sessionKey string,
+	steered, interrupted bool,
+	fallback string,
+	steer *agenttypes.SteerUser,
+) {
+	payload := map[string]any{
+		"request_id":  requestID,
+		"root_id":     rootID,
+		"session_key": sessionKey,
+		"steered":     steered,
+		"interrupted": interrupted,
+	}
+	if fallback != "" {
+		payload["fallback"] = fallback
+	}
+	if steer != nil {
+		payload["steer"] = *steer
+	}
+	_ = h.writeWSJSON(clientID, conn, WSResponse{
+		ID:      requestID,
+		Type:    "session.accepted",
+		Payload: payload,
+	})
 }
 
 func (h *WSHandler) sendWSError(conn *websocket.Conn, clientID, id, code, message string) {
@@ -1572,6 +1825,10 @@ func updateToEvent(update agenttypes.Event) *StreamEvent {
 			return &StreamEvent{Type: "recovery", Data: recovery}
 		}
 		return &StreamEvent{Type: "recovery", Data: agenttypes.RecoveryStatus{}}
+	case agenttypes.EventTypeSteerUser:
+		if steer, ok := update.Data.(agenttypes.SteerUser); ok {
+			return &StreamEvent{Type: "steer_user", Data: steer}
+		}
 	}
 	return nil
 }
@@ -1656,12 +1913,16 @@ func normalizeFastServiceValue(value string) string {
 }
 
 func getBool(payload map[string]any, key string) bool {
+	return getOptionalBool(payload, key, false)
+}
+
+func getOptionalBool(payload map[string]any, key string, defaultValue bool) bool {
 	if payload == nil {
-		return false
+		return defaultValue
 	}
 	value, ok := payload[key]
-	if !ok {
-		return false
+	if !ok || value == nil {
+		return defaultValue
 	}
 	switch typed := value.(type) {
 	case bool:
@@ -1670,11 +1931,13 @@ func getBool(payload map[string]any, key string) bool {
 		switch strings.ToLower(strings.TrimSpace(typed)) {
 		case "1", "true", "yes", "on", "fast":
 			return true
-		default:
+		case "0", "false", "no", "off":
 			return false
+		default:
+			return defaultValue
 		}
 	default:
-		return false
+		return defaultValue
 	}
 }
 

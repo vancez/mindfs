@@ -366,13 +366,26 @@ func (c *Client) LoadTrajectory(ctx context.Context, cascadeID string) error {
 	}, nil)
 }
 
+const (
+	DeliveryStrategyUnspecified    = 0
+	DeliveryStrategyNextInvocation = 1
+	DeliveryStrategyWhenIdle       = 2
+)
+
 func (c *Client) SendUserCascadeMessage(ctx context.Context, cascadeID string, items []map[string]any, cascadeConfig map[string]any) error {
+	return c.SendUserCascadeMessageWithDeliveryStrategy(ctx, cascadeID, items, cascadeConfig, DeliveryStrategyUnspecified)
+}
+
+func (c *Client) SendUserCascadeMessageWithDeliveryStrategy(ctx context.Context, cascadeID string, items []map[string]any, cascadeConfig map[string]any, deliveryStrategy int) error {
 	payload := map[string]any{
 		"cascadeId": strings.TrimSpace(cascadeID),
 		"items":     items,
 	}
 	if len(cascadeConfig) > 0 {
 		payload["cascadeConfig"] = cascadeConfig
+	}
+	if deliveryStrategy > DeliveryStrategyUnspecified {
+		payload["deliveryStrategy"] = deliveryStrategy
 	}
 	return c.CallUnary(ctx, "SendUserCascadeMessage", payload, nil)
 }

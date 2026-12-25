@@ -1333,6 +1333,7 @@ func (h *HTTPHandler) sessionResponse(
 		"effort":              session.InferEffortFromSession(s),
 		"fast_service":        session.InferFastServiceFromSession(s),
 		"plan_mode":           s.PlanMode,
+		"supports_steer":      h.sessionSupportsSteer(s),
 		"shell":               h.commandShellForResponse(s, exchangeAux),
 		"name":                s.Name,
 		"exchanges":           exchanges,
@@ -1367,6 +1368,7 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"effort":              session.InferEffortFromSession(s),
 		"fast_service":        session.InferFastServiceFromSession(s),
 		"plan_mode":           s.PlanMode,
+		"supports_steer":      h.sessionSupportsSteer(s),
 		"shell":               h.commandShellForSession(s),
 		"name":                s.Name,
 		"related_worktree":    s.RelatedWorktree,
@@ -1399,6 +1401,13 @@ func (h *HTTPHandler) sessionBackgroundTasks(s *session.Session) []agenttypes.Ba
 		return nil
 	}
 	return h.AppContext.GetSessionStreamHub().SessionBackgroundTasks(s.Key)
+}
+
+func (h *HTTPHandler) sessionSupportsSteer(s *session.Session) bool {
+	if h == nil || h.AppContext == nil || s == nil {
+		return false
+	}
+	return h.AppContext.SessionSupportsSteer("", s)
 }
 
 func (h *HTTPHandler) configuredShells() []commandexec.ShellSpec {

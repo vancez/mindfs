@@ -68,6 +68,16 @@ type ExchangeSelection struct {
 	Text       string                   `json:"text,omitempty"`
 }
 
+// SteerUserAux records a user message injected mid-turn into an active
+// assistant exchange without allocating a new exchange sequence number.
+type SteerUserAux struct {
+	ID        string             `json:"id"`
+	Content   string             `json:"content"`
+	Status    string             `json:"status,omitempty"`
+	Timestamp time.Time          `json:"timestamp"`
+	Selection *ExchangeSelection `json:"selection,omitempty"`
+}
+
 type ExchangeAux struct {
 	Seq       int                        `json:"seq"`
 	Line      int                        `json:"line"`
@@ -78,6 +88,7 @@ type ExchangeAux struct {
 	Tasks     *agenttypes.TaskListUpdate `json:"tasks,omitempty"`
 	Plan      *agenttypes.PlanUpdate     `json:"plan,omitempty"`
 	Compact   *agenttypes.CompactNotice  `json:"compact,omitempty"`
+	SteerUser *SteerUserAux              `json:"steer_user,omitempty"`
 }
 
 func CompactExchangeAux(aux ExchangeAux) (ExchangeAux, bool) {
@@ -89,7 +100,8 @@ func CompactExchangeAux(aux ExchangeAux) (ExchangeAux, bool) {
 			aux.Todo != nil ||
 			aux.Tasks != nil ||
 			aux.Plan != nil ||
-			aux.Compact != nil {
+			aux.Compact != nil ||
+			aux.SteerUser != nil {
 			return aux, true
 		}
 		return ExchangeAux{}, false

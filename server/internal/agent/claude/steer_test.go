@@ -1,0 +1,156 @@
+package claude
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	types "mindfs/server/internal/agent/types"
+
+	claudeagent "github.com/roasbeef/claude-agent-sdk-go"
+)
+
+func TestClaudeSupportsSteerCapabilityGating(t *testing.T) {
+	s := &session{sessionKey: "claude-cap-test"}
+
+	if s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = true before system/init, want false")
+	}
+
+	// Old local CLI (2.1.220) without msg_lifecycle_v1.
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.220",
+		Capabilities:      []string{"other_cap"},
+	})
+	if s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = true for 2.1.220 without msg_lifecycle_v1, want false")
+	}
+
+	// Version below 2.1.280 should stay unsupported even if capability appears.
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.220",
+		Capabilities:      []string{"msg_lifecycle_v1"},
+	})
+	if s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = true for 2.1.220, want false")
+	}
+
+	// New version without msg_lifecycle_v1 must be treated as unsupported.
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.303",
+		Capabilities:      []string{"some_other_cap"},
+	})
+	if s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = true without msg_lifecycle_v1, want false")
+	}
+
+	// Modern CLI (>=2.1.280 / 2.1.303) advertising msg_lifecycle_v1.
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.303",
+		Capabilities:      []string{"msg_lifecycle_v1"},
+	})
+	if !s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = false for 2.1.303 with msg_lifecycle_v1, want true")
+	}
+
+	// Closed session no longer supports steer.
+	_ = s.Close()
+	if s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = true after Close(), want false")
+	}
+}
+
+func TestClaudeSteerMessageBypassesSendMuAndUsesPriorityNextOriginHuman(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		gotPrompt  string
+		gotOptions claudeagent.StreamSendOptions
+		callCount  int
+	)
+	s := &session{
+		sessionKey: "claude-steer-test",
+		sendWithOptions: func(_ context.Context, prompt string, opts claudeagent.StreamSendOptions) error {
+			mu.Lock()
+			callCount++
+			gotPrompt = prompt
+			gotOptions = opts
+			mu.Unlock()
+			return nil
+		},
+	}
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.303",
+		Capabilities:      []string{"msg_lifecycle_v1"},
+	})
+
+	// Simulate an active SendMessage holding sendMu and awaiting a turn waiter.
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	waiter := make(chan error, 1)
+	s.enqueueTurn(waiter)
+
+	if err := s.SteerMessage(context.Background(), "also run go vet"); err != nil {
+		t.Fatalf("SteerMessage returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if callCount != 1 {
+		t.Fatalf("sendWithOptions call count = %d, want 1", callCount)
+	}
+	if gotPrompt != "also run go vet" {
+		t.Fatalf("prompt = %q, want %q", gotPrompt, "also run go vet")
+	}
+	if gotOptions.Priority == nil || *gotOptions.Priority != claudeagent.UserMessagePriorityNext {
+		t.Fatalf("priority = %v, want %q", gotOptions.Priority, claudeagent.UserMessagePriorityNext)
+	}
+	if gotOptions.Origin == nil || gotOptions.Origin.Kind != claudeagent.MessageOriginKindHuman {
+		t.Fatalf("origin = %#v, want human", gotOptions.Origin)
+	}
+	s.turnMu.Lock()
+	turnCount := len(s.turns)
+	interrupted := s.turnInterrupted
+	s.turnMu.Unlock()
+	if turnCount != 1 {
+		t.Fatalf("pending turn waiters = %d, want 1 (SteerMessage must not enqueue a waiter)", turnCount)
+	}
+	if interrupted {
+		t.Fatal("turnInterrupted = true, want false (SteerMessage must not interrupt)")
+	}
+}
+
+func TestClaudeSteerMessageErrorsWhenUnsupportedOrIdle(t *testing.T) {
+	s := &session{
+		sessionKey: "claude-steer-errors",
+		sendWithOptions: func(_ context.Context, _ string, _ claudeagent.StreamSendOptions) error {
+			return nil
+		},
+	}
+
+	// Unsupported when no msg_lifecycle_v1 capability.
+	if err := s.SteerMessage(context.Background(), "hi"); !errors.Is(err, types.ErrSteerUnsupported) {
+		t.Fatalf("err = %v, want ErrSteerUnsupported", err)
+	}
+
+	// Capable, but no active turn.
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.303",
+		Capabilities:      []string{"msg_lifecycle_v1"},
+	})
+	if err := s.SteerMessage(context.Background(), "hi"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("err = %v, want ErrSteerNoActiveTurn", err)
+	}
+
+	// Active out-of-turn continuation allows steer.
+	s.setOutOfTurnActive(true)
+	if err := s.SteerMessage(context.Background(), "follow up"); err != nil {
+		t.Fatalf("SteerMessage during out-of-turn returned error: %v", err)
+	}
+}

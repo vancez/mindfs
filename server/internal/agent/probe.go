@@ -39,6 +39,7 @@ type Status struct {
 	SupportsAPIProviderSwitch     bool                     `json:"supports_api_provider_switch"`
 	SupportedAPIProviderProtocols []string                 `json:"supported_api_provider_protocols,omitempty"`
 	SupportsFastService           bool                     `json:"supports_fast_service"`
+	SupportsSteer                 bool                     `json:"supports_steer"`
 	Models                        []agenttypes.ModelInfo   `json:"models,omitempty"`
 	Modes                         []agenttypes.ModeInfo    `json:"modes"`
 	Efforts                       []string                 `json:"efforts,omitempty"`
@@ -642,7 +643,22 @@ func probeInstalledAgentWithPool(ctx context.Context, name string, def Definitio
 	}
 	populateProbeModels(ctx, sess, &status)
 	populateProbeCommands(ctx, sess, &status)
+	status.SupportsSteer = SessionSupportsSteer(sess)
 	return status
+}
+
+// SessionSupportsSteer reports whether a runtime session supports mid-turn steer.
+func SessionSupportsSteer(sess agenttypes.Session) bool {
+	if sess == nil {
+		return false
+	}
+	if _, ok := sess.(agenttypes.Steerer); !ok {
+		return false
+	}
+	if reporter, ok := sess.(agenttypes.SteerCapabilityReporter); ok {
+		return reporter.SupportsSteer()
+	}
+	return true
 }
 
 func (p *Prober) probeMissingCommands() {
@@ -704,6 +720,9 @@ func statusChanged(prev Status, next Status) bool {
 		return true
 	}
 	if prev.SupportsFastService != next.SupportsFastService {
+		return true
+	}
+	if prev.SupportsSteer != next.SupportsSteer {
 		return true
 	}
 	if len(prev.Efforts) != len(next.Efforts) {
@@ -962,6 +981,9 @@ func preserveKnownCapabilities(prev Status, next Status) Status {
 	}
 	if !next.SupportsFastService {
 		next.SupportsFastService = prev.SupportsFastService
+	}
+	if !next.SupportsSteer {
+		next.SupportsSteer = prev.SupportsSteer
 	}
 	if len(next.Efforts) == 0 {
 		next.Efforts = prev.Efforts

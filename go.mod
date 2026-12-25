@@ -41,8 +41,8 @@ require (
 	modernc.org/memory v1.8.0 // indirect
 )
 
-replace github.com/fanwenlin/codex-go-sdk => github.com/yandc/codex-go-sdk v0.0.0-20261208150323-c6006f68fcf3
+replace github.com/fanwenlin/codex-go-sdk => github.com/vancez/codex-go-sdk v0.0.0-20261225055046-6f05c247f6c2
 
 replace github.com/coder/acp-go-sdk => github.com/yandc/acp-go-sdk v0.0.0-20260709074204-a1ec7b200d08
 
-replace github.com/roasbeef/claude-agent-sdk-go => github.com/yandc/claude-agent-sdk-go v0.0.0-20261013070940-2ec07cb10268
+replace github.com/roasbeef/claude-agent-sdk-go => github.com/vancez/claude-agent-sdk-go v0.0.0-20261225055040-fb0e580d40d9
