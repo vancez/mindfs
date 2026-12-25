@@ -187,6 +187,29 @@ func ParseSourceType(source string) string {
 	return trimmed
 }
 
+// RewriteBTWSourceToDetached rewrites a JSON Source with {"type":"btw",...}
+// into {"type":"btw_detached",...} while preserving all other fields.
+func RewriteBTWSourceToDetached(source string) (string, bool) {
+	trimmed := strings.TrimSpace(source)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return "", false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return "", false
+	}
+	rawType, _ := payload["type"].(string)
+	if strings.TrimSpace(rawType) != "btw" {
+		return "", false
+	}
+	payload["type"] = "btw_detached"
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
 func cloneSessionSnapshot(s *Session) *Session {
 	if s == nil {
 		return nil
@@ -301,6 +324,22 @@ func (m *Manager) GetSnapshot(_ context.Context, key string, afterSeq int) (*Ses
 		return nil, err
 	}
 	return cloneSessionSnapshot(s), nil
+}
+
+// GetSnapshotWithAux returns a session snapshot and its persisted exchange aux
+// map atomically under a single m.mu lock acquisition.
+func (m *Manager) GetSnapshotWithAux(_ context.Context, key string, afterSeq int) (*Session, map[int][]ExchangeAux, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, err := m.getSessionUnsafe(key, afterSeq)
+	if err != nil {
+		return nil, nil, err
+	}
+	aux, err := m.loadExchangeAux(s.Key, afterSeq)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cloneSessionSnapshot(s), aux, nil
 }
 
 func (m *Manager) GetExchangeAux(_ context.Context, key string, afterSeq int) (map[int][]ExchangeAux, error) {
@@ -1197,24 +1236,66 @@ func (m *Manager) Delete(_ context.Context, key string) error {
 }
 
 // DetachChildren promotes direct children to top-level sessions. Descendants
-// retain their existing hierarchy and fork source metadata remains available.
+// retain their existing hierarchy and fork source metadata remains available;
+// /btw children have their source type rewritten to btw_detached so promoted
+// top-level sessions are no longer treated as attached /btw side sessions.
 func (m *Manager) DetachChildren(ctx context.Context, key string) error {
+	parentKey := strings.TrimSpace(key)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	db, err := m.ensureSessionMetaDBUnsafe()
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `UPDATE sessions SET parent_session_key = '', parent_tool_call_id = '' WHERE parent_session_key = ?`, strings.TrimSpace(key))
-	if err == nil {
-		for _, cached := range m.sessions {
-			if cached.ParentSessionKey == strings.TrimSpace(key) {
-				cached.ParentSessionKey = ""
-				cached.ParentToolCallID = ""
+	rows, err := db.QueryContext(ctx, `SELECT key, source FROM sessions WHERE parent_session_key = ?`, parentKey)
+	if err != nil {
+		return err
+	}
+	rewrittenBTW := make(map[string]string)
+	for rows.Next() {
+		var childKey, source string
+		if err := rows.Scan(&childKey, &source); err != nil {
+			rows.Close()
+			return err
+		}
+		if nextSource, ok := RewriteBTWSourceToDetached(source); ok {
+			rewrittenBTW[childKey] = nextSource
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET parent_session_key = '', parent_tool_call_id = '' WHERE parent_session_key = ?`, parentKey); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	for childKey, nextSource := range rewrittenBTW {
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET source = ? WHERE key = ?`, nextSource, childKey); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, cached := range m.sessions {
+		if cached.ParentSessionKey == parentKey {
+			cached.ParentSessionKey = ""
+			cached.ParentToolCallID = ""
+			if nextSource, ok := rewrittenBTW[cached.Key]; ok {
+				cached.Source = nextSource
+			} else if nextSource, ok := RewriteBTWSourceToDetached(cached.Source); ok {
+				cached.Source = nextSource
 			}
 		}
 	}
-	return err
+	return nil
 }
 
 // Detach promotes a session without changing its history or descendants.

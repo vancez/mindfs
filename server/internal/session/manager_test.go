@@ -1062,3 +1062,86 @@ func TestManagerDetachWithSource(t *testing.T) {
 		t.Fatalf("reloaded detached session mismatch: %+v", reloaded)
 	}
 }
+
+func TestManagerDetachChildrenRewritesBTWSourceAndPreservesForkSource(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	m := NewManager(root)
+
+	parent, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	btwChild, err := m.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"btw","session_key":"` + parent.Key + `","mode":"planning","effort":"high"}`,
+		Name:             "/btw keep me",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkChild, err := m.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"fork","session_key":"` + parent.Key + `","seq":2}`,
+		Name:             "Fork child",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.DetachChildren(ctx, parent.Key); err != nil {
+		t.Fatalf("DetachChildren err: %v", err)
+	}
+
+	// Verify both in-memory cache and fresh SQLite reload.
+	for _, mgr := range []*Manager{m, NewManager(root)} {
+		gotBTW, err := mgr.GetSnapshot(ctx, btwChild.Key, 0)
+		if err != nil {
+			t.Fatalf("get btw child: %v", err)
+		}
+		if gotBTW.ParentSessionKey != "" || ParseSourceType(gotBTW.Source) != "btw_detached" {
+			t.Fatalf("expected detached btw child with btw_detached source, got parent=%q source=%q", gotBTW.ParentSessionKey, gotBTW.Source)
+		}
+		gotFork, err := mgr.GetSnapshot(ctx, forkChild.Key, 0)
+		if err != nil {
+			t.Fatalf("get fork child: %v", err)
+		}
+		if gotFork.ParentSessionKey != "" || ParseSourceType(gotFork.Source) != "fork" {
+			t.Fatalf("expected detached fork child to preserve fork source, got parent=%q source=%q", gotFork.ParentSessionKey, gotFork.Source)
+		}
+	}
+}
+
+func TestManagerGetSnapshotWithAuxAtomic(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	m := NewManager(root)
+
+	s, err := m.Create(ctx, CreateInput{Type: TypeChat, Agent: "claude", Name: "Tool-only turn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddExchangeForAgent(ctx, s, "user", "run tool", "claude", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddExchangeForAgent(ctx, s, "agent", "", "claude", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	agentSeq := s.Exchanges[len(s.Exchanges)-1].Seq
+	if err := m.AddExchangeAux(ctx, s.Key, ExchangeAux{Seq: agentSeq, Thought: "checking files"}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, auxBySeq, err := m.GetSnapshotWithAux(ctx, s.Key, 0)
+	if err != nil {
+		t.Fatalf("GetSnapshotWithAux err: %v", err)
+	}
+	if len(snap.Exchanges) != 2 {
+		t.Fatalf("snap exchanges = %d, want 2", len(snap.Exchanges))
+	}
+	if len(auxBySeq[agentSeq]) != 1 || auxBySeq[agentSeq][0].Thought != "checking files" {
+		t.Fatalf("unexpected auxBySeq: %+v", auxBySeq)
+	}
+}

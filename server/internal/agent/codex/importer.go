@@ -361,7 +361,7 @@ func (i *Importer) ResolveForkPointByAgentTurnIndex(ctx context.Context, in agen
 	turns := buildImportedTurns(items)
 	turnIndex := in.AgentTurnIndex
 	if turnIndex <= 0 || turnIndex > len(turns) {
-		return agenttypes.ResolveForkPointOutput{}, errors.New("agent turn index out of range")
+		return agenttypes.ResolveForkPointOutput{}, fmt.Errorf("agent turn index out of range: %w", agenttypes.ErrForkPointTurnUnavailable)
 	}
 	agent := turns[turnIndex-1].Agent
 	return agenttypes.ResolveForkPointOutput{
