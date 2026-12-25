@@ -5,6 +5,50 @@ import type { Session } from "../services/session";
 import { parseBTWSource, type BTWSessionListItem } from "../services/btw";
 import { MarkdownViewer } from "./MarkdownViewer";
 
+const BTW_DRAWER_DEFAULT_WIDTH = 460;
+const BTW_DRAWER_MIN_WIDTH = 320;
+const BTW_DRAWER_MAX_WIDTH = 960;
+const BTW_DRAWER_MAX_VIEWPORT_MARGIN = 120;
+const BTW_DRAWER_WIDTH_STORAGE_KEY = "mindfs-btw-drawer-width";
+const BTW_DRAWER_MOBILE_BREAKPOINT = 768;
+
+function clampBTWDrawerWidth(width: number): number {
+  const safe = Number.isFinite(width) ? width : BTW_DRAWER_DEFAULT_WIDTH;
+  const viewportMax =
+    typeof window === "undefined"
+      ? BTW_DRAWER_MAX_WIDTH
+      : Math.max(
+          BTW_DRAWER_MIN_WIDTH,
+          window.innerWidth - BTW_DRAWER_MAX_VIEWPORT_MARGIN,
+        );
+  const max = Math.min(BTW_DRAWER_MAX_WIDTH, viewportMax);
+  return Math.round(Math.max(BTW_DRAWER_MIN_WIDTH, Math.min(safe, max)));
+}
+
+function readStoredBTWDrawerWidth(): number {
+  if (typeof window === "undefined") return BTW_DRAWER_DEFAULT_WIDTH;
+  try {
+    const raw = window.localStorage.getItem(BTW_DRAWER_WIDTH_STORAGE_KEY);
+    if (!raw) return BTW_DRAWER_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : BTW_DRAWER_DEFAULT_WIDTH;
+  } catch {
+    return BTW_DRAWER_DEFAULT_WIDTH;
+  }
+}
+
+function writeStoredBTWDrawerWidth(width: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      BTW_DRAWER_WIDTH_STORAGE_KEY,
+      String(Math.round(width)),
+    );
+  } catch {
+    // Storage may be unavailable; resizing still works for the current session.
+  }
+}
+
 type BTWDrawerProps = {
   open: boolean;
   rootId?: string | null;
@@ -37,6 +81,17 @@ export function BTWDrawer({
   const [detaching, setDetaching] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isComposingRef = useRef(false);
+  const [drawerWidth, setDrawerWidth] = useState<number>(() =>
+    clampBTWDrawerWidth(readStoredBTWDrawerWidth()),
+  );
+  const drawerWidthRef = useRef(drawerWidth);
+  drawerWidthRef.current = drawerWidth;
+  const [resizing, setResizing] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(
+    () =>
+      typeof window !== "undefined" &&
+      window.innerWidth < BTW_DRAWER_MOBILE_BREAKPOINT,
+  );
 
   const sessionKey = session?.key || btwItem?.session?.key || "";
   const isPending = !!session?.pending || !!btwItem?.pending;
@@ -66,6 +121,28 @@ export function BTWDrawer({
   }, [open, onClose]);
 
   useEffect(() => {
+    const onViewportResize = () => {
+      setIsMobileViewport(window.innerWidth < BTW_DRAWER_MOBILE_BREAKPOINT);
+      setDrawerWidth((prev) => clampBTWDrawerWidth(prev));
+    };
+    window.addEventListener("resize", onViewportResize);
+    return () => window.removeEventListener("resize", onViewportResize);
+  }, []);
+
+  useEffect(() => {
+    if (!resizing) return;
+    const { body } = document;
+    const previousCursor = body.style.cursor;
+    const previousUserSelect = body.style.userSelect;
+    body.style.cursor = "col-resize";
+    body.style.userSelect = "none";
+    return () => {
+      body.style.cursor = previousCursor;
+      body.style.userSelect = previousUserSelect;
+    };
+  }, [resizing]);
+
+  useEffect(() => {
     if (!open) return;
     const node = scrollRef.current;
     if (!node) return;
@@ -79,6 +156,37 @@ export function BTWDrawer({
   if (!open || !sessionKey) {
     return null;
   }
+
+  const handleResizePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (isMobileViewport || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startWidth = drawerWidthRef.current;
+    setResizing(true);
+    const onMove = (moveEvent: PointerEvent) => {
+      const next = clampBTWDrawerWidth(startWidth - (moveEvent.clientX - startX));
+      drawerWidthRef.current = next;
+      setDrawerWidth(next);
+    };
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      setResizing(false);
+      writeStoredBTWDrawerWidth(drawerWidthRef.current);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+  };
+
+  const resetDrawerWidth = () => {
+    const next = clampBTWDrawerWidth(BTW_DRAWER_DEFAULT_WIDTH);
+    drawerWidthRef.current = next;
+    setDrawerWidth(next);
+    writeStoredBTWDrawerWidth(next);
+  };
 
   const handleFollowUpSubmit = async () => {
     const trimmed = followUp.trim();
@@ -117,26 +225,60 @@ export function BTWDrawer({
   };
 
   return (
-    <div
-      data-btw-drawer="1"
-      data-btw-session-key={sessionKey}
-      role="dialog"
-      aria-label={t("btw.drawerTitle")}
-      style={{
-        position: "fixed",
-        top: 0,
-        right: 0,
-        bottom: 0,
-        width: "min(460px, 100vw)",
-        background: "var(--menu-bg)",
-        borderLeft: "1px solid var(--border-color)",
-        boxShadow: "-12px 0 36px rgba(15, 23, 42, 0.16)",
-        zIndex: 60,
-        display: "flex",
-        flexDirection: "column",
-        minHeight: 0,
-      }}
-    >
+    <>
+      <div
+        data-btw-drawer-backdrop="1"
+        aria-hidden="true"
+        onClick={onClose}
+        style={{
+          position: "fixed",
+          inset: 0,
+          background: "transparent",
+          zIndex: 59,
+        }}
+      />
+      <div
+        data-btw-drawer="1"
+        data-btw-session-key={sessionKey}
+        role="dialog"
+        aria-label={t("btw.drawerTitle")}
+        style={{
+          position: "fixed",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          width: `${drawerWidth}px`,
+          maxWidth: "100vw",
+          background: "var(--menu-bg)",
+          borderLeft: "1px solid var(--border-color)",
+          boxShadow: "-12px 0 36px rgba(15, 23, 42, 0.16)",
+          zIndex: 60,
+          display: "flex",
+          flexDirection: "column",
+          minHeight: 0,
+        }}
+      >
+        {!isMobileViewport ? (
+          <div
+            data-btw-drawer-resize="1"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("sidebar.resizeHint")}
+            title={t("sidebar.resizeHint")}
+            onPointerDown={handleResizePointerDown}
+            onDoubleClick={resetDrawerWidth}
+            style={{
+              position: "absolute",
+              left: "-4px",
+              top: 0,
+              bottom: 0,
+              width: "8px",
+              cursor: "col-resize",
+              touchAction: "none",
+              zIndex: 2,
+            }}
+          />
+        ) : null}
       <div
         style={{
           padding: "12px 14px",
@@ -474,6 +616,7 @@ export function BTWDrawer({
           {t("btw.sendFollowUp")}
         </button>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

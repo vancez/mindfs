@@ -611,6 +611,10 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   // BTWDrawer preserves follow-up draft on failure
   assert.match(btwDrawerSrc, /const ok = await onSendFollowUp\(/);
   assert.match(btwDrawerSrc, /if \(ok !== false\)/);
+  // BTWDrawer supports PC width resize and click-outside-to-close backdrop
+  assert.match(btwDrawerSrc, /data-btw-drawer-resize="1"/);
+  assert.match(btwDrawerSrc, /data-btw-drawer-backdrop="1"/);
+  assert.match(btwDrawerSrc, /onClick=\{onClose\}/);
 
   // SessionService HTTP fallback cancels timer without unhandled rejection & accepts duplicate session.accepted
   assert.match(sessionServiceSrc, /this\.cancelBTWCreateRequest\(requestId\);/);
