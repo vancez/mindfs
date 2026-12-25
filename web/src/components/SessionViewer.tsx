@@ -5324,6 +5324,10 @@ function SessionViewerInner({
     if (item.type === "steer_user") {
       const isPendingSteer = item.status === "pending";
       const steerTime = formatTime(item.timestamp, locale);
+      const steerImageAttachments = extractUploadAttachments(item.content || "").filter(
+        (attachment) => attachment.isImage,
+      );
+      const steerDisplayContent = stripImageAttachmentTokens(item.content || "");
       return (
         <div
           key={timelineItemKey}
@@ -5426,21 +5430,60 @@ function SessionViewerInner({
                 </button>
               ) : null}
             </div>
-            <div
-              style={{
-                fontSize: "13.5px",
-                lineHeight: 1.55,
-                color: "var(--text-primary)",
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-              }}
-            >
-              <InlineTokenText
-                content={stripImageAttachmentTokens(item.content || "")}
-                highlightQuery={itemSearchQuery}
-                highlightActive={isActiveSessionSearchMatch}
-              />
-            </div>
+            {steerImageAttachments.length > 0 ? (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns:
+                    steerImageAttachments.length > 1
+                      ? "repeat(2, minmax(0, 1fr))"
+                      : "minmax(0, 1fr)",
+                  gap: "6px",
+                  width: "100%",
+                  maxWidth: "260px",
+                }}
+              >
+                {steerImageAttachments.map((attachment) => (
+                  <button
+                    key={attachment.path}
+                    type="button"
+                    onClick={() => handleMarkdownFileClick(attachment.path)}
+                    style={{
+                      border: "none",
+                      padding: 0,
+                      background: "transparent",
+                      cursor: "pointer",
+                      borderRadius: "8px",
+                      overflow: "hidden",
+                    }}
+                    title={attachment.name}
+                  >
+                    <AttachmentImage
+                      rootId={rootId || ""}
+                      path={attachment.path}
+                      name={attachment.name}
+                    />
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {steerDisplayContent ? (
+              <div
+                style={{
+                  fontSize: "13.5px",
+                  lineHeight: 1.55,
+                  color: "var(--text-primary)",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}
+              >
+                <InlineTokenText
+                  content={steerDisplayContent}
+                  highlightQuery={itemSearchQuery}
+                  highlightActive={isActiveSessionSearchMatch}
+                />
+              </div>
+            ) : null}
           </div>
         </div>
       );

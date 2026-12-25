@@ -636,6 +636,9 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   assert.match(sessionViewerSrc, /item\.type === "user_text" \|\| item\.type === "steer_user"/);
   assert.match(sessionViewerSrc, /data-steer-user="1"/);
   assert.match(sessionViewerSrc, /data-steer-withdraw="1"/);
+  // steered bubbles render uploaded image attachments instead of stripping them away
+  assert.match(sessionViewerSrc, /const steerImageAttachments = extractUploadAttachments\(item\.content \|\| ""\)\.filter/);
+  assert.match(sessionViewerSrc, /steerImageAttachments\.map\(\(attachment\) =>/);
   assert.match(sessionViewerSrc, /data-btw-anchor-action="1"/);
 
   // SessionList renders BTW badge and disables detach while BTW is pending
