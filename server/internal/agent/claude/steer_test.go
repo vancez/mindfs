@@ -94,6 +94,11 @@ func TestClaudeSteerMessageBypassesSendMuAndUsesPriorityNextOriginHuman(t *testi
 	defer s.sendMu.Unlock()
 	waiter := make(chan error, 1)
 	s.enqueueTurn(waiter)
+	// Before the initial prompt is written to the wire, steer must wait/fallback.
+	if err := s.SteerMessage(context.Background(), "too early"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("pre-prompt steer err = %v, want ErrSteerNoActiveTurn", err)
+	}
+	s.markTurnPromptSent(waiter)
 
 	if err := s.SteerMessage(context.Background(), "also run go vet"); err != nil {
 		t.Fatalf("SteerMessage returned error: %v", err)
@@ -152,5 +157,26 @@ func TestClaudeSteerMessageErrorsWhenUnsupportedOrIdle(t *testing.T) {
 	s.setOutOfTurnActive(true)
 	if err := s.SteerMessage(context.Background(), "follow up"); err != nil {
 		t.Fatalf("SteerMessage during out-of-turn returned error: %v", err)
+	}
+
+	// Transport closed maps to ErrSteerNoActiveTurn so callers fall back safely.
+	s.sendWithOptions = func(_ context.Context, _ string, _ claudeagent.StreamSendOptions) error {
+		return &claudeagent.ErrTransportClosed{}
+	}
+	if err := s.SteerMessage(context.Background(), "after close"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("closed transport err = %v, want ErrSteerNoActiveTurn", err)
+	}
+
+	// handleResultMessage clears outOfTurnActive BEFORE emitting MessageDone.
+	var activeDuringDone bool
+	s.OnUpdate(func(ev types.Event) {
+		if ev.Type == types.EventTypeMessageDone {
+			activeDuringDone = s.hasActiveTurn()
+		}
+	})
+	s.setOutOfTurnActive(true)
+	s.handleResultMessage(claudeagent.ResultMessage{Result: "done"}, nil)
+	if activeDuringDone {
+		t.Fatal("hasActiveTurn() was still true when MessageDone was emitted")
 	}
 }

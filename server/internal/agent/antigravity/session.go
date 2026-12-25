@@ -172,6 +172,7 @@ type queuedEvent struct {
 }
 
 type turnWaiter struct {
+	sent              bool
 	sawRunning        bool
 	completing        bool
 	canceled          bool
@@ -724,6 +725,9 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 		waiter.finish(err)
 		return err
 	}
+	s.mu.Lock()
+	waiter.sent = true
+	s.mu.Unlock()
 
 	// Poll once quickly after send in case the response completes faster than stream frames.
 	pollTicker := time.NewTicker(turnPollInterval)
@@ -770,7 +774,7 @@ func (s *session) SteerMessage(ctx context.Context, content string) error {
 		s.mu.Unlock()
 		return types.ErrSteerNoActiveTurn
 	}
-	active := (s.activeTurn != nil && !s.activeTurn.canceled && !s.activeTurn.completing) || s.outOfTurnActive
+	active := (s.activeTurn != nil && s.activeTurn.sent && !s.activeTurn.canceled && !s.activeTurn.completing) || s.outOfTurnActive
 	if !active {
 		s.mu.Unlock()
 		return types.ErrSteerNoActiveTurn

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -1149,8 +1150,8 @@ func cancelActiveSessionTurn(rootID, sessionKey string) {
 		return
 	}
 	active.cancel()
-	if active.session != nil {
-		if err := active.session.CancelCurrentTurn(); err != nil {
+	if activeSess := active.getSession(); activeSess != nil {
+		if err := activeSess.CancelCurrentTurn(); err != nil {
 			log.Printf("[session] turn.cancel.error root=%s session=%s err=%v", rootID, sessionKey, err)
 		}
 	}
@@ -1430,9 +1431,11 @@ var (
 	questionAnswerLocks   = make(map[string]*sync.Mutex)
 	activeTurnsMu         sync.Mutex
 	activeTurns           = make(map[string]*activeTurnState)
+	activeTurnSeq         atomic.Uint64
 )
 
 type activeTurnState struct {
+	id      uint64
 	mu      sync.Mutex
 	cancel  context.CancelFunc
 	session agenttypes.Session
@@ -1456,6 +1459,15 @@ func (a *activeTurnState) getAgent() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.agent
+}
+
+func (a *activeTurnState) hasOnSteer() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.onSteer != nil
 }
 
 func (a *activeTurnState) recordSteer(steer session.SteerUserAux) (int, int, bool) {
@@ -1525,7 +1537,10 @@ func registerActiveTurn(rootID, sessionKey string, cancel context.CancelFunc) {
 		return
 	}
 	activeTurnsMu.Lock()
-	activeTurns[activeTurnKey(rootID, sessionKey)] = &activeTurnState{cancel: cancel}
+	activeTurns[activeTurnKey(rootID, sessionKey)] = &activeTurnState{
+		id:     activeTurnSeq.Add(1),
+		cancel: cancel,
+	}
 	activeTurnsMu.Unlock()
 }
 
@@ -2562,7 +2577,6 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	if err != nil {
 		return err
 	}
-	setActiveTurnSession(in.RootID, current.Key, sess)
 
 	prompt := s.BuildPrompt(BuildPromptInput{
 		Session:                       current,
@@ -2576,6 +2590,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		IncludeReplyTipsInUserMessage: includeReplyTipsInUserMessage,
 	})
 	var turnAuxMu sync.Mutex
+	var turnAuxPersistMu sync.Mutex
 	var responseText string
 	sawAssistantChunk := false
 	var lastContextWindow agenttypes.ContextWindow
@@ -2583,7 +2598,15 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	plannedAssistantSeq := session.MaxExchangeSeq(current.Exchanges) + 2
 	auxBuffer := make([]session.ExchangeAux, 0, 8)
 	persisted := false
+	turnWillNotPersist := false
 	persistedAssistantSeq := 0
+	defer func() {
+		turnAuxMu.Lock()
+		if !persisted {
+			turnWillNotPersist = true
+		}
+		turnAuxMu.Unlock()
+	}()
 	defer manager.ClearPendingExchangeAux(context.Background(), current.Key)
 	var thoughtBuffer strings.Builder
 	currentThoughtID := ""
@@ -2611,8 +2634,15 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		turnAuxMu.Unlock()
 	}
 	lastResponseUpdateType := ""
+	// Install turn metadata/onSteer before exposing the runtime session on the
+	// active turn so a concurrent SteerMessage never observes session!=nil while
+	// onSteer is still unset.
 	setActiveTurnMeta(in.RootID, current.Key, in.Agent, func(steer session.SteerUserAux) (int, int, bool) {
 		turnAuxMu.Lock()
+		if turnWillNotPersist {
+			turnAuxMu.Unlock()
+			return 0, 0, false
+		}
 		flushThoughtLocked()
 		line := currentAssistantLine(responseText)
 		isPersisted := persisted
@@ -2632,6 +2662,10 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		if finalSeq <= 0 {
 			return 0, line, false
 		}
+		// Wait for the primary auxToPersist flush loop to finish so aux.jsonl
+		// preserves strict chronological/line ordering.
+		turnAuxPersistMu.Lock()
+		defer turnAuxPersistMu.Unlock()
 		if err := manager.AddExchangeAux(context.Background(), current.Key, session.ExchangeAux{
 			Seq:       finalSeq,
 			Line:      line,
@@ -2642,7 +2676,9 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		}
 		return finalSeq, line, true
 	})
-	lastSupportsSteer := agent.SessionSupportsSteer(sess)
+	setActiveTurnSession(in.RootID, current.Key, sess)
+	var steerCapKnownTrue atomic.Bool
+	steerCapKnownTrue.Store(agent.SessionSupportsSteer(sess))
 	claudeSubagents := newClaudeSubagentRouter(subagentSessionInput{
 		RootID:      in.RootID,
 		Parent:      current,
@@ -2658,15 +2694,8 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	})
 	attachSessionUpdates := func(runtime agenttypes.Session) {
 		runtime.OnUpdate(func(update agenttypes.Event) {
-			if in.OnRuntimeCapabilitiesChanged != nil {
-				currentSupportsSteer := agent.SessionSupportsSteer(runtime)
-				turnAuxMu.Lock()
-				changed := currentSupportsSteer != lastSupportsSteer
-				if changed {
-					lastSupportsSteer = currentSupportsSteer
-				}
-				turnAuxMu.Unlock()
-				if changed {
+			if in.OnRuntimeCapabilitiesChanged != nil && !steerCapKnownTrue.Load() {
+				if agent.SessionSupportsSteer(runtime) && steerCapKnownTrue.CompareAndSwap(false, true) {
 					in.OnRuntimeCapabilitiesChanged()
 				}
 			}
@@ -2967,6 +2996,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		return err
 	}
 	actualAssistantSeq := session.MaxExchangeSeq(current.Exchanges)
+	turnAuxPersistMu.Lock()
 	turnAuxMu.Lock()
 	flushThoughtLocked()
 	persisted = true
@@ -2974,6 +3004,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	auxToPersist := append([]session.ExchangeAux(nil), auxBuffer...)
 	turnAuxMu.Unlock()
 	if err := manager.UpdateLastContextWindow(ctx, current, finalContextWindow); err != nil {
+		turnAuxPersistMu.Unlock()
 		return err
 	}
 	for _, aux := range dedupeExchangeAuxBuffer(auxToPersist) {
@@ -2982,9 +3013,11 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		}
 		aux = hydratePendingToolCallAux(ctx, manager, current.Key, aux)
 		if err := manager.AddExchangeAux(ctx, current.Key, aux); err != nil {
+			turnAuxPersistMu.Unlock()
 			return err
 		}
 	}
+	turnAuxPersistMu.Unlock()
 	if err := manager.UpdateAgentState(ctx, current, in.Agent, contextLineCount(current.Exchanges), sess.SessionID()); err != nil {
 		return err
 	}
@@ -5831,12 +5864,20 @@ func (s *Service) SteerMessage(ctx context.Context, in SteerMessageInput) (Steer
 			Fallback: SteerFallbackNoActiveTurn,
 		}, nil
 	}
+	turnID := active.id
 	activeAgent := active.getAgent()
 	activeSess := active.getSession()
 	if activeSess == nil {
 		return SteerMessageOutput{
 			Steered:  false,
 			Fallback: SteerFallbackNoActiveTurn,
+			Agent:    activeAgent,
+		}, nil
+	}
+	if !active.hasOnSteer() {
+		return SteerMessageOutput{
+			Steered:  false,
+			Fallback: SteerFallbackUnsupported,
 			Agent:    activeAgent,
 		}, nil
 	}
@@ -5891,7 +5932,44 @@ func (s *Service) SteerMessage(ctx context.Context, in SteerMessageInput) (Steer
 		Timestamp: ts,
 		Selection: ExchangeSelectionFrom(in.ClientCtx.Selection),
 	}
-	seq, line, _ := active.recordSteer(steerAux)
+
+	// Re-validate the active turn/session after the potentially slow runtime
+	// call so we never attach aux onto a stale turn or silently drop persistence.
+	var (
+		seq      int
+		line     int
+		recorded bool
+	)
+	currentActive := getActiveTurn(rootID, key)
+	switch {
+	case currentActive != nil && currentActive.id == turnID && currentActive.getSession() == activeSess:
+		seq, line, recorded = active.recordSteer(steerAux)
+	case currentActive != nil && currentActive.getSession() == activeSess && currentActive.hasOnSteer():
+		// The turn rotated to the next turn on the same runtime session while
+		// the steer was in flight; record it on the turn that actually owns it.
+		seq, line, recorded = currentActive.recordSteer(steerAux)
+	case currentActive != nil && currentActive.getSession() != activeSess:
+		// Runtime session was replaced mid-flight (e.g. recovery); treat as
+		// no_active_turn so caller queues cleanly on the replacement runtime.
+		return SteerMessageOutput{
+			Steered:  false,
+			Fallback: SteerFallbackNoActiveTurn,
+			Agent:    currentActive.getAgent(),
+		}, nil
+	default:
+		// Active turn unregistered right after runtime accepted; try the
+		// original turn hook first (succeeds if already persisted), otherwise
+		// fall back to persisting onto the latest persisted agent exchange.
+		seq, line, recorded = active.recordSteer(steerAux)
+	}
+	if !recorded {
+		fallbackSeq, fallbackLine, persistErr := s.persistFallbackSteerAux(ctx, rootID, key, steerAux)
+		if persistErr != nil {
+			log.Printf("[session] steer.persist_fallback.error root=%s session=%s err=%v", rootID, key, persistErr)
+			return SteerMessageOutput{Agent: activeAgent}, fmt.Errorf("persist steer aux: %w", persistErr)
+		}
+		seq, line = fallbackSeq, fallbackLine
+	}
 	return SteerMessageOutput{
 		Steered:  true,
 		Fallback: SteerFallbackNone,
@@ -5905,6 +5983,34 @@ func (s *Service) SteerMessage(ctx context.Context, in SteerMessageInput) (Steer
 			Line:      line,
 		},
 	}, nil
+}
+
+func (s *Service) persistFallbackSteerAux(ctx context.Context, rootID, key string, steer session.SteerUserAux) (int, int, error) {
+	manager, err := s.Registry.GetSessionManager(rootID)
+	if err != nil {
+		return 0, 0, err
+	}
+	current, err := manager.Get(ctx, key, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := len(current.Exchanges) - 1; i >= 0; i-- {
+		ex := current.Exchanges[i]
+		if ex.Role != "agent" || ex.Seq <= 0 {
+			continue
+		}
+		line := currentAssistantLine(ex.Content)
+		steerCopy := steer
+		if err := manager.AddExchangeAux(ctx, key, session.ExchangeAux{
+			Seq:       ex.Seq,
+			Line:      line,
+			SteerUser: &steerCopy,
+		}); err != nil {
+			return ex.Seq, line, err
+		}
+		return ex.Seq, line, nil
+	}
+	return 0, 0, errors.New("no persisted agent exchange for steer aux")
 }
 
 // SessionTurnActive lets background orchestration defer while the user is chatting.

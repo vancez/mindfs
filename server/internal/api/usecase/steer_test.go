@@ -209,6 +209,9 @@ func TestServiceSteerMessageFallbackPaths(t *testing.T) {
 	// 4. Steerer returning ErrSteerNoActiveTurn -> fallback no_active_turn.
 	fakeSess.supportsSteer = true
 	fakeSess.steerErr = agenttypes.ErrSteerNoActiveTurn
+	setActiveTurnMeta(root.ID, created.Key, "claude", func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
 	out, err = svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Content: "hi"})
 	if err != nil || out.Steered || out.Fallback != SteerFallbackNoActiveTurn {
 		t.Fatalf("sentinel no_active_turn fallback = (%#v, %v), want no_active_turn", out, err)
@@ -418,5 +421,174 @@ func TestOutOfTurnObserverPersistsSteerUserAux(t *testing.T) {
 	}
 	if items[0].Line != 1 {
 		t.Fatalf("steer aux line = %d, want 1", items[0].Line)
+	}
+}
+
+func TestActiveTurnSessionAccessesAreRaceFree(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	registerActiveTurn("root-race", "sess-race", cancel)
+	defer unregisterActiveTurn("root-race", "sess-race")
+
+	s1 := &fakeSteerRuntimeSession{supportsSteer: true}
+	s2 := &fakeSteerRuntimeSession{supportsSteer: true}
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			if i%2 == 0 {
+				setActiveTurnSession("root-race", "sess-race", s1)
+			} else {
+				setActiveTurnSession("root-race", "sess-race", s2)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = InterruptSessionForEdit("root-race", "sess-race")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			cancelActiveSessionTurn("root-race", "sess-race")
+		}
+	}()
+	wg.Wait()
+}
+
+func TestSteerMessageRecordFailurePersistsFallbackOrErrors(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-fb", "root-fb", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Name: "RecordFB", Agent: "codex"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	svc := &Service{Registry: &commandTestRegistry{root: root, manager: manager}}
+
+	_, cancel := context.WithCancel(ctx)
+	defer cancel()
+	registerActiveTurn(root.ID, created.Key, cancel)
+	defer unregisterActiveTurn(root.ID, created.Key)
+
+	// 1. Active turn without onSteer (like RunTransientSlashCommand) returns unsupported before calling runtime.
+	fakeSess := &fakeSteerRuntimeSession{supportsSteer: true}
+	setActiveTurnSession(root.ID, created.Key, fakeSess)
+	out, err := svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Content: "no hook"})
+	if err != nil || out.Steered || out.Fallback != SteerFallbackUnsupported {
+		t.Fatalf("missing onSteer = (%#v, %v), want unsupported", out, err)
+	}
+	if len(fakeSess.steered) != 0 {
+		t.Fatalf("runtime should not be called without onSteer, got %#v", fakeSess.steered)
+	}
+
+	// 2. When onSteer returns ok=false and no agent exchange exists, SteerMessage returns an explicit error (never silent Seq=0).
+	setActiveTurnMeta(root.ID, created.Key, "codex", func(session.SteerUserAux) (int, int, bool) {
+		return 0, 0, false
+	})
+	_, err = svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Content: "cannot persist"})
+	if err == nil {
+		t.Fatal("expected error when recordSteer returns false and no agent exchange exists")
+	}
+
+	// 3. When an agent exchange exists and recordSteer returns ok=false, fallback persists onto latest agent exchange.
+	if err := manager.AddExchangeForAgent(ctx, created, "user", "hi", "codex", "", "", ""); err != nil {
+		t.Fatalf("add user: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "agent", "line 1\nline 2", "codex", "", "", ""); err != nil {
+		t.Fatalf("add agent: %v", err)
+	}
+	out, err = svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Content: "fallback persisted", SteerID: "st-fb-1"})
+	if err != nil || !out.Steered {
+		t.Fatalf("fallback persist = (%#v, %v), want steered=true", out, err)
+	}
+	if out.Steer.Seq != 2 || out.Steer.Line != 2 {
+		t.Fatalf("fallback steer seq/line = (%d, %d), want (2, 2)", out.Steer.Seq, out.Steer.Line)
+	}
+	aux, err := manager.GetExchangeAux(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("get aux: %v", err)
+	}
+	if len(aux[2]) != 1 || aux[2][0].SteerUser == nil || aux[2][0].SteerUser.ID != "st-fb-1" {
+		t.Fatalf("fallback persisted aux = %#v", aux[2])
+	}
+}
+
+type blockingSteerRuntimeSession struct {
+	fakeSteerRuntimeSession
+	onSteerCall func()
+}
+
+func (b *blockingSteerRuntimeSession) SteerMessage(ctx context.Context, content string) error {
+	if b.onSteerCall != nil {
+		b.onSteerCall()
+	}
+	return b.fakeSteerRuntimeSession.SteerMessage(ctx, content)
+}
+
+func TestSteerMessageTOCTOUTurnRotationAndRuntimeReplacement(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-toctou", "root-toctou", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Name: "TOCTOU", Agent: "codex"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	svc := &Service{Registry: &commandTestRegistry{root: root, manager: manager}}
+
+	// Case A: While runtime steer is in flight, turn 1 finishes and turn 2 starts on the SAME runtime session.
+	var turn1Recorded, turn2Recorded []session.SteerUserAux
+	var sessA *blockingSteerRuntimeSession
+	sessA = &blockingSteerRuntimeSession{
+		fakeSteerRuntimeSession: fakeSteerRuntimeSession{supportsSteer: true},
+		onSteerCall: func() {
+			// Simulate turn 1 unregistering and turn 2 starting on the same runtime session.
+			_, cancel2 := context.WithCancel(ctx)
+			registerActiveTurn(root.ID, created.Key, cancel2)
+			setActiveTurnMeta(root.ID, created.Key, "codex", func(steer session.SteerUserAux) (int, int, bool) {
+				turn2Recorded = append(turn2Recorded, steer)
+				return 4, 1, true
+			})
+			setActiveTurnSession(root.ID, created.Key, sessA)
+		},
+	}
+	_, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+	registerActiveTurn(root.ID, created.Key, cancel1)
+	defer unregisterActiveTurn(root.ID, created.Key)
+	setActiveTurnMeta(root.ID, created.Key, "codex", func(steer session.SteerUserAux) (int, int, bool) {
+		turn1Recorded = append(turn1Recorded, steer)
+		return 2, 1, true
+	})
+	setActiveTurnSession(root.ID, created.Key, sessA)
+
+	out, err := svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Agent: "codex", Content: "rotated turn", SteerID: "st-rot"})
+	if err != nil || !out.Steered || out.Steer.Seq != 4 {
+		t.Fatalf("turn rotation steer = (%#v, %v), want steered on turn 2 (seq=4)", out, err)
+	}
+	if len(turn1Recorded) != 0 || len(turn2Recorded) != 1 {
+		t.Fatalf("turn1=%d turn2=%d, want 0 and 1", len(turn1Recorded), len(turn2Recorded))
+	}
+
+	// Case B: Runtime session replaced during in-flight steer -> returns fallback no_active_turn.
+	replacement := &fakeSteerRuntimeSession{supportsSteer: true}
+	sessB := &blockingSteerRuntimeSession{
+		fakeSteerRuntimeSession: fakeSteerRuntimeSession{supportsSteer: true},
+		onSteerCall: func() {
+			setActiveTurnSession(root.ID, created.Key, replacement)
+		},
+	}
+	registerActiveTurn(root.ID, created.Key, cancel1)
+	setActiveTurnMeta(root.ID, created.Key, "codex", func(session.SteerUserAux) (int, int, bool) {
+		return 6, 1, true
+	})
+	setActiveTurnSession(root.ID, created.Key, sessB)
+
+	out, err = svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Agent: "codex", Content: "replaced runtime"})
+	if err != nil || out.Steered || out.Fallback != SteerFallbackNoActiveTurn {
+		t.Fatalf("replaced runtime steer = (%#v, %v), want fallback no_active_turn", out, err)
 	}
 }

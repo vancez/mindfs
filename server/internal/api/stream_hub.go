@@ -751,7 +751,6 @@ func (h *StreamHub) TakeQueuedSessionMessage(sessionKey, queueID string) (Queued
 	}
 	item := state.Queue[index]
 	state.Queue = append(state.Queue[:index], state.Queue[index+1:]...)
-	state.QueueFrozen = false
 	state.UpdatedAt = time.Now().UTC()
 	h.clearReplayStatesForSessionLocked(sessionKey)
 	return item, cloneQueue(state.Queue), true
@@ -759,7 +758,7 @@ func (h *StreamHub) TakeQueuedSessionMessage(sessionKey, queueID string) (Queued
 
 // PrependQueuedSessionMessage puts a previously taken queued message back at
 // the front of the queue (for example when mid-turn steer falls back or fails)
-// so the message is never lost and keeps priority.
+// so the message is never lost and keeps priority while preserving QueueFrozen.
 func (h *StreamHub) PrependQueuedSessionMessage(rootID, sessionKey string, item QueuedUserMessage) []QueuedUserMessage {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -775,7 +774,6 @@ func (h *StreamHub) PrependQueuedSessionMessage(rootID, sessionKey string, item 
 		item.Timestamp = time.Now().UTC()
 	}
 	state.Queue = append([]QueuedUserMessage{item}, state.Queue...)
-	state.QueueFrozen = false
 	state.UpdatedAt = time.Now().UTC()
 	h.clearReplayStatesForSessionLocked(sessionKey)
 	return cloneQueue(state.Queue)

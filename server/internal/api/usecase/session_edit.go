@@ -22,13 +22,11 @@ type EditSessionMessageInput struct {
 // Let initialization finish before interrupting. Cancelling its context before
 // the runtime exists would discard a pending message before it can be persisted.
 func InterruptSessionForEdit(rootID, key string) error {
-	activeTurnsMu.Lock()
-	active := activeTurns[activeTurnKey(rootID, key)]
-	var runtime agenttypes.Session
-	if active != nil {
-		runtime = active.session
+	active := getActiveTurn(rootID, key)
+	if active == nil {
+		return nil
 	}
-	activeTurnsMu.Unlock()
+	runtime := active.getSession()
 	if runtime == nil {
 		return nil
 	}
