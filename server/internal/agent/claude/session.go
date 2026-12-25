@@ -901,9 +901,16 @@ func (s *session) consumeMessages() {
 		}
 	}
 
+	s.finishConsumeMessagesEOF()
+}
+
+func (s *session) finishConsumeMessagesEOF() {
 	if s.isOutOfTurnActive() && !s.hasPendingTurn() {
-		s.setOutOfTurnActive(false)
+		// Flush buffered deltas before clearing outOfTurnActive so flushing a
+		// trailing text/thinking chunk cannot flip outOfTurnActive back to true
+		// right before MessageDone and EOF cleanup.
 		s.flushAllDeltas()
+		s.setOutOfTurnActive(false)
 		contextWindow, _ := s.ContextWindow(context.Background())
 		s.emit(types.Event{
 			Type:      types.EventTypeMessageDone,

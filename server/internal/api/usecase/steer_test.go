@@ -485,13 +485,18 @@ func TestSteerMessageRecordFailurePersistsFallbackOrErrors(t *testing.T) {
 		t.Fatalf("runtime should not be called without onSteer, got %#v", fakeSess.steered)
 	}
 
-	// 2. When onSteer returns ok=false and no agent exchange exists, SteerMessage returns an explicit error (never silent Seq=0).
+	// 2. When runtime accepted steer, onSteer returns ok=false, and no agent exchange exists,
+	// SteerMessage returns Steered=true alongside ErrSteerAuxPersist so callers never re-queue
+	// an already-delivered steer message.
 	setActiveTurnMeta(root.ID, created.Key, "codex", func(session.SteerUserAux) (int, int, bool) {
 		return 0, 0, false
 	})
-	_, err = svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Content: "cannot persist"})
-	if err == nil {
-		t.Fatal("expected error when recordSteer returns false and no agent exchange exists")
+	out, err = svc.SteerMessage(ctx, SteerMessageInput{RootID: root.ID, Key: created.Key, Content: "cannot persist", SteerID: "st-aux-err"})
+	if !errors.Is(err, ErrSteerAuxPersist) {
+		t.Fatalf("err = %v, want ErrSteerAuxPersist", err)
+	}
+	if !out.Steered || out.Steer.ID != "st-aux-err" || out.Steer.Content != "cannot persist" {
+		t.Fatalf("out = %#v, want Steered=true with delivered steer metadata", out)
 	}
 
 	// 3. When an agent exchange exists and recordSteer returns ok=false, fallback persists onto latest agent exchange.

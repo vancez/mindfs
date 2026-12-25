@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -1233,13 +1234,20 @@ func (h *WSHandler) runSessionMessage(job sessionMessageJob) {
 }
 
 func (h *WSHandler) startNextQueuedSessionMessage(rootID, key string) {
+	h.startQueuedSessionMessage(rootID, key, "")
+}
+
+func (h *WSHandler) startQueuedSessionMessage(rootID, key, queueID string) bool {
 	if h == nil || h.AppContext == nil || rootID == "" || key == "" {
-		return
+		return false
 	}
 	streamHub := h.AppContext.GetSessionStreamHub()
-	item, queue, ok := streamHub.PopQueuedSessionMessage(key, "")
+	item, queue, ok := streamHub.PopQueuedSessionMessage(key, queueID)
 	if !ok {
-		return
+		return false
+	}
+	if unfrozen, changed := streamHub.UnfreezeQueuedSessionMessages(key); changed {
+		queue = unfrozen
 	}
 	streamHub.BroadcastSessionQueueUpdated(rootID, key, queue)
 	sessionType := session.TypeChat
@@ -1265,6 +1273,7 @@ func (h *WSHandler) startNextQueuedSessionMessage(rootID, key string) {
 		ClientCtx:       item.ClientCtx,
 		Queued:          true,
 	})
+	return true
 }
 
 func sessionRuntimeRootPath(current *session.Session) string {
@@ -1444,6 +1453,20 @@ func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn
 		SteerID:       steerID,
 		UserTimestamp: userTimestamp,
 	})
+	if out.Steered || errors.Is(err, usecase.ErrSteerAuxPersist) {
+		// Runtime already accepted the steer message; never re-queue it even if
+		// aux persistence failed, otherwise the model would receive it twice.
+		if err != nil {
+			log.Printf("[ws] session.steer.aux_persist.warn root=%s session=%s request=%s err=%v", rootID, key, requestID, err)
+		}
+		h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
+			Type: agenttypes.EventTypeSteerUser,
+			Data: out.Steer,
+		})
+		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, true, false, false, "", &out.Steer)
+		requestSucceeded = true
+		return
+	}
 	fallbackReason := string(out.Fallback)
 	if err != nil {
 		log.Printf("[ws] session.steer.error root=%s session=%s request=%s fallback_to_queue=%t err=%v", rootID, key, requestID, fallbackToQueue, err)
@@ -1452,14 +1475,6 @@ func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn
 			return
 		}
 		fallbackReason = "steer_failed"
-	} else if out.Steered {
-		h.AppContext.BroadcastSessionUpdate(rootID, key, agenttypes.Event{
-			Type: agenttypes.EventTypeSteerUser,
-			Data: out.Steer,
-		})
-		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, true, false, false, "", &out.Steer)
-		requestSucceeded = true
-		return
 	}
 	if !fallbackToQueue {
 		h.sendSessionSteerAccepted(conn, clientID, requestID, rootID, key, false, false, false, fallbackReason, nil)
@@ -1590,14 +1605,13 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 			SteerID:       item.ID,
 			UserTimestamp: item.Timestamp,
 		})
-		if err != nil {
-			restored := streamHub.PrependQueuedSessionMessage(rootID, key, item)
-			streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
-			h.releaseRequest(reservation)
-			h.sendWSError(conn, clientID, req.ID, "session.steer_failed", err.Error())
-			return
-		}
-		if out.Steered {
+		if out.Steered || errors.Is(err, usecase.ErrSteerAuxPersist) {
+			// Runtime already accepted the steer message; never restore it to the
+			// queue even if aux persistence failed, otherwise the model would run
+			// the same message twice.
+			if err != nil {
+				log.Printf("[ws] session.queue.send_now.aux_persist.warn root=%s session=%s request=%s err=%v", rootID, key, req.ID, err)
+			}
 			// Broadcast a fresh queue snapshot so messages enqueued while the
 			// steer RPC was in flight are never overwritten on clients.
 			_, latestQueue, _ := streamHub.queueSnapshot(key)
@@ -1611,38 +1625,53 @@ func (h *WSHandler) handleSessionQueueSendNow(ctx context.Context, conn *websock
 			}
 			return
 		}
-		// Steer returned a safe fallback: restore item at queue head so it is never lost.
-		restored := streamHub.PrependQueuedSessionMessage(rootID, key, item)
+		if err != nil {
+			streamHub.PrependQueuedSessionMessage(rootID, key, item)
+			_, latestQueue, _ := streamHub.queueSnapshot(key)
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, latestQueue)
+			h.releaseRequest(reservation)
+			h.sendWSError(conn, clientID, req.ID, "session.steer_failed", err.Error())
+			return
+		}
+		// Steer returned a safe fallback: restore item at queue head so it is never
+		// lost, preserving QueueFrozen unless execution actually starts.
+		streamHub.PrependQueuedSessionMessage(rootID, key, item)
 		if out.Fallback == usecase.SteerFallbackNoActiveTurn {
-			if !streamHub.IsSessionReplying(key) {
-				if promoted, promotedOK := streamHub.PromoteQueuedSessionMessage(key, item.ID); promotedOK {
-					restored = promoted
+			if h.startQueuedSessionMessage(rootID, key, item.ID) {
+				if req.ID != "" {
+					h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, false, string(out.Fallback), nil)
 				}
+				return
 			}
-			streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
+			_, latestQueue, _ := streamHub.queueSnapshot(key)
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, latestQueue)
 			if req.ID != "" {
 				h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, false, string(out.Fallback), nil)
 			}
-			if !streamHub.IsSessionReplying(key) {
-				h.startNextQueuedSessionMessage(rootID, key)
+			return
+		}
+		// Steer unsupported at runtime: start immediately if already idle, otherwise
+		// fall back to legacy interrupt and only unfreeze once cancel succeeds.
+		if h.startQueuedSessionMessage(rootID, key, item.ID) {
+			if req.ID != "" {
+				h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, false, string(out.Fallback), nil)
 			}
 			return
 		}
-		// Steer unsupported at runtime: fall back to legacy interrupt + promote.
-		if promoted, promotedOK := streamHub.PromoteQueuedSessionMessage(key, item.ID); promotedOK {
-			restored = promoted
-		}
-		streamHub.BroadcastSessionQueueUpdated(rootID, key, restored)
+		_, latestQueue, _ := streamHub.queueSnapshot(key)
+		streamHub.BroadcastSessionQueueUpdated(rootID, key, latestQueue)
 		if req.ID != "" {
 			h.sendQueueSendNowAccepted(conn, clientID, req.ID, rootID, key, false, true, string(out.Fallback), nil)
 		}
-		if !streamHub.IsSessionReplying(key) {
-			h.startNextQueuedSessionMessage(rootID, key)
-			return
-		}
 		if cancelErr := uc.CancelSessionTurn(ctx, usecase.CancelSessionTurnInput{RootID: rootID, Key: key}); cancelErr != nil {
 			log.Printf("[ws] session.queue.send_now.cancel.error root=%s session=%s request=%s err=%v", rootID, key, req.ID, cancelErr)
+			return
 		}
+		if unfrozen, changed := streamHub.UnfreezeQueuedSessionMessages(key); changed {
+			streamHub.BroadcastSessionQueueUpdated(rootID, key, unfrozen)
+		}
+		// If the cancelled turn already finished before unfreeze ran, start the promoted item now.
+		h.startQueuedSessionMessage(rootID, key, item.ID)
 		return
 	}
 
