@@ -115,6 +115,7 @@ type ListChildSessionsInput struct {
 	ParentSessionKey string
 	BeforeTime       time.Time
 	Limit            int
+	SourceType       string
 }
 
 type SearchSessionsInput struct {
@@ -274,13 +275,34 @@ func (s *Service) ListChildSessions(ctx context.Context, in ListChildSessionsInp
 	if err != nil {
 		return ListSessionsOutput{}, err
 	}
+	sourceType := strings.TrimSpace(in.SourceType)
+	listLimit := in.Limit
+	if sourceType != "" {
+		listLimit = 0
+	}
 	items, err := manager.List(ctx, session.ListOptions{
 		BeforeTime:       in.BeforeTime,
 		ParentSessionKey: parentKey,
-		Limit:            in.Limit,
+		Limit:            listLimit,
 	})
 	if err != nil {
 		return ListSessionsOutput{}, err
+	}
+	if sourceType != "" {
+		filtered := make([]*session.Session, 0, len(items))
+		for _, item := range items {
+			if item == nil {
+				continue
+			}
+			if !strings.EqualFold(ParseSessionSourceType(item.Source), sourceType) {
+				continue
+			}
+			filtered = append(filtered, item)
+			if in.Limit > 0 && len(filtered) >= in.Limit {
+				break
+			}
+		}
+		items = filtered
 	}
 	if err := fillCommandShells(ctx, manager, items); err != nil {
 		return ListSessionsOutput{}, err
@@ -1186,6 +1208,13 @@ func (s *Service) DetachSession(ctx context.Context, in DetachSessionInput) (*se
 	if err != nil {
 		return nil, err
 	}
+	current, err := manager.Get(ctx, in.Key, 0)
+	if err != nil {
+		return nil, err
+	}
+	if IsBTWSession(current) && SessionTurnActive(in.RootID, current.Key) {
+		return nil, ErrBTWBusy
+	}
 	return manager.Detach(ctx, in.Key)
 }
 
@@ -1238,6 +1267,11 @@ type BuildPromptInput struct {
 func (s *Service) BuildPrompt(in BuildPromptInput) string {
 	clientCtx := in.ClientContext
 	prompt := buildUserPrompt(in.Message, clientCtx)
+	if in.IsInitial && in.Session != nil {
+		if btwSource, ok := ParseBTWSource(in.Session.Source); ok {
+			return prependSwitchHint(in, buildBTWInitialPrompt(btwSource, prompt))
+		}
+	}
 	if strings.TrimSpace(clientCtx.PluginCatalog) != "" {
 		pluginDir := ".mindfs/plugins"
 		if in.Manager != nil && in.Manager.Root().EffectiveMetaLocation() == fs.MetaLocationHome {
@@ -2252,6 +2286,17 @@ func (s *Service) ensureAgentSession(
 		currentMode = resolveSessionExchangeMode(current)
 		currentEffort = session.InferEffortFromSession(current)
 		currentFastService = inferFastServiceFromSession(current)
+		if btwMode, btwEffort, btwFast := btwInitialRuntimeSettings(current); btwMode != "" || btwEffort != "" || btwFast != "" {
+			if currentMode == "" {
+				currentMode = btwMode
+			}
+			if currentEffort == "" {
+				currentEffort = btwEffort
+			}
+			if currentFastService == "" {
+				currentFastService = btwFast
+			}
+		}
 		currentPlanMode = current.PlanMode
 	}
 	if existing, ok := pool.Get(poolSessionKey); ok {
@@ -2454,6 +2499,9 @@ func resolveRuntimeEffort(_ string, current *session.Session, requested string) 
 	if effort := session.InferEffortFromSession(current); effort != "" {
 		return effort
 	}
+	if _, btwEffort, _ := btwInitialRuntimeSettings(current); btwEffort != "" {
+		return btwEffort
+	}
 	return ""
 }
 
@@ -2464,7 +2512,13 @@ func resolveRuntimeFastService(agentName string, current *session.Session, reque
 	if value := strings.TrimSpace(requested); value != "" {
 		return value
 	}
-	return inferFastServiceFromSession(current)
+	if value := inferFastServiceFromSession(current); value != "" {
+		return value
+	}
+	if _, _, btwFast := btwInitialRuntimeSettings(current); btwFast != "" {
+		return btwFast
+	}
+	return ""
 }
 
 func inferFastServiceFromSession(current *session.Session) string {
@@ -2477,6 +2531,9 @@ func resolveRuntimeMode(current *session.Session, requested string) string {
 	}
 	if mode := resolveSessionExchangeMode(current); mode != "" {
 		return mode
+	}
+	if btwMode, _, _ := btwInitialRuntimeSettings(current); btwMode != "" {
+		return btwMode
 	}
 	return ""
 }

@@ -428,6 +428,7 @@ func (h *WSHandler) broadcastSessionMetaUpdated(rootID string, sess *session.Ses
 				"parent_session_key":  sess.ParentSessionKey,
 				"parent_tool_call_id": sess.ParentToolCallID,
 				"source":              sess.Source,
+				"source_type":         usecase.ParseSessionSourceType(sess.Source),
 				"task_id":             sess.TaskID,
 				"name":                sess.Name,
 				"model":               sess.Model,
@@ -534,6 +535,8 @@ func (h *WSHandler) handleWSRequest(ctx context.Context, conn *websocket.Conn, c
 		go h.handleSessionMessage(ctx, conn, clientID, req)
 	case "session.steer":
 		go h.handleSessionSteer(ctx, conn, clientID, req)
+	case "session.btw.create":
+		go h.handleSessionBTWCreate(ctx, conn, clientID, req)
 	case "session.slash_command.run":
 		go h.handleSessionSlashCommandRun(ctx, conn, clientID, req)
 	case "session.plan_mode.set":
@@ -1256,7 +1259,13 @@ func (h *WSHandler) startNextQueuedSessionMessage(rootID, key string) {
 }
 
 func sessionRuntimeRootPath(current *session.Session) string {
-	if current == nil || current.RelatedWorktree == nil {
+	if current == nil {
+		return ""
+	}
+	if btwSrc, ok := usecase.ParseBTWSource(current.Source); ok && strings.TrimSpace(btwSrc.RuntimeRootPath) != "" {
+		return strings.TrimSpace(btwSrc.RuntimeRootPath)
+	}
+	if current.RelatedWorktree == nil {
 		return ""
 	}
 	if strings.TrimSpace(current.TaskID) == "" && strings.TrimSpace(current.Source) != "worktree" {

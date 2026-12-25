@@ -930,6 +930,7 @@ func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Se
 		s.GetSessionStreamHub().BroadcastAll(WSResponse{Type: "session.meta.updated"})
 		return
 	}
+	mode, effort, fastService := sessionDisplaySettings(sess)
 	s.GetSessionStreamHub().BroadcastAll(WSResponse{
 		Type: "session.meta.updated",
 		Payload: map[string]any{
@@ -940,13 +941,14 @@ func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Se
 				"parent_session_key":  sess.ParentSessionKey,
 				"parent_tool_call_id": sess.ParentToolCallID,
 				"source":              sess.Source,
+				"source_type":         usecase.ParseSessionSourceType(sess.Source),
 				"task_id":             sess.TaskID,
 				"name":                sess.Name,
 				"agent":               session.InferAgentFromSession(sess),
 				"model":               sess.Model,
-				"mode":                session.InferModeFromSession(sess),
-				"effort":              session.InferEffortFromSession(sess),
-				"fast_service":        session.InferFastServiceFromSession(sess),
+				"mode":                mode,
+				"effort":              effort,
+				"fast_service":        fastService,
 				"plan_mode":           sess.PlanMode,
 				"supports_steer":      s.SessionSupportsSteer(rootID, sess),
 				"related_worktree":    sess.RelatedWorktree,
