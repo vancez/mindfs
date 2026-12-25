@@ -10,6 +10,7 @@ import { sessionService, type BackgroundTask, type RelatedWorktree } from "../se
 import type { ProjectSessionView } from "../hooks/useProjectSessionView";
 import { WorktreeBadge } from "./WorktreeBadge";
 import { resolveSessionWorktreeBadge, type WorktreeBadgeInfo, type WorktreeLookupItem } from "../services/sessionWorktree";
+import { isBTWSession } from "../services/btw";
 
 export type SessionType = "chat" | "plugin" | "command";
 
@@ -21,6 +22,8 @@ export type SessionItem = {
   parent_session_key?: string;
   parent_tool_call_id?: string;
   source?: string;
+  source_type?: string;
+  supports_steer?: boolean;
   task_id?: string;
   agent?: string;
   shell?: string;
@@ -1381,7 +1384,8 @@ function SessionCard({
   const isClosed = !!session.closed_at;
   const isPinned = !!session.pinned_at;
   const isSubagent = !!session.parent_session_key;
-  const forkSource = parseForkSessionSource(session.source);
+  const isBTWSess = isBTWSession(session);
+  const forkSource = isBTWSess ? null : parseForkSessionSource(session.source);
   const isForkSession = !!forkSource;
   const storedName = session.name || `Session ${session.key.slice(0, 8)}`;
   const displayName = isForkSession
@@ -1535,7 +1539,9 @@ function SessionCard({
               justifyContent: "center",
             }}
           >
-            {isSubagent ? (
+            {isBTWSess ? (
+              <BTWSessionIcon />
+            ) : isSubagent ? (
               isForkSession ? (
                 <ForkSessionIcon />
               ) : (
@@ -1711,18 +1717,47 @@ function SessionCard({
           >
             <span
               style={{
-                display: "block",
+                display: "flex",
+                alignItems: "center",
+                gap: "5px",
+                minWidth: 0,
                 fontSize: "13px",
                 lineHeight: worktreeBadge ? 1.25 : undefined,
                 fontWeight: selected ? 600 : 500,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
               }}
             >
-              {renderHighlightedText(displayName, highlightQuery, {
-                color: selected ? "var(--accent-color)" : "var(--text-primary)",
-              })}
+              {isBTWSess ? (
+                <span
+                  data-session-btw-badge="1"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    height: "16px",
+                    padding: "0 5px",
+                    borderRadius: "999px",
+                    background: "rgba(124, 58, 237, 0.14)",
+                    color: "#7c3aed",
+                    fontSize: "10px",
+                    fontWeight: 700,
+                    lineHeight: 1,
+                    flexShrink: 0,
+                  }}
+                >
+                  {t("btw.badge")}
+                </span>
+              ) : null}
+              <span
+                style={{
+                  minWidth: 0,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {renderHighlightedText(displayName, highlightQuery, {
+                  color: selected ? "var(--accent-color)" : "var(--text-primary)",
+                })}
+              </span>
             </span>
             {worktreeBadge ? (
               <span
@@ -2140,8 +2175,21 @@ function SessionCard({
               {copyingPath ? t("common.loading") : t("sessionList.copyPath")}
             </button>
             {isSubagent && onDetach ? <button type="button"
-              onClick={(event) => { event.stopPropagation(); setMenuOpen(false); onDetach(session); }}
-              style={{ ...menuItemStyle, color: "var(--text-primary)", whiteSpace: "nowrap" }}>
+              disabled={isBTWSess && !!session.pending}
+              title={isBTWSess && !!session.pending ? t("btw.mergeBusy") : undefined}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (isBTWSess && session.pending) return;
+                setMenuOpen(false);
+                onDetach(session);
+              }}
+              style={{
+                ...menuItemStyle,
+                color: "var(--text-primary)",
+                whiteSpace: "nowrap",
+                opacity: isBTWSess && session.pending ? 0.45 : 1,
+                cursor: isBTWSess && session.pending ? "not-allowed" : "pointer",
+              }}>
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M14 3h7v7M21 3l-9 9M10 3H3v18h18v-7" />
               </svg>
@@ -2315,6 +2363,28 @@ function SubSessionIcon() {
         fill="currentColor"
         d="M23 20c-2.41 0-4.43 1.72-4.9 4H14c-2.21 0-4-1.79-4-4v-8.1A5 5 0 1 0 4 7c0 2.41 1.72 4.43 4 4.9V20c0 3.31 2.69 6 6 6h4.1a5 5 0 1 0 4.9-6M6 7c0-1.65 1.35-3 3-3s3 1.35 3 3s-1.35 3-3 3s-3-1.35-3-3"
       />
+    </svg>
+  );
+}
+
+function BTWSessionIcon() {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.1"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ color: "#7c3aed", display: "block" }}
+    >
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
     </svg>
   );
 }

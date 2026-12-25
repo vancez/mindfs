@@ -24,6 +24,7 @@ export type AgentStatus = {
   supports_api_provider_switch?: boolean;
   supported_api_provider_protocols?: string[];
   supports_fast_service?: boolean;
+  supports_steer?: boolean;
   efforts?: string[];
   models?: AgentModelInfo[];
   modes?: AgentModeInfo[];
@@ -113,6 +114,7 @@ function normalizeAgentStatus(input: unknown): AgentStatus | null {
         ? agent.default_fast_service
         : "",
     supports_fast_service: !!agent.supports_fast_service,
+    supports_steer: !!agent.supports_steer,
   };
 }
 

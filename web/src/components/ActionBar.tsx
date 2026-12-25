@@ -31,6 +31,18 @@ import { deletePrompt, savePrompt } from "../services/prompts";
 import { matchesSendShortcut, type SendShortcut } from "../services/sendShortcut";
 import type { BlueRingGestureConfig } from "../services/quickSwitch";
 import { SessionQuickActions, type SessionQuickActionsProps } from "./SessionQuickActions";
+import {
+  resolveEmptyEnterAction,
+  resolveQueueActionMode,
+  resolveSupportsSteer,
+} from "../services/steer";
+import {
+  buildBTWCandidate,
+  isBTWAgentSupported,
+  isBTWSession,
+  parseBTWCommand,
+  type BTWModeState,
+} from "../services/btw";
 
 type SessionInfo = {
   key: string;
@@ -46,6 +58,9 @@ type SessionInfo = {
   fast_service?: string;
   plan_mode?: boolean;
   pending?: boolean;
+  supports_steer?: boolean;
+  source?: string;
+  source_type?: string;
 };
 
 type PendingAttachment = {
@@ -139,6 +154,13 @@ type ActionBarProps = {
   onRemoveQueuedMessage?: (queueId: string) => void | Promise<void>;
   onUpdateQueuedMessage?: (queueId: string, content: string) => void | Promise<void>;
   onSendQueuedMessageNow?: (queueId: string) => void | Promise<void>;
+  btwMode?: BTWModeState | null;
+  onEnterBTWMode?: (anchorSeq?: number, quote?: string) => void;
+  onExitBTWMode?: () => void;
+  onSendBTW?: (
+    question: string,
+    options?: { anchorSeq?: number; quote?: string },
+  ) => void | Promise<void>;
   onRequestFileContext?: () => void;
   onClearFileContext?: () => void;
   onToggleLeftSidebar?: () => void;
@@ -471,6 +493,10 @@ export function ActionBar({
   onRemoveQueuedMessage,
   onUpdateQueuedMessage,
   onSendQueuedMessageNow,
+  btwMode = null,
+  onEnterBTWMode,
+  onExitBTWMode,
+  onSendBTW,
   onRequestFileContext,
   onClearFileContext,
   onToggleLeftSidebar,
@@ -836,9 +862,32 @@ export function ActionBar({
   const supportsServiceTier = !!selectedAgent?.supports_fast_service;
   const planModeActive = (!!currentSession?.plan_mode || pendingPlanMode) && mode !== "command";
   const activeSessionKey = currentSession?.key || currentSession?.session_key || "";
+  const supportsSteer = resolveSupportsSteer({
+    session: currentSession,
+    agent: selectedAgent,
+    mode,
+  });
+  const queueActionMode = resolveQueueActionMode(supportsSteer);
+  const isSteerQueueAction = queueActionMode === "steer";
+  const supportsBTW =
+    mode !== "command" &&
+    !!activeSessionKey &&
+    !activeSessionKey.startsWith("pending-") &&
+    !isBTWSession(currentSession) &&
+    isBTWAgentSupported(agent, selectedAgent?.protocol);
+  const isBTWModeActive =
+    !!btwMode?.active &&
+    !!activeSessionKey &&
+    btwMode.parentSessionKey === activeSessionKey;
   const planSessionKey = activeSessionKey;
   const planRootId = currentSession?.root_id || currentRootId || "";
   const sessionHistoryKey = currentSession?.key || currentSession?.session_key || "";
+
+  useEffect(() => {
+    if (isBTWModeActive && !isMobile) {
+      requestAnimationFrame(() => editorRef.current?.focus());
+    }
+  }, [isBTWModeActive, btwMode?.anchorSeq, isMobile]);
 
   useEffect(() => {
     if (!supportsEffort) {
@@ -905,6 +954,25 @@ export function ActionBar({
       setActiveCandidateIndex(0);
       return;
     }
+    const btwCandidateMatch =
+      activeToken.type === "slash" && mode !== "command" && supportsBTW
+        ? buildBTWCandidate(activeToken.query, t("btw.commandDescription"))
+        : null;
+    const btwCandidateItem: CandidateItem | null = btwCandidateMatch
+      ? {
+          name: "btw",
+          type: "slash_command",
+          description: btwCandidateMatch.description,
+        }
+      : null;
+    if (btwCandidateItem) {
+      setCandidates((prev) =>
+        prev.some((item) => item.type === "slash_command" && item.name.trim().toLowerCase() === "btw")
+          ? prev
+          : [btwCandidateItem, ...prev],
+      );
+      setActiveCandidateIndex(0);
+    }
     const controller = new AbortController();
     candidateAbortRef.current?.abort();
     candidateAbortRef.current = controller;
@@ -935,16 +1003,25 @@ export function ActionBar({
                   item.type !== "slash_command" ||
                   item.name.trim().toLowerCase() !== "plan",
               );
-          const nextItems = activeToken.type === "command"
-            ? filteredItems.filter((item) => item.name.trim() !== activeToken.query.trim())
+          const mergedItems = btwCandidateItem
+            ? [
+                btwCandidateItem,
+                ...filteredItems.filter(
+                  (item) =>
+                    !(item.type === "slash_command" && item.name.trim().toLowerCase() === "btw"),
+                ),
+              ]
             : filteredItems;
+          const nextItems = activeToken.type === "command"
+            ? mergedItems.filter((item) => item.name.trim() !== activeToken.query.trim())
+            : mergedItems;
           setCandidates(nextItems);
           setActiveCandidateIndex(activeToken.type === "command" ? -1 : 0);
         })
         .catch((err) => {
           if (controller.signal.aborted) return;
           console.error("Failed to fetch candidates:", err);
-          setCandidates([]);
+          setCandidates(btwCandidateItem ? [btwCandidateItem] : []);
           setActiveCandidateIndex(0);
         });
     }, CANDIDATE_FETCH_DEBOUNCE_MS);
@@ -952,7 +1029,7 @@ export function ActionBar({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeToken, currentRootId, agent, mode, promptCandidateRefresh, activeSessionKey]);
+  }, [activeToken, currentRootId, agent, mode, promptCandidateRefresh, activeSessionKey, supportsBTW, t]);
 
   useEffect(() => {
     if (activeToken?.type === "prompt") {
@@ -1091,6 +1168,30 @@ export function ActionBar({
     if (!activeToken) return;
     setCandidates([]);
     setActiveCandidateIndex(0);
+    if (
+      candidate.type === "slash_command" &&
+      candidate.name.trim().toLowerCase() === "btw" &&
+      supportsBTW
+    ) {
+      suppressedCommandCandidateTextRef.current = "";
+      const needle = `/${activeToken.query}`;
+      const idx = serializedInput.lastIndexOf(needle);
+      const nextText =
+        idx >= 0
+          ? `${serializedInput.slice(0, idx)}${serializedInput.slice(idx + needle.length)}`.trimStart()
+          : "";
+      if (nextText) {
+        editorRef.current?.setText(nextText);
+      } else {
+        editorRef.current?.clear();
+      }
+      setSerializedInput(nextText);
+      setActiveToken(null);
+      onEnterBTWMode?.();
+      editorRef.current?.focus();
+      syncEditorHeight();
+      return;
+    }
     if (candidate.type === "command") {
       suppressedCommandCandidateTextRef.current = candidate.name.trim();
       editorRef.current?.setText(candidate.name);
@@ -1105,7 +1206,7 @@ export function ActionBar({
     }
     editorRef.current?.focus();
     syncEditorHeight();
-  }, [activeToken, mode, serializedInput, syncEditorHeight]);
+  }, [activeToken, mode, onEnterBTWMode, serializedInput, supportsBTW, syncEditorHeight]);
 
   const cancelAddPrompt = useCallback(() => {
     if (savingPrompt) return;
@@ -1153,6 +1254,54 @@ export function ActionBar({
     if (currentSession?.key?.startsWith("pending-")) return;
     const messageText = serializedInput.trim();
     if ((!messageText && pendingAttachments.length === 0) || !isConnected || sending || (mode !== "command" && !agent)) return;
+    const btwCommand =
+      pendingAttachments.length === 0 && mode !== "command"
+        ? parseBTWCommand(messageText)
+        : { isBTW: false, question: "" };
+    if (btwCommand.isBTW || isBTWModeActive) {
+      if (!supportsBTW) {
+        reportError("session.create_failed", t("btw.errorUnsupported"));
+        return;
+      }
+      const question = btwCommand.isBTW ? btwCommand.question : messageText;
+      if (!question) {
+        onEnterBTWMode?.();
+        editorRef.current?.clear();
+        setSerializedInput("");
+        setActiveToken(null);
+        setCandidates([]);
+        setActiveCandidateIndex(0);
+        if (!isMobile) {
+          requestAnimationFrame(() => editorRef.current?.focus());
+        }
+        return;
+      }
+      setSending(true);
+      setCandidates([]);
+      setActiveCandidateIndex(0);
+      try {
+        await onSendBTW?.(question, {
+          anchorSeq: btwMode?.anchorSeq,
+          quote: btwMode?.quote,
+        });
+        editorRef.current?.clear();
+        setSerializedInput("");
+        setInputHistoryIndex(null);
+        inputHistoryDraftRef.current = "";
+        setActiveToken(null);
+        setIsMultiLine(false);
+        onExitBTWMode?.();
+        if (isMobile) {
+          requestAnimationFrame(() => editorRef.current?.blur());
+        }
+      } finally {
+        setSending(false);
+        if (!isMobile) {
+          requestAnimationFrame(() => editorRef.current?.focus());
+        }
+      }
+      return;
+    }
     const planCommand = pendingAttachments.length === 0 ? parsePlanCommand(messageText) : null;
     if (planCommand !== null) {
       const planContent = stripPlanCommandPrefix(messageText);
@@ -1253,7 +1402,7 @@ export function ActionBar({
         requestAnimationFrame(() => editorRef.current?.focus());
       }
     }
-  }, [serializedInput, pendingAttachments, isConnected, sending, mode, agent, currentRootId, planSessionKey, planRootId, onSetPlanMode, isMobile, model, agentMode, onSendMessage, onClearFileContext, supportsEffort, effort, supportsServiceTier, fastService, shell, t, currentSession, currentRootIsGitRepo, createWorktree, worktreeBranchMode, worktreeBranch]);
+  }, [serializedInput, pendingAttachments, isConnected, sending, mode, agent, currentRootId, planSessionKey, planRootId, onSetPlanMode, isMobile, model, agentMode, onSendMessage, onClearFileContext, supportsEffort, effort, supportsServiceTier, fastService, shell, t, currentSession, currentRootIsGitRepo, createWorktree, worktreeBranchMode, worktreeBranch, isBTWModeActive, supportsBTW, onEnterBTWMode, onExitBTWMode, onSendBTW, btwMode]);
 
   const handleCancel = useCallback(async () => {
     const sessionKey = currentSession?.key;
@@ -1336,6 +1485,12 @@ export function ActionBar({
         return;
       }
     }
+    if (isBTWModeActive && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onExitBTWMode?.();
+      return;
+    }
     if (!activeToken && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       if (e.key === "ArrowUp" && navigateInputHistory("previous")) {
         e.preventDefault();
@@ -1347,7 +1502,22 @@ export function ActionBar({
         e.stopPropagation();
       }
     }
-  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, isCompositionActive, activeToken, navigateInputHistory, sendShortcut]);
+  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, isCompositionActive, activeToken, navigateInputHistory, sendShortcut, isBTWModeActive, onExitBTWMode]);
+
+  const isSelectedAgentUnavailable = agents.length > 0 ? agents.find((a) => a.name === agent)?.available === false : false;
+  const hasDraft = !!serializedInput.trim() || pendingAttachments.length > 0;
+  const canSend = hasDraft && isConnected && !sending && !currentSession?.key?.startsWith("pending-") && (mode === "command" || !!agent);
+  const showCancel = !supportsSteer && !isBTWModeActive && !!currentSession?.pending && !!currentSession?.key && !hasDraft;
+  const showSteerQueueHead =
+    supportsSteer &&
+    !isBTWModeActive &&
+    !!currentSession?.pending &&
+    !!currentSession?.key &&
+    !hasDraft &&
+    queuedMessages.length > 0 &&
+    isConnected &&
+    !sending;
+  const isModeLocked = !!currentSession;
 
   const handleEditorEnter = useCallback((event: KeyboardEvent | null) => {
     if (isCompositionActive(event)) {
@@ -1378,6 +1548,37 @@ export function ActionBar({
         return true;
       }
     }
+    const emptyEnterAction = resolveEmptyEnterAction({
+      hasDraft,
+      isPending: !!currentSession?.pending,
+      hasSessionKey: !!activeSessionKey,
+      supportsSteer,
+      queuedCount: queuedMessages.length,
+      isComposing: false,
+      shiftKey: !!event?.shiftKey,
+      hasCandidates: candidates.length > 0,
+      isBTWMode: isBTWModeActive,
+    });
+    if (emptyEnterAction === "steer_queue_head") {
+      event?.preventDefault();
+      event?.stopPropagation();
+      const head = queuedMessages[0];
+      if (head?.id) {
+        void onSendQueuedMessageNow?.(head.id);
+      }
+      return true;
+    }
+    if (emptyEnterAction === "cancel") {
+      event?.preventDefault();
+      event?.stopPropagation();
+      void handleCancel();
+      return true;
+    }
+    if (emptyEnterAction === "noop") {
+      event?.preventDefault();
+      event?.stopPropagation();
+      return true;
+    }
     if (!isMobile || (mobileEnterKeySends && mode === "chat")) {
       event?.preventDefault();
       event?.stopPropagation();
@@ -1385,7 +1586,7 @@ export function ActionBar({
       return true;
     }
     return false;
-  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, isCompositionActive, isMobile, mobileEnterKeySends, mode, sendShortcut]);
+  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, handleCancel, isCompositionActive, isMobile, mobileEnterKeySends, mode, sendShortcut, hasDraft, currentSession?.pending, activeSessionKey, supportsSteer, queuedMessages, isBTWModeActive, onSendQueuedMessageNow]);
 
   const handleEditorPaste = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
     if (sending || !currentRootId) {
@@ -1403,12 +1604,6 @@ export function ActionBar({
     appendPendingAttachments(imageFiles);
   }, [appendPendingAttachments, currentRootId, sending]);
 
-  const isSelectedAgentUnavailable = agents.length > 0 ? agents.find((a) => a.name === agent)?.available === false : false;
-  const canSend = (!!serializedInput.trim() || pendingAttachments.length > 0) && isConnected && !sending && !currentSession?.key?.startsWith("pending-") && (mode === "command" || !!agent);
-  const hasDraft = !!serializedInput.trim() || pendingAttachments.length > 0;
-  const showCancel = !!currentSession?.pending && !!currentSession?.key && !hasDraft;
-  const isModeLocked = !!currentSession;
-
   useEffect(() => {
     if (isMobile || !showCancel) {
       return;
@@ -1424,11 +1619,13 @@ export function ActionBar({
     return () => window.removeEventListener("keydown", cancelOnEscape);
   }, [handleCancel, isCompositionActive, isMobile, showCancel]);
 
-  const inputPlaceholder = mode === "chat"
-    ? !isFocused && placeholderVariant !== 0
-      ? t(placeholderVariant === 1 ? "action.placeholder.tip" : "action.placeholder.quickSwitch")
-      : t(currentSession ? "action.placeholder.continueSession" : "action.placeholder.newSession")
-    : t(mode === "command" ? "action.placeholder.command" : "action.placeholder.plugin");
+  const inputPlaceholder = isBTWModeActive
+    ? t("btw.placeholder")
+    : mode === "chat"
+      ? !isFocused && placeholderVariant !== 0
+        ? t(placeholderVariant === 1 ? "action.placeholder.tip" : "action.placeholder.quickSwitch")
+        : t(currentSession ? "action.placeholder.continueSession" : "action.placeholder.newSession")
+      : t(mode === "command" ? "action.placeholder.command" : "action.placeholder.plugin");
   const inputControlsRightOffset = isMobile ? 6 : 8;
   const singleLineRightInset = mode === "command" ? (isMobile ? 84 : 108) : isMobile ? 116 : 140;
   const editorRightInset = isMultiLine
@@ -1501,6 +1698,61 @@ export function ActionBar({
                   <span>Plan</span>
                   <button type="button" aria-label={t("action.closePlanMode")} title={t("action.closePlanMode")} onMouseDown={(event) => event.preventDefault()} onClick={() => void onSetPlanMode?.(false, planSessionKey, planRootId)} style={{ width: "14px", height: "14px", border: "none", borderRadius: "999px", background: "transparent", color: "currentColor", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontSize: "14px", lineHeight: 1, padding: 0 }}>
                     <svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true"><path d="M0 0h24v24H0z" fill="none" /><path fill="currentColor" fillRule="evenodd" d="M21 12a9 9 0 1 1-18 0a9 9 0 0 1 18 0M7.293 16.707a1 1 0 0 1 0-1.414L10.586 12L7.293 8.707a1 1 0 0 1 1.414-1.414L12 10.586l3.293-3.293a1 1 0 1 1 1.414 1.414L13.414 12l3.293 3.293a1 1 0 0 1-1.414 1.414L12 13.414l-3.293 3.293a1 1 0 0 1-1.414 0" clipRule="evenodd" /></svg>
+                  </button>
+                </div>
+              ) : null}
+              {isBTWModeActive ? (
+                <div
+                  data-btw-mode-pill="1"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                    height: "22px",
+                    padding: "0 6px 0 8px",
+                    borderRadius: "999px",
+                    border: "1px solid rgba(124, 58, 237, 0.30)",
+                    background: "linear-gradient(rgba(124, 58, 237, 0.12), rgba(124, 58, 237, 0.12)), var(--mobile-overlay-bg)",
+                    color: isDark ? "#c4b5fd" : "#6d28d9",
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    lineHeight: 1,
+                    flexShrink: 0,
+                    maxWidth: "100%",
+                  }}
+                >
+                  <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {btwMode?.anchorSeq
+                      ? t("btw.modePillAnchored", { seq: btwMode.anchorSeq })
+                      : t("btw.modePill")}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={t("btw.closeMode")}
+                    title={t("btw.closeMode")}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => onExitBTWMode?.()}
+                    style={{
+                      width: "14px",
+                      height: "14px",
+                      border: "none",
+                      borderRadius: "999px",
+                      background: "transparent",
+                      color: "currentColor",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      fontSize: "14px",
+                      lineHeight: 1,
+                      padding: 0,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M0 0h24v24H0z" fill="none" />
+                      <path fill="currentColor" fillRule="evenodd" d="M21 12a9 9 0 1 1-18 0a9 9 0 0 1 18 0M7.293 16.707a1 1 0 0 1 0-1.414L10.586 12L7.293 8.707a1 1 0 0 1 1.414-1.414L12 10.586l3.293-3.293a1 1 0 1 1 1.414 1.414L13.414 12l3.293 3.293a1 1 0 0 1-1.414 1.414L12 13.414l-3.293 3.293a1 1 0 0 1-1.414 0" clipRule="evenodd" />
+                    </svg>
                   </button>
                 </div>
               ) : null}
@@ -1661,19 +1913,57 @@ export function ActionBar({
                       </button>
                       <button
                         type="button"
-                        aria-label={t("action.queueSendNow")}
-                        title={t("action.queueSendNow")}
+                        data-queue-action={queueActionMode}
+                        aria-label={isSteerQueueAction ? t("action.queueSteerNow") : t("action.queueSendNow")}
+                        title={isSteerQueueAction ? t("action.queueSteerNow") : t("action.queueSendNow")}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => void onSendQueuedMessageNow?.(item.id)}
-                        style={{ width: "28px", height: "28px", border: "none", borderRadius: "7px", background: "transparent", color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
+                        style={
+                          isSteerQueueAction
+                            ? {
+                                height: "24px",
+                                padding: "0 7px",
+                                border: "1px solid color-mix(in srgb, var(--accent-color) 35%, transparent)",
+                                borderRadius: "6px",
+                                background: "color-mix(in srgb, var(--accent-color) 10%, transparent)",
+                                color: "var(--accent-color)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                gap: "3px",
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                whiteSpace: "nowrap",
+                                cursor: "pointer",
+                              }
+                            : {
+                                width: "28px",
+                                height: "28px",
+                                border: "none",
+                                borderRadius: "7px",
+                                background: "transparent",
+                                color: "var(--text-secondary)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                cursor: "pointer",
+                              }
+                        }
                       >
-                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                          <path d="M0 0h24v24H0z" fill="none" />
-                          <g fill="currentColor" fillRule="evenodd" clipRule="evenodd">
-                            <path d="M3 14a1 1 0 0 1 1-1h12a3 3 0 0 0 3-3V6a1 1 0 1 1 2 0v4a5 5 0 0 1-5 5H4a1 1 0 0 1-1-1" />
-                            <path d="M3.293 14.707a1 1 0 0 1 0-1.414l4-4a1 1 0 0 1 1.414 1.414L5.414 14l3.293 3.293a1 1 0 1 1-1.414 1.414z" />
-                          </g>
-                        </svg>
+                        {isSteerQueueAction ? (
+                          <>
+                            <span aria-hidden="true" style={{ fontSize: "12px", lineHeight: 1 }}>↪</span>
+                            <span>{t("action.queueSteerNowShort")}</span>
+                          </>
+                        ) : (
+                          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M0 0h24v24H0z" fill="none" />
+                            <g fill="currentColor" fillRule="evenodd" clipRule="evenodd">
+                              <path d="M3 14a1 1 0 0 1 1-1h12a3 3 0 0 0 3-3V6a1 1 0 1 1 2 0v4a5 5 0 0 1-5 5H4a1 1 0 0 1-1-1" />
+                              <path d="M3.293 14.707a1 1 0 0 1 0-1.414l4-4a1 1 0 0 1 1.414 1.414L5.414 14l3.293 3.293a1 1 0 1 1-1.414 1.414z" />
+                            </g>
+                          </svg>
+                        )}
                       </button>
                     </>
                   )}
@@ -1699,9 +1989,11 @@ export function ActionBar({
               data-onboarding="message-input"
               style={{
                 background: "var(--panel-bg)",
-                border: isFocused
-                  ? "1px solid var(--accent-color)"
-                  : "1px solid var(--panel-border)",
+                border: isBTWModeActive
+                  ? "1px solid rgba(124, 58, 237, 0.55)"
+                  : isFocused
+                    ? "1px solid var(--accent-color)"
+                    : "1px solid var(--panel-border)",
                 borderRadius: isMobile ? "10px" : "12px",
                 boxShadow: isMobile
                   ? "none"
@@ -2108,15 +2400,76 @@ export function ActionBar({
                 </button>
                 <button
                 data-onboarding="send-action"
+                data-send-action-mode={showCancel ? "cancel" : showSteerQueueHead ? "steer" : "send"}
                 type="button"
-                onClick={showCancel ? handleCancel : handleSend}
-                disabled={showCancel ? cancelling : !canSend}
-                style={{ width: "28px", height: "28px", borderRadius: "8px", border: "none", background: showCancel ? "rgba(239,68,68,0.14)" : (canSend ? "var(--accent-color)" : "transparent"), color: showCancel ? "#ef4444" : (canSend ? "#fff" : "var(--text-secondary)"), display: "flex", alignItems: "center", justifyContent: "center", cursor: showCancel ? (cancelling ? "wait" : "pointer") : (canSend ? "pointer" : "not-allowed"), transition: "all 0.2s", opacity: showCancel ? 1 : (canSend ? 1 : 0.3) }}
+                aria-label={
+                  showCancel
+                    ? t("common.cancel")
+                    : showSteerQueueHead
+                      ? t("action.steerQueueHead")
+                      : undefined
+                }
+                title={
+                  showCancel
+                    ? t("common.cancel")
+                    : showSteerQueueHead
+                      ? t("action.steerQueueHead")
+                      : undefined
+                }
+                onClick={
+                  showCancel
+                    ? handleCancel
+                    : showSteerQueueHead
+                      ? () => {
+                          const head = queuedMessages[0];
+                          if (head?.id) {
+                            void onSendQueuedMessageNow?.(head.id);
+                          }
+                        }
+                      : handleSend
+                }
+                disabled={showCancel ? cancelling : showSteerQueueHead ? false : !canSend}
+                style={{
+                  width: "28px",
+                  height: "28px",
+                  borderRadius: "8px",
+                  border: "none",
+                  background: showCancel
+                    ? "rgba(239,68,68,0.14)"
+                    : showSteerQueueHead
+                      ? "color-mix(in srgb, var(--accent-color) 16%, transparent)"
+                      : canSend
+                        ? isBTWModeActive
+                          ? "#7c3aed"
+                          : "var(--accent-color)"
+                        : "transparent",
+                  color: showCancel
+                    ? "#ef4444"
+                    : showSteerQueueHead
+                      ? "var(--accent-color)"
+                      : canSend
+                        ? "#fff"
+                        : "var(--text-secondary)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: showCancel
+                    ? cancelling
+                      ? "wait"
+                      : "pointer"
+                    : showSteerQueueHead || canSend
+                      ? "pointer"
+                      : "not-allowed",
+                  transition: "all 0.2s",
+                  opacity: showCancel || showSteerQueueHead ? 1 : canSend ? 1 : 0.3,
+                }}
               >
                 {sending || cancelling ? (
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" style={{ animation: "spin 1s linear infinite" }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
                 ) : showCancel ? (
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2.5" /></svg>
+                ) : showSteerQueueHead ? (
+                  <span aria-hidden="true" style={{ fontSize: "15px", fontWeight: 700, lineHeight: 1 }}>↪</span>
                 ) : (
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                 )}

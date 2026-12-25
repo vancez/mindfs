@@ -115,6 +115,7 @@ export function collectSessionSearchFields(
   const seen = new Set<string>();
   switch (item.type) {
     case "user_text":
+    case "steer_user":
       // User messages render token chips (basename for files, stripped image
       // tokens), so count and highlight that same visible text.
       addField(

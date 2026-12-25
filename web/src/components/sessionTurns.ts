@@ -57,10 +57,12 @@ export function buildTurnTimeline(timeline: TimelineItem[]): TurnTimelineModel {
   let tasksCount = 0;
   let planUnnamedCount = 0;
   let compactUnnamedCount = 0;
+  let steerUnnamedCount = 0;
   let toolCallCounts = new Map<string, number>();
   let thoughtIdCounts = new Map<string, number>();
   let planIdCounts = new Map<string, number>();
   let compactIdCounts = new Map<string, number>();
+  let steerIdCounts = new Map<string, number>();
 
   const startTurn = (index: number, isUserTurn: boolean) => {
     const turnIndex = turns.length;
@@ -81,10 +83,12 @@ export function buildTurnTimeline(timeline: TimelineItem[]): TurnTimelineModel {
     tasksCount = 0;
     planUnnamedCount = 0;
     compactUnnamedCount = 0;
+    steerUnnamedCount = 0;
     toolCallCounts = new Map();
     thoughtIdCounts = new Map();
     planIdCounts = new Map();
     compactIdCounts = new Map();
+    steerIdCounts = new Map();
     return turn;
   };
 
@@ -97,6 +101,12 @@ export function buildTurnTimeline(timeline: TimelineItem[]): TurnTimelineModel {
       previousUserTime = item.timestamp || "";
       userIndices.push(index);
       startTurn(index, true);
+    } else if (item.type === "steer_user") {
+      userMessageCount += 1;
+      userIndices.push(index);
+      if (!currentTurn) {
+        startTurn(index, false);
+      }
     } else if (!currentTurn) {
       startTurn(index, false);
     }
@@ -104,7 +114,7 @@ export function buildTurnTimeline(timeline: TimelineItem[]): TurnTimelineModel {
     const turn = currentTurn!;
     turn.endIndex = index + 1;
 
-    if ("seq" in item && item.seq && !seqIndices.has(item.seq)) {
+    if (item.type !== "steer_user" && "seq" in item && item.seq && !seqIndices.has(item.seq)) {
       seqIndices.set(item.seq, index);
     }
 
@@ -159,6 +169,16 @@ export function buildTurnTimeline(timeline: TimelineItem[]): TurnTimelineModel {
       } else {
         renderKey = `${turn.key}:compact:idx:${compactUnnamedCount}`;
         compactUnnamedCount += 1;
+      }
+    } else if (item.type === "steer_user") {
+      const steerId = item.steerId || "";
+      if (steerId) {
+        const occ = steerIdCounts.get(steerId) || 0;
+        steerIdCounts.set(steerId, occ + 1);
+        renderKey = `${turn.key}:steer:${steerId}:${occ}`;
+      } else {
+        renderKey = `${turn.key}:steer:idx:${steerUnnamedCount}`;
+        steerUnnamedCount += 1;
       }
     } else {
       renderKey = `${turn.key}:item:${index}`;
