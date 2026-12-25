@@ -276,34 +276,14 @@ func (s *Service) ListChildSessions(ctx context.Context, in ListChildSessionsInp
 	if err != nil {
 		return ListSessionsOutput{}, err
 	}
-	sourceType := strings.TrimSpace(in.SourceType)
-	listLimit := in.Limit
-	if sourceType != "" {
-		listLimit = 0
-	}
-	items, err := manager.List(ctx, session.ListOptions{
+	items, err := manager.ListSnapshots(ctx, session.ListOptions{
 		BeforeTime:       in.BeforeTime,
 		ParentSessionKey: parentKey,
-		Limit:            listLimit,
+		SourceType:       strings.TrimSpace(in.SourceType),
+		Limit:            in.Limit,
 	})
 	if err != nil {
 		return ListSessionsOutput{}, err
-	}
-	if sourceType != "" {
-		filtered := make([]*session.Session, 0, len(items))
-		for _, item := range items {
-			if item == nil {
-				continue
-			}
-			if !strings.EqualFold(ParseSessionSourceType(item.Source), sourceType) {
-				continue
-			}
-			filtered = append(filtered, item)
-			if in.Limit > 0 && len(filtered) >= in.Limit {
-				break
-			}
-		}
-		items = filtered
 	}
 	if err := fillCommandShells(ctx, manager, items); err != nil {
 		return ListSessionsOutput{}, err
@@ -1209,12 +1189,17 @@ func (s *Service) DetachSession(ctx context.Context, in DetachSessionInput) (*se
 	if err != nil {
 		return nil, err
 	}
-	current, err := manager.Get(ctx, in.Key, 0)
+	current, err := manager.GetSnapshot(ctx, in.Key, 0)
 	if err != nil {
 		return nil, err
 	}
-	if IsBTWSession(current) && SessionTurnActive(in.RootID, current.Key) {
-		return nil, ErrBTWBusy
+	if IsBTWSession(current) {
+		if SessionTurnActive(in.RootID, current.Key) {
+			return nil, ErrBTWBusy
+		}
+		if detachedSource, ok := detachBTWSource(current.Source); ok {
+			return manager.DetachWithSource(ctx, in.Key, detachedSource)
+		}
 	}
 	return manager.Detach(ctx, in.Key)
 }
@@ -6090,7 +6075,10 @@ func (s *Service) persistFallbackSteerAux(ctx context.Context, rootID, key strin
 // SessionTurnActive lets background orchestration defer while the user is chatting.
 // SendMessage's existing per-session lock remains the final serialization guard.
 func SessionTurnActive(rootID, sessionKey string) bool {
-	return getActiveTurn(rootID, sessionKey) != nil
+	if strings.TrimSpace(rootID) != "" && getActiveTurn(rootID, sessionKey) != nil {
+		return true
+	}
+	return getActiveTurnBySessionKey(sessionKey) != nil
 }
 
 // RegisterTestActiveTurn registers a synthetic active turn for cross-package tests

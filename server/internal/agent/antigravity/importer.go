@@ -317,10 +317,14 @@ func (i *Importer) ResolveForkPointByAgentTurnIndex(ctx context.Context, in type
 }
 
 // resolveStepIndexForTurn returns the inclusive end step index of the Nth (1-based)
-// user/agent turn in steps.
+// completed user/agent turn in steps. Out-of-range or still-running turns return an error
+// rather than clamping to the trajectory tail.
 func resolveStepIndexForTurn(steps []TrajectoryStep, turnIndex int) (int, error) {
 	if turnIndex <= 0 {
 		return 0, fmt.Errorf("invalid turn index %d", turnIndex)
+	}
+	if len(steps) == 0 {
+		return 0, errors.New("trajectory has no steps")
 	}
 	var userStepIndices []int
 	for idx, step := range steps {
@@ -329,22 +333,30 @@ func resolveStepIndexForTurn(steps []TrajectoryStep, turnIndex int) (int, error)
 		}
 	}
 	if len(userStepIndices) == 0 {
-		if len(steps) == 0 {
-			return 0, errors.New("trajectory has no steps")
-		}
-		return len(steps) - 1, nil
+		return 0, fmt.Errorf("agent turn index %d out of range: trajectory has no user turns", turnIndex)
 	}
 	if turnIndex > len(userStepIndices) {
-		return len(steps) - 1, nil
+		return 0, fmt.Errorf("agent turn index %d out of range (have %d)", turnIndex, len(userStepIndices))
 	}
+	startIdx := userStepIndices[turnIndex-1]
+	endIdx := len(steps) - 1
 	if turnIndex < len(userStepIndices) {
-		endIdx := userStepIndices[turnIndex] - 1
-		if endIdx < 0 {
-			endIdx = 0
+		endIdx = userStepIndices[turnIndex] - 1
+		if endIdx < startIdx {
+			return 0, fmt.Errorf("agent turn %d has no completed steps", turnIndex)
 		}
 		return endIdx, nil
 	}
-	return len(steps) - 1, nil
+	// Final turn in the trajectory: verify it is not still running or missing agent steps.
+	if endIdx <= startIdx {
+		return 0, fmt.Errorf("agent turn %d has no completed response steps", turnIndex)
+	}
+	for idx := startIdx; idx <= endIdx; idx++ {
+		if status := strings.TrimSpace(steps[idx].Status); status != "" && !isTerminalStepStatus(status) {
+			return 0, fmt.Errorf("agent turn %d is still in progress (step %d status %s)", turnIndex, idx, status)
+		}
+	}
+	return endIdx, nil
 }
 
 func convertStepsToImportedExchanges(steps []TrajectoryStep) ([]types.ImportedExchange, []dispatchedSubagent) {

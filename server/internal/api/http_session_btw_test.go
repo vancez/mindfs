@@ -308,8 +308,8 @@ func TestHTTPBTWEndToEndListQADetachAndBusyConflicts(t *testing.T) {
 	if err := json.Unmarshal(detachRec.Body.Bytes(), &detached); err != nil {
 		t.Fatal(err)
 	}
-	if detached["parent_session_key"] != "" || detached["source_type"] != "btw" {
-		t.Fatalf("unexpected detached payload: %+v", detached)
+	if detached["parent_session_key"] != "" || detached["source_type"] != usecase.SessionSourceTypeBTWDetached {
+		t.Fatalf("unexpected detached payload (want source_type=%s): %+v", usecase.SessionSourceTypeBTWDetached, detached)
 	}
 
 	// 6. ACP parent returns 501 Not Implemented with btw_unsupported code.
@@ -456,5 +456,139 @@ func TestWSBTWCreateStreamsReplyAndHandlesACPUnsupported(t *testing.T) {
 			t.Fatalf("expected btw_unsupported ws error, got %+v", resp)
 		}
 		break
+	}
+}
+
+func TestWSBTWCreateDuplicateRequestReplaysAndTopLevelSelection(t *testing.T) {
+	app, root, manager, pool := newBTWHTTPTestApp(t, []agent.Definition{
+		{Name: "claude", Protocol: agent.ProtocolClaudeSDK},
+	})
+	ctx := context.Background()
+	parent, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Model: "claude-sonnet-4-6", Name: "WS Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = manager.AddExchangeForAgent(ctx, parent, "user", "q1", "claude", "", "", "")
+	_ = manager.AddExchangeForAgent(ctx, parent, "agent", "a1", "claude", "", "", "")
+	_ = manager.UpdateAgentState(ctx, parent, "claude", 2, "claude-ws-1")
+
+	var createCount int
+	var mu sync.Mutex
+	pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+		mu.Lock()
+		createCount++
+		mu.Unlock()
+		return &apiMockBTWSession{sessionID: "claude-ws-btw-1", model: in.Model}, nil
+	})
+	app.externalImporters["claude"] = &apiMockBTWImporter{
+		agentName: "claude",
+		resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+			return agenttypes.ResolveForkPointOutput{
+				Kind:              agenttypes.ForkPointClaudeMessageUUID,
+				AgentSessionID:    in.AgentSessionID,
+				ClaudeMessageUUID: "uuid-ws-1",
+			}, nil
+		},
+	}
+
+	wsHandler := &WSHandler{AppContext: app}
+	srv := httptest.NewServer(wsHandler)
+	defer srv.Close()
+
+	dialURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?client_id=btw-dup-client"
+	conn, _, err := websocket.DefaultDialer.Dial(dialURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	reqPayload := map[string]any{
+		"root_id":     root.ID,
+		"session_key": parent.Key,
+		"question":    "Explain selected lines?",
+		"selection": map[string]any{
+			"file_path":  "server/main.go",
+			"start_line": 10,
+			"end_line":   20,
+			"text":       "func main() {}",
+		},
+	}
+
+	// First request with top-level selection.
+	if err := conn.WriteJSON(WSRequest{
+		ID:      "req-btw-dup-1",
+		Type:    "session.btw.create",
+		Payload: reqPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var firstChildKey string
+	var gotDone bool
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for firstChildKey == "" || !gotDone {
+		var resp WSResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("read ws first: %v", err)
+		}
+		switch resp.Type {
+		case "session.btw.created":
+			if resp.ID == "req-btw-dup-1" {
+				firstChildKey, _ = resp.Payload["session_key"].(string)
+			}
+		case "session.done":
+			if key, _ := resp.Payload["session_key"].(string); key != "" && (firstChildKey == "" || key == firstChildKey) {
+				gotDone = true
+			}
+		case "session.error":
+			t.Fatalf("unexpected ws error: %+v", resp.Error)
+		}
+	}
+
+	// Verify top-level selection was persisted on the btw child's first user exchange.
+	child, err := manager.GetSnapshot(ctx, firstChildKey, 0)
+	if err != nil {
+		t.Fatalf("get btw child: %v", err)
+	}
+	if len(child.Exchanges) < 1 || child.Exchanges[0].Selection == nil {
+		t.Fatalf("expected top-level selection persisted on first user exchange, got %+v", child.Exchanges)
+	}
+	sel := child.Exchanges[0].Selection
+	if sel.FilePath != "server/main.go" || sel.StartLine != 10 || sel.EndLine != 20 || sel.Text != "func main() {}" {
+		t.Fatalf("unexpected persisted selection: %+v", sel)
+	}
+
+	// Duplicate WS session.btw.create with same request ID must replay session.btw.created
+	// with the original session_key (NOT session.accepted, NOT creating a second session).
+	if err := conn.WriteJSON(WSRequest{
+		ID:      "req-btw-dup-1",
+		Type:    "session.btw.create",
+		Payload: reqPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var resp WSResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("read ws duplicate reply: %v", err)
+		}
+		if resp.ID != "req-btw-dup-1" {
+			continue
+		}
+		if resp.Type != "session.btw.created" {
+			t.Fatalf("expected replayed session.btw.created for duplicate request, got type=%q resp=%+v", resp.Type, resp)
+		}
+		if gotKey, _ := resp.Payload["session_key"].(string); gotKey != firstChildKey {
+			t.Fatalf("replayed session_key = %q, want %q", gotKey, firstChildKey)
+		}
+		break
+	}
+
+	mu.Lock()
+	totalCreated := createCount
+	mu.Unlock()
+	if totalCreated != 1 {
+		t.Fatalf("expected 1 forked session created across duplicate requests, got %d", totalCreated)
 	}
 }

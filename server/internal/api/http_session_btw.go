@@ -247,9 +247,18 @@ func (h *WSHandler) handleSessionBTWCreate(ctx context.Context, conn *websocket.
 	reservation, reserved := h.reserveRequest(clientID, req)
 	userTimestamp := reservation.at
 	if !reserved {
-		if req.ID != "" {
-			h.sendWSAcceptedAt(conn, clientID, req.ID, rootID, parentKey, userTimestamp)
+		if reservation.done != nil {
+			select {
+			case <-reservation.done:
+			case <-ctx.Done():
+				return
+			}
 		}
+		if cached, ok := h.cachedRequestResponse(reservation); ok {
+			_ = h.writeWSJSON(clientID, conn, cached)
+			return
+		}
+		h.sendWSError(conn, clientID, req.ID, "session.btw_create_failed", "duplicate btw request did not complete; please retry")
 		return
 	}
 	requestSucceeded := false
@@ -288,6 +297,16 @@ func (h *WSHandler) handleSessionBTWCreate(ctx context.Context, conn *websocket.
 		requestID = "btw-" + userTimestamp.Format("20060102150405.000000000")
 	}
 	clientCtx := parseClientContext(req.Payload, rootID)
+	if clientCtx.Selection == nil {
+		if rawSel, ok := req.Payload["selection"]; ok && rawSel != nil {
+			if body, err := json.Marshal(rawSel); err == nil {
+				var sel usecase.Selection
+				if err := json.Unmarshal(body, &sel); err == nil {
+					clientCtx.Selection = &sel
+				}
+			}
+		}
+	}
 	h.submitSessionMessage(sessionMessageJob{
 		RootID:          rootID,
 		RuntimeRootPath: out.RuntimeRootPath,
@@ -309,7 +328,7 @@ func (h *WSHandler) handleSessionBTWCreate(ctx context.Context, conn *websocket.
 		},
 	})
 
-	_ = h.writeWSJSON(clientID, conn, WSResponse{
+	createdResp := WSResponse{
 		ID:   req.ID,
 		Type: "session.btw.created",
 		Payload: map[string]any{
@@ -320,7 +339,9 @@ func (h *WSHandler) handleSessionBTWCreate(ctx context.Context, conn *websocket.
 			"anchor":             out.Source.Anchor,
 			"session":            httpHelper.sessionListResponse(out.Session),
 		},
-	})
+	}
+	h.completeRequestResponse(reservation, createdResp)
+	_ = h.writeWSJSON(clientID, conn, createdResp)
 	requestSucceeded = true
 }
 

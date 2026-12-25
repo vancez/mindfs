@@ -928,3 +928,137 @@ func TestManagerPersistsExchangeSelection(t *testing.T) {
 		t.Fatalf("agent exchange selection = %#v, want nil", current.Exchanges[1].Selection)
 	}
 }
+
+func TestManagerListSourceTypeSkipsUnmatchedTranscriptsAndSnapshotsAreRaceSafe(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	writer := NewManager(root)
+
+	parent, err := writer.Create(ctx, CreateInput{Type: TypeChat, Name: "Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkChild, err := writer.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"fork","session_key":"` + parent.Key + `"}`,
+		Name:             "Fork",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.AddExchangeForAgent(ctx, forkChild, "user", "fork msg", "claude", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	subChild, err := writer.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		ParentToolCallID: "tool-1",
+		Name:             "Sub",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	btw1, err := writer.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"btw","session_key":"` + parent.Key + `"}`,
+		Name:             "/btw one",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	btw2, err := writer.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"btw","session_key":"` + parent.Key + `"}`,
+		Name:             "/btw two",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh manager has empty in-memory session cache.
+	reader := NewManager(root)
+	matched, err := reader.ListSnapshots(ctx, ListOptions{
+		ParentSessionKey: parent.Key,
+		SourceType:       "btw",
+		Limit:            1,
+	})
+	if err != nil {
+		t.Fatalf("ListSnapshots err: %v", err)
+	}
+	if len(matched) != 1 || (matched[0].Key != btw1.Key && matched[0].Key != btw2.Key) {
+		t.Fatalf("unexpected matched btw page: %+v", matched)
+	}
+	reader.mu.Lock()
+	_, loadedFork := reader.sessions[forkChild.Key]
+	_, loadedSub := reader.sessions[subChild.Key]
+	cachedCount := len(reader.sessions)
+	reader.mu.Unlock()
+	if loadedFork || loadedSub || cachedCount != 1 {
+		t.Fatalf("expected only the matched page session loaded in cache (cached=%d, fork=%v, sub=%v)", cachedCount, loadedFork, loadedSub)
+	}
+
+	count, err := reader.Count(ctx, ListOptions{ParentSessionKey: parent.Key, SourceType: "btw"})
+	if err != nil {
+		t.Fatalf("Count err: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("Count(source_type=btw) = %d, want 2", count)
+	}
+
+	// Concurrent GetSnapshot / ListSnapshots while writer appends exchanges must be race-free.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			_ = writer.AddExchangeForAgent(ctx, parent, "user", "concurrent q", "claude", "", "", "")
+			_ = writer.AddExchangeForAgent(ctx, parent, "agent", "concurrent a", "claude", "", "", "")
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		snap, err := writer.GetSnapshot(ctx, parent.Key, 0)
+		if err != nil {
+			t.Fatalf("GetSnapshot err: %v", err)
+		}
+		for _, ex := range snap.Exchanges {
+			_ = ex.Content
+		}
+	}
+	<-done
+}
+
+func TestManagerDetachWithSource(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	m := NewManager(root)
+
+	parent, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := m.Create(ctx, CreateInput{
+		Type:             TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"btw","session_key":"` + parent.Key + `"}`,
+		Name:             "/btw detach me",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	detached, err := m.DetachWithSource(ctx, child.Key, `{"type":"btw_detached","session_key":"`+parent.Key+`"}`)
+	if err != nil {
+		t.Fatalf("DetachWithSource err: %v", err)
+	}
+	if detached.ParentSessionKey != "" || ParseSourceType(detached.Source) != "btw_detached" {
+		t.Fatalf("unexpected detached session: %+v", detached)
+	}
+	reloaded, err := NewManager(root).Get(ctx, child.Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ParentSessionKey != "" || ParseSourceType(reloaded.Source) != "btw_detached" {
+		t.Fatalf("reloaded detached session mismatch: %+v", reloaded)
+	}
+}

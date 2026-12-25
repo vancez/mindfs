@@ -164,7 +164,59 @@ type ListOptions struct {
 	AfterTime        time.Time
 	ParentSessionKey string
 	TopLevelOnly     bool
+	SourceType       string
 	Limit            int
+}
+
+// ParseSourceType returns the logical source type from a session's Source
+// field (either the JSON "type" attribute or the trimmed plain string).
+func ParseSourceType(source string) string {
+	trimmed := strings.TrimSpace(source)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			return strings.TrimSpace(parsed.Type)
+		}
+		return ""
+	}
+	return trimmed
+}
+
+func cloneSessionSnapshot(s *Session) *Session {
+	if s == nil {
+		return nil
+	}
+	snapshot := *s
+	if s.Exchanges != nil {
+		snapshot.Exchanges = append([]Exchange(nil), s.Exchanges...)
+	}
+	if s.AgentCtxSeq != nil {
+		snapshot.AgentCtxSeq = make(map[string]int, len(s.AgentCtxSeq))
+		for name, seq := range s.AgentCtxSeq {
+			snapshot.AgentCtxSeq[name] = seq
+		}
+	}
+	if s.RelatedFiles != nil {
+		snapshot.RelatedFiles = append([]RelatedFile(nil), s.RelatedFiles...)
+	}
+	if s.RelatedWorktree != nil {
+		wt := *s.RelatedWorktree
+		snapshot.RelatedWorktree = &wt
+	}
+	if s.PinnedAt != nil {
+		t := *s.PinnedAt
+		snapshot.PinnedAt = &t
+	}
+	if s.ClosedAt != nil {
+		t := *s.ClosedAt
+		snapshot.ClosedAt = &t
+	}
+	return &snapshot
 }
 
 func NewManager(root fs.RootInfo, opts ...Option) *Manager {
@@ -237,6 +289,18 @@ func (m *Manager) Get(_ context.Context, key string, afterSeq int) (*Session, er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.getSessionUnsafe(key, afterSeq)
+}
+
+// GetSnapshot returns a copy of the session and its exchanges under m.mu so
+// callers can safely inspect it while another goroutine appends exchanges.
+func (m *Manager) GetSnapshot(_ context.Context, key string, afterSeq int) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, err := m.getSessionUnsafe(key, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	return cloneSessionSnapshot(s), nil
 }
 
 func (m *Manager) GetExchangeAux(_ context.Context, key string, afterSeq int) (map[int][]ExchangeAux, error) {
@@ -483,6 +547,22 @@ func (m *Manager) List(_ context.Context, opts ListOptions) ([]*Session, error) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.listSessionsUnsafe(opts)
+}
+
+// ListSnapshots lists sessions matching opts and returns deep snapshots under
+// m.mu so callers can inspect exchanges concurrently without racing writers.
+func (m *Manager) ListSnapshots(_ context.Context, opts ListOptions) ([]*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items, err := m.listSessionsUnsafe(opts)
+	if err != nil {
+		return nil, err
+	}
+	snapshots := make([]*Session, 0, len(items))
+	for _, item := range items {
+		snapshots = append(snapshots, cloneSessionSnapshot(item))
+	}
+	return snapshots, nil
 }
 
 func (m *Manager) ListPinned(_ context.Context, opts ListOptions) ([]*Session, error) {
@@ -1200,6 +1280,30 @@ func (m *Manager) Detach(_ context.Context, key string) (*Session, error) {
 	return current, nil
 }
 
+// DetachWithSource atomically detaches a session from its parent and updates
+// its Source metadata (used when promoting /btw side sessions to standalone).
+func (m *Manager) DetachWithSource(_ context.Context, key, source string) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, err := m.getSessionUnsafe(key, 0)
+	if err != nil {
+		return nil, err
+	}
+	if current.ParentSessionKey == "" && current.ParentToolCallID == "" && current.Source == source {
+		return cloneSessionSnapshot(current), nil
+	}
+	next := *current
+	next.ParentSessionKey = ""
+	next.ParentToolCallID = ""
+	next.Source = source
+	next.UpdatedAt = m.now().UTC()
+	if err := m.upsertSessionMetaUnsafe(&next); err != nil {
+		return nil, err
+	}
+	*current = next
+	return cloneSessionSnapshot(current), nil
+}
+
 func (m *Manager) Rename(_ context.Context, key, name string) (*Session, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
@@ -1539,39 +1643,83 @@ ORDER BY updated_at DESC`)
 	return items, nil
 }
 
-func (m *Manager) listSessionsUnsafe(opts ListOptions) ([]*Session, error) {
+func (m *Manager) listSessionKeysUnsafe(opts ListOptions) ([]string, error) {
 	db, err := m.ensureSessionMetaDBUnsafe()
 	if err != nil {
 		return nil, err
 	}
-	query := `
-SELECT key FROM sessions`
+	sourceType := strings.TrimSpace(opts.SourceType)
 	where, args := sessionListWhere(opts)
-	if len(where) > 0 {
-		query += `
+	if sourceType == "" {
+		query := `
+SELECT key FROM sessions`
+		if len(where) > 0 {
+			query += `
 WHERE ` + strings.Join(where, " AND ")
-	}
-	query += `
-ORDER BY updated_at DESC`
-	if opts.Limit > 0 {
+		}
 		query += `
+ORDER BY updated_at DESC`
+		if opts.Limit > 0 {
+			query += `
 LIMIT ?`
-		args = append(args, opts.Limit)
+			args = append(args, opts.Limit)
+		}
+		rows, err := db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		keys := make([]string, 0)
+		for rows.Next() {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			keys = append(keys, key)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return keys, nil
 	}
+
+	// Filter by source_type on the lightweight metadata query before loading
+	// any exchange JSONL transcripts so non-matching children stay off-heap.
+	where = append(where, "source != ''")
+	query := `
+SELECT key, source FROM sessions
+WHERE ` + strings.Join(where, " AND ") + `
+ORDER BY updated_at DESC`
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	keys := make([]string, 0)
 	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
+		var key, source string
+		if err := rows.Scan(&key, &source); err != nil {
+			rows.Close()
 			return nil, err
 		}
+		if !strings.EqualFold(ParseSourceType(source), sourceType) {
+			continue
+		}
 		keys = append(keys, key)
+		if opts.Limit > 0 && len(keys) >= opts.Limit {
+			break
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+func (m *Manager) listSessionsUnsafe(opts ListOptions) ([]*Session, error) {
+	keys, err := m.listSessionKeysUnsafe(opts)
+	if err != nil {
 		return nil, err
 	}
 	items := make([]*Session, 0, len(keys))
@@ -1636,15 +1784,42 @@ func (m *Manager) countSessionsUnsafe(opts ListOptions) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	query := `
-SELECT COUNT(*) FROM sessions`
+	sourceType := strings.TrimSpace(opts.SourceType)
 	where, args := sessionListWhere(opts)
-	if len(where) > 0 {
-		query += `
+	if sourceType == "" {
+		query := `
+SELECT COUNT(*) FROM sessions`
+		if len(where) > 0 {
+			query += `
 WHERE ` + strings.Join(where, " AND ")
+		}
+		var count int
+		if err := db.QueryRow(query, args...).Scan(&count); err != nil {
+			return 0, err
+		}
+		return count, nil
 	}
-	var count int
-	if err := db.QueryRow(query, args...).Scan(&count); err != nil {
+	where = append(where, "source != ''")
+	query := `
+SELECT source FROM sessions
+WHERE ` + strings.Join(where, " AND ")
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for rows.Next() {
+		var source string
+		if err := rows.Scan(&source); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if strings.EqualFold(ParseSourceType(source), sourceType) {
+			count++
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
 		return 0, err
 	}
 	return count, nil
