@@ -853,6 +853,32 @@ func (h *StreamHub) PendingSessionSnapshot(sessionKey string) PendingSessionSnap
 	}
 }
 
+// pendingUserActivityAt returns the timestamp clients should use to order a
+// pending session. The user message timestamp matches what the session's
+// persisted updated_at becomes once the turn completes, so every device ends
+// up with the same order. Runtimes without a pending user message (subagents,
+// out-of-turn work) fall back to the last state update.
+func pendingUserActivityAt(state *SessionPendingState) time.Time {
+	if state == nil {
+		return time.Time{}
+	}
+	if state.User != nil && !state.User.Timestamp.IsZero() {
+		return state.User.Timestamp
+	}
+	return state.UpdatedAt
+}
+
+// PendingActivityAt returns the activity timestamp of a pending session, or
+// the zero time when the session has no pending state.
+func (h *StreamHub) PendingActivityAt(sessionKey string) time.Time {
+	if h == nil || blank(sessionKey) {
+		return time.Time{}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return pendingUserActivityAt(h.pendingSessions[sessionKey])
+}
+
 // SessionPending reports whether the session currently has an in-flight reply.
 // Session lists use it as the source of truth for the reply indicator.
 func (h *StreamHub) SessionPending(sessionKey string) bool {
@@ -990,7 +1016,7 @@ func (h *StreamHub) ListReplyingSessions() []ReplyingSessionState {
 			SessionTitle: state.SessionTitle,
 			Status:       "replying",
 			Summary:      state.Summary,
-			UpdatedAt:    state.UpdatedAt,
+			UpdatedAt:    pendingUserActivityAt(state),
 		})
 	}
 	return items
@@ -1294,18 +1320,33 @@ func (h *StreamHub) BroadcastSessionBackgroundTasks(rootID, sessionKey string, t
 // BroadcastSessionPending notifies every connected client when a session
 // starts or stops replying. Stream and done events only reach clients bound to
 // the session, but session lists on other browsers still show the reply
-// indicator, so the pending flag has to travel globally.
-func (h *StreamHub) BroadcastSessionPending(rootID, sessionKey string, pending bool) {
+// indicator, so the pending flag has to travel globally. The event also
+// carries the activity timestamp so every client reorders its session list
+// (active session first) without waiting for the turn to be persisted.
+func (h *StreamHub) BroadcastSessionPending(rootID, sessionKey string, pending bool, updatedAt ...time.Time) {
 	if h == nil || blank(rootID) || blank(sessionKey) {
 		return
 	}
+	activityAt := time.Time{}
+	if len(updatedAt) > 0 {
+		activityAt = updatedAt[0]
+	}
+	if activityAt.IsZero() {
+		h.mu.RLock()
+		activityAt = pendingUserActivityAt(h.pendingSessions[sessionKey])
+		h.mu.RUnlock()
+	}
+	payload := map[string]any{
+		"root_id":     rootID,
+		"session_key": sessionKey,
+		"pending":     pending,
+	}
+	if !activityAt.IsZero() {
+		payload["updated_at"] = activityAt.UTC()
+	}
 	h.BroadcastAll(WSResponse{
-		Type: "session.pending.updated",
-		Payload: map[string]any{
-			"root_id":     rootID,
-			"session_key": sessionKey,
-			"pending":     pending,
-		},
+		Type:    "session.pending.updated",
+		Payload: payload,
 	})
 }
 

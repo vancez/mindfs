@@ -1387,7 +1387,7 @@ func (h *HTTPHandler) sessionResponse(
 		"context_window":      contextWindow,
 		"pinned_at":           s.PinnedAt,
 		"created_at":          s.CreatedAt,
-		"updated_at":          s.UpdatedAt,
+		"updated_at":          h.sessionActivityUpdatedAt(s),
 		"closed_at":           s.ClosedAt,
 	}
 }
@@ -1419,9 +1419,30 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"related_worktree":    s.RelatedWorktree,
 		"pinned_at":           s.PinnedAt,
 		"created_at":          s.CreatedAt,
-		"updated_at":          s.UpdatedAt,
+		"updated_at":          h.sessionActivityUpdatedAt(s),
 		"closed_at":           s.ClosedAt,
 	}
+}
+
+// sessionActivityUpdatedAt exposes a pending session's activity timestamp so
+// clients that reload the list mid-turn (reconnect, page resume, another
+// session changing) still sort the active session first.
+func (h *HTTPHandler) sessionActivityUpdatedAt(s *session.Session) time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	updated := s.UpdatedAt
+	if h == nil || h.AppContext == nil {
+		return updated
+	}
+	hub := h.AppContext.GetSessionStreamHub()
+	if hub == nil || !hub.SessionPending(s.Key) {
+		return updated
+	}
+	if activityAt := hub.PendingActivityAt(s.Key); activityAt.After(updated) {
+		return activityAt
+	}
+	return updated
 }
 
 // sessionExternalSyncBlocked reports whether an in-flight reply owns the

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mindfs/server/internal/e2ee"
 	"mindfs/server/internal/relay"
@@ -126,16 +127,35 @@ func TestServeFrontendIndexKeepsLocalAssetRefsForDevVersion(t *testing.T) {
 func TestSessionListResponseIncludesServerPendingState(t *testing.T) {
 	app := &AppContext{}
 	handler := &HTTPHandler{AppContext: app}
-	sess := &session.Session{Key: "sess-1", Type: session.TypeChat, Name: "child"}
+	persistedAt := time.Date(2026, 7, 30, 10, 0, 0, 0, time.UTC)
+	userAt := persistedAt.Add(time.Hour)
+	sess := &session.Session{Key: "sess-1", Type: session.TypeChat, Name: "child", UpdatedAt: persistedAt}
 
 	app.GetSessionStreamHub().SetPendingReply("root", sess.Key, sess.Name)
 	if got := handler.sessionListResponse(sess)["pending"]; got != true {
 		t.Fatalf("pending = %v, want true", got)
 	}
+	pendingActivity := app.GetSessionStreamHub().PendingActivityAt(sess.Key)
+	if pendingActivity.IsZero() {
+		t.Fatal("pending activity timestamp should be set")
+	}
+	if got := handler.sessionListResponse(sess)["updated_at"]; got != pendingActivity {
+		t.Fatalf("updated_at = %v, want activity %v while pending", got, pendingActivity)
+	}
+
+	app.GetSessionStreamHub().SetPendingUserAt("root", sess.Key, sess.Name, "codex", "", "", "", "", false, "hello", userAt)
+	resp := handler.sessionListResponse(sess)
+	if got := resp["updated_at"]; got != userAt {
+		t.Fatalf("updated_at = %v, want pending user timestamp %v", got, userAt)
+	}
 
 	app.GetSessionStreamHub().ClearSessionPending(sess.Key)
-	if got := handler.sessionListResponse(sess)["pending"]; got != false {
+	resp = handler.sessionListResponse(sess)
+	if got := resp["pending"]; got != false {
 		t.Fatalf("pending = %v, want false", got)
+	}
+	if got := resp["updated_at"]; got != persistedAt {
+		t.Fatalf("updated_at = %v, want persisted %v after pending clears", got, persistedAt)
 	}
 }
 

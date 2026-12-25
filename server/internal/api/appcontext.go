@@ -1131,6 +1131,7 @@ func (s *AppContext) BroadcastSubSessionDone(rootID, sessionKey string) {
 func (s *AppContext) completeSession(rootID, sessionKey, requestID string, notifyDone bool) {
 	hub := s.GetSessionStreamHub()
 	pending := hub.PendingSessionSnapshot(sessionKey)
+	activityAt := hub.PendingActivityAt(sessionKey)
 	if notifyDone {
 		sendSessionDoneNotification(s, rootID, sessionKey, requestID, pending)
 	}
@@ -1142,7 +1143,7 @@ func (s *AppContext) completeSession(rootID, sessionKey, requestID string, notif
 	}
 	// Bound clients learn the reply ended from session.done. Everyone else only
 	// holds a session list, so the pending flag has to be broadcast globally.
-	hub.BroadcastSessionPending(rootID, sessionKey, false)
+	hub.BroadcastSessionPending(rootID, sessionKey, false, activityAt)
 	if service, err := s.GetKanbanService(); err == nil {
 		service.Schedule(rootID)
 	}

@@ -35,6 +35,10 @@ export function mergeSessionItems<T extends PinAwareSessionItem>(
   return Array.from(byKey.values()).sort(compareSessionItems);
 }
 
+export function sortSessionItems<T extends PinAwareSessionItem>(items: T[]): T[] {
+  return items.slice().sort(compareSessionItems);
+}
+
 export function applyPinnedSnapshotToSessions<T extends PinAwareSessionItem>(
   items: T[],
   rootId: string,

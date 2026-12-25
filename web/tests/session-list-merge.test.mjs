@@ -19,7 +19,7 @@ const sandbox = {
 };
 vm.runInNewContext(compiled, sandbox, { filename: sourcePath });
 
-const { applyPinnedSnapshotToSessions, mergeSessionItems } = sandbox.exports;
+const { applyPinnedSnapshotToSessions, mergeSessionItems, sortSessionItems } = sandbox.exports;
 
 const merged = mergeSessionItems(
   [
@@ -60,3 +60,16 @@ const unpinned = applyPinnedSnapshotToSessions(merged, "root", ["pin-a"]);
 
 assert.equal(unpinned.find((item) => item.key === "pin-b")?.pinned_at, undefined);
 assert.equal(JSON.stringify(unpinned.map((item) => item.key)), JSON.stringify(["pin-a", "new", "pin-b", "old"]));
+
+// A session that becomes active (pending event bumps updated_at in place)
+// must move above other unpinned sessions without waiting for a list reload.
+// Pinned sessions keep their pinned order.
+const resorted = sortSessionItems(
+  merged.map((item) =>
+    item.key === "old"
+      ? { ...item, pending: true, updated_at: "2026-07-30T13:00:00.000Z" }
+      : item,
+  ),
+);
+
+assert.equal(JSON.stringify(resorted.map((item) => item.key)), JSON.stringify(["pin-b", "pin-a", "old", "new"]));

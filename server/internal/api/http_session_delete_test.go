@@ -42,9 +42,14 @@ func TestSessionPendingBroadcastReachesUnboundClients(t *testing.T) {
 	defer conn.Close()
 	<-registered
 
-	hub.BroadcastSessionUserMessageAt("root", "chat", session.TypeChat, "Chat", "codex", "", "", "", "", false, "hello", time.Now().UTC(), "", false, nil)
+	userTimestamp := time.Now().UTC().Truncate(time.Millisecond)
+	hub.BroadcastSessionUserMessageAt("root", "chat", session.TypeChat, "Chat", "codex", "", "", "", "", false, "hello", userTimestamp, "", false, nil)
+	activityAt := hub.PendingActivityAt("chat")
+	if !activityAt.Equal(userTimestamp) {
+		t.Fatalf("pending activity = %v, want user timestamp %v", activityAt, userTimestamp)
+	}
 	hub.ClearSessionPending("chat")
-	hub.BroadcastSessionPending("root", "chat", false)
+	hub.BroadcastSessionPending("root", "chat", false, activityAt)
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	for _, want := range []bool{true, false} {
@@ -61,6 +66,11 @@ func TestSessionPendingBroadcastReachesUnboundClients(t *testing.T) {
 			}
 			if event.Payload["root_id"] != "root" || event.Payload["session_key"] != "chat" || event.Payload["pending"] != want {
 				t.Fatalf("pending event = %+v, want pending=%v", event.Payload, want)
+			}
+			rawUpdatedAt, _ := event.Payload["updated_at"].(string)
+			gotUpdatedAt, parseErr := time.Parse(time.RFC3339Nano, rawUpdatedAt)
+			if parseErr != nil || !gotUpdatedAt.Equal(userTimestamp) {
+				t.Fatalf("pending event updated_at = %v, want %v", event.Payload["updated_at"], userTimestamp)
 			}
 			break
 		}
