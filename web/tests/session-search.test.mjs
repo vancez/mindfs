@@ -153,7 +153,7 @@ test("highlight segments split text case-insensitively", () => {
   assert.equal(highlightMod.splitHighlightedText("Hello", "  "), null);
 });
 
-test("rehype highlight wraps markdown text but skips code and katex subtrees", () => {
+test("rehype highlight wraps markdown text and code but skips katex subtrees", () => {
   const tree = {
     type: "root",
     children: [
@@ -197,9 +197,17 @@ test("rehype highlight wraps markdown text but skips code and katex subtrees", (
     highlightMod.SESSION_SEARCH_HIT_CLASS,
     highlightMod.SESSION_SEARCH_HIT_ACTIVE_CLASS,
   ]);
-  assert.deepEqual(tree.children[1].children[0].children, [
-    { type: "text", value: "find inside code" },
-  ]);
+  assert.deepEqual(
+    tree.children[1].children[0].children.map((child) => [
+      child.tagName || "#text",
+      child.type,
+      child.tagName === "mark" ? child.children[0].value : child.value,
+    ]),
+    [
+      ["mark", "element", "find"],
+      ["#text", "text", " inside code"],
+    ],
+  );
   assert.deepEqual(tree.children[2].children, [
     { type: "text", value: "find in math" },
   ]);
@@ -240,7 +248,7 @@ test("countHighlightOccurrences counts case-insensitive matches", () => {
   assert.equal(highlightMod.countHighlightOccurrences("anything", "  "), 0);
 });
 
-test("prose occurrence ignores code, math, raw HTML and link destinations", () => {
+test("prose occurrence counts code and ignores math, raw HTML and link destinations", () => {
   const markdown = [
     "prose needle here",
     "",
@@ -264,7 +272,7 @@ test("prose occurrence ignores code, math, raw HTML and link destinations", () =
     starts.map((start) =>
       searchMod.computeProseMatchOccurrence(markdown, "needle", start),
     ),
-    [0, -1, -1, 1, -1, 2],
+    [0, 1, 2, 3, -1, 4],
   );
 });
 
@@ -274,8 +282,8 @@ test("prose occurrence ignores hidden structural Markdown and keeps rendered aut
     { markdown: "see <https://example.com/a?x=2> end", query: "2", expected: [0] },
     { markdown: "see <https://example.com/a?x=2> end", query: "example", expected: [0] },
     { markdown: "math $x 2$ end 2", query: "2", expected: [-1, 0] },
-    { markdown: "para\n\n    code 2\n\nend 2", query: "2", expected: [-1, 0] },
-    { markdown: "> ```\n> code 2\n> ```\nend 2", query: "2", expected: [-1, 0] },
+    { markdown: "para\n\n    code 2\n\nend 2", query: "2", expected: [0, 1] },
+    { markdown: "> ```\n> code 2\n> ```\nend 2", query: "2", expected: [0, 1] },
     { markdown: "<pre>html 2</pre>\n\nend 2", query: "2", expected: [-1, 0] },
   ];
   for (const { markdown, query, expected } of cases) {
@@ -484,7 +492,7 @@ test("markdown search ordinals match real sanitized/rehype rendering for hidden 
     {
       markdown: "a <code>needle</code> end needle",
       query: "needle",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
   ]);
 });
@@ -541,17 +549,17 @@ test("markdown search ordinals handle fence/quote/CRLF and table-vs-setext", asy
     {
       markdown: "```\n> ```\nstill code 2\n```\nend 2",
       query: "2",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "```\r\n> ```\r\nstill code 2\r\n```\r\nend 2",
       query: "2",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "> ```\n> code 2\n> ```\nend 2",
       query: "2",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "a | b\n---\nend |",
@@ -568,6 +576,16 @@ test("markdown search ordinals handle fence/quote/CRLF and table-vs-setext", asy
       query: "|",
       expected: [0, 1, 2, 3],
     },
+  ]);
+});
+
+test("inline code backslashes stay literal and keep rendered ordinals aligned", async () => {
+  await assertMarkOrdinalParity([
+    { markdown: "`\\` then needle", query: "needle", expected: [0] },
+    { markdown: "`needle\\` and needle", query: "needle", expected: [0, 1] },
+    { markdown: "\\` not code `needle` needle", query: "needle", expected: [0, 1] },
+    { markdown: "```\nneedle\\end\n```\nneedle", query: "needle", expected: [0, 1] },
+    { markdown: "`code` only, then `needle`", query: "needle", expected: [0] },
   ]);
 });
 
@@ -646,7 +664,7 @@ test("blockquote blank marker lines reset paragraph/list/code state", async () =
     {
       markdown: "> para\n>\n>     code 2\n> end 2",
       query: "2",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "> - a\n>\n>   2. b 2",
@@ -656,7 +674,7 @@ test("blockquote blank marker lines reset paragraph/list/code state", async () =
     {
       markdown: ">\n>     code 2\n> end 2",
       query: "2",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
   ]);
 });
@@ -743,7 +761,7 @@ test("blockquote blank marker lines reset state for CRLF content", async () => {
     {
       markdown: `> para${crlf}>${crlf}>     code 2${crlf}> end 2`,
       query: "2",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
   ]);
 });
@@ -754,7 +772,7 @@ test("raw HTML verbatim state ends with blockquote and list containers", async (
     {
       markdown: "- item\n  <div>foo</div>\n- next `needle` needle",
       query: "needle",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "- item\n  <div>foo</div>\n- next [docs](https://example.com/needle) needle",
@@ -779,7 +797,7 @@ test("raw HTML verbatim state ends with blockquote and list containers", async (
     {
       markdown: "> <div>\n> t\n`needle` needle",
       query: "needle",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "> <div>\n> text\n- item 2",
@@ -789,7 +807,7 @@ test("raw HTML verbatim state ends with blockquote and list containers", async (
     {
       markdown: "- item\n  <style>\n  `needle`\n- next `needle` needle",
       query: "needle",
-      expected: [0, -1, 1],
+      expected: [0, 1, 2],
     },
   ]);
 });
@@ -809,7 +827,7 @@ test("multiline image alt stops at block boundaries, not soft line breaks", asyn
     {
       markdown: "![alt\n```\nneedle\n```\nend needle",
       query: "needle",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "![alt\n> needle](url) and needle",
@@ -865,7 +883,7 @@ test("raw HTML verbatim container check strips exactly the opening quote depth",
     {
       markdown: "- item\n  <div>foo</div>\n> `needle` needle",
       query: "needle",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "- item\n  <div>foo</div>\n> [a](https://x.com/needle) needle",
@@ -875,7 +893,7 @@ test("raw HTML verbatim container check strips exactly the opening quote depth",
     {
       markdown: "- item\n  <div>foo</div>\n> - list `needle` needle",
       query: "needle",
-      expected: [-1, 0],
+      expected: [0, 1],
     },
     {
       markdown: "<p>\n> `needle` needle",

@@ -3229,6 +3229,7 @@ function SessionViewerInner({
     let cancelled = false;
     let frame: number | null = null;
     const deadline = performance.now() + 2000;
+    let revealFrames = 0;
     const reveal = () => {
       if (cancelled) return;
       const container = scrollRef.current;
@@ -3238,8 +3239,22 @@ function SessionViewerInner({
       const mark = row?.querySelector<HTMLElement>(
         `mark.${SESSION_SEARCH_HIT_CLASS}.${SESSION_SEARCH_HIT_ACTIVE_CLASS}`,
       );
-      if (mark) {
-        scrollSearchMatchIntoView(mark);
+      if (mark && container) {
+        // Deferred momentum-stop restores and expansion layout reconciliation
+        // can land a frame or two after the first scroll; keep re-centering
+        // briefly until the mark stays inside the transcript viewport.
+        const markRect = mark.getBoundingClientRect();
+        const containerRect = container.getBoundingClientRect();
+        const fullyVisible =
+          markRect.top >= containerRect.top - 1 &&
+          markRect.bottom <= containerRect.bottom + 1;
+        if (revealFrames === 0 || !fullyVisible) {
+          scrollSearchMatchIntoView(mark);
+        }
+        revealFrames += 1;
+        if (revealFrames < 8) {
+          frame = window.requestAnimationFrame(reveal);
+        }
         return;
       }
       if (performance.now() < deadline) {

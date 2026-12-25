@@ -19,6 +19,10 @@ import "prismjs/components/prism-sql";
 import "prismjs/components/prism-css";
 import "prismjs/components/prism-markdown";
 import "prismjs/components/prism-diff";
+import {
+  SESSION_SEARCH_HIT_ACTIVE_CLASS,
+  SESSION_SEARCH_HIT_CLASS,
+} from "./SearchHighlight";
 import "./codeHighlight.css";
 
 // Keep language detection in one place so preview, diff, and Markdown fences
@@ -207,6 +211,151 @@ function renderPrismToken(
           : renderPrismToken(content, `${key}-0`)}
     </span>
   );
+}
+
+export type CodeMarkSpan = {
+  start: number;
+  end: number;
+  active: boolean;
+};
+
+type MarkedRenderState = {
+  offset: number;
+  markIndex: number;
+  key: number;
+  marks: CodeMarkSpan[];
+};
+
+function renderMarkedText(
+  text: string,
+  state: MarkedRenderState,
+): React.ReactNode {
+  const start = state.offset;
+  state.offset += text.length;
+  if (!text || state.marks.length === 0) {
+    return text;
+  }
+  while (
+    state.markIndex < state.marks.length &&
+    state.marks[state.markIndex].end <= start
+  ) {
+    state.markIndex += 1;
+  }
+  let idx = state.markIndex;
+  let cursor = 0;
+  const nodes: React.ReactNode[] = [];
+  while (
+    idx < state.marks.length &&
+    state.marks[idx].start < start + text.length
+  ) {
+    const mark = state.marks[idx];
+    const from = Math.max(cursor, mark.start - start);
+    const to = Math.min(text.length, mark.end - start);
+    if (to > from) {
+      if (from > cursor) {
+        nodes.push(text.slice(cursor, from));
+      }
+      nodes.push(
+        <mark
+          key={`mark-${state.key}`}
+          className={
+            mark.active
+              ? `${SESSION_SEARCH_HIT_CLASS} ${SESSION_SEARCH_HIT_ACTIVE_CLASS}`
+              : SESSION_SEARCH_HIT_CLASS
+          }
+        >
+          {text.slice(from, to)}
+        </mark>,
+      );
+      state.key += 1;
+      cursor = to;
+    }
+    if (mark.end <= start + text.length) {
+      state.markIndex = idx + 1;
+    }
+    idx += 1;
+  }
+  if (nodes.length === 0) {
+    return text;
+  }
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
+}
+
+function renderPrismTokenMarked(
+  token: string | Prism.Token,
+  state: MarkedRenderState,
+): React.ReactNode {
+  if (typeof token === "string") {
+    return renderMarkedText(token, state);
+  }
+  const types = Array.isArray(token.type) ? [...token.type] : [token.type];
+  if (token.alias) {
+    types.push(...(Array.isArray(token.alias) ? token.alias : [token.alias]));
+  }
+  const content = token.content;
+  let children: React.ReactNode;
+  if (typeof content === "string") {
+    children = renderMarkedText(content, state);
+  } else if (Array.isArray(content)) {
+    children = content.map((child, index) => (
+      <React.Fragment key={`token-${state.key}-${index}`}>
+        {renderPrismTokenMarked(child, state)}
+      </React.Fragment>
+    ));
+  } else {
+    children = renderPrismTokenMarked(content, state);
+  }
+  return (
+    <span key={`token-${state.key++}`} className={`token ${types.join(" ")}`}>
+      {children}
+    </span>
+  );
+}
+
+/**
+ * Render a code block with Prism token spans while wrapping query matches in
+ * the session search <mark> highlights. Falls back to plain marked text when
+ * the language is unknown or tokenization does not reproduce the source.
+ */
+export function renderHighlightedCodeWithMarks(
+  code: string,
+  language: string | undefined,
+  marks: CodeMarkSpan[],
+): React.ReactNode {
+  if (!code) {
+    return null;
+  }
+  const resolved = resolvedLanguage(language);
+  if (resolved) {
+    try {
+      const state: MarkedRenderState = {
+        offset: 0,
+        markIndex: 0,
+        key: 0,
+        marks,
+      };
+      const tokens = Prism.tokenize(code, Prism.languages[resolved]);
+      const rendered = tokens.map((token, index) => (
+        <React.Fragment key={`segment-${index}`}>
+          {renderPrismTokenMarked(token, state)}
+        </React.Fragment>
+      ));
+      if (state.offset === code.length) {
+        return rendered;
+      }
+    } catch {
+      // Fall back to unmatched plain text below.
+    }
+  }
+  return renderMarkedText(code, {
+    offset: 0,
+    markIndex: 0,
+    key: 0,
+    marks,
+  });
 }
 
 /**

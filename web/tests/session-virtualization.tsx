@@ -3986,6 +3986,95 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
     () => activeThoughtMarkText() === thoughtMarker && activeThoughtMarkVisible(),
     "returning to the second deep thought match did not scroll it back into view",
   );
+
+  // Ordinary assistant Markdown replies highlight matches inside inline code
+  // and fenced code blocks, keep code syntax spans, and scroll the active
+  // <mark> into view even when the reply is taller than the viewport.
+  const inlineCodeNeedle = "inlineCodeNeedle";
+  const fenceCodeNeedle = "fenceCodeNeedle";
+  const markdownReply = [
+    `开头段落包含 \`${inlineCodeNeedle}\` 的文字。`,
+    ...Array.from({ length: 28 }, (_, i) => `Filler paragraph ${i} keeps this reply taller than the viewport.`),
+    "```ts",
+    `const value = "${fenceCodeNeedle}"; // fence line`,
+    "const second = 2;",
+    "```",
+    `结尾段落包含 ${fenceCodeNeedle} 与普通文字。`,
+  ].join("\n\n");
+  (window as any).check.replaceSession({
+    key: "search-markdown-code",
+    pending: false,
+    exchanges: [
+      { seq: 1, role: "user", content: "highlight markdown code", timestamp: "2026-12-24T00:00:00Z" },
+      { seq: 2, role: "agent", content: markdownReply, timestamp: "2026-12-24T00:00:01Z" },
+    ],
+    exchange_aux: {},
+  });
+  await settle(350);
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "session switch should close search before markdown code check");
+  const markdownToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!markdownToggle, "missing search toggle for markdown code session");
+  markdownToggle!.click();
+  await settle(120);
+  const markdownInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!markdownInput, "missing search input for markdown code session");
+  const activeMarkdownMark = () =>
+    document.querySelector<HTMLElement>('[data-mindfs-search-active="1"] mark.mindfs-session-search-hit-active');
+  const activeMarkdownMarkVisible = () => {
+    const mark = activeMarkdownMark();
+    const transcript = [...document.querySelectorAll("div")].find(
+      (node) => getComputedStyle(node).overflowY === "auto" && node.querySelector("[data-timeline-index]"),
+    ) as HTMLElement | undefined;
+    if (!mark || !transcript) return false;
+    const markRect = mark.getBoundingClientRect();
+    const viewRect = transcript.getBoundingClientRect();
+    return markRect.top >= viewRect.top - 1 && markRect.bottom <= viewRect.bottom + 1;
+  };
+  setInputValue(markdownInput!, inlineCodeNeedle);
+  await waitFor(() => countText() === "1/1", `expected 1/1 for inline code needle, got "${countText()}"`);
+  await waitFor(
+    () => activeMarkdownMark()?.textContent === inlineCodeNeedle,
+    "inline code match has no active highlight mark",
+  );
+  assert(
+    !!activeMarkdownMark()?.closest("code") &&
+      !activeMarkdownMark()?.closest("pre"),
+    "inline code match should be highlighted inside code, not a code block",
+  );
+  await waitFor(
+    activeMarkdownMarkVisible,
+    "inline code match was not scrolled into view inside the tall reply",
+  );
+  setInputValue(markdownInput!, fenceCodeNeedle);
+  await waitFor(() => countText() === "1/2", `expected 1/2 for fence code needle, got "${countText()}"`);
+  await waitFor(
+    () => activeMarkdownMark()?.textContent === fenceCodeNeedle && !!activeMarkdownMark()?.closest("pre code"),
+    "fenced code match has no active highlight mark inside the code block",
+  );
+  assert(
+    !!activeMarkdownMark()?.closest("pre")?.querySelector(".token"),
+    "code block syntax highlighting was lost while marking search hits",
+  );
+  await waitFor(
+    activeMarkdownMarkVisible,
+    "fenced code match was not scrolled into view inside the tall reply",
+  );
+  pressKey(markdownInput!, "Enter");
+  await waitFor(() => countText() === "2/2", `Enter did not reach 2/2 for fence code needle (got "${countText()}")`);
+  await waitFor(
+    () => activeMarkdownMark()?.textContent === fenceCodeNeedle && !activeMarkdownMark()?.closest("pre"),
+    "prose match after the code block did not become active",
+  );
+  await waitFor(
+    activeMarkdownMarkVisible,
+    "prose match after the code block was not scrolled into view",
+  );
+  pressKey(markdownInput!, "Enter", { shiftKey: true });
+  await waitFor(() => countText() === "1/2", `Shift+Enter did not return to 1/2 (got "${countText()}")`);
+  await waitFor(
+    () => !!activeMarkdownMark()?.closest("pre code") && activeMarkdownMarkVisible(),
+    "returning to the code block match did not scroll it back into view",
+  );
   return { passed: true };
 }});
 

@@ -22,8 +22,15 @@ import { scrollElementIntoCenter } from "../services/fileNavigation";
 
 const EMPTY_OUTLINE: ReturnType<typeof extractMarkdownOutline> = [];
 import { DiagramPreview } from "./DiagramPreview";
-import { highlightCodeToHtml } from "./codeHighlight";
-import { rehypeHighlightSessionSearch } from "./SearchHighlight";
+import {
+  highlightCodeToHtml,
+  renderHighlightedCodeWithMarks,
+  type CodeMarkSpan,
+} from "./codeHighlight";
+import {
+  SESSION_SEARCH_HIT_ACTIVE_CLASS,
+  rehypeHighlightSessionSearch,
+} from "./SearchHighlight";
 import { normalizeMarkdownMathDelimiters } from "./markdownMathDelimiters";
 import { shouldScrollMarkdownTarget } from "./markdownTargetScroll";
 import "katex/dist/katex.min.css";
@@ -255,16 +262,63 @@ function renderDiffCode(rawContent: string) {
   });
 }
 
+// Fenced/indented code blocks arrive as React children whose text may already
+// be wrapped in session-search <mark> elements by the rehype plugin. Flatten
+// them back to raw code plus plain mark ranges so Prism can re-render the code
+// with syntax colors and the same highlight spans.
+function flattenCodeChildren(children: React.ReactNode): {
+  text: string;
+  marks: CodeMarkSpan[];
+} {
+  let text = "";
+  const marks: CodeMarkSpan[] = [];
+  const visit = (node: React.ReactNode) => {
+    if (node === null || node === undefined || typeof node === "boolean") {
+      return;
+    }
+    if (typeof node === "string" || typeof node === "number") {
+      text += String(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    if (React.isValidElement(node)) {
+      const props = node.props as any;
+      if (node.type === "mark") {
+        const classNames = Array.isArray(props.className)
+          ? props.className.map(String)
+          : String(props.className || "").split(/\s+/);
+        const start = text.length;
+        visit(props.children);
+        const end = text.length;
+        marks.push({
+          start,
+          end,
+          active: classNames.includes(SESSION_SEARCH_HIT_ACTIVE_CLASS),
+        });
+        return;
+      }
+      visit(props.children);
+    }
+  };
+  visit(children);
+  return { text, marks };
+}
+
 function MarkdownCodeBlock({
   className,
   rawContent,
   language,
   sourceLineProps,
+  searchMarks,
 }: {
   className: string;
   rawContent: string;
   language: string;
   sourceLineProps: Record<string, unknown>;
+  searchMarks?: CodeMarkSpan[];
 }) {
   const { t } = useI18n();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
@@ -282,6 +336,21 @@ function MarkdownCodeBlock({
     if (!language || language === "diff") return "";
     return highlightCodeToHtml(rawContent, language);
   }, [language, rawContent]);
+
+  const hasSearchMarks = Boolean(searchMarks && searchMarks.length > 0);
+  const searchMarksKey = hasSearchMarks
+    ? searchMarks!
+        .map((mark) => `${mark.start}:${mark.end}:${mark.active ? 1 : 0}`)
+        .join(",")
+    : "";
+  const markedCode = useMemo(() => {
+    if (!hasSearchMarks) {
+      return null;
+    }
+    return renderHighlightedCodeWithMarks(rawContent, language, searchMarks || []);
+    // The serialized key captures every mark span and active flag.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasSearchMarks, rawContent, language, searchMarksKey]);
 
   const handleCopy = () => {
     if (resetTimerRef.current) {
@@ -405,6 +474,22 @@ function MarkdownCodeBlock({
             }}
           >
             {renderDiffCode(rawContent)}
+          </code>
+        ) : hasSearchMarks ? (
+          <code
+            className={className}
+            style={{
+              display: "block",
+              textShadow: "none",
+              fontFamily: monoFontFamily,
+              tabSize: 2 as any,
+              fontVariantLigatures: "none",
+              whiteSpace: "pre",
+              border: "none",
+              background: "transparent",
+            }}
+          >
+            {markedCode}
           </code>
         ) : highlightedHtml ? (
           <code
@@ -930,7 +1015,14 @@ function MarkdownViewerInner({
           pre: ({ node, children }: any) => {
             const codeElement = React.Children.only(children) as React.ReactElement<any>;
             const className = codeElement?.props?.className || "";
-            const rawContent = String(codeElement?.props?.children ?? "").replace(/\n$/, "");
+            const flattened = flattenCodeChildren(codeElement?.props?.children);
+            const rawContent = flattened.text.replace(/\n$/, "");
+            const searchMarks = flattened.marks
+              .map((mark) => ({
+                ...mark,
+                end: Math.min(mark.end, rawContent.length),
+              }))
+              .filter((mark) => mark.start < mark.end);
             const match = /language-(\w+)/.exec(className);
             const language = match ? match[1] : "";
 
@@ -948,6 +1040,7 @@ function MarkdownViewerInner({
                 rawContent={rawContent}
                 language={language}
                 sourceLineProps={getSourceLineProps(node)}
+                searchMarks={searchMarks}
               />
             );
           },

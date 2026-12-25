@@ -92,11 +92,11 @@ export function SearchHighlightedText({
 }
 
 // Rehype plugin: wraps query matches in rendered Markdown text nodes with the
-// same <mark> highlight used by plain-text transcript rows. Code blocks are
-// skipped because react-markdown rebuilds their source from raw text children.
+// same <mark> highlight used by plain-text transcript rows. Inline code spans
+// are highlighted like prose; fenced/indented code blocks keep their <mark>
+// children for MarkdownViewer's code block renderer, except diff and mermaid
+// fences which render diagrams/diffs rather than plain code text.
 const SKIPPED_TAGS = new Set([
-  "pre",
-  "code",
   "script",
   "style",
   "svg",
@@ -135,6 +135,22 @@ type HighlightState = {
   activeOccurrence?: number;
 };
 
+function isHighlightableCodeBlockPre(node: any): boolean {
+  const children = Array.isArray(node?.children) ? node.children : [];
+  const code = children.length === 1 ? children[0] : null;
+  if (
+    !code ||
+    code.type !== "element" ||
+    `${code.tagName || ""}`.toLowerCase() !== "code"
+  ) {
+    return false;
+  }
+  const classes = elementClassNames(code);
+  return (
+    !classes.includes("language-diff") && !classes.includes("language-mermaid")
+  );
+}
+
 function highlightHastNode(
   node: any,
   needle: string,
@@ -144,7 +160,14 @@ function highlightHastNode(
   if (!node || !Array.isArray(node.children)) {
     return;
   }
-  if (shouldSkipHighlightElement(node)) {
+  if (
+    node.type === "element" &&
+    `${node.tagName || ""}`.toLowerCase() === "pre"
+  ) {
+    if (!isHighlightableCodeBlockPre(node)) {
+      return;
+    }
+  } else if (shouldSkipHighlightElement(node)) {
     return;
   }
   const nextChildren: any[] = [];

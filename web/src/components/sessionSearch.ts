@@ -201,11 +201,12 @@ export function sessionSearchMatchKey(match: SessionSearchMatch): string {
   return `${match.itemIndex}:${match.field}:${match.start}:${match.length}`;
 }
 
-// Tags that remain in the sanitized tree (GitHub default schema) and are also
-// skipped by rehypeHighlightSessionSearch, plus script which sanitize strips
-// together with its children. Tags like mark/style/svg/textarea are unwrapped
-// by the sanitizer, so their text stays visible and must not be masked.
-const FULL_MASK_HTML_TAGS = ["pre", "code", "kbd", "script"];
+// Raw HTML tags that remain in the sanitized tree (GitHub default schema) and
+// are skipped by rehypeHighlightSessionSearch, plus script which sanitize
+// strips together with its children. Inline `<code>` is highlighted like prose
+// now, so its content must stay visible. Tags like mark/style/svg/textarea are
+// unwrapped by the sanitizer, so their text stays visible and must not be masked.
+const FULL_MASK_HTML_TAGS = ["pre", "kbd", "script"];
 const AUTOLINK_RE =
   /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)>/g;
 const HTML_ENTITY_RE =
@@ -473,15 +474,21 @@ function isBracketMathBreakLine(raw: string, nextRaw: string | null): boolean {
   return false;
 }
 
-// Blank out Markdown source regions that never become highlighted text nodes
-// (block/inline code that survives sanitize, math, link destinations, image
-// alt text, raw HTML tags, hidden block markers) while preserving string
-// length, so source offsets and rendered occurrence order stay aligned.
+// Blank out Markdown source regions that never become rendered text (math,
+// link destinations, image alt text, raw HTML tags, hidden block markers)
+// while preserving string length, so source offsets and rendered occurrence
+// order stay aligned. Code text stays visible because the search highlighter
+// wraps code spans and fenced/indented code blocks too; only the fence lines
+// and backtick delimiters are masked.
 function maskMarkdownSource(source: string): string {
   const length = source.length;
   const hidden = new Uint8Array(length);
   const escaped = new Uint8Array(length);
   const verbatim = new Uint8Array(length);
+  // Code text (inline code spans and code blocks) is rendered and highlighted
+  // verbatim: it stays visible in the mask but is exempt from every Markdown
+  // inline syntax pass (escapes, math, HTML, entities, link brackets).
+  const codeText = new Uint8Array(length);
   const replacements: { start: number; end: number; value: string }[] = [];
 
   const hideRange = (start: number, end: number) => {
@@ -529,6 +536,69 @@ function maskMarkdownSource(source: string): string {
       restStart: start + cursor,
       rest: raw.slice(cursor),
     });
+  }
+
+  // Inline code spans: the backtick delimiters disappear while the code text
+  // stays visible and is highlighted like prose. Mark the interior as code
+  // text so later syntax passes (escapes, math, links, HTML, entities) skip it.
+  // A backslash outside a code span escapes a backtick and cannot open one;
+  // inside a code span a backslash is literal, so `` `\` `` closes normally.
+  // Pair backticks per line: an unmatched backtick in one block (for example
+  // a literal backtick in a table cell) must not swallow text in later blocks.
+  for (const line of lines) {
+    const lineEnd = line.start + line.raw.length;
+    let i = line.start;
+    while (i < lineEnd) {
+      const code = source.charCodeAt(i);
+      if (code === 92) {
+        const next = i + 1;
+        if (
+          next < lineEnd &&
+          isAsciiPunctuation(source.charCodeAt(next))
+        ) {
+          i = next + 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (code !== 96) {
+        i += 1;
+        continue;
+      }
+      let runEnd = i + 1;
+      while (runEnd < lineEnd && source.charCodeAt(runEnd) === 96) {
+        runEnd += 1;
+      }
+      const runLength = runEnd - i;
+      let closeStart = -1;
+      let probe = runEnd;
+      while (probe < lineEnd) {
+        if (source.charCodeAt(probe) === 96) {
+          let probeEnd = probe + 1;
+          while (probeEnd < lineEnd && source.charCodeAt(probeEnd) === 96) {
+            probeEnd += 1;
+          }
+          if (probeEnd - probe === runLength) {
+            closeStart = probe;
+            break;
+          }
+          probe = probeEnd;
+        } else {
+          probe += 1;
+        }
+      }
+      if (closeStart < 0) {
+        i = runEnd;
+        continue;
+      }
+      hideRange(i, runEnd);
+      hideRange(closeStart, closeStart + runLength);
+      for (let k = runEnd; k < closeStart; k += 1) {
+        if (!hidden[k]) codeText[k] = 1;
+      }
+      i = closeStart + runLength;
+    }
   }
 
   // Mirror MarkdownViewer's math delimiter normalization: only standalone
@@ -583,12 +653,16 @@ function maskMarkdownSource(source: string): string {
     if (preFenced) continue;
     const trimmed = raw.trim();
     if (trimmed === "\\[" || trimmed === "\\]") {
+      const lead = raw.indexOf(trimmed);
       const entry = {
         lineIndex,
         start: line.start,
         end: line.end,
-        lead: raw.indexOf(trimmed),
+        lead,
       };
+      if (codeText[line.start + lead]) {
+        continue;
+      }
       if (pendingBracket) {
         hideRange(pendingBracket.start, entry.end);
         for (
@@ -617,10 +691,18 @@ function maskMarkdownSource(source: string): string {
     const parenMathRe = /\\\((.+?)\\\)/g;
     let parenMatch: RegExpExecArray | null;
     while ((parenMatch = parenMathRe.exec(raw)) !== null) {
-      hideRange(
-        line.start + parenMatch.index,
-        line.start + parenMatch.index + parenMatch[0].length,
-      );
+      const matchStart = line.start + parenMatch.index;
+      const matchEnd = matchStart + parenMatch[0].length;
+      let overlapsCode = false;
+      for (let k = matchStart; k < matchEnd; k += 1) {
+        if (codeText[k]) {
+          overlapsCode = true;
+          break;
+        }
+      }
+      if (!overlapsCode) {
+        hideRange(matchStart, matchEnd);
+      }
     }
   }
   if (pendingBracket) flushBracketLiteral(pendingBracket);
@@ -631,7 +713,8 @@ function maskMarkdownSource(source: string): string {
     if (
       source.charCodeAt(i) !== 92 ||
       hidden[i] ||
-      escaped[i]
+      escaped[i] ||
+      codeText[i]
     ) {
       continue;
     }
@@ -642,7 +725,7 @@ function maskMarkdownSource(source: string): string {
       hidden[i] = 1;
       continue;
     }
-    if (!isAsciiPunctuation(code) || hidden[next]) continue;
+    if (!isAsciiPunctuation(code) || hidden[next] || codeText[next]) continue;
     escaped[next] = 1;
     hidden[i] = 1;
     i = next;
@@ -654,6 +737,7 @@ function maskMarkdownSource(source: string): string {
   let fenceLength = 0;
   let fenceQuoteCount = 0;
   let fenceContainerIndent = 0;
+  let fenceSkipContent = false;
   let inHtmlSkip = false;
   let htmlSkipCloseRe = /$^/;
   let rawHtmlBlockTag = "";
@@ -702,21 +786,34 @@ function maskMarkdownSource(source: string): string {
     }
 
     if (inFence) {
-      hideRange(lineStart, lineEnd);
       const quoteStripped =
         fenceQuoteCount === 0
           ? raw
           : stripQuotePrefixes(raw, fenceQuoteCount);
-      if (quoteStripped !== null) {
-        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(
-          stripIndent(quoteStripped, fenceContainerIndent),
-        );
-        if (
-          close &&
-          close[1][0] === fenceChar &&
-          close[1].length >= fenceLength
-        ) {
-          inFence = false;
+      const close =
+        quoteStripped !== null
+          ? /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(
+              stripIndent(quoteStripped, fenceContainerIndent),
+            )
+          : null;
+      if (
+        close &&
+        close[1][0] === fenceChar &&
+        close[1].length >= fenceLength
+      ) {
+        hideRange(lineStart, lineEnd);
+        inFence = false;
+        continue;
+      }
+      if (fenceSkipContent) {
+        hideRange(lineStart, lineEnd);
+      } else {
+        const indentInRest = countLeadingSpaces(rest);
+        const contentStart =
+          restStart + Math.min(indentInRest, fenceContainerIndent);
+        hideRange(lineStart, contentStart);
+        for (let k = contentStart; k < lineEnd; k += 1) {
+          if (!hidden[k]) codeText[k] = 1;
         }
       }
       continue;
@@ -778,23 +875,37 @@ function maskMarkdownSource(source: string): string {
     }
 
     if (inIndentedCode && relativeIndent >= 4) {
-      hideRange(lineStart, lineEnd);
+      const codeStart =
+        restStart + Math.min(indent, containerIndent) + 4;
+      hideRange(lineStart, codeStart);
+      for (let k = codeStart; k < lineEnd; k += 1) {
+        if (!hidden[k]) codeText[k] = 1;
+      }
       continue;
     }
     inIndentedCode = false;
-    const fenceOpen = /^ {0,3}(`{3,}|~{3,})/.exec(relativeRest);
+    const fenceOpen = /^ {0,3}(`{3,}|~{3,})[ \t]*([^ \t]*)/.exec(
+      relativeRest,
+    );
     if (fenceOpen) {
       inFence = true;
       fenceChar = fenceOpen[1][0];
       fenceLength = fenceOpen[1].length;
       fenceQuoteCount = line.quoteCount;
       fenceContainerIndent = containerIndent;
+      const fenceLang = (fenceOpen[2] || "").trim().toLowerCase();
+      fenceSkipContent = fenceLang === "diff" || fenceLang === "mermaid";
       hideRange(lineStart, lineEnd);
       inParagraph = false;
       continue;
     }
     if (relativeIndent >= 4 && !inParagraph) {
-      hideRange(lineStart, lineEnd);
+      const codeStart =
+        restStart + Math.min(indent, containerIndent) + 4;
+      hideRange(lineStart, codeStart);
+      for (let k = codeStart; k < lineEnd; k += 1) {
+        if (!hidden[k]) codeText[k] = 1;
+      }
       inIndentedCode = true;
       continue;
     }
@@ -949,7 +1060,8 @@ function maskMarkdownSource(source: string): string {
         source.charCodeAt(i) === charCode &&
         !hidden[i] &&
         !escaped[i] &&
-        !verbatim[i]
+        !verbatim[i] &&
+        !codeText[i]
       ) {
         let end = i + 1;
         while (
@@ -957,7 +1069,8 @@ function maskMarkdownSource(source: string): string {
           source.charCodeAt(end) === charCode &&
           !hidden[end] &&
           !escaped[end] &&
-          !verbatim[end]
+          !verbatim[end] &&
+          !codeText[end]
         ) {
           end += 1;
         }
@@ -991,9 +1104,6 @@ function maskMarkdownSource(source: string): string {
     }
   };
 
-  // Inline code spans.
-  hidePairedRuns(buildRuns(96));
-
   const autolinkAtRe = new RegExp(AUTOLINK_RE.source, "y");
   const tagNameAtRe = /<\/?([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])/y;
   const closeTagRes = new Map(
@@ -1009,7 +1119,12 @@ function maskMarkdownSource(source: string): string {
     const lineEndLimit = line.start + line.raw.length;
     let i = Math.max(line.start, skipUntil);
     while (i < lineEndLimit) {
-      if (hidden[i] || escaped[i] || source.charCodeAt(i) !== 60) {
+      if (
+        hidden[i] ||
+        escaped[i] ||
+        codeText[i] ||
+        source.charCodeAt(i) !== 60
+      ) {
         i += 1;
         continue;
       }
@@ -1113,7 +1228,8 @@ function maskMarkdownSource(source: string): string {
           source.charCodeAt(i) === 93 &&
           !hidden[i] &&
           !escaped[i] &&
-          !verbatim[i]
+          !verbatim[i] &&
+          !codeText[i]
         ) {
           nextClose = i;
         }
@@ -1145,7 +1261,7 @@ function maskMarkdownSource(source: string): string {
         stack.length = 0;
         continue;
       }
-      if (hidden[i] || escaped[i] || verbatim[i]) continue;
+      if (hidden[i] || escaped[i] || verbatim[i] || codeText[i]) continue;
       if (code === 40) {
         stack.push(i);
       } else if (code === 41 && stack.length > 0) {
@@ -1164,7 +1280,9 @@ function maskMarkdownSource(source: string): string {
       escaped[i] ||
       hidden[i + 1] ||
       verbatim[i] ||
-      verbatim[i + 1]
+      verbatim[i + 1] ||
+      codeText[i] ||
+      codeText[i + 1]
     ) {
       continue;
     }
@@ -1175,7 +1293,8 @@ function maskMarkdownSource(source: string): string {
       openParen < length &&
       source.charCodeAt(openParen) === 40 &&
       !hidden[openParen] &&
-      !escaped[openParen]
+      !escaped[openParen] &&
+      !codeText[openParen]
     ) {
       const close = parenClose[openParen];
       if (close < 0) continue;
@@ -1187,7 +1306,8 @@ function maskMarkdownSource(source: string): string {
       openParen < length &&
       source.charCodeAt(openParen) === 91 &&
       !hidden[openParen] &&
-      !escaped[openParen]
+      !escaped[openParen] &&
+      !codeText[openParen]
     ) {
       const refClose = nextBracketClose[openParen];
       if (refClose < 0) continue;
@@ -1199,7 +1319,7 @@ function maskMarkdownSource(source: string): string {
   // Inline links keep their text but hide the brackets/destination.
   const bracketStack: number[] = [];
   for (let i = 0; i < length; i += 1) {
-    if (hidden[i] || escaped[i] || verbatim[i]) continue;
+    if (hidden[i] || escaped[i] || verbatim[i] || codeText[i]) continue;
     const ch = source.charCodeAt(i);
     if (ch === 91) {
       bracketStack.push(i);
@@ -1209,7 +1329,7 @@ function maskMarkdownSource(source: string): string {
     let open = -1;
     while (bracketStack.length > 0) {
       const candidate = bracketStack.pop()!;
-      if (!hidden[candidate] && !verbatim[candidate]) {
+      if (!hidden[candidate] && !verbatim[candidate] && !codeText[candidate]) {
         open = candidate;
         break;
       }
@@ -1220,7 +1340,8 @@ function maskMarkdownSource(source: string): string {
       next >= length ||
       hidden[next] ||
       escaped[next] ||
-      verbatim[next]
+      verbatim[next] ||
+      codeText[next]
     ) {
       continue;
     }
@@ -1251,10 +1372,10 @@ function maskMarkdownSource(source: string): string {
     const start = entityMatch.index;
     const raw = entityMatch[0];
     const end = start + raw.length;
-    if (hidden[start] || escaped[start]) continue;
+    if (hidden[start] || escaped[start] || codeText[start]) continue;
     let overlapsHidden = false;
     for (let i = start; i < end; i += 1) {
-      if (hidden[i]) {
+      if (hidden[i] || codeText[i]) {
         overlapsHidden = true;
         break;
       }
