@@ -164,7 +164,7 @@ export type UserExchangeLike = {
 export function findDuplicateUserExchangeIndex(
   exchanges: UserExchangeLike[],
   incoming: UserExchangeLike | null | undefined,
-  options?: { isBTW?: boolean; windowMs?: number },
+  options?: { isBTW?: boolean; windowMs?: number; tailOrPendingOnly?: boolean },
 ): number {
   if (!incoming || !exchanges.length) {
     return -1;
@@ -174,10 +174,14 @@ export function findDuplicateUserExchangeIndex(
   const incomingTs = String(incoming.timestamp || "");
   const incomingTime = incomingTs ? Date.parse(incomingTs) : Number.NaN;
   const windowMs = options?.windowMs ?? 15000;
+  const tailIndex = exchanges.length - 1;
+  const isCandidateIndex = (idx: number, item: UserExchangeLike): boolean =>
+    !options?.tailOrPendingOnly || item.pending_ack === true || idx === tailIndex;
 
   // 1. Exact content + timestamp match
   const exactIndex = exchanges.findIndex(
-    (item) =>
+    (item, idx) =>
+      isCandidateIndex(idx, item) &&
       item.role === "user" &&
       item.content === incomingContent &&
       item.timestamp === incomingTs,
@@ -191,8 +195,9 @@ export function findDuplicateUserExchangeIndex(
   if (!incomingTrimmed) {
     return -1;
   }
-  for (let i = exchanges.length - 1; i >= 0; i -= 1) {
+  for (let i = tailIndex; i >= 0; i -= 1) {
     const item = exchanges[i];
+    if (!isCandidateIndex(i, item)) continue;
     if (item.role !== "user") continue;
     if (!options?.isBTW && item.pending_ack !== true) continue;
     if (String(item.content || "").trim() !== incomingTrimmed) continue;
@@ -249,13 +254,10 @@ export function mergeBTWCreatedSession(
         },
         ...baseExchanges,
       ];
-  const hasAssistantReply = exchanges.some(
-    (ex) => ex?.role === "assistant" || ex?.role === "agent",
-  );
+  // Preserve an explicit terminal state (e.g. stream errored or finished before
+  // createBTWSession resolved) rather than forcing pending back to true.
   const resolvedPending =
-    existing && existing.pending === false && hasAssistantReply
-      ? false
-      : true;
+    existing && existing.pending === false ? false : true;
 
   return {
     ...(resSession || {

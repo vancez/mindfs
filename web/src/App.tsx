@@ -1880,6 +1880,8 @@ export function App({ onGoHome }: AppProps) {
   const [btwItemsByParent, setBTWItemsByParent] = useState<
     Record<string, BTWSessionListItem[]>
   >({});
+  const btwItemsByParentRef = useRef(btwItemsByParent);
+  btwItemsByParentRef.current = btwItemsByParent;
   const [activeBTWDrawerTarget, setActiveBTWDrawerTarget] = useState<{
     rootId: string;
     sessionKey: string;
@@ -1905,6 +1907,8 @@ export function App({ onGoHome }: AppProps) {
       {
         rootId: string;
         sessionKey: string;
+        optimisticContent: string;
+        optimisticTimestamp: string;
         previousSession: Session | undefined;
         previousPending: boolean;
         previousLastQuestion: string;
@@ -8661,7 +8665,7 @@ export function App({ onGoHome }: AppProps) {
       const duplicateIdx = findDuplicateUserExchangeIndex(
         latestExchanges,
         optimisticUser,
-        { isBTW: true },
+        { isBTW: true, tailOrPendingOnly: true },
       );
       const nextExchanges =
         duplicateIdx >= 0
@@ -8686,6 +8690,27 @@ export function App({ onGoHome }: AppProps) {
       let prevPending = false;
       let prevLastQuestion = "";
       let prevLastAnswer = "";
+      for (const items of Object.values(btwItemsByParentRef.current)) {
+        const matched = items.find(
+          (item) => (item.session.key || item.session.session_key) === btwSessionKey,
+        );
+        if (matched) {
+          prevPending = matched.pending;
+          prevLastQuestion = matched.last_question;
+          prevLastAnswer = matched.last_answer;
+          break;
+        }
+      }
+      pendingBTWFollowUpsRef.current[requestId] = {
+        rootId: targetRoot,
+        sessionKey: btwSessionKey,
+        optimisticContent: trimmed,
+        optimisticTimestamp: now,
+        previousSession,
+        previousPending: prevPending,
+        previousLastQuestion: prevLastQuestion,
+        previousLastAnswer: prevLastAnswer,
+      };
       setBTWItemsByParent((prev) => {
         let changed = false;
         const next: Record<string, BTWSessionListItem[]> = {};
@@ -8695,9 +8720,6 @@ export function App({ onGoHome }: AppProps) {
               return item;
             }
             changed = true;
-            prevPending = item.pending;
-            prevLastQuestion = item.last_question;
-            prevLastAnswer = item.last_answer;
             return {
               ...item,
               pending: true,
@@ -8709,14 +8731,6 @@ export function App({ onGoHome }: AppProps) {
         }
         return changed ? next : prev;
       });
-      pendingBTWFollowUpsRef.current[requestId] = {
-        rootId: targetRoot,
-        sessionKey: btwSessionKey,
-        previousSession,
-        previousPending: prevPending,
-        previousLastQuestion: prevLastQuestion,
-        previousLastAnswer: prevLastAnswer,
-      };
       return true;
     },
     [rootSessionKey, bumpCacheVersion, t],
@@ -11939,15 +11953,11 @@ export function App({ onGoHome }: AppProps) {
             });
             if (entry.queueId) {
               const ck = rootSessionKey(entry.rootId, entry.sessionKey);
-              optimisticDequeuedIdsRef.current[ck]?.delete(entry.queueId);
-              if (entry.queueItem) {
-                const currentQueue = queuedMessagesBySessionRef.current[ck] || [];
-                if (!currentQueue.some((item) => item.id === entry.queueId)) {
-                  queuedMessagesBySessionRef.current[ck] = [
-                    entry.queueItem,
-                    ...currentQueue,
-                  ];
-                  setQueueVersion((v) => v + 1);
+              const hidden = optimisticDequeuedIdsRef.current[ck];
+              if (hidden) {
+                hidden.delete(entry.queueId);
+                if (hidden.size === 0) {
+                  delete optimisticDequeuedIdsRef.current[ck];
                 }
               }
             }
@@ -11977,15 +11987,11 @@ export function App({ onGoHome }: AppProps) {
             });
             if (entry.queueId) {
               const ck = rootSessionKey(entry.rootId, entry.sessionKey);
-              optimisticDequeuedIdsRef.current[ck]?.delete(entry.queueId);
-              if (entry.queueItem) {
-                const currentQueue = queuedMessagesBySessionRef.current[ck] || [];
-                if (!currentQueue.some((item) => item.id === entry.queueId)) {
-                  queuedMessagesBySessionRef.current[ck] = [
-                    entry.queueItem,
-                    ...currentQueue,
-                  ];
-                  setQueueVersion((v) => v + 1);
+              const hidden = optimisticDequeuedIdsRef.current[ck];
+              if (hidden) {
+                hidden.delete(entry.queueId);
+                if (hidden.size === 0) {
+                  delete optimisticDequeuedIdsRef.current[ck];
                 }
               }
             }
@@ -12128,7 +12134,70 @@ export function App({ onGoHome }: AppProps) {
           const requestId =
             typeof payload?.request_id === "string" ? payload.request_id : "";
           if (requestId && pendingBTWFollowUpsRef.current[requestId]) {
+            const pendingFollowUp = pendingBTWFollowUpsRef.current[requestId];
             delete pendingBTWFollowUpsRef.current[requestId];
+            const acceptedTimestamp =
+              typeof payload?.timestamp === "string" &&
+              !Number.isNaN(Date.parse(payload.timestamp))
+                ? payload.timestamp
+                : pendingFollowUp.optimisticTimestamp;
+            const ck = rootSessionKey(
+              pendingFollowUp.rootId,
+              pendingFollowUp.sessionKey,
+            );
+            const cached = sessionCacheRef.current[ck];
+            if (cached && Array.isArray((cached as any).exchanges)) {
+              const prevExchanges = (cached as any).exchanges as Exchange[];
+              let matchIdx = -1;
+              for (let i = prevExchanges.length - 1; i >= 0; i -= 1) {
+                const ex = prevExchanges[i];
+                if (
+                  ex.role === "user" &&
+                  ex.pending_ack === true &&
+                  ex.timestamp === pendingFollowUp.optimisticTimestamp &&
+                  String(ex.content || "").trim() === pendingFollowUp.optimisticContent
+                ) {
+                  matchIdx = i;
+                  break;
+                }
+              }
+              if (matchIdx < 0) {
+                for (let i = prevExchanges.length - 1; i >= 0; i -= 1) {
+                  const ex = prevExchanges[i];
+                  if (
+                    ex.role === "user" &&
+                    ex.pending_ack === true &&
+                    String(ex.content || "").trim() === pendingFollowUp.optimisticContent
+                  ) {
+                    matchIdx = i;
+                    break;
+                  }
+                }
+              }
+              if (matchIdx >= 0) {
+                const nextExchanges = prevExchanges.map((ex, idx) =>
+                  idx === matchIdx
+                    ? {
+                        ...ex,
+                        timestamp: acceptedTimestamp || ex.timestamp,
+                        pending_ack: false,
+                      }
+                    : ex,
+                );
+                const updatedSession = {
+                  ...(cached as any),
+                  exchanges: nextExchanges,
+                  updated_at: acceptedTimestamp || cached.updated_at,
+                } as Session;
+                sessionCacheRef.current[ck] = updatedSession;
+                bumpCacheVersion();
+                const latestDrawer =
+                  drawerSessionByRootRef.current[pendingFollowUp.rootId];
+                if (latestDrawer?.key === pendingFollowUp.sessionKey) {
+                  setDrawerSessionForRoot(pendingFollowUp.rootId, updatedSession);
+                }
+              }
+            }
             break;
           }
           const pendingSteer = requestId
@@ -12315,6 +12384,7 @@ export function App({ onGoHome }: AppProps) {
                   if (
                     findDuplicateUserExchangeIndex(prevEx, startedUser, {
                       isBTW: isBTWSession(cached),
+                      tailOrPendingOnly: true,
                     }) < 0
                   ) {
                     sessionCacheRef.current[ck] = {
@@ -13060,7 +13130,33 @@ export function App({ onGoHome }: AppProps) {
                 setDrawerSessionForRoot(rootID, latest);
               }
             }
-            if (
+            const updatedMetaSession = sessionCacheRef.current[cacheKey];
+            const explicitlyDetachedFromBTW =
+              (typeof payload.session.parent_session_key === "string" &&
+                payload.session.parent_session_key === "") ||
+              ((typeof payload.session.source_type === "string" ||
+                typeof payload.session.source === "string") &&
+                !isBTWSession(updatedMetaSession));
+            if (explicitlyDetachedFromBTW) {
+              setBTWItemsByParent((prev) => {
+                let changed = false;
+                const next: Record<string, BTWSessionListItem[]> = {};
+                for (const [parentCk, list] of Object.entries(prev)) {
+                  if (!parentCk.startsWith(`${rootID}::`)) {
+                    next[parentCk] = list;
+                    continue;
+                  }
+                  const filtered = list.filter(
+                    (item) => (item.session.key || item.session.session_key) !== sessionKey,
+                  );
+                  if (filtered.length !== list.length) {
+                    changed = true;
+                  }
+                  next[parentCk] = filtered;
+                }
+                return changed ? next : prev;
+              });
+            } else if (
               isBTWSession(payload.session) &&
               typeof payload.session.parent_session_key === "string" &&
               payload.session.parent_session_key &&
