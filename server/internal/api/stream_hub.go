@@ -696,18 +696,21 @@ func (h *StreamHub) PromoteQueuedSessionMessage(sessionKey, queueID string) ([]Q
 	if h.edits[sessionKey] {
 		return nil, false
 	}
-	if state == nil || len(state.Queue) == 0 || strings.TrimSpace(queueID) == "" {
+	if state == nil || len(state.Queue) == 0 {
 		return nil, false
 	}
-	index := -1
-	for i := range state.Queue {
-		if state.Queue[i].ID == queueID {
-			index = i
-			break
+	index := 0
+	if trimmedQueueID := strings.TrimSpace(queueID); trimmedQueueID != "" {
+		index = -1
+		for i := range state.Queue {
+			if state.Queue[i].ID == trimmedQueueID {
+				index = i
+				break
+			}
 		}
-	}
-	if index < 0 {
-		return cloneQueue(state.Queue), false
+		if index < 0 {
+			return cloneQueue(state.Queue), false
+		}
 	}
 	if index > 0 {
 		item := state.Queue[index]
@@ -718,6 +721,64 @@ func (h *StreamHub) PromoteQueuedSessionMessage(sessionKey, queueID string) ([]Q
 	state.UpdatedAt = time.Now().UTC()
 	h.clearReplayStatesForSessionLocked(sessionKey)
 	return cloneQueue(state.Queue), true
+}
+
+// TakeQueuedSessionMessage removes a queued message for immediate mid-turn
+// steer without changing the session's active state. An empty queueID targets
+// the head of the queue.
+func (h *StreamHub) TakeQueuedSessionMessage(sessionKey, queueID string) (QueuedUserMessage, []QueuedUserMessage, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state := h.pendingSessions[sessionKey]
+	if h.edits[sessionKey] {
+		return QueuedUserMessage{}, nil, false
+	}
+	if state == nil || len(state.Queue) == 0 {
+		return QueuedUserMessage{}, nil, false
+	}
+	index := 0
+	if trimmedQueueID := strings.TrimSpace(queueID); trimmedQueueID != "" {
+		index = -1
+		for i := range state.Queue {
+			if state.Queue[i].ID == trimmedQueueID {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return QueuedUserMessage{}, cloneQueue(state.Queue), false
+		}
+	}
+	item := state.Queue[index]
+	state.Queue = append(state.Queue[:index], state.Queue[index+1:]...)
+	state.QueueFrozen = false
+	state.UpdatedAt = time.Now().UTC()
+	h.clearReplayStatesForSessionLocked(sessionKey)
+	return item, cloneQueue(state.Queue), true
+}
+
+// PrependQueuedSessionMessage puts a previously taken queued message back at
+// the front of the queue (for example when mid-turn steer falls back or fails)
+// so the message is never lost and keeps priority.
+func (h *StreamHub) PrependQueuedSessionMessage(rootID, sessionKey string, item QueuedUserMessage) []QueuedUserMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state := h.ensurePendingSessionLocked(sessionKey)
+	delete(h.completed, sessionKey)
+	if strings.TrimSpace(rootID) != "" {
+		state.RootID = rootID
+	}
+	if item.ID == "" {
+		item.ID = time.Now().UTC().Format("20060102150405.000000000")
+	}
+	if item.Timestamp.IsZero() {
+		item.Timestamp = time.Now().UTC()
+	}
+	state.Queue = append([]QueuedUserMessage{item}, state.Queue...)
+	state.QueueFrozen = false
+	state.UpdatedAt = time.Now().UTC()
+	h.clearReplayStatesForSessionLocked(sessionKey)
+	return cloneQueue(state.Queue)
 }
 
 func (h *StreamHub) SetPendingReply(rootID, sessionKey, sessionTitle string) {
@@ -856,7 +917,8 @@ func isAuxiliarySummaryBoundary(eventType string) bool {
 		agenttypes.EventTypeTodoUpdate,
 		agenttypes.EventTypeTaskUpdate,
 		agenttypes.EventTypePlanUpdate,
-		agenttypes.EventTypeCompact:
+		agenttypes.EventTypeCompact,
+		agenttypes.EventTypeSteerUser:
 		return true
 	default:
 		return false

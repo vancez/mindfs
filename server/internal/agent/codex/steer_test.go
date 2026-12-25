@@ -1,0 +1,67 @@
+package codex
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	types "mindfs/server/internal/agent/types"
+
+	codexsdk "github.com/fanwenlin/codex-go-sdk/codex"
+)
+
+func TestCodexSteerMessageAndFallbackErrors(t *testing.T) {
+	var gotContent string
+	s := &session{
+		sessionKey: "codex-steer-test",
+		steerFn: func(_ context.Context, content string) error {
+			gotContent = content
+			return nil
+		},
+	}
+
+	if !s.SupportsSteer() {
+		t.Fatal("SupportsSteer() = false, want true")
+	}
+	if err := s.SteerMessage(context.Background(), "switch to table-driven tests"); err != nil {
+		t.Fatalf("SteerMessage returned error: %v", err)
+	}
+	if gotContent != "switch to table-driven tests" {
+		t.Fatalf("content = %q, want %q", gotContent, "switch to table-driven tests")
+	}
+
+	// SDK ErrNoActiveTurn maps to types.ErrSteerNoActiveTurn.
+	s.steerFn = func(_ context.Context, _ string) error {
+		return fmt.Errorf("turn/steer: %w", codexsdk.ErrNoActiveTurn)
+	}
+	if err := s.SteerMessage(context.Background(), "late"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("err = %v, want ErrSteerNoActiveTurn", err)
+	}
+
+	// Raw JSON-RPC -32600 error also maps to types.ErrSteerNoActiveTurn.
+	s.steerFn = func(_ context.Context, _ string) error {
+		return &codexsdk.RPCError{Code: -32600, Message: "no active turn to steer"}
+	}
+	if err := s.SteerMessage(context.Background(), "late rpc"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("err = %v, want ErrSteerNoActiveTurn for -32600", err)
+	}
+
+	// Non-fallback error propagates as-is.
+	wantErr := errors.New("transport broken")
+	s.steerFn = func(_ context.Context, _ string) error {
+		return wantErr
+	}
+	if err := s.SteerMessage(context.Background(), "boom"); !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
+
+	// Uninitialized session reports unsupported.
+	empty := &session{sessionKey: "empty"}
+	if empty.SupportsSteer() {
+		t.Fatal("empty.SupportsSteer() = true, want false")
+	}
+	if err := empty.SteerMessage(context.Background(), "hi"); !errors.Is(err, types.ErrSteerUnsupported) {
+		t.Fatalf("empty err = %v, want ErrSteerUnsupported", err)
+	}
+}

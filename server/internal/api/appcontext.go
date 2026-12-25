@@ -917,6 +917,14 @@ func (s *AppContext) GetSessionStreamHub() *StreamHub {
 	return s.streamHub
 }
 
+func (s *AppContext) SessionSupportsSteer(rootID string, sess *session.Session) bool {
+	if s == nil || sess == nil || sess.Type == session.TypeCommand {
+		return false
+	}
+	uc := &usecase.Service{Registry: s}
+	return uc.SupportsSteer(rootID, sess.Key, session.InferAgentFromSession(sess))
+}
+
 func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Session) {
 	if sess == nil {
 		s.GetSessionStreamHub().BroadcastAll(WSResponse{Type: "session.meta.updated"})
@@ -940,6 +948,7 @@ func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Se
 				"effort":              session.InferEffortFromSession(sess),
 				"fast_service":        session.InferFastServiceFromSession(sess),
 				"plan_mode":           sess.PlanMode,
+				"supports_steer":      s.SessionSupportsSteer(rootID, sess),
 				"related_worktree":    sess.RelatedWorktree,
 				"pending":             s.GetSessionStreamHub().SessionPending(sess.Key),
 				"background_tasks":    backgroundTasksOrEmpty(s.GetSessionStreamHub().SessionBackgroundTasks(sess.Key)),
@@ -982,6 +991,7 @@ func (s *AppContext) BroadcastAgentStatusChanged(agentName string) {
 			"supports_api_provider_switch":     status.SupportsAPIProviderSwitch,
 			"supported_api_provider_protocols": status.SupportedAPIProviderProtocols,
 			"supports_fast_service":            status.SupportsFastService,
+			"supports_steer":                   status.SupportsSteer,
 			"efforts":                          status.Efforts,
 			"models":                           status.Models,
 			"modes":                            status.Modes,

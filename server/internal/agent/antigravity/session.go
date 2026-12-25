@@ -47,9 +47,11 @@ const (
 )
 
 var (
-	_ types.Session               = (*session)(nil)
-	_ types.EffortSetter          = (*session)(nil)
-	_ types.BackgroundTaskTracker = (*session)(nil)
+	_ types.Session                 = (*session)(nil)
+	_ types.EffortSetter            = (*session)(nil)
+	_ types.BackgroundTaskTracker   = (*session)(nil)
+	_ types.Steerer                 = (*session)(nil)
+	_ types.SteerCapabilityReporter = (*session)(nil)
 )
 
 type session struct {
@@ -740,6 +742,76 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 			s.syncTrajectoryAndState(turnCtx, -1, "")
 		}
 	}
+}
+
+func (s *session) SupportsSteer() bool {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		return false
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return !closed
+}
+
+// SteerMessage sends a MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION user message
+// while a turn is active, without creating a new waiter or canceling the
+// running invocation. Existing trajectory sync surfaces subsequent steps.
+func (s *session) SteerMessage(ctx context.Context, content string) error {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		return types.ErrSteerUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return types.ErrSteerNoActiveTurn
+	}
+	active := (s.activeTurn != nil && !s.activeTurn.canceled && !s.activeTurn.completing) || s.outOfTurnActive
+	if !active {
+		s.mu.Unlock()
+		return types.ErrSteerNoActiveTurn
+	}
+	modelID := s.model
+	effort := s.effort
+	baseCfg := s.lastCascadeConfig
+	cid := s.cascadeID
+	s.mu.Unlock()
+
+	var cascadeCfg map[string]any
+	if s.inst.models != nil {
+		if entry, ok := s.inst.models.resolve(modelID, effort); ok {
+			cascadeCfg = buildCascadeConfig(entry, baseCfg)
+		}
+	}
+	var items []map[string]any
+	if s.inst.commands != nil {
+		items = s.inst.commands.buildMessageItems(content)
+	} else {
+		items = []map[string]any{{"text": content}}
+	}
+
+	if s.debugLog != nil {
+		if raw, merr := json.Marshal(map[string]any{
+			"event":            "steer_message",
+			"cascade":          cid,
+			"model":            modelID,
+			"effort":           effort,
+			"deliveryStrategy": DeliveryStrategyNextInvocation,
+			"len":              len(content),
+		}); merr == nil {
+			s.debugLog.AppendRaw(raw)
+		}
+	}
+
+	if err := s.inst.client.SendUserCascadeMessageWithDeliveryStrategy(ctx, cid, items, cascadeCfg, DeliveryStrategyNextInvocation); err != nil {
+		return err
+	}
+	s.scheduleSync()
+	return nil
 }
 
 func (s *session) CancelCurrentTurn() error {

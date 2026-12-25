@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,6 +64,28 @@ type CommandWaiter interface {
 // session without reopening it (e.g., ACP session/set_config_option).
 type EffortSetter interface {
 	SetEffort(ctx context.Context, effort string) error
+}
+
+var (
+	// ErrSteerUnsupported reports that the runtime or underlying CLI does not
+	// support mid-turn steer and the caller must fall back to normal queueing.
+	ErrSteerUnsupported = errors.New("steer not supported by agent runtime")
+	// ErrSteerNoActiveTurn reports that there is no active turn to steer into
+	// (including when a turn finished before steer was accepted) and the caller
+	// must fall back to normal send/queue without losing the message.
+	ErrSteerNoActiveTurn = errors.New("no active turn to steer")
+)
+
+// Steerer optionally injects a user message into an in-flight turn at the next
+// model boundary without canceling the turn or interrupting running tools.
+type Steerer interface {
+	SteerMessage(ctx context.Context, content string) error
+}
+
+// SteerCapabilityReporter optionally reports whether a runtime session
+// currently supports mid-turn steer (e.g., based on negotiated CLI capabilities).
+type SteerCapabilityReporter interface {
+	SupportsSteer() bool
 }
 
 type ForkPointKind string
@@ -318,6 +341,7 @@ const (
 	EventTypeContextUpdate   EventType = "context_update"
 	EventTypeRecovery        EventType = "recovery"
 	EventTypeBackgroundTasks EventType = "background_tasks"
+	EventTypeSteerUser       EventType = "steer_user"
 )
 
 // Event is a normalized session update emitted by any agent backend.
@@ -371,6 +395,17 @@ type ContextUpdate struct {
 
 type RecoveryStatus struct {
 	Message string `json:"message"`
+}
+
+// SteerUser represents a user message injected mid-turn without canceling the
+// active turn.
+type SteerUser struct {
+	ID        string `json:"id"`
+	Content   string `json:"content"`
+	Status    string `json:"status,omitempty"`
+	Timestamp string `json:"timestamp,omitempty"`
+	Seq       int    `json:"seq,omitempty"`
+	Line      int    `json:"line,omitempty"`
 }
 
 // BackgroundTask represents a non-blocking background task (such as a Claude

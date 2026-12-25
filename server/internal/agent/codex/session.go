@@ -221,7 +221,14 @@ type session struct {
 
 	questionMu    sync.Mutex
 	questionWaits map[string]chan codexAskUserAnswerResult
+
+	steerFn func(ctx context.Context, content string) error
 }
+
+var (
+	_ types.Steerer                 = (*session)(nil)
+	_ types.SteerCapabilityReporter = (*session)(nil)
+)
 
 type codexAskUserAnswerResult struct {
 	answers map[string]string
@@ -245,6 +252,38 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 		return err
 	}
 	s.updateThreadIDFromThread()
+	return nil
+}
+
+func (s *session) SupportsSteer() bool {
+	return s != nil && (s.thread != nil || s.steerFn != nil)
+}
+
+// SteerMessage injects a user message into the currently active Codex turn via
+// app-server turn/steer without starting a new turn waiter.
+func (s *session) SteerMessage(ctx context.Context, content string) error {
+	if s == nil {
+		return types.ErrSteerUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.steerFn == nil && s.thread == nil {
+		return types.ErrSteerUnsupported
+	}
+	log.Printf("[agent/codex] steer.input session=%s content=%q", s.sessionKey, preview(content))
+	var err error
+	if s.steerFn != nil {
+		err = s.steerFn(ctx, content)
+	} else {
+		_, err = s.thread.Steer(ctx, content)
+	}
+	if err != nil {
+		if codexsdk.IsNoActiveTurnError(err) {
+			return fmt.Errorf("%w: %w", types.ErrSteerNoActiveTurn, err)
+		}
+		return err
+	}
 	return nil
 }
 

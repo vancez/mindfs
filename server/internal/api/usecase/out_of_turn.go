@@ -51,18 +51,21 @@ var (
 )
 
 type outOfTurnRun struct {
-	session             *session.Session
-	plannedAssistantSeq int
-	responseText        string
-	auxBuffer           []session.ExchangeAux
-	thoughtBuffer       strings.Builder
-	currentThoughtID    string
-	seenToolCalls       map[string]bool
-	lastUpdateType      string
-	lastContextWindow   agenttypes.ContextWindow
-	turnTokenUsage      *agenttypes.TokenUsage
-	claudeSubagents     *claudeSubagentRouter
-	finishUse           func()
+	mu                    sync.Mutex
+	session               *session.Session
+	plannedAssistantSeq   int
+	persisted             bool
+	persistedAssistantSeq int
+	responseText          string
+	auxBuffer             []session.ExchangeAux
+	thoughtBuffer         strings.Builder
+	currentThoughtID      string
+	seenToolCalls         map[string]bool
+	lastUpdateType        string
+	lastContextWindow     agenttypes.ContextWindow
+	turnTokenUsage        *agenttypes.TokenUsage
+	claudeSubagents       *claudeSubagentRouter
+	finishUse             func()
 	// done is closed exactly once when finishRun completes; deactivate waits
 	// on it to avoid interleaving a user turn with a mid-flight run.
 	done chan struct{}
@@ -484,6 +487,37 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 		done:                make(chan struct{}),
 	}
 	o.run = run
+	setActiveTurnMeta(o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, func(steer session.SteerUserAux) (int, int, bool) {
+		run.mu.Lock()
+		flushOutOfTurnThoughtLocked(run)
+		line := currentAssistantLine(run.responseText)
+		isPersisted := run.persisted
+		finalSeq := run.persistedAssistantSeq
+		steerCopy := steer
+		if !isPersisted {
+			run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+				Seq:       run.plannedAssistantSeq,
+				Line:      line,
+				SteerUser: &steerCopy,
+			})
+			run.lastUpdateType = string(agenttypes.EventTypeSteerUser)
+			run.mu.Unlock()
+			return run.plannedAssistantSeq, line, true
+		}
+		run.mu.Unlock()
+		if finalSeq <= 0 || o.cfg.Manager == nil {
+			return finalSeq, line, false
+		}
+		if err := o.cfg.Manager.AddExchangeAux(context.Background(), o.cfg.SessionKey, session.ExchangeAux{
+			Seq:       finalSeq,
+			Line:      line,
+			SteerUser: &steerCopy,
+		}); err != nil {
+			log.Printf("[session/out_of_turn] steer.persist_late.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+			return finalSeq, line, false
+		}
+		return finalSeq, line, true
+	})
 
 	if o.cfg.OnStart != nil {
 		o.cfg.OnStart(OutOfTurnStart{
@@ -493,6 +527,24 @@ func (o *outOfTurnObserver) beginRunLocked() *outOfTurnRun {
 	}
 	log.Printf("[session/out_of_turn] start root=%s session=%s agent=%s base_seq=%d", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, baseSeq)
 	return run
+}
+
+func flushOutOfTurnThoughtLocked(run *outOfTurnRun) {
+	thought := run.thoughtBuffer.String()
+	if strings.TrimSpace(thought) == "" {
+		run.thoughtBuffer.Reset()
+		run.currentThoughtID = ""
+		return
+	}
+	thoughtID := run.currentThoughtID
+	run.thoughtBuffer.Reset()
+	run.currentThoughtID = ""
+	run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
+		Seq:       run.plannedAssistantSeq,
+		Line:      currentAssistantLine(run.responseText),
+		Thought:   thought,
+		ThoughtID: thoughtID,
+	})
 }
 
 func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes.Event) {
@@ -509,21 +561,9 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 		return
 	}
 	flushThought := func() {
-		thought := run.thoughtBuffer.String()
-		if strings.TrimSpace(thought) == "" {
-			run.thoughtBuffer.Reset()
-			run.currentThoughtID = ""
-			return
-		}
-		thoughtID := run.currentThoughtID
-		run.thoughtBuffer.Reset()
-		run.currentThoughtID = ""
-		run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
-			Seq:       run.plannedAssistantSeq,
-			Line:      currentAssistantLine(run.responseText),
-			Thought:   thought,
-			ThoughtID: thoughtID,
-		})
+		run.mu.Lock()
+		flushOutOfTurnThoughtLocked(run)
+		run.mu.Unlock()
 	}
 
 	// A tool update mentioning a call that this run has not created belongs to
@@ -534,12 +574,16 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	if update.Type == agenttypes.EventTypeToolUpdate {
 		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
 			callID := strings.TrimSpace(toolCall.CallID)
-			if callID != "" && !run.seenToolCalls[callID] {
+			run.mu.Lock()
+			seen := run.seenToolCalls[callID]
+			run.mu.Unlock()
+			if callID != "" && !seen {
 				foldedToolUpdate = o.foldToolUpdateIntoPersistedAux(update)
 			}
 		}
 	}
 
+	run.mu.Lock()
 	switch update.Type {
 	case agenttypes.EventTypeThoughtChunk:
 		if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -552,9 +596,10 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 		}
 	default:
 		if !foldedToolUpdate && isThoughtBoundary(update, run.seenToolCalls) {
-			flushThought()
+			flushOutOfTurnThoughtLocked(run)
 		}
 	}
+	run.mu.Unlock()
 
 	clientUpdate := compactAgentUpdate(update)
 	if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
@@ -590,15 +635,18 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			})
 			if shouldPersistToolCallAux(toolCall) && !foldedToolUpdate {
 				toolCallCopy := toolCall
+				run.mu.Lock()
 				run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
 					Seq:      run.plannedAssistantSeq,
 					Line:     currentAssistantLine(run.responseText),
 					ToolCall: &toolCallCopy,
 				})
+				run.mu.Unlock()
 				_ = o.cfg.Manager.UpsertPendingExchangeAux(context.Background(), o.cfg.SessionKey, session.ExchangeAux{ToolCall: &toolCallCopy})
 			}
 		}
 	}
+	run.mu.Lock()
 	if update.Type == agenttypes.EventTypePlanUpdate {
 		if plan, ok := update.Data.(agenttypes.PlanUpdate); ok && strings.TrimSpace(plan.Content) != "" {
 			planCopy := plan
@@ -668,6 +716,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			update.Type == agenttypes.EventTypeCompact) {
 		run.lastUpdateType = string(update.Type)
 	}
+	run.mu.Unlock()
 	if foldedToolUpdate {
 		clientUpdate.Silent = true
 	}
@@ -700,12 +749,18 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 		run.claudeSubagents.FinishExcept(activeBackgroundSubagentIDs(o.cfg.Runtime))
 	}
 
-	hasContent := strings.TrimSpace(run.responseText) != "" || len(run.auxBuffer) > 0 || run.turnTokenUsage != nil
+	run.mu.Lock()
+	flushOutOfTurnThoughtLocked(run)
+	finalResponseText := run.responseText
+	finalContextWindow := run.lastContextWindow
+	finalTokenUsage := run.turnTokenUsage
+	hasContent := strings.TrimSpace(finalResponseText) != "" || len(run.auxBuffer) > 0 || finalTokenUsage != nil
+	run.mu.Unlock()
 	if !hasContent {
 		log.Printf("[session/out_of_turn] silent_done root=%s session=%s agent=%s", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent)
 		o.cfg.Manager.ClearPendingExchangeAux(ctx, o.cfg.SessionKey)
-		if run.lastContextWindow.TotalTokens > 0 {
-			if err := o.cfg.Manager.UpdateLastContextWindow(ctx, run.session, run.lastContextWindow); err != nil {
+		if finalContextWindow.TotalTokens > 0 {
+			if err := o.cfg.Manager.UpdateLastContextWindow(ctx, run.session, finalContextWindow); err != nil {
 				log.Printf("[session/out_of_turn] persist.context_window.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
 			}
 		}
@@ -727,20 +782,32 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 	resolvedFastService := resolveRuntimeFastService(o.cfg.Agent, run.session, o.cfg.FastService)
 	modelDisplayName := o.service.resolveExchangeModelDisplayName(o.cfg.Agent, resolvedModel)
 	exchangeCtx := session.WithExchangeModelDisplayName(ctx, modelDisplayName)
-	agentExchangeCtx := session.WithExchangeTokenUsage(exchangeCtx, run.turnTokenUsage)
+	agentExchangeCtx := session.WithExchangeTokenUsage(exchangeCtx, finalTokenUsage)
 
 	var persistErr error
-	if err := o.cfg.Manager.AddExchangeForAgent(agentExchangeCtx, run.session, "agent", run.responseText, o.cfg.Agent, o.cfg.Mode, resolvedEffort, resolvedFastService); err != nil {
+	if err := o.cfg.Manager.AddExchangeForAgent(agentExchangeCtx, run.session, "agent", finalResponseText, o.cfg.Agent, o.cfg.Mode, resolvedEffort, resolvedFastService); err != nil {
 		log.Printf("[session/out_of_turn] persist.agent.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
 		persistErr = err
 	}
-	if persistErr == nil && run.lastContextWindow.TotalTokens > 0 {
-		if err := o.cfg.Manager.UpdateLastContextWindow(ctx, run.session, run.lastContextWindow); err != nil {
+	actualSeq := session.MaxExchangeSeq(run.session.Exchanges)
+	run.mu.Lock()
+	flushOutOfTurnThoughtLocked(run)
+	if persistErr == nil {
+		run.persisted = true
+		run.persistedAssistantSeq = actualSeq
+	}
+	auxToPersist := append([]session.ExchangeAux(nil), run.auxBuffer...)
+	run.mu.Unlock()
+	if persistErr == nil && finalContextWindow.TotalTokens > 0 {
+		if err := o.cfg.Manager.UpdateLastContextWindow(ctx, run.session, finalContextWindow); err != nil {
 			log.Printf("[session/out_of_turn] persist.context_window.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
 		}
 	}
 	if persistErr == nil {
-		for _, aux := range dedupeExchangeAuxBuffer(run.auxBuffer) {
+		for _, aux := range dedupeExchangeAuxBuffer(auxToPersist) {
+			if actualSeq > 0 {
+				aux.Seq = actualSeq
+			}
 			aux = hydratePendingToolCallAux(ctx, o.cfg.Manager, o.cfg.SessionKey, aux)
 			if err := o.cfg.Manager.AddExchangeAux(ctx, o.cfg.SessionKey, aux); err != nil {
 				log.Printf("[session/out_of_turn] persist.aux.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
@@ -754,7 +821,7 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 			log.Printf("[session/out_of_turn] persist.agent_state.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
 		}
 	}
-	log.Printf("[session/out_of_turn] done root=%s session=%s agent=%s text_len=%d aux=%d err=%v", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, len(run.responseText), len(run.auxBuffer), persistErr)
+	log.Printf("[session/out_of_turn] done root=%s session=%s agent=%s text_len=%d aux=%d err=%v", o.cfg.RootID, o.cfg.SessionKey, o.cfg.Agent, len(finalResponseText), len(auxToPersist), persistErr)
 
 	o.cfg.Manager.ClearPendingExchangeAux(ctx, o.cfg.SessionKey)
 	if run.finishUse != nil {

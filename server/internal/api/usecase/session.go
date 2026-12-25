@@ -1306,9 +1306,10 @@ type SendMessageInput struct {
 	OnOutOfTurnSubSessionCreate func(*session.Session)
 	OnOutOfTurnSubSessionUpdate func(sessionKey string, update agenttypes.Event)
 	DeferOutOfTurnStart         bool
-	OnSubSessionCreated         func(*session.Session)
-	OnSubSessionUpdate          func(sessionKey string, update agenttypes.Event)
-	OnAgentDefaultsChanged      func(agentName string)
+	OnSubSessionCreated          func(*session.Session)
+	OnSubSessionUpdate           func(sessionKey string, update agenttypes.Event)
+	OnAgentDefaultsChanged       func(agentName string)
+	OnRuntimeCapabilitiesChanged func()
 }
 
 type MessageStart struct {
@@ -1449,8 +1450,42 @@ var (
 )
 
 type activeTurnState struct {
+	mu      sync.Mutex
 	cancel  context.CancelFunc
 	session agenttypes.Session
+	agent   string
+	onSteer func(session.SteerUserAux) (seq int, line int, ok bool)
+}
+
+func (a *activeTurnState) getSession() agenttypes.Session {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.session
+}
+
+func (a *activeTurnState) getAgent() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.agent
+}
+
+func (a *activeTurnState) recordSteer(steer session.SteerUserAux) (int, int, bool) {
+	if a == nil {
+		return 0, 0, false
+	}
+	a.mu.Lock()
+	fn := a.onSteer
+	a.mu.Unlock()
+	if fn == nil {
+		return 0, 0, false
+	}
+	return fn(steer)
 }
 
 func getSessionSendLock(sessionKey string) *sync.Mutex {
@@ -1517,10 +1552,29 @@ func setActiveTurnSession(rootID, sessionKey string, sess agenttypes.Session) {
 	}
 	activeTurnsMu.Lock()
 	state := activeTurns[activeTurnKey(rootID, sessionKey)]
-	if state != nil {
-		state.session = sess
-	}
 	activeTurnsMu.Unlock()
+	if state != nil {
+		state.mu.Lock()
+		state.session = sess
+		state.mu.Unlock()
+	}
+}
+
+func setActiveTurnMeta(rootID, sessionKey, agentName string, onSteer func(session.SteerUserAux) (seq int, line int, ok bool)) {
+	if strings.TrimSpace(rootID) == "" || strings.TrimSpace(sessionKey) == "" {
+		return
+	}
+	activeTurnsMu.Lock()
+	state := activeTurns[activeTurnKey(rootID, sessionKey)]
+	activeTurnsMu.Unlock()
+	if state != nil {
+		state.mu.Lock()
+		if trimmed := strings.TrimSpace(agentName); trimmed != "" {
+			state.agent = trimmed
+		}
+		state.onSteer = onSteer
+		state.mu.Unlock()
+	}
 }
 
 func unregisterActiveTurn(rootID, sessionKey string) {
@@ -1536,6 +1590,22 @@ func getActiveTurn(rootID, sessionKey string) *activeTurnState {
 	activeTurnsMu.Lock()
 	defer activeTurnsMu.Unlock()
 	return activeTurns[activeTurnKey(rootID, sessionKey)]
+}
+
+func getActiveTurnBySessionKey(sessionKey string) *activeTurnState {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		return nil
+	}
+	suffix := "::" + sessionKey
+	activeTurnsMu.Lock()
+	defer activeTurnsMu.Unlock()
+	for key, state := range activeTurns {
+		if strings.HasSuffix(key, suffix) {
+			return state
+		}
+	}
+	return nil
 }
 
 // AgentPoolSessionKey returns the pool key that stores a session's agent runtime.
@@ -2522,17 +2592,20 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		IsInitial:                     isInitial,
 		IncludeReplyTipsInUserMessage: includeReplyTipsInUserMessage,
 	})
+	var turnAuxMu sync.Mutex
 	var responseText string
 	sawAssistantChunk := false
 	var lastContextWindow agenttypes.ContextWindow
 	var turnTokenUsage *agenttypes.TokenUsage
 	plannedAssistantSeq := session.MaxExchangeSeq(current.Exchanges) + 2
 	auxBuffer := make([]session.ExchangeAux, 0, 8)
+	persisted := false
+	persistedAssistantSeq := 0
 	defer manager.ClearPendingExchangeAux(context.Background(), current.Key)
 	var thoughtBuffer strings.Builder
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
-	flushThought := func() {
+	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
 		if strings.TrimSpace(thought) == "" {
 			thoughtBuffer.Reset()
@@ -2549,7 +2622,44 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			ThoughtID: thoughtID,
 		})
 	}
+	flushThought := func() {
+		turnAuxMu.Lock()
+		flushThoughtLocked()
+		turnAuxMu.Unlock()
+	}
 	lastResponseUpdateType := ""
+	setActiveTurnMeta(in.RootID, current.Key, in.Agent, func(steer session.SteerUserAux) (int, int, bool) {
+		turnAuxMu.Lock()
+		flushThoughtLocked()
+		line := currentAssistantLine(responseText)
+		isPersisted := persisted
+		finalSeq := persistedAssistantSeq
+		steerCopy := steer
+		if !isPersisted {
+			auxBuffer = append(auxBuffer, session.ExchangeAux{
+				Seq:       plannedAssistantSeq,
+				Line:      line,
+				SteerUser: &steerCopy,
+			})
+			lastResponseUpdateType = string(agenttypes.EventTypeSteerUser)
+			turnAuxMu.Unlock()
+			return plannedAssistantSeq, line, true
+		}
+		turnAuxMu.Unlock()
+		if finalSeq <= 0 {
+			return 0, line, false
+		}
+		if err := manager.AddExchangeAux(context.Background(), current.Key, session.ExchangeAux{
+			Seq:       finalSeq,
+			Line:      line,
+			SteerUser: &steerCopy,
+		}); err != nil {
+			log.Printf("[session] steer.persist_late.error root=%s session=%s err=%v", in.RootID, current.Key, err)
+			return finalSeq, line, false
+		}
+		return finalSeq, line, true
+	})
+	lastSupportsSteer := agent.SessionSupportsSteer(sess)
 	claudeSubagents := newClaudeSubagentRouter(subagentSessionInput{
 		RootID:      in.RootID,
 		Parent:      current,
@@ -2565,6 +2675,18 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	})
 	attachSessionUpdates := func(runtime agenttypes.Session) {
 		runtime.OnUpdate(func(update agenttypes.Event) {
+			if in.OnRuntimeCapabilitiesChanged != nil {
+				currentSupportsSteer := agent.SessionSupportsSteer(runtime)
+				turnAuxMu.Lock()
+				changed := currentSupportsSteer != lastSupportsSteer
+				if changed {
+					lastSupportsSteer = currentSupportsSteer
+				}
+				turnAuxMu.Unlock()
+				if changed {
+					in.OnRuntimeCapabilitiesChanged()
+				}
+			}
 			if update.Type == agenttypes.EventTypeBackgroundTasks {
 				if bg, ok := update.Data.(agenttypes.BackgroundTasksUpdate); ok && in.OnBackgroundTasks != nil {
 					in.OnBackgroundTasks(bg.Tasks)
@@ -2583,11 +2705,15 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			if update.Type == agenttypes.EventTypeToolUpdate {
 				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
 					callID := strings.TrimSpace(toolCall.CallID)
-					if callID != "" && !seenToolCalls[callID] {
+					turnAuxMu.Lock()
+					seen := seenToolCalls[callID]
+					turnAuxMu.Unlock()
+					if callID != "" && !seen {
 						foldedToolUpdate = foldPersistedToolUpdate(context.Background(), manager, current.Key, toolCall)
 					}
 				}
 			}
+			turnAuxMu.Lock()
 			switch update.Type {
 			case agenttypes.EventTypeThoughtChunk:
 				if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -2600,9 +2726,10 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 				}
 			default:
 				if isThoughtBoundary(update, seenToolCalls) {
-					flushThought()
+					flushThoughtLocked()
 				}
 			}
+			turnAuxMu.Unlock()
 			clientUpdate := compactAgentUpdate(update)
 			if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
 				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok && toolCall.IsWriteOperation() {
@@ -2637,15 +2764,18 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					})
 					if shouldPersistToolCallAux(toolCall) && !foldedToolUpdate {
 						toolCallCopy := toolCall
+						turnAuxMu.Lock()
 						auxBuffer = append(auxBuffer, session.ExchangeAux{
 							Seq:      plannedAssistantSeq,
 							Line:     currentAssistantLine(responseText),
 							ToolCall: &toolCallCopy,
 						})
+						turnAuxMu.Unlock()
 						_ = manager.UpsertPendingExchangeAux(context.Background(), current.Key, session.ExchangeAux{ToolCall: &toolCallCopy})
 					}
 				}
 			}
+			turnAuxMu.Lock()
 			if update.Type == agenttypes.EventTypePlanUpdate {
 				if plan, ok := update.Data.(agenttypes.PlanUpdate); ok && strings.TrimSpace(plan.Content) != "" {
 					planCopy := plan
@@ -2715,6 +2845,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 				update.Type == agenttypes.EventTypeCompact {
 				lastResponseUpdateType = string(update.Type)
 			}
+			turnAuxMu.Unlock()
 			if watcher != nil {
 				watcher.MarkSessionActive(current.Key)
 			}
@@ -2724,6 +2855,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		})
 	}
 	sendWithAttachedUpdates := func(runtime agenttypes.Session, content string) error {
+		setActiveTurnSession(in.RootID, current.Key, runtime)
 		attachSessionUpdates(runtime)
 		finishUse := agentPool.BeginSessionUse(agentPoolSessionKey(current.Key, in.Agent))
 		defer finishUse()
@@ -2843,14 +2975,28 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 		log.Printf("[session] persist.user.error root=%s session=%s agent=%s err=%v", in.RootID, current.Key, in.Agent, err)
 		return err
 	}
-	if err := manager.AddExchangeForAgent(agentExchangeCtx, current, "agent", responseText, in.Agent, resolvedMode, resolvedEffort, resolvedFastService); err != nil {
+	turnAuxMu.Lock()
+	finalResponseText := responseText
+	finalContextWindow := lastContextWindow
+	turnAuxMu.Unlock()
+	if err := manager.AddExchangeForAgent(agentExchangeCtx, current, "agent", finalResponseText, in.Agent, resolvedMode, resolvedEffort, resolvedFastService); err != nil {
 		log.Printf("[session] persist.agent.error root=%s session=%s agent=%s err=%v", in.RootID, current.Key, in.Agent, err)
 		return err
 	}
-	if err := manager.UpdateLastContextWindow(ctx, current, lastContextWindow); err != nil {
+	actualAssistantSeq := session.MaxExchangeSeq(current.Exchanges)
+	turnAuxMu.Lock()
+	flushThoughtLocked()
+	persisted = true
+	persistedAssistantSeq = actualAssistantSeq
+	auxToPersist := append([]session.ExchangeAux(nil), auxBuffer...)
+	turnAuxMu.Unlock()
+	if err := manager.UpdateLastContextWindow(ctx, current, finalContextWindow); err != nil {
 		return err
 	}
-	for _, aux := range dedupeExchangeAuxBuffer(auxBuffer) {
+	for _, aux := range dedupeExchangeAuxBuffer(auxToPersist) {
+		if actualAssistantSeq > 0 {
+			aux.Seq = actualAssistantSeq
+		}
 		aux = hydratePendingToolCallAux(ctx, manager, current.Key, aux)
 		if err := manager.AddExchangeAux(ctx, current.Key, aux); err != nil {
 			return err
@@ -5116,7 +5262,18 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 	lastTasksIndex := -1
 	lastPlanIndex := make(map[string]int, len(items))
 	lastCompactIndex := make(map[string]int, len(items))
+	firstSteerIndex := make(map[string]int, len(items))
+	latestSteer := make(map[string]session.SteerUserAux, len(items))
 	for index, item := range items {
+		if item.SteerUser != nil {
+			steerID := strings.TrimSpace(item.SteerUser.ID)
+			if steerID != "" {
+				latestSteer[steerID] = *item.SteerUser
+				if _, ok := firstSteerIndex[steerID]; !ok {
+					firstSteerIndex[steerID] = index
+				}
+			}
+		}
 		if item.ToolCall != nil {
 			callID := strings.TrimSpace(item.ToolCall.CallID)
 			if callID != "" {
@@ -5178,6 +5335,15 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 		if item.Compact != nil {
 			if compactID := strings.TrimSpace(item.Compact.ID); compactID != "" && lastCompactIndex[compactID] != index {
 				continue
+			}
+		}
+		if item.SteerUser != nil {
+			if steerID := strings.TrimSpace(item.SteerUser.ID); steerID != "" {
+				if firstSteerIndex[steerID] != index {
+					continue
+				}
+				latest := latestSteer[steerID]
+				item.SteerUser = &latest
 			}
 		}
 		out = append(out, item)
@@ -5283,7 +5449,8 @@ func appendResponseChunk(responseText, lastResponseUpdateType, chunk string) str
 			lastResponseUpdateType == string(agenttypes.EventTypeTodoUpdate) ||
 			lastResponseUpdateType == string(agenttypes.EventTypeTaskUpdate) ||
 			lastResponseUpdateType == string(agenttypes.EventTypePlanUpdate) ||
-			lastResponseUpdateType == string(agenttypes.EventTypeCompact)) &&
+			lastResponseUpdateType == string(agenttypes.EventTypeCompact) ||
+			lastResponseUpdateType == string(agenttypes.EventTypeSteerUser)) &&
 		!strings.HasSuffix(responseText, "\n\n") &&
 		!strings.HasSuffix(responseText, "\n") {
 		responseText += "\n\n"
@@ -5542,8 +5709,8 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 			return nil
 		}
 		active.cancel()
-		if active.session != nil {
-			if err := active.session.CancelCurrentTurn(); err != nil {
+		if activeSess := active.getSession(); activeSess != nil {
+			if err := activeSess.CancelCurrentTurn(); err != nil {
 				log.Printf("[session] turn.cancel.error root=%s session=%s err=%v", in.RootID, key, err)
 			}
 		}
@@ -5557,11 +5724,11 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 	if active == nil {
 		return nil
 	}
-	if active.session != nil {
+	if activeSess := active.getSession(); activeSess != nil {
 		// Let the runtime emit its own turn boundary after interrupt. Canceling
 		// turnCtx first can dequeue the current waiter, so a late ResultMessage
 		// may be delivered to the next queued turn.
-		if err := active.session.CancelCurrentTurn(); err != nil {
+		if err := activeSess.CancelCurrentTurn(); err != nil {
 			log.Printf("[session] turn.cancel.error root=%s session=%s err=%v", in.RootID, current.Key, err)
 			active.cancel()
 			return err
@@ -5572,8 +5739,215 @@ func (s *Service) CancelSessionTurn(ctx context.Context, in CancelSessionTurnInp
 	return nil
 }
 
+// SteerFallbackReason explains why a SteerMessage attempt did not inject into
+// an active turn so the caller can fall back to normal queueing without losing
+// the user message.
+type SteerFallbackReason string
+
+const (
+	SteerFallbackNone         SteerFallbackReason = ""
+	SteerFallbackNoActiveTurn SteerFallbackReason = "no_active_turn"
+	SteerFallbackUnsupported  SteerFallbackReason = "unsupported"
+)
+
+type SteerMessageInput struct {
+	RootID        string
+	Key           string
+	Content       string
+	Agent         string
+	ClientCtx     ClientContext
+	SteerID       string
+	UserTimestamp time.Time
+}
+
+type SteerMessageOutput struct {
+	Steered  bool
+	Fallback SteerFallbackReason
+	Steer    agenttypes.SteerUser
+	Agent    string
+}
+
+// SupportsSteer reports whether the target session/agent currently supports
+// mid-turn steer without canceling the active turn. ACP and command sessions
+// always return false.
+func (s *Service) SupportsSteer(rootID, sessionKey, agentName string) bool {
+	if s == nil || s.Registry == nil {
+		return false
+	}
+	rootID = strings.TrimSpace(rootID)
+	sessionKey = strings.TrimSpace(sessionKey)
+	agentName = strings.TrimSpace(agentName)
+
+	if sessionKey != "" {
+		var active *activeTurnState
+		if rootID != "" {
+			active = getActiveTurn(rootID, sessionKey)
+		} else {
+			active = getActiveTurnBySessionKey(sessionKey)
+		}
+		if active != nil {
+			if activeSess := active.getSession(); activeSess != nil {
+				return agent.SessionSupportsSteer(activeSess)
+			}
+			if activeAgent := active.getAgent(); activeAgent != "" && agentName == "" {
+				agentName = activeAgent
+			}
+		}
+	}
+
+	if agentName == "" && rootID != "" && sessionKey != "" {
+		if manager, err := s.Registry.GetSessionManager(rootID); err == nil && manager != nil {
+			if current, getErr := manager.Get(context.Background(), sessionKey, 0); getErr == nil && current != nil {
+				if current.Type == session.TypeCommand {
+					return false
+				}
+				agentName = strings.TrimSpace(session.InferAgentFromSession(current))
+			}
+		}
+	}
+	if agentName == "" {
+		return false
+	}
+
+	if pool := s.Registry.GetAgentPool(); pool != nil && sessionKey != "" {
+		if runtimeSess, ok := pool.Get(agentPoolSessionKey(sessionKey, agentName)); ok && runtimeSess != nil {
+			return agent.SessionSupportsSteer(runtimeSess)
+		}
+	}
+	if prober := s.Registry.GetProber(); prober != nil {
+		if status, ok := prober.GetStatus(agentName); ok {
+			return status.SupportsSteer
+		}
+	}
+	return false
+}
+
+// SteerMessage injects a user message into an in-flight turn via the runtime's
+// optional Steerer interface, bypassing the per-session sendLock held by
+// SendMessage. When no turn is active or the runtime does not support steer,
+// it returns Steered=false with a non-empty Fallback reason and nil error so
+// callers can fall back to normal queueing without dropping the message.
+func (s *Service) SteerMessage(ctx context.Context, in SteerMessageInput) (SteerMessageOutput, error) {
+	if err := s.ensureRegistry(); err != nil {
+		return SteerMessageOutput{}, err
+	}
+	rootID := strings.TrimSpace(in.RootID)
+	key := strings.TrimSpace(in.Key)
+	content := strings.TrimSpace(in.Content)
+	if rootID == "" || key == "" || content == "" {
+		return SteerMessageOutput{}, errors.New("root_id, session_key and content required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	active := getActiveTurn(rootID, key)
+	if active == nil {
+		return SteerMessageOutput{
+			Steered:  false,
+			Fallback: SteerFallbackNoActiveTurn,
+		}, nil
+	}
+	activeAgent := active.getAgent()
+	activeSess := active.getSession()
+	if activeSess == nil {
+		return SteerMessageOutput{
+			Steered:  false,
+			Fallback: SteerFallbackNoActiveTurn,
+			Agent:    activeAgent,
+		}, nil
+	}
+	requestedAgent := strings.TrimSpace(in.Agent)
+	if requestedAgent != "" && activeAgent != "" && !strings.EqualFold(requestedAgent, activeAgent) {
+		return SteerMessageOutput{
+			Steered:  false,
+			Fallback: SteerFallbackUnsupported,
+			Agent:    activeAgent,
+		}, nil
+	}
+	steerer, ok := activeSess.(agenttypes.Steerer)
+	if !ok || !agent.SessionSupportsSteer(activeSess) {
+		return SteerMessageOutput{
+			Steered:  false,
+			Fallback: SteerFallbackUnsupported,
+			Agent:    activeAgent,
+		}, nil
+	}
+
+	prompt := buildUserPrompt(in.Content, in.ClientCtx)
+	if err := steerer.SteerMessage(ctx, prompt); err != nil {
+		if errors.Is(err, agenttypes.ErrSteerUnsupported) {
+			return SteerMessageOutput{
+				Steered:  false,
+				Fallback: SteerFallbackUnsupported,
+				Agent:    activeAgent,
+			}, nil
+		}
+		if errors.Is(err, agenttypes.ErrSteerNoActiveTurn) {
+			return SteerMessageOutput{
+				Steered:  false,
+				Fallback: SteerFallbackNoActiveTurn,
+				Agent:    activeAgent,
+			}, nil
+		}
+		return SteerMessageOutput{Agent: activeAgent}, err
+	}
+
+	steerID := strings.TrimSpace(in.SteerID)
+	if steerID == "" {
+		steerID = "steer-" + randomHex(8)
+	}
+	ts := in.UserTimestamp.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	steerAux := session.SteerUserAux{
+		ID:        steerID,
+		Content:   in.Content,
+		Status:    "sent",
+		Timestamp: ts,
+		Selection: ExchangeSelectionFrom(in.ClientCtx.Selection),
+	}
+	seq, line, _ := active.recordSteer(steerAux)
+	return SteerMessageOutput{
+		Steered:  true,
+		Fallback: SteerFallbackNone,
+		Agent:    activeAgent,
+		Steer: agenttypes.SteerUser{
+			ID:        steerID,
+			Content:   in.Content,
+			Status:    "sent",
+			Timestamp: ts.Format(time.RFC3339Nano),
+			Seq:       seq,
+			Line:      line,
+		},
+	}, nil
+}
+
 // SessionTurnActive lets background orchestration defer while the user is chatting.
 // SendMessage's existing per-session lock remains the final serialization guard.
 func SessionTurnActive(rootID, sessionKey string) bool {
 	return getActiveTurn(rootID, sessionKey) != nil
+}
+
+// RegisterTestActiveTurn registers a synthetic active turn for cross-package tests
+// and returns an idempotent cleanup function.
+func RegisterTestActiveTurn(
+	rootID, sessionKey, agentName string,
+	sess agenttypes.Session,
+	onSteer func(session.SteerUserAux) (seq int, line int, ok bool),
+) func() {
+	_, cancel := context.WithCancel(context.Background())
+	registerActiveTurn(rootID, sessionKey, cancel)
+	if sess != nil {
+		setActiveTurnSession(rootID, sessionKey, sess)
+	}
+	setActiveTurnMeta(rootID, sessionKey, agentName, onSteer)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unregisterActiveTurn(rootID, sessionKey)
+			cancel()
+		})
+	}
 }

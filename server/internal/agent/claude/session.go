@@ -222,10 +222,16 @@ type session struct {
 	agentName  string
 	// rootPath is the CLI working directory; it determines the Claude projects
 	// directory used to locate subagent transcripts.
-	rootPath string
-	model    string
-	planMode bool
-	context  types.ContextWindow
+	rootPath    string
+	model       string
+	planMode    bool
+	context     types.ContextWindow
+	closed      bool
+	initSeen    bool
+	initCaps    []string
+	initVersion string
+
+	sendWithOptions func(ctx context.Context, prompt string, opts claudeagent.StreamSendOptions) error
 
 	sendMu          sync.Mutex
 	turnMu          sync.Mutex
@@ -313,7 +319,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
 	s.sawMessageText = false
-	s.outOfTurnActive = false
+	s.setOutOfTurnActive(false)
 	log.Printf("[agent/claude] input session=%s content=%q", s.sessionKey, preview(content))
 
 	waiter := make(chan error, 1)
@@ -338,6 +344,146 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 		log.Printf("[agent/claude] send.error session=%s err=%v", s.sessionKey, turnCtx.Err())
 		return turnCtx.Err()
 	}
+}
+
+var (
+	_ types.Steerer                 = (*session)(nil)
+	_ types.SteerCapabilityReporter = (*session)(nil)
+)
+
+const claudeSteerCapability = "msg_lifecycle_v1"
+
+func (s *session) recordSystemInit(msg claudeagent.SystemMessage) {
+	if s == nil {
+		return
+	}
+	if msg.Subtype != "" && msg.Subtype != "init" {
+		return
+	}
+	s.mu.Lock()
+	s.initSeen = true
+	if len(msg.Capabilities) > 0 {
+		s.initCaps = append([]string(nil), msg.Capabilities...)
+	} else {
+		s.initCaps = nil
+	}
+	if ver := strings.TrimSpace(msg.ClaudeCodeVersion); ver != "" {
+		s.initVersion = ver
+	}
+	s.mu.Unlock()
+}
+
+func (s *session) SupportsSteer() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	closed := s.closed
+	initSeen := s.initSeen
+	initCaps := append([]string(nil), s.initCaps...)
+	initVersion := s.initVersion
+	s.mu.RUnlock()
+	if closed {
+		return false
+	}
+
+	caps := initCaps
+	version := initVersion
+	if s.client != nil {
+		if !initSeen || len(caps) == 0 {
+			if clientCaps := s.client.Capabilities(); len(clientCaps) > 0 {
+				caps = clientCaps
+			}
+		}
+		if version == "" {
+			version = strings.TrimSpace(s.client.ClaudeCodeVersion())
+		}
+	}
+
+	hasCap := false
+	for _, capName := range caps {
+		if strings.TrimSpace(capName) == claudeSteerCapability {
+			hasCap = true
+			break
+		}
+	}
+	if !hasCap {
+		return false
+	}
+	if version != "" && !claudeVersionSupportsSteer(version) {
+		return false
+	}
+	return true
+}
+
+func claudeVersionSupportsSteer(version string) bool {
+	major, minor, patch, ok := parseClaudeSemver(version)
+	if !ok {
+		return true
+	}
+	if major != 2 {
+		return major > 2
+	}
+	if minor != 1 {
+		return minor > 1
+	}
+	return patch >= 280
+}
+
+func parseClaudeSemver(raw string) (int, int, int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, 0, 0, false
+	}
+	trimmed = strings.TrimPrefix(trimmed, "v")
+	if idx := strings.IndexAny(trimmed, " -+"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 3 {
+		return 0, 0, 0, false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return major, minor, patch, true
+}
+
+// SteerMessage injects a user message with priority=next and origin=human onto
+// the active stream without acquiring sendMu, creating a turn waiter, or
+// interrupting the current turn.
+func (s *session) SteerMessage(ctx context.Context, content string) error {
+	if s == nil {
+		return types.ErrSteerUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.SupportsSteer() {
+		return types.ErrSteerUnsupported
+	}
+	if !s.hasActiveTurn() {
+		return types.ErrSteerNoActiveTurn
+	}
+
+	next := claudeagent.UserMessagePriorityNext
+	opts := claudeagent.StreamSendOptions{
+		Priority: &next,
+		Origin: &claudeagent.MessageOrigin{
+			Kind: claudeagent.MessageOriginKindHuman,
+		},
+	}
+	log.Printf("[agent/claude] steer.input session=%s content=%q", s.sessionKey, preview(content))
+	if s.sendWithOptions != nil {
+		return s.sendWithOptions(ctx, content, opts)
+	}
+	if s.stream == nil {
+		return errors.New("claude session not initialized")
+	}
+	return s.stream.SendWithOptions(ctx, content, opts)
 }
 
 func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer) error {
@@ -628,6 +774,9 @@ func (s *session) cancelPendingQuestions(err error) {
 func (s *session) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
 		s.cancelPendingQuestions(errors.New("claude session closed"))
 		if s.stream != nil {
 			closeErr = s.stream.Close()
@@ -664,6 +813,8 @@ func (s *session) consumeMessages() {
 		s.updateSessionID(msg)
 
 		switch m := msg.(type) {
+		case claudeagent.SystemMessage:
+			s.recordSystemInit(m)
 		case claudeagent.PartialAssistantMessage:
 			// Incremental text / thinking tokens. Buffer and coalesce them into
 			// larger readable chunks before emitting UI updates.
@@ -731,7 +882,7 @@ func (s *session) consumeMessages() {
 		}
 	}
 
-	if s.outOfTurnActive && !s.hasPendingTurn() {
+	if s.isOutOfTurnActive() && !s.hasPendingTurn() {
 		s.flushAllDeltas()
 		contextWindow, _ := s.ContextWindow(context.Background())
 		s.emit(types.Event{
@@ -739,7 +890,7 @@ func (s *session) consumeMessages() {
 			SessionID: s.SessionID(),
 			Data:      types.MessageDone{ContextWindow: contextWindow},
 		})
-		s.outOfTurnActive = false
+		s.setOutOfTurnActive(false)
 	}
 	s.failPendingTurns(errors.New("response stream ended unexpectedly"))
 }
@@ -789,7 +940,7 @@ func (s *session) resetTurnOutputState() {
 	s.sawDelta = false
 	s.sawSubagentText = nil
 	s.sawMessageText = false
-	s.outOfTurnActive = false
+	s.setOutOfTurnActive(false)
 }
 
 func (s *session) handlePartialAssistantMessage(rawEvent json.RawMessage, meta subagentMeta) {
@@ -4597,7 +4748,7 @@ func (s *session) emit(event types.Event) {
 	s.emitMu.Lock()
 	defer s.emitMu.Unlock()
 	if !s.hasPendingTurn() && isOutOfTurnContentEvent(event.Type) {
-		s.outOfTurnActive = true
+		s.setOutOfTurnActive(true)
 	}
 	handler(event)
 }
@@ -4793,6 +4944,24 @@ func (s *session) hasPendingTurn() bool {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
 	return len(s.turns) > 0
+}
+
+func (s *session) setOutOfTurnActive(active bool) {
+	s.turnMu.Lock()
+	s.outOfTurnActive = active
+	s.turnMu.Unlock()
+}
+
+func (s *session) isOutOfTurnActive() bool {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	return s.outOfTurnActive
+}
+
+func (s *session) hasActiveTurn() bool {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	return len(s.turns) > 0 || s.outOfTurnActive
 }
 
 func (s *session) failPendingTurns(err error) {
