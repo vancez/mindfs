@@ -80,6 +80,44 @@ type ExchangeAux struct {
 	Compact   *agenttypes.CompactNotice  `json:"compact,omitempty"`
 }
 
+// ToolCallMatchesQuery reports whether any text the web transcript search
+// indexes for a tool call contains query (already lower-cased and trimmed).
+func ToolCallMatchesQuery(toolCall agenttypes.ToolCall, lowerQuery string) bool {
+	matches := func(text string) bool {
+		return text != "" && strings.Contains(strings.ToLower(text), lowerQuery)
+	}
+	if matches(toolCall.Title) {
+		return true
+	}
+	if toolCall.Meta != nil {
+		for _, key := range []string{"title", "prompt", "command", "output", "input"} {
+			if value, ok := toolCall.Meta[key].(string); ok && matches(value) {
+				return true
+			}
+		}
+	}
+	for _, item := range toolCall.Content {
+		if item.Type == "diff" {
+			if item.OldText != nil && matches(*item.OldText) {
+				return true
+			}
+			if matches(item.NewText) {
+				return true
+			}
+			continue
+		}
+		if matches(item.Text) {
+			return true
+		}
+	}
+	for _, location := range toolCall.Locations {
+		if matches(location.Path) {
+			return true
+		}
+	}
+	return false
+}
+
 func CompactExchangeAux(aux ExchangeAux) (ExchangeAux, bool) {
 	if aux.ToolCall == nil {
 		// Thinking is persisted as its own aux entry. Dropping it here makes

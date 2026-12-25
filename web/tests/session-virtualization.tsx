@@ -18,7 +18,16 @@ let detailDelay = 0;
 sessionService.getToolCall = async (_root, _session, callId) => {
   requests++;
   if (detailDelay > 0) await new Promise((resolve) => setTimeout(resolve, detailDelay));
+  if (callId === "remote-exec-compat") {
+    const output = "REMOTE COMPAT OUTPUT --edge-skip-compat-layer-relaunch";
+    return {callId, kind: 'execute', title: 'Run missing tool output', status: 'complete', meta: { command: 'echo remote-output', output }, content: [{type:'text', text: output}]};
+  }
   return {callId, kind: 'read', title: callId, status: 'complete', content: [{type:'text',text:'REMOTE DETAIL '+callId+'\n'+('detail line\n'.repeat(80))}]};
+};
+sessionService.searchToolCalls = async (_root, _session, query) => {
+  if (!String(query || "").toLowerCase().includes("compat")) return [];
+  const output = "REMOTE COMPAT OUTPUT --edge-skip-compat-layer-relaunch";
+  return [{callId: "remote-exec-compat", kind: "execute", title: "Run missing tool output", status: "complete", meta: { command: "echo remote-output", output }, content: [{type: "text", text: output}]}];
 };
 // Inline message editing regenerates through this endpoint; no backend here.
 sessionService.editMessage = async () => {};
@@ -4074,6 +4083,69 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
   await waitFor(
     () => !!activeMarkdownMark()?.closest("pre code") && activeMarkdownMarkVisible(),
     "returning to the code block match did not scroll it back into view",
+  );
+
+  // Session history compacts tool output content away and loads it only when
+  // a card expands. Once those details arrive, in-session search must match
+  // and highlight text inside them (for example a flag shown in tool output).
+  (window as any).check.replaceSession({
+    key: "search-remote-tool",
+    pending: false,
+    exchanges: [
+      { seq: 1, role: "user", content: "run remote tool", timestamp: "2026-12-24T00:00:00Z" },
+      { seq: 2, role: "agent", content: "Running it.", timestamp: "2026-12-24T00:00:01Z" },
+    ],
+    exchange_aux: {
+      2: [{
+        seq: 2,
+        line: 0,
+        toolcall: {
+          callId: "remote-exec-compat",
+          kind: "execute",
+          status: "complete",
+          title: "Run missing tool output",
+          meta: { command: "echo remote-output", description: "Run missing tool output" },
+        },
+      }],
+    },
+  });
+  await settle(350);
+  assert(!document.querySelector('[data-mindfs-session-search="1"]'), "session switch should close search before remote tool check");
+  const remoteToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!remoteToggle, "missing search toggle for remote tool session");
+  remoteToggle!.click();
+  await settle(120);
+  const remoteInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]');
+  assert(!!remoteInput, "missing search input for remote tool session");
+  setInputValue(remoteInput!, "compat");
+  await waitFor(
+    () => countText() === "1/2",
+    `expected 1/2 for compat after tool details hydrated, got "${countText()}"`,
+  );
+  await waitFor(
+    () => (document.body.innerText || "").includes("REMOTE COMPAT OUTPUT"),
+    "search match did not expand the tool card and load its remote output",
+  );
+  await waitFor(
+    () => {
+      const active = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]');
+      const mark = active?.querySelector<HTMLElement>("mark.mindfs-session-search-hit-active");
+      return !!active && active.getAttribute("data-call-id") === "remote-exec-compat" && (mark?.textContent || "").toLowerCase() === "compat";
+    },
+    "loaded tool output match has no active highlight inside the tool card",
+  );
+  await waitFor(
+    () => {
+      const mark = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"] mark.mindfs-session-search-hit-active');
+      const transcript = [...document.querySelectorAll("div")].find(
+        (node) => getComputedStyle(node).overflowY === "auto" && node.querySelector("[data-timeline-index]"),
+      ) as HTMLElement | undefined;
+      if (!mark || !transcript) return false;
+      const markRect = mark.getBoundingClientRect();
+      const viewRect = transcript.getBoundingClientRect();
+      return markRect.top >= viewRect.top - 1 && markRect.bottom <= viewRect.bottom + 1;
+    },
+    "loaded tool output match was not scrolled into view",
   );
   return { passed: true };
 }});

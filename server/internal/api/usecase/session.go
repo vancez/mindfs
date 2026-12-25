@@ -839,6 +839,23 @@ func (s *Service) GetSessionToolCall(ctx context.Context, in GetSessionToolCallI
 	return manager.GetFullToolCall(ctx, in.Key, in.CallID)
 }
 
+type SearchSessionToolCallsInput struct {
+	RootID string
+	Key    string
+	Query  string
+}
+
+func (s *Service) SearchSessionToolCalls(ctx context.Context, in SearchSessionToolCallsInput) ([]agenttypes.ToolCall, error) {
+	if err := s.ensureRegistry(); err != nil {
+		return nil, err
+	}
+	manager, err := s.Registry.GetSessionManager(in.RootID)
+	if err != nil {
+		return nil, err
+	}
+	return manager.SearchToolCalls(ctx, in.Key, in.Query)
+}
+
 type GetSessionContextWindowInput struct {
 	RootID string
 	Key    string

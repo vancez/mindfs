@@ -1864,6 +1864,30 @@ function SessionViewerInner({
   const [reconciledToolCalls, setReconciledToolCalls] = useState<
     Record<string, ToolCall>
   >({});
+  // Compacted session history strips tool output content; keep details loaded
+  // lazily by expanded tool cards so in-session search can match them.
+  const [loadedToolCalls, setLoadedToolCalls] = useState<
+    Record<string, ToolCall>
+  >({});
+  const mergeLoadedToolCalls = useCallback((incoming: ToolCall[]) => {
+    setLoadedToolCalls((prev) => {
+      let next = prev;
+      for (const toolCall of incoming) {
+        const callId = toolCall?.callId || "";
+        if (!callId) continue;
+        if (next[callId] === toolCall) continue;
+        if (next === prev) {
+          next = { ...prev };
+        }
+        next[callId] = toolCall;
+      }
+      return next;
+    });
+  }, []);
+  const handleToolCallLoaded = useCallback(
+    (toolCall: ToolCall) => mergeLoadedToolCalls([toolCall]),
+    [mergeLoadedToolCalls],
+  );
   const [reconcileRetryToken, setReconcileRetryToken] = useState(0);
   const reconciledCheckRef = useRef<Set<string>>(new Set());
   const reconcilingCheckRef = useRef<Set<string>>(new Set());
@@ -1881,6 +1905,7 @@ function SessionViewerInner({
     setBackgroundTasksExpanded(false);
     setLocatedToolCall(null);
     setReconciledToolCalls({});
+    setLoadedToolCalls({});
     reconciledCheckRef.current = new Set();
     reconcilingCheckRef.current = new Set();
     reconcileRetryAttemptRef.current = 0;
@@ -2060,11 +2085,69 @@ function SessionViewerInner({
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
 
-  // In-session content search over the loaded transcript timeline.
+  // In-session search should also see tool output that compacted session
+  // history stripped away. Ask the server for tool calls whose full content
+  // matches the query, so text inside unexpanded cards is searchable too.
+  useEffect(() => {
+    const query = sessionSearchQuery.trim();
+    const root = String(rootId || "");
+    const key = String(sessionKey || "");
+    if (!sessionSearchOpen || !query || !root || !key) {
+      return;
+    }
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = window.setTimeout(() => {
+      void sessionService
+        .searchToolCalls(
+          root,
+          key,
+          query,
+          controller ? { signal: controller.signal } : undefined,
+        )
+        .then((toolCalls) => {
+          if (controller?.signal.aborted) return;
+          if (toolCalls.length > 0) {
+            mergeLoadedToolCalls(toolCalls);
+          }
+        });
+    }, 120);
+    return () => {
+      window.clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [
+    sessionSearchOpen,
+    sessionSearchQuery,
+    rootId,
+    sessionKey,
+    mergeLoadedToolCalls,
+  ]);
+
+  // In-session content search over the loaded transcript timeline, merging in
+  // tool details that were lazily fetched from the server (session history
+  // compacts tool output content away).
+  const sessionSearchTimeline = useMemo(() => {
+    if (!sessionSearchOpen || Object.keys(loadedToolCalls).length === 0) {
+      return timeline;
+    }
+    return timeline.map((item) => {
+      if (item.type !== "tool") return item;
+      const callId = item.toolCall?.callId || "";
+      const full = callId ? loadedToolCalls[callId] : undefined;
+      if (!full) return item;
+      return {
+        ...item,
+        toolCall: { ...item.toolCall, ...full, callId },
+      };
+    });
+  }, [timeline, sessionSearchOpen, loadedToolCalls]);
   const sessionSearchMatches: SessionSearchMatch[] = useMemo(
     () =>
-      sessionSearchOpen ? searchSessionTimeline(timeline, sessionSearchQuery) : [],
-    [sessionSearchOpen, timeline, sessionSearchQuery],
+      sessionSearchOpen
+        ? searchSessionTimeline(sessionSearchTimeline, sessionSearchQuery)
+        : [],
+    [sessionSearchOpen, sessionSearchTimeline, sessionSearchQuery],
   );
   const sessionSearchMatchCount = sessionSearchMatches.length;
   const activeSessionSearchIndex =
@@ -5133,6 +5216,7 @@ function SessionViewerInner({
               onCollapse={prepareCollapseAnchor}
               onLayoutAdjust={reconcileReadingAnchor}
               onFileClick={handleMarkdownFileClick}
+              onToolCallLoaded={handleToolCallLoaded}
             />
           )}
         </div>

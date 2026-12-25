@@ -32,6 +32,9 @@ type ToolCallCardProps = {
   onCollapse?: () => void;
   onLayoutAdjust?: () => void;
   onFileClick?: (path: string) => void;
+  // Remote details are stripped from compacted session history; report them
+  // back so in-session search can match text inside expanded tool output.
+  onToolCallLoaded?: (toolCall: ToolCall) => void;
 };
 
 export type ToolCallViewCache = {
@@ -540,6 +543,7 @@ export const ToolCallCard = memo(function ToolCallCard({
   onCollapse,
   onLayoutAdjust,
   onFileClick,
+  onToolCallLoaded,
 }: ToolCallCardProps) {
   const { t } = useI18n();
   const expansionKey = viewCacheKey || _callId;
@@ -554,6 +558,15 @@ export const ToolCallCard = memo(function ToolCallCard({
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
   const layoutAdjustRef = useRef(onLayoutAdjust);
   layoutAdjustRef.current = onLayoutAdjust;
+  const onToolCallLoadedRef = useRef(onToolCallLoaded);
+  onToolCallLoadedRef.current = onToolCallLoaded;
+  useEffect(() => {
+    if (!loadedToolCall) return;
+    onToolCallLoadedRef.current?.({
+      ...loadedToolCall,
+      callId: loadedToolCall.callId || _callId,
+    });
+  }, [loadedToolCall, _callId]);
   const didMountLayoutRef = useRef(false);
   const prevExpandedLayoutRef = useRef(expanded);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);

@@ -1661,6 +1661,38 @@ class SessionService {
     }
   }
 
+  async searchToolCalls(
+    rootId: string,
+    sessionKey: string,
+    query: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ToolCall[]> {
+    try {
+      const needle = `${query || ""}`.trim();
+      if (!rootId || !sessionKey || !needle) return [];
+      if (!protectedAPIReady() && bootstrapService.snapshot().phase === "pending") {
+        await bootstrapService.start();
+      }
+      if (options?.signal?.aborted) return [];
+      const params = new URLSearchParams({ root: rootId, q: needle });
+      const data = await protectedJSON<{ toolcalls?: ToolCall[] } | ToolCall[]>(
+        appURL(
+          `/api/sessions/${encodeURIComponent(sessionKey)}/toolcalls`,
+          params,
+        ),
+        options?.signal ? { signal: options.signal } : undefined,
+      );
+      if (Array.isArray(data)) return data;
+      return Array.isArray(data?.toolcalls) ? data.toolcalls : [];
+    } catch (err) {
+      if (err instanceof Error && (err.name === "AbortError" || err.message === "api_not_ready")) {
+        return [];
+      }
+      console.error("[Session] Failed to search toolcalls:", err);
+      return [];
+    }
+  }
+
   async getSessionRelatedFiles(
     rootId: string,
     sessionKey: string,

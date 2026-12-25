@@ -245,6 +245,47 @@ func (m *Manager) GetExchangeAux(_ context.Context, key string, afterSeq int) (m
 	return m.loadExchangeAux(key, afterSeq)
 }
 
+// SearchToolCalls searches full persisted tool call content (before the
+// history compaction that strips output text from the session payload) for
+// the in-session transcript search. Results merge entries with the same callId
+// the same way GetFullToolCall does.
+func (m *Manager) SearchToolCalls(_ context.Context, key, query string) ([]agenttypes.ToolCall, error) {
+	lowerQuery := strings.ToLower(strings.TrimSpace(query))
+	if strings.TrimSpace(key) == "" || lowerQuery == "" {
+		return []agenttypes.ToolCall{}, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entries, err := m.loadExchangeAuxEntries(key, 0)
+	if err != nil {
+		return nil, err
+	}
+	indexByCallID := make(map[string]int)
+	merged := make([]agenttypes.ToolCall, 0)
+	for _, entry := range entries {
+		if entry.ToolCall == nil {
+			continue
+		}
+		callID := strings.TrimSpace(entry.ToolCall.CallID)
+		if callID == "" {
+			continue
+		}
+		if index, ok := indexByCallID[callID]; ok {
+			merged[index] = mergeToolCall(merged[index], *entry.ToolCall)
+			continue
+		}
+		indexByCallID[callID] = len(merged)
+		merged = append(merged, *entry.ToolCall)
+	}
+	hits := make([]agenttypes.ToolCall, 0)
+	for _, toolCall := range merged {
+		if ToolCallMatchesQuery(toolCall, lowerQuery) {
+			hits = append(hits, toolCall)
+		}
+	}
+	return hits, nil
+}
+
 func (m *Manager) GetFullToolCall(_ context.Context, key, callID string) (*agenttypes.ToolCall, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("session key required")

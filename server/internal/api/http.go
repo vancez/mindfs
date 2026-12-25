@@ -407,6 +407,7 @@ func (h *HTTPHandler) Routes() http.Handler {
 	r.Post("/api/sessions/import/batch", h.protectedEndpoint(h.handleExternalSessionImportBatch))
 	r.Post("/api/sessions/fork", h.protectedEndpoint(h.handleSessionFork))
 	r.Post("/api/sessions/edit", h.protectedEndpoint(h.handleSessionEdit))
+	r.Get("/api/sessions/{key}/toolcalls", h.protectedEndpoint(h.handleSessionToolCallSearch))
 	r.Get("/api/sessions/{key}/toolcalls/{callID}", h.protectedEndpoint(h.handleSessionToolCallGet))
 	r.Post("/api/sessions/{key}/sync", h.protectedEndpoint(h.handleSessionSync))
 	r.Get("/api/sessions/{key}", h.protectedEndpoint(h.handleSessionGet))
@@ -1051,6 +1052,30 @@ func (h *HTTPHandler) handleSessionToolCallGet(w http.ResponseWriter, r *http.Re
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"toolcall": toolCall})
+}
+
+func (h *HTTPHandler) handleSessionToolCallSearch(w http.ResponseWriter, r *http.Request) {
+	rootID := r.URL.Query().Get("root")
+	key := chi.URLParam(r, "key")
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if strings.TrimSpace(key) == "" {
+		respondError(w, http.StatusBadRequest, errInvalidRequest("session key required"))
+		return
+	}
+	if query == "" {
+		respondJSON(w, http.StatusOK, map[string]any{"toolcalls": []agenttypes.ToolCall{}})
+		return
+	}
+	toolCalls, err := h.service().SearchSessionToolCalls(r.Context(), usecase.SearchSessionToolCallsInput{
+		RootID: rootID,
+		Key:    key,
+		Query:  query,
+	})
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"toolcalls": toolCalls})
 }
 
 func (h *HTTPHandler) handleSessionRelatedFilesGet(w http.ResponseWriter, r *http.Request) {

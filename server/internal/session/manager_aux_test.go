@@ -85,3 +85,94 @@ func TestUpdateExchangeAuxToolCallUpdatesPendingStateOnly(t *testing.T) {
 		t.Fatalf("status = %q, want complete", full.Status)
 	}
 }
+
+func TestSearchToolCallsSearchesFullPersistedContent(t *testing.T) {
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := NewManager(root)
+	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Search"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	oldText := "removed needle line"
+	calls := []agenttypes.ToolCall{
+		{
+			CallID: "call-exec",
+			Title:  "Run shell",
+			Status: "complete",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   map[string]any{"command": "echo remote-output"},
+		},
+		{
+			CallID: "call-exec",
+			Title:  "Run shell",
+			Status: "complete",
+			Kind:   agenttypes.ToolKindExecute,
+			Meta:   map[string]any{"command": "echo remote-output"},
+			Content: []agenttypes.ToolCallContentItem{{
+				Type: "text",
+				Text: "--edge-skip-compat-layer-relaunch",
+			}},
+		},
+		{
+			CallID: "call-read",
+			Title:  "Inspect file",
+			Status: "complete",
+			Kind:   agenttypes.ToolKindRead,
+			Locations: []agenttypes.ToolCallLocation{{
+				Path: "src/compat_adapter.go",
+			}},
+		},
+		{
+			CallID: "call-diff",
+			Title:  "Edit file",
+			Status: "complete",
+			Kind:   agenttypes.ToolKindEdit,
+			Content: []agenttypes.ToolCallContentItem{{
+				Type:    "diff",
+				OldText: &oldText,
+				NewText: "added line",
+			}},
+		},
+		{
+			CallID:  "call-other",
+			Title:   "Unrelated",
+			Status:  "complete",
+			Kind:    agenttypes.ToolKindRead,
+			Content: []agenttypes.ToolCallContentItem{{Type: "text", Text: "nothing here"}},
+		},
+	}
+	for _, call := range calls {
+		toolCall := call
+		if err := manager.AddExchangeAux(ctx, created.Key, ExchangeAux{Seq: 2, Line: 0, ToolCall: &toolCall}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hits, err := manager.SearchToolCalls(ctx, created.Key, "  COMPAT ")
+	if err != nil {
+		t.Fatalf("search tool calls: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("compat hits = %d, want 2: %#v", len(hits), hits)
+	}
+	if hits[0].CallID != "call-exec" || len(hits[0].Content) != 1 {
+		t.Fatalf("merged execute snapshot = %#v, want content from later entry", hits[0])
+	}
+	if hits[1].CallID != "call-read" {
+		t.Fatalf("second hit = %q, want call-read", hits[1].CallID)
+	}
+
+	needleHits, err := manager.SearchToolCalls(ctx, created.Key, "needle")
+	if err != nil {
+		t.Fatalf("search diff content: %v", err)
+	}
+	if len(needleHits) != 1 || needleHits[0].CallID != "call-diff" {
+		t.Fatalf("needle hits = %#v, want call-diff", needleHits)
+	}
+
+	empty, err := manager.SearchToolCalls(ctx, created.Key, "   ")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty query hits = %#v, err = %v", empty, err)
+	}
+}
