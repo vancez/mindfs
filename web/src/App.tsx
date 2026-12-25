@@ -12803,7 +12803,10 @@ export function App({ onGoHome }: AppProps) {
             const duplicateIdx = findDuplicateUserExchangeIndex(
               prevExchanges,
               exchange,
-              { isBTW: isBTWSession(cached) || isBTWSession(sessionMeta) },
+              {
+                isBTW: isBTWSession(cached) || isBTWSession(sessionMeta),
+                tailOrPendingOnly: true,
+              },
             );
             const mergedUserExchange: Exchange = {
               role: "user",
