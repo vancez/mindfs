@@ -429,11 +429,11 @@ func (i *Importer) ResolveForkPointByAgentTurnIndex(ctx context.Context, in agen
 	}
 	turns := buildImportedTurns(items)
 	if in.AgentTurnIndex > len(turns) {
-		return agenttypes.ResolveForkPointOutput{}, errors.New("agent turn index out of range")
+		return agenttypes.ResolveForkPointOutput{}, fmt.Errorf("agent turn index out of range: %w", agenttypes.ErrForkPointTurnUnavailable)
 	}
 	agent := turns[in.AgentTurnIndex-1].Agent
 	if strings.TrimSpace(agent.ClaudeLastMessageUUID) == "" {
-		return agenttypes.ResolveForkPointOutput{}, errors.New("claude message uuid not found")
+		return agenttypes.ResolveForkPointOutput{}, fmt.Errorf("claude message uuid not found: %w", agenttypes.ErrForkPointTurnUnavailable)
 	}
 	return agenttypes.ResolveForkPointOutput{
 		Kind:              agenttypes.ForkPointClaudeMessageUUID,

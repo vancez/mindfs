@@ -1325,3 +1325,402 @@ func TestCreateBTWSessionConcurrentParentWriteNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCreateBTWSessionSteeredSplitNativeTurnBoundaries(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+
+	t.Run("steered_turn_followed_by_next_turn_forks_after_steer", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Model: "claude-sonnet-4-6", Name: "Steered"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Turn 1 in MindFS absorbed a mid-turn steer (single MindFS exchange pair, split across 2 native turns).
+		_ = m.AddExchangeForAgent(ctx, parent, "user", "implement feature A", "claude", "", "", "")
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "started A\n\nswitched to B per steer", "claude", "", "", "")
+		turn1Seq := parent.Exchanges[len(parent.Exchanges)-1].Seq
+		// Turn 2 in MindFS is a normal follow-up turn.
+		_ = m.AddExchangeForAgent(ctx, parent, "user", "write tests for B", "claude", "", "", "")
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "tests for B added", "claude", "", "", "")
+		turn2Seq := parent.Exchanges[len(parent.Exchanges)-1].Seq
+		_ = m.UpdateAgentState(ctx, parent, "claude", len(parent.Exchanges), "native-steered-1")
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "claude", Protocol: agent.ProtocolClaudeSDK}})
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			return &mockBTWAgentSession{sessionID: "btw-" + in.SessionKey, model: in.Model}, nil
+		})
+		imp := &mockBTWImporter{
+			agentName: "claude",
+			importFn: func(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				return agenttypes.ImportedExternalSession{
+					Agent:          "claude",
+					AgentSessionID: in.AgentSessionID,
+					Exchanges: []agenttypes.ImportedExchange{
+						{Role: "user", Content: "implement feature A"},
+						{Role: "agent", Content: "started A"},
+						{Role: "user", Content: "actually switch to B"},
+						{Role: "agent", Content: "switched to B per steer"},
+						{Role: "user", Content: "write tests for B"},
+						{Role: "agent", Content: "tests for B added"},
+					},
+				}, nil
+			},
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:              agenttypes.ForkPointClaudeMessageUUID,
+					AgentSessionID:    in.AgentSessionID,
+					ClaudeMessageUUID: fmt.Sprintf("uuid-native-%d", in.AgentTurnIndex),
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"claude": imp},
+		}}
+
+		// Explicit anchor on Turn 1 must map to native turn 2 (AFTER the steer), NOT native turn 1.
+		out1, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Why did we switch to B?",
+			AnchorSeq:        turn1Seq,
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession explicit turn1 failed: %v", err)
+		}
+		if out1.Source.Anchor.Seq != turn1Seq || out1.Source.Anchor.AgentTurnIndex != 2 {
+			t.Fatalf("explicit turn1 anchor = %+v, want seq=%d native_turn=2", out1.Source.Anchor, turn1Seq)
+		}
+
+		// Default anchor must map to native turn 3 (Turn 2).
+		out2, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "What tests were added?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession default failed: %v", err)
+		}
+		if out2.Source.Anchor.Seq != turn2Seq || out2.Source.Anchor.AgentTurnIndex != 3 {
+			t.Fatalf("default anchor = %+v, want seq=%d native_turn=3", out2.Source.Anchor, turn2Seq)
+		}
+	})
+
+	t.Run("steered_latest_turn_idle_vs_parent_running_newer_turn", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Model: "gemini-3-pro", Name: "Steered Tail"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m.AddExchangeForAgent(ctx, parent, "user", "build module", "antigravity", "", "", "")
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "initial plan\n\nupdated after steer", "antigravity", "", "", "")
+		turn1Seq := parent.Exchanges[len(parent.Exchanges)-1].Seq
+		_ = m.UpdateAgentState(ctx, parent, "antigravity", len(parent.Exchanges), "native-ag-steered")
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "antigravity", Protocol: agent.ProtocolAntigravityRPC}})
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			return &mockBTWAgentSession{sessionID: "btw-ag-" + in.SessionKey, model: in.Model}, nil
+		})
+		nativeExchanges := []agenttypes.ImportedExchange{
+			{Role: "user", Content: "build module"},
+			{Role: "agent", Content: "initial plan"},
+			{Role: "user", Content: "steer: include logging"},
+			{Role: "agent", Content: "updated after steer"},
+		}
+		imp := &mockBTWImporter{
+			agentName: "antigravity",
+			importFn: func(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				return agenttypes.ImportedExternalSession{
+					Agent:          "antigravity",
+					AgentSessionID: in.AgentSessionID,
+					Exchanges:      append([]agenttypes.ImportedExchange(nil), nativeExchanges...),
+				}, nil
+			},
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:                 agenttypes.ForkPointAntigravityStep,
+					AgentSessionID:       in.AgentSessionID,
+					AntigravityStepIndex: in.AgentTurnIndex*2 - 1,
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"antigravity": imp},
+		}}
+
+		// While parent is idle: default anchor folds the trailing steer sub-turn (native turn 2).
+		outIdle, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Idle check after steer?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession idle failed: %v", err)
+		}
+		if outIdle.Source.Anchor.Seq != turn1Seq || outIdle.Source.Anchor.AgentTurnIndex != 2 {
+			t.Fatalf("idle steered anchor = %+v, want seq=%d turn=2", outIdle.Source.Anchor, turn1Seq)
+		}
+
+		// While parent is actively running Turn 2 (native already flushed partial Turn 2 at index 3):
+		// default anchor must fold steer sub-turn 2 AND NOT absorb in-flight Turn 3.
+		nativeExchanges = append(nativeExchanges,
+			agenttypes.ImportedExchange{Role: "user", Content: "next live prompt"},
+			agenttypes.ImportedExchange{Role: "agent", Content: "in-flight partial reply"},
+		)
+		_, cancel := context.WithCancel(ctx)
+		registerActiveTurn(root.ID, parent.Key, cancel)
+		defer unregisterActiveTurn(root.ID, parent.Key)
+
+		outBusy, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Busy check while turn 2 running?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession while parent busy failed: %v", err)
+		}
+		if outBusy.Source.Anchor.Seq != turn1Seq || outBusy.Source.Anchor.AgentTurnIndex != 2 {
+			t.Fatalf("busy steered anchor = %+v, want seq=%d turn=2 (must not absorb in-flight turn 3)", outBusy.Source.Anchor, turn1Seq)
+		}
+	})
+}
+
+func TestCreateBTWSessionAlignmentResilienceAndErrorPropagation(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+
+	t.Run("exact_user_prompt_match_succeeds_when_agent_text_diverges", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "codex", Model: "gpt-5.4", Name: "Plan Stripped"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m.AddExchangeForAgent(ctx, parent, "user", "design caching layer", "codex", "", "", "")
+		_ = m.AddExchangeForAgent(ctx, parent, "agent", "Full plan block + summary in MindFS", "codex", "", "", "")
+		_ = m.UpdateAgentState(ctx, parent, "codex", 2, "native-codex-plan")
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "codex", Protocol: agent.ProtocolCodexSDK}})
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			return &mockBTWAgentSession{sessionID: "btw-plan", model: in.Model}, nil
+		})
+		imp := &mockBTWImporter{
+			agentName: "codex",
+			importFn: func(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				return agenttypes.ImportedExternalSession{
+					Agent:          "codex",
+					AgentSessionID: in.AgentSessionID,
+					Exchanges: []agenttypes.ImportedExchange{
+						{Role: "user", Content: "design caching layer"},
+						{Role: "agent", Content: "Different stripped text in native transcript"},
+					},
+				}, nil
+			},
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:             agenttypes.ForkPointCodexUserOrdinal,
+					AgentSessionID:   in.AgentSessionID,
+					CodexUserOrdinal: in.AgentTurnIndex,
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"codex": imp},
+		}}
+
+		out, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "What eviction policy?",
+		})
+		if err != nil {
+			t.Fatalf("expected exact user match to align despite diverged agent text, got: %v", err)
+		}
+		if out.Source.Anchor.Seq != 2 || out.Source.Anchor.AgentTurnIndex != 1 {
+			t.Fatalf("unexpected anchor: %+v", out.Source.Anchor)
+		}
+	})
+
+	t.Run("zero_alignment_fails_without_prefix_guess", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent := seedParentTurns(t, ctx, m, "claude", "claude-sonnet-4-6", "", "", "", false, 2)
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "claude", Protocol: agent.ProtocolClaudeSDK}})
+		imp := &mockBTWImporter{
+			agentName: "claude",
+			importFn: func(_ context.Context, in agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				return agenttypes.ImportedExternalSession{
+					Agent:          "claude",
+					AgentSessionID: in.AgentSessionID,
+					Exchanges: []agenttypes.ImportedExchange{
+						{Role: "user", Content: "completely unrelated prompt"},
+						{Role: "agent", Content: "completely unrelated reply"},
+					},
+				}, nil
+			},
+			resolveFn: func(_ context.Context, _ agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				t.Error("resolver should not be called when zero content alignment exists")
+				return agenttypes.ResolveForkPointOutput{}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"claude": imp},
+		}}
+
+		if _, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "should fail rather than guess prefix?",
+		}); !errors.Is(err, ErrBTWNoCompletedTurn) {
+			t.Fatalf("expected ErrBTWNoCompletedTurn on zero alignment, got: %v", err)
+		}
+	})
+
+	t.Run("import_external_session_error_propagates_without_fallback", func(t *testing.T) {
+		m := session.NewManager(root)
+		parent := seedParentTurns(t, ctx, m, "claude", "claude-sonnet-4-6", "", "", "", false, 2)
+		sentinelErr := errors.New("corrupt transcript io error")
+
+		pool := newBTWTestPool(t, []agent.Definition{{Name: "claude", Protocol: agent.ProtocolClaudeSDK}})
+		imp := &mockBTWImporter{
+			agentName: "claude",
+			importFn: func(_ context.Context, _ agenttypes.ImportExternalSessionInput) (agenttypes.ImportedExternalSession, error) {
+				return agenttypes.ImportedExternalSession{}, sentinelErr
+			},
+			resolveFn: func(_ context.Context, _ agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				t.Error("resolver must not be called when ImportExternalSession fails")
+				return agenttypes.ResolveForkPointOutput{}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"claude": imp},
+		}}
+
+		_, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "should propagate import error",
+		})
+		if !errors.Is(err, sentinelErr) {
+			t.Fatalf("expected wrapped sentinelErr, got: %v", err)
+		}
+		if errors.Is(err, ErrBTWNoCompletedTurn) {
+			t.Fatalf("infra import error must not be wrapped as ErrBTWNoCompletedTurn: %v", err)
+		}
+	})
+
+	t.Run("resolver_infra_error_propagates_without_wrapping_or_fallback", func(t *testing.T) {
+		for _, infraErr := range []error{
+			context.Canceled,
+			errors.New("antigravity rpc transport unavailable"),
+			errors.New("external session not found"),
+		} {
+			m := session.NewManager(root)
+			parent := seedParentTurns(t, ctx, m, "antigravity", "gemini-3-pro", "", "", "", false, 2)
+
+			pool := newBTWTestPool(t, []agent.Definition{{Name: "antigravity", Protocol: agent.ProtocolAntigravityRPC}})
+			imp := &mockBTWImporter{
+				agentName: "antigravity",
+				resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+					if in.AgentTurnIndex == 2 {
+						return agenttypes.ResolveForkPointOutput{}, infraErr
+					}
+					return agenttypes.ResolveForkPointOutput{
+						Kind:                 agenttypes.ForkPointAntigravityStep,
+						AgentSessionID:       in.AgentSessionID,
+						AntigravityStepIndex: 1,
+					}, nil
+				},
+			}
+			svc := Service{Registry: &btwTestRegistry{
+				commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+				pool:                pool,
+				importers:           map[string]agenttypes.ExternalSessionImporter{"antigravity": imp},
+			}}
+
+			_, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+				RootID:           root.ID,
+				ParentSessionKey: parent.Key,
+				Question:         "infra error test",
+			})
+			if !errors.Is(err, infraErr) {
+				t.Fatalf("expected infra error %v to propagate via %%w, got: %v", infraErr, err)
+			}
+			if errors.Is(err, ErrBTWNoCompletedTurn) {
+				t.Fatalf("infra error %v must NOT be wrapped as ErrBTWNoCompletedTurn: %v", infraErr, err)
+			}
+			if len(imp.resolveCalls) != 1 || imp.resolveCalls[0].AgentTurnIndex != 2 {
+				t.Fatalf("infra error must NOT trigger fallback to turn 1; resolveCalls=%+v", imp.resolveCalls)
+			}
+		}
+	})
+}
+
+func TestSessionTurnActiveCrossRootIsolationAndBTWDetachedSettings(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	m := session.NewManager(root)
+
+	// 1. SessionTurnActive must NOT cross-match a different non-empty rootID.
+	_, cancel := context.WithCancel(ctx)
+	registerActiveTurn("root-alpha", "shared-session-key", cancel)
+	defer unregisterActiveTurn("root-alpha", "shared-session-key")
+
+	if !SessionTurnActive("root-alpha", "shared-session-key") {
+		t.Fatal("expected exact root match to report active")
+	}
+	if SessionTurnActive("root-beta", "shared-session-key") {
+		t.Fatal("different non-empty rootID must NOT report busy for same session key")
+	}
+	if !SessionTurnActive("", "shared-session-key") {
+		t.Fatal("empty rootID should fall back to session-key lookup")
+	}
+
+	// 2. DeleteSession(KeepChildren: true) promotes /btw child to btw_detached and
+	// zero-exchange btw_detached still preserves inherited runtime settings.
+	parent, err := m.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "claude", Name: "Keep Children Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	btwChild, err := m.Create(ctx, session.CreateInput{
+		Type:             session.TypeChat,
+		ParentSessionKey: parent.Key,
+		Source:           `{"type":"btw","session_key":"` + parent.Key + `","agent":"claude","model":"claude-sonnet-4-6","mode":"planning","effort":"high","fast_service":"fast"}`,
+		Agent:            "claude",
+		Model:            "claude-sonnet-4-6",
+		Name:             "/btw zero exchange",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := Service{Registry: &commandTestRegistry{root: root, manager: m}}
+	if _, err := svc.DeleteSession(ctx, DeleteSessionInput{
+		RootID:       root.ID,
+		Key:          parent.Key,
+		KeepChildren: true,
+	}); err != nil {
+		t.Fatalf("DeleteSession(KeepChildren: true) failed: %v", err)
+	}
+
+	promoted, err := m.GetSnapshot(ctx, btwChild.Key, 0)
+	if err != nil {
+		t.Fatalf("promoted btw child missing: %v", err)
+	}
+	if promoted.ParentSessionKey != "" || IsBTWSession(promoted) || ParseSessionSourceType(promoted.Source) != SessionSourceTypeBTWDetached {
+		t.Fatalf("promoted btw child should be top-level btw_detached, got parent=%q source=%q", promoted.ParentSessionKey, promoted.Source)
+	}
+	mode, effort, fastService := btwInitialRuntimeSettings(promoted)
+	if mode != "planning" || effort != "high" || fastService != "fast" {
+		t.Fatalf("btwInitialRuntimeSettings on zero-exchange btw_detached = (%q,%q,%q), want (planning,high,fast)", mode, effort, fastService)
+	}
+}

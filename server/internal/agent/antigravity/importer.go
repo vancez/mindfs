@@ -321,10 +321,10 @@ func (i *Importer) ResolveForkPointByAgentTurnIndex(ctx context.Context, in type
 // rather than clamping to the trajectory tail.
 func resolveStepIndexForTurn(steps []TrajectoryStep, turnIndex int) (int, error) {
 	if turnIndex <= 0 {
-		return 0, fmt.Errorf("invalid turn index %d", turnIndex)
+		return 0, fmt.Errorf("invalid turn index %d: %w", turnIndex, types.ErrForkPointTurnUnavailable)
 	}
 	if len(steps) == 0 {
-		return 0, errors.New("trajectory has no steps")
+		return 0, fmt.Errorf("trajectory has no steps: %w", types.ErrForkPointTurnUnavailable)
 	}
 	var userStepIndices []int
 	for idx, step := range steps {
@@ -333,30 +333,41 @@ func resolveStepIndexForTurn(steps []TrajectoryStep, turnIndex int) (int, error)
 		}
 	}
 	if len(userStepIndices) == 0 {
-		return 0, fmt.Errorf("agent turn index %d out of range: trajectory has no user turns", turnIndex)
+		return 0, fmt.Errorf("agent turn index %d out of range: trajectory has no user turns: %w", turnIndex, types.ErrForkPointTurnUnavailable)
 	}
 	if turnIndex > len(userStepIndices) {
-		return 0, fmt.Errorf("agent turn index %d out of range (have %d)", turnIndex, len(userStepIndices))
+		return 0, fmt.Errorf("agent turn index %d out of range (have %d): %w", turnIndex, len(userStepIndices), types.ErrForkPointTurnUnavailable)
 	}
 	startIdx := userStepIndices[turnIndex-1]
 	endIdx := len(steps) - 1
 	if turnIndex < len(userStepIndices) {
 		endIdx = userStepIndices[turnIndex] - 1
 		if endIdx < startIdx {
-			return 0, fmt.Errorf("agent turn %d has no completed steps", turnIndex)
+			return 0, fmt.Errorf("agent turn %d has no completed steps: %w", turnIndex, types.ErrForkPointTurnUnavailable)
 		}
 		return endIdx, nil
 	}
-	// Final turn in the trajectory: verify it is not still running or missing agent steps.
+	// Final turn in the trajectory: verify it has at least one non-user step
+	// and is not actively running. Steps in WAITING (e.g. ask_question /
+	// auto-approve) remain forkable.
 	if endIdx <= startIdx {
-		return 0, fmt.Errorf("agent turn %d has no completed response steps", turnIndex)
+		return 0, fmt.Errorf("agent turn %d has no completed response steps: %w", turnIndex, types.ErrForkPointTurnUnavailable)
 	}
 	for idx := startIdx; idx <= endIdx; idx++ {
-		if status := strings.TrimSpace(steps[idx].Status); status != "" && !isTerminalStepStatus(status) {
-			return 0, fmt.Errorf("agent turn %d is still in progress (step %d status %s)", turnIndex, idx, status)
+		if isActiveInProgressStepStatus(steps[idx].Status) {
+			return 0, fmt.Errorf("agent turn %d is still in progress (step %d status %s): %w", turnIndex, idx, strings.TrimSpace(steps[idx].Status), types.ErrForkPointTurnUnavailable)
 		}
 	}
 	return endIdx, nil
+}
+
+func isActiveInProgressStepStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "CORTEX_STEP_STATUS_RUNNING", "CORTEX_STEP_STATUS_PENDING", "CORTEX_STEP_STATUS_GENERATING":
+		return true
+	default:
+		return false
+	}
 }
 
 func convertStepsToImportedExchanges(steps []TrajectoryStep) ([]types.ImportedExchange, []dispatchedSubagent) {

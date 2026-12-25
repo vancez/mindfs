@@ -110,6 +110,12 @@ type ResolveForkPointOutput struct {
 	AntigravityStepIndex int
 }
 
+// ErrForkPointTurnUnavailable indicates that the requested agent turn index
+// does not map to a completed native fork point (for example out of range,
+// missing response steps, or still running), as opposed to an infrastructure
+// or transport error.
+var ErrForkPointTurnUnavailable = errors.New("fork point turn unavailable")
+
 type ForkPointResolver interface {
 	ResolveForkPointByAgentTurnIndex(ctx context.Context, in ResolveForkPointInput) (ResolveForkPointOutput, error)
 }

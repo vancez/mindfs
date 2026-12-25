@@ -6082,8 +6082,8 @@ func (s *Service) persistFallbackSteerAux(ctx context.Context, rootID, key strin
 // SessionTurnActive lets background orchestration defer while the user is chatting.
 // SendMessage's existing per-session lock remains the final serialization guard.
 func SessionTurnActive(rootID, sessionKey string) bool {
-	if strings.TrimSpace(rootID) != "" && getActiveTurn(rootID, sessionKey) != nil {
-		return true
+	if strings.TrimSpace(rootID) != "" {
+		return getActiveTurn(rootID, sessionKey) != nil
 	}
 	return getActiveTurnBySessionKey(sessionKey) != nil
 }

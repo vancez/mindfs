@@ -592,3 +592,15 @@ func TestWSBTWCreateDuplicateRequestReplaysAndTopLevelSelection(t *testing.T) {
 		t.Fatalf("expected 1 forked session created across duplicate requests, got %d", totalCreated)
 	}
 }
+
+func TestSessionDisplaySettingsPreservesZeroExchangeBTWDetached(t *testing.T) {
+	s := &session.Session{
+		Key:    "btw-detached-zero",
+		Type:   session.TypeChat,
+		Source: `{"type":"btw_detached","session_key":"parent-1","mode":"planning","effort":"high","fast_service":"fast"}`,
+	}
+	mode, effort, fastService := sessionDisplaySettings(s)
+	if mode != "planning" || effort != "high" || fastService != "fast" {
+		t.Fatalf("sessionDisplaySettings(btw_detached) = (%q,%q,%q), want (planning,high,fast)", mode, effort, fastService)
+	}
+}

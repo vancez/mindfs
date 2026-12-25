@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2524,22 +2525,53 @@ func TestResolveStepIndexForTurnOutOfRangeAndInProgress(t *testing.T) {
 		t.Fatalf("turn 1 stepIdx = %d, want 1", stepIdx)
 	}
 
-	// Turn 2 is still running and must error rather than clamping to the tail.
-	if _, err := resolveStepIndexForTurn(completedSteps, 2); err == nil {
-		t.Fatal("expected error for in-progress final turn 2, got nil")
+	// Turn 2 is still running and must error with ErrForkPointTurnUnavailable rather than clamping to the tail.
+	if _, err := resolveStepIndexForTurn(completedSteps, 2); !errors.Is(err, types.ErrForkPointTurnUnavailable) {
+		t.Fatalf("expected ErrForkPointTurnUnavailable for in-progress final turn 2, got %v", err)
 	}
 
-	// Turn 3 is out of range and must error rather than clamping to len(steps)-1.
-	if _, err := resolveStepIndexForTurn(completedSteps, 3); err == nil {
-		t.Fatal("expected error for out-of-range turn 3, got nil")
+	// Turn 3 is out of range and must error with ErrForkPointTurnUnavailable rather than clamping to len(steps)-1.
+	if _, err := resolveStepIndexForTurn(completedSteps, 3); !errors.Is(err, types.ErrForkPointTurnUnavailable) {
+		t.Fatalf("expected ErrForkPointTurnUnavailable for out-of-range turn 3, got %v", err)
 	}
 
 	// Trajectory with no user turns must error rather than clamping.
 	noUserSteps := []TrajectoryStep{
 		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_DONE"},
 	}
-	if _, err := resolveStepIndexForTurn(noUserSteps, 1); err == nil {
-		t.Fatal("expected error for trajectory without user turns, got nil")
+	if _, err := resolveStepIndexForTurn(noUserSteps, 1); !errors.Is(err, types.ErrForkPointTurnUnavailable) {
+		t.Fatalf("expected ErrForkPointTurnUnavailable for trajectory without user turns, got %v", err)
+	}
+
+	// A final turn containing a WAITING step (e.g. ask_question / auto-approve) remains forkable.
+	waitingSteps := []TrajectoryStep{
+		{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_WAITING"},
+	}
+	stepIdx, err = resolveStepIndexForTurn(waitingSteps, 1)
+	if err != nil {
+		t.Fatalf("expected WAITING final turn to be forkable, got err: %v", err)
+	}
+	if stepIdx != 1 {
+		t.Fatalf("waiting final turn stepIdx = %d, want 1", stepIdx)
+	}
+
+	// Steered trajectory: extra USER_INPUT splits Turn 1 into native sub-turns 1 and 2.
+	// Resolving native turn 2 lands on step 3 (AFTER the steer USER_INPUT and its response).
+	steeredSteps := []TrajectoryStep{
+		{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+		{Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", Status: "CORTEX_STEP_STATUS_DONE"},
+	}
+	stepIdx, err = resolveStepIndexForTurn(steeredSteps, 2)
+	if err != nil {
+		t.Fatalf("steered turn 2 err: %v", err)
+	}
+	if stepIdx != 3 {
+		t.Fatalf("steered turn 2 stepIdx = %d, want 3", stepIdx)
 	}
 
 	// Once turn 2 completes, resolving turn 2 returns step 3.

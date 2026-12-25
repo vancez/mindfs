@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -57,14 +58,16 @@ type BTWSource struct {
 }
 
 func ParseBTWSource(source string) (BTWSource, bool) {
-	parsed, ok := parseAnyBTWSource(source)
+	parsed, ok := ParseAnyBTWSource(source)
 	if !ok || strings.TrimSpace(parsed.Type) != SessionSourceTypeBTW {
 		return BTWSource{}, false
 	}
 	return parsed, true
 }
 
-func parseAnyBTWSource(source string) (BTWSource, bool) {
+// ParseAnyBTWSource parses a /btw Source JSON for both active ("btw") and
+// promoted ("btw_detached") sessions.
+func ParseAnyBTWSource(source string) (BTWSource, bool) {
 	trimmed := strings.TrimSpace(source)
 	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
 		return BTWSource{}, false
@@ -96,14 +99,14 @@ func IsBTWOrDetachedSession(s *session.Session) bool {
 	if s == nil {
 		return false
 	}
-	_, ok := parseAnyBTWSource(s.Source)
+	_, ok := ParseAnyBTWSource(s.Source)
 	return ok
 }
 
 // BTWRuntimeRootPath returns the inherited worktree runtime root path stored
 // in a /btw (or detached /btw) session's Source JSON, if any.
 func BTWRuntimeRootPath(source string) string {
-	parsed, ok := parseAnyBTWSource(source)
+	parsed, ok := ParseAnyBTWSource(source)
 	if !ok {
 		return ""
 	}
@@ -111,16 +114,7 @@ func BTWRuntimeRootPath(source string) string {
 }
 
 func detachBTWSource(source string) (string, bool) {
-	parsed, ok := ParseBTWSource(source)
-	if !ok {
-		return "", false
-	}
-	parsed.Type = SessionSourceTypeBTWDetached
-	encoded, err := json.Marshal(parsed)
-	if err != nil {
-		return "", false
-	}
-	return string(encoded), true
+	return session.RewriteBTWSourceToDetached(source)
 }
 
 func ParseSessionSourceType(source string) string {
@@ -167,7 +161,7 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 	if err != nil {
 		return CreateBTWSessionOutput{}, err
 	}
-	parent, err := manager.GetSnapshot(ctx, parentKey, 0)
+	parent, auxBySeq, err := manager.GetSnapshotWithAux(ctx, parentKey, 0)
 	if err != nil {
 		return CreateBTWSessionOutput{}, err
 	}
@@ -176,10 +170,6 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 	}
 	if parent.ClosedAt != nil {
 		return CreateBTWSessionOutput{}, errors.New("btw requires an open chat session")
-	}
-	auxBySeq, err := manager.GetExchangeAux(ctx, parent.Key, 0)
-	if err != nil {
-		return CreateBTWSessionOutput{}, err
 	}
 	agentName, err := resolveBTWParentAgent(parent, auxBySeq, in.AnchorSeq)
 	if err != nil {
@@ -208,6 +198,7 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 		return CreateBTWSessionOutput{}, fmt.Errorf("agent %q does not support fork point resolution: %w", agentName, ErrBTWUnsupported)
 	}
 	runtimeRoot := resolveParentRuntimeRootPath(root.RootPath, parent)
+	parentTurnActive := SessionTurnActive(in.RootID, parent.Key)
 	target, agentTurnIndex, forkPoint, err := resolveBTWAnchorAndForkPoint(
 		ctx,
 		parent,
@@ -216,6 +207,7 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 		in.AnchorSeq,
 		runtimeRoot,
 		binding.AgentSessionID,
+		parentTurnActive,
 		importer,
 		resolver,
 	)
@@ -361,11 +353,14 @@ type btwAnchorCandidate struct {
 	Exchanges            []session.Exchange
 	UserContent          string
 	AgentContent         string
+	SteerUserContents    []string
+	NextUserContents     []string
 }
 
 type nativeCompletedTurn struct {
 	TurnIndex    int
 	UserContent  string
+	UserContents []string
 	AgentContent string
 }
 
@@ -434,8 +429,13 @@ func buildBTWAnchorCandidates(parent *session.Session, auxBySeq map[int][]sessio
 	for _, ex := range parent.Exchanges {
 		role := strings.ToLower(strings.TrimSpace(ex.Role))
 		if role == "user" {
+			userText := strings.TrimSpace(ex.Content)
+			if len(candidates) > 0 && userText != "" {
+				last := &candidates[len(candidates)-1]
+				last.NextUserContents = append(last.NextUserContents, userText)
+			}
 			sawUserSinceLastAgent = true
-			lastUserContent = strings.TrimSpace(ex.Content)
+			lastUserContent = userText
 			continue
 		}
 		if !isAgentExchangeRole(role) {
@@ -478,11 +478,16 @@ func extractNativeCompletedTurns(exchanges []agenttypes.ImportedExchange) []nati
 	turns := make([]nativeCompletedTurn, 0)
 	sawUserSinceLastAgent := true
 	lastUserContent := ""
+	var pendingUsers []string
 	for _, ex := range exchanges {
 		role := strings.ToLower(strings.TrimSpace(ex.Role))
 		if role == "user" {
 			sawUserSinceLastAgent = true
-			lastUserContent = strings.TrimSpace(ex.Content)
+			text := strings.TrimSpace(ex.Content)
+			lastUserContent = text
+			if text != "" {
+				pendingUsers = append(pendingUsers, text)
+			}
 			continue
 		}
 		if !isAgentExchangeRole(role) {
@@ -506,8 +511,10 @@ func extractNativeCompletedTurns(exchanges []agenttypes.ImportedExchange) []nati
 		turns = append(turns, nativeCompletedTurn{
 			TurnIndex:    len(turns) + 1,
 			UserContent:  lastUserContent,
+			UserContents: append([]string(nil), pendingUsers...),
 			AgentContent: content,
 		})
+		pendingUsers = nil
 		sawUserSinceLastAgent = false
 	}
 	return turns
@@ -521,7 +528,6 @@ func btwCandidateMatchScore(cand btwAnchorCandidate, native nativeCompletedTurn)
 	candAgent := normalizeBTWMatchText(cand.AgentContent)
 	natAgent := normalizeBTWMatchText(native.AgentContent)
 	candUser := normalizeBTWMatchText(cand.UserContent)
-	natUser := normalizeBTWMatchText(native.UserContent)
 
 	agentScore := 0
 	if candAgent != "" && natAgent != "" {
@@ -532,28 +538,95 @@ func btwCandidateMatchScore(cand btwAnchorCandidate, native nativeCompletedTurn)
 		}
 	}
 	userScore := 0
-	if candUser != "" && natUser != "" {
-		if candUser == natUser {
-			userScore = 2
-		} else if strings.Contains(natUser, candUser) || strings.Contains(candUser, natUser) {
-			userScore = 1
+	if candUser != "" {
+		userCandidates := native.UserContents
+		if len(userCandidates) == 0 && native.UserContent != "" {
+			userCandidates = []string{native.UserContent}
+		}
+		for _, rawNatUser := range userCandidates {
+			natUser := normalizeBTWMatchText(rawNatUser)
+			if natUser == "" {
+				continue
+			}
+			if candUser == natUser {
+				userScore = 3
+				break
+			}
+			if strings.Contains(natUser, candUser) || strings.Contains(candUser, natUser) {
+				if userScore < 1 {
+					userScore = 1
+				}
+			}
 		}
 	}
 	if agentScore > 0 {
 		return agentScore + userScore
 	}
-	// Aux-only turns have empty text on one or both sides; allow user-text alignment.
+	// Exact user prompt match remains valid even when agent text diverges (for
+	// example Codex plan stripping, formatting changes, or edited history).
+	if userScore >= 3 {
+		return userScore
+	}
+	// Aux-only turns have empty text on one or both sides; allow partial user-text alignment.
 	if (candAgent == "" || natAgent == "") && userScore > 0 {
 		return userScore
 	}
 	return 0
 }
 
+func nativeTurnBelongsToCandidate(cand btwAnchorCandidate, native nativeCompletedTurn) bool {
+	userCandidates := native.UserContents
+	if len(userCandidates) == 0 && native.UserContent != "" {
+		userCandidates = []string{native.UserContent}
+	}
+	for _, rawNatUser := range userCandidates {
+		natUser := normalizeBTWMatchText(rawNatUser)
+		if natUser == "" {
+			continue
+		}
+		for _, steer := range cand.SteerUserContents {
+			normSteer := normalizeBTWMatchText(steer)
+			if normSteer != "" && (natUser == normSteer || strings.Contains(natUser, normSteer) || strings.Contains(normSteer, natUser)) {
+				return true
+			}
+		}
+	}
+	candAgent := normalizeBTWMatchText(cand.AgentContent)
+	natAgent := normalizeBTWMatchText(native.AgentContent)
+	if candAgent != "" && natAgent != "" && (candAgent == natAgent || strings.Contains(candAgent, natAgent)) {
+		return true
+	}
+	return false
+}
+
+func nativeTurnMatchesAnyUserText(native nativeCompletedTurn, userTexts []string) bool {
+	userCandidates := native.UserContents
+	if len(userCandidates) == 0 && native.UserContent != "" {
+		userCandidates = []string{native.UserContent}
+	}
+	for _, rawNatUser := range userCandidates {
+		natUser := normalizeBTWMatchText(rawNatUser)
+		if natUser == "" {
+			continue
+		}
+		for _, raw := range userTexts {
+			norm := normalizeBTWMatchText(raw)
+			if norm != "" && (natUser == norm || strings.Contains(natUser, norm) || strings.Contains(norm, natUser)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // alignBTWCandidatesWithNativeTurns maps MindFS substantive turn candidates to
-// 1-based native completed turn indices using monotonic LCS-style matching.
-// Unmatched MindFS candidates (e.g. canceled turns that never reached the
-// native transcript) receive NativeTurnIndex == 0.
-func alignBTWCandidatesWithNativeTurns(candidates []btwAnchorCandidate, nativeTurns []nativeCompletedTurn) {
+// 1-based native completed turn indices using suffix-preferred monotonic LCS
+// alignment, then expands each candidate to the LAST native sub-turn in its
+// span (so mid-turn steered turns that split into multiple native user turns
+// fork AFTER the steer rather than before it). When zero content alignment
+// exists (dp[0][0] == 0), candidates remain unmatched (NativeTurnIndex == 0)
+// instead of guessing a prefix offset.
+func alignBTWCandidatesWithNativeTurns(candidates []btwAnchorCandidate, nativeTurns []nativeCompletedTurn, parentTurnActive bool) {
 	m := len(candidates)
 	n := len(nativeTurns)
 	if m == 0 || n == 0 {
@@ -579,22 +652,29 @@ func alignBTWCandidatesWithNativeTurns(candidates []btwAnchorCandidate, nativeTu
 		}
 	}
 	if dp[0][0] == 0 {
-		// Fallback when native text differs synthetically from MindFS text:
-		// map prefix up to len(nativeTurns) and leave trailing excess unmatched.
-		limit := m
-		if n < limit {
-			limit = n
-		}
-		for i := 0; i < limit; i++ {
-			candidates[i].NativeTurnIndex = nativeTurns[i].TurnIndex
-		}
+		// Refuse to guess an arbitrary prefix offset when nothing aligns.
 		return
 	}
+
+	matchedIdx := make([]int, m)
+	for i := range matchedIdx {
+		matchedIdx[i] = -1
+	}
+	// Suffix-preferred traceback: on equal optimal score, skip earlier native
+	// turns (or earlier candidates) so matches prefer the latest turns.
 	i, j := 0, 0
 	for i < m && j < n {
+		if dp[i][j] == dp[i][j+1] {
+			j++
+			continue
+		}
+		if dp[i][j] == dp[i+1][j] {
+			i++
+			continue
+		}
 		score := btwCandidateMatchScore(candidates[i], nativeTurns[j])
 		if score > 0 && dp[i][j] == score+dp[i+1][j+1] {
-			candidates[i].NativeTurnIndex = nativeTurns[j].TurnIndex
+			matchedIdx[i] = j
 			i++
 			j++
 			continue
@@ -605,6 +685,89 @@ func alignBTWCandidatesWithNativeTurns(candidates []btwAnchorCandidate, nativeTu
 			j++
 		}
 	}
+
+	// Expand each aligned candidate to the last native sub-turn in its span
+	// before the next MindFS user turn (folding steered native sub-turns).
+	for idx := 0; idx < m; idx++ {
+		startJ := matchedIdx[idx]
+		if startJ < 0 {
+			continue
+		}
+		upperBound := n
+		hasNextAligned := false
+		for next := idx + 1; next < m; next++ {
+			if matchedIdx[next] >= 0 {
+				upperBound = matchedIdx[next]
+				hasNextAligned = true
+				break
+			}
+		}
+		// Never swallow a subsequent MindFS user turn (e.g. a canceled/empty
+		// turn recorded after this candidate).
+		if len(candidates[idx].NextUserContents) > 0 {
+			for k := startJ + 1; k < upperBound; k++ {
+				if nativeTurnMatchesAnyUserText(nativeTurns[k], candidates[idx].NextUserContents) {
+					upperBound = k
+					break
+				}
+			}
+		}
+
+		endJ := startJ
+		switch {
+		case hasNextAligned || upperBound < n:
+			if upperBound-1 > endJ {
+				endJ = upperBound - 1
+			}
+		case !parentTurnActive && idx == m-1:
+			// Parent is idle and this is the final MindFS candidate: any
+			// trailing completed native sub-turns belong to this turn's span.
+			if upperBound-1 > endJ {
+				endJ = upperBound - 1
+			}
+		default:
+			// Parent turn is actively running (or later unmatched MindFS turns
+			// exist): only fold trailing native sub-turns whose text matches
+			// this candidate (agent reply or steer prompt) so an in-flight
+			// newer turn at the trajectory tail is never absorbed.
+			for k := startJ + 1; k < upperBound; k++ {
+				if nativeTurnBelongsToCandidate(candidates[idx], nativeTurns[k]) {
+					endJ = k
+				} else {
+					break
+				}
+			}
+		}
+		candidates[idx].NativeTurnIndex = nativeTurns[endJ].TurnIndex
+	}
+}
+
+func isForkPointTurnUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, agenttypes.ErrForkPointTurnUnavailable) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrPermission) || apperr.IsPermission(err) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"out of range",
+		"still in progress",
+		"no completed response",
+		"no completed steps",
+		"no user turns",
+		"has no steps",
+		"message uuid not found",
+		"invalid turn index",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveBTWAnchorAndForkPoint(
@@ -615,6 +778,7 @@ func resolveBTWAnchorAndForkPoint(
 	anchorSeq int,
 	runtimeRoot string,
 	agentSessionID string,
+	parentTurnActive bool,
 	importer agenttypes.ExternalSessionImporter,
 	resolver agenttypes.ForkPointResolver,
 ) (session.Exchange, int, agenttypes.ResolveForkPointOutput, error) {
@@ -630,12 +794,16 @@ func resolveBTWAnchorAndForkPoint(
 			Agent:          agentName,
 			AgentSessionID: agentSessionID,
 		})
-		if err == nil && len(imported.Exchanges) > 0 {
+		if err != nil {
+			log.Printf("[session/btw] import_external.failed parent=%s agent=%s agent_session=%s err=%v", parent.Key, agentName, agentSessionID, err)
+			return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("import external session for btw anchor: %w", err)
+		}
+		if len(imported.Exchanges) > 0 {
 			nativeTurns := extractNativeCompletedTurns(imported.Exchanges)
 			if len(nativeTurns) == 0 {
 				return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
 			}
-			alignBTWCandidatesWithNativeTurns(candidates, nativeTurns)
+			alignBTWCandidatesWithNativeTurns(candidates, nativeTurns, parentTurnActive)
 			hasNativeAlignment = true
 		}
 	}
@@ -659,7 +827,10 @@ func resolveBTWAnchorAndForkPoint(
 					AgentTurnIndex: turnIdx,
 				})
 				if err != nil {
-					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %v: %w", anchorSeq, turnIdx, err, ErrBTWNoCompletedTurn)
+					if isForkPointTurnUnavailableError(err) {
+						return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %v: %w", anchorSeq, turnIdx, err, ErrBTWNoCompletedTurn)
+					}
+					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %w", anchorSeq, turnIdx, err)
 				}
 				return ex, turnIdx, fp, nil
 			}
@@ -667,7 +838,7 @@ func resolveBTWAnchorAndForkPoint(
 		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d is not a completed agent turn: %w", anchorSeq, ErrBTWNoCompletedTurn)
 	}
 
-	var lastErr error
+	var lastUnavailableErr error
 	for i := len(candidates) - 1; i >= 0; i-- {
 		cand := candidates[i]
 		turnIdx := cand.SubstantiveTurnIndex
@@ -685,10 +856,13 @@ func resolveBTWAnchorAndForkPoint(
 		if err == nil {
 			return cand.LatestExchange, turnIdx, fp, nil
 		}
-		lastErr = err
+		if !isForkPointTurnUnavailableError(err) {
+			return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point (turn %d): %w", turnIdx, err)
+		}
+		lastUnavailableErr = err
 	}
-	if lastErr != nil {
-		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("no valid completed turn for fork: %v: %w", lastErr, ErrBTWNoCompletedTurn)
+	if lastUnavailableErr != nil {
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("no valid completed turn for fork: %v: %w", lastUnavailableErr, ErrBTWNoCompletedTurn)
 	}
 	return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
 }
@@ -902,7 +1076,7 @@ func btwInitialRuntimeSettings(current *session.Session) (mode, effort, fastServ
 	if current == nil || len(current.Exchanges) > 0 {
 		return "", "", ""
 	}
-	src, ok := ParseBTWSource(current.Source)
+	src, ok := ParseAnyBTWSource(current.Source)
 	if !ok {
 		return "", "", ""
 	}

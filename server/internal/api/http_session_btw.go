@@ -353,7 +353,7 @@ func sessionDisplaySettings(s *session.Session) (mode, effort, fastService strin
 	effort = session.InferEffortFromSession(s)
 	fastService = session.InferFastServiceFromSession(s)
 	if len(s.Exchanges) == 0 {
-		if btwSrc, ok := usecase.ParseBTWSource(s.Source); ok {
+		if btwSrc, ok := usecase.ParseAnyBTWSource(s.Source); ok {
 			if mode == "" {
 				mode = strings.TrimSpace(btwSrc.Mode)
 			}
