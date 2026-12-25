@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 // Exercise the real cache/read flow with an unchanged file and an old chunk.
 const bundle = await build({
-  entryPoints: [new URL("../src/services/file.ts", import.meta.url).pathname],
+  entryPoints: [fileURLToPath(new URL("../src/services/file.ts", import.meta.url))],
   bundle: true, write: false, format: "esm", platform: "node",
   plugins: [{ name: "transport", setup(builder) {
     builder.onResolve({ filter: /^\.\/(base|e2ee)$/ }, args => ({ path: args.path, namespace: "transport" }));

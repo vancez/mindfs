@@ -160,7 +160,7 @@ type ActionBarProps = {
   onSendBTW?: (
     question: string,
     options?: { anchorSeq?: number; quote?: string },
-  ) => void | Promise<void>;
+  ) => boolean | void | Promise<boolean | void>;
   onRequestFileContext?: () => void;
   onClearFileContext?: () => void;
   onToggleLeftSidebar?: () => void;
@@ -867,14 +867,20 @@ export function ActionBar({
     agent: selectedAgent,
     mode,
   });
-  const queueActionMode = resolveQueueActionMode(supportsSteer);
+  const queueActionMode = resolveQueueActionMode(
+    supportsSteer,
+    !!currentSession?.pending,
+  );
   const isSteerQueueAction = queueActionMode === "steer";
+  const btwAgentSupported = isBTWAgentSupported(agent, selectedAgent?.protocol);
+  const hasReadyBTWSession =
+    !!activeSessionKey && !activeSessionKey.startsWith("pending-");
+  const isCurrentSessionBTW = isBTWSession(currentSession);
   const supportsBTW =
     mode !== "command" &&
-    !!activeSessionKey &&
-    !activeSessionKey.startsWith("pending-") &&
-    !isBTWSession(currentSession) &&
-    isBTWAgentSupported(agent, selectedAgent?.protocol);
+    hasReadyBTWSession &&
+    !isCurrentSessionBTW &&
+    btwAgentSupported;
   const isBTWModeActive =
     !!btwMode?.active &&
     !!activeSessionKey &&
@@ -1255,12 +1261,21 @@ export function ActionBar({
     const messageText = serializedInput.trim();
     if ((!messageText && pendingAttachments.length === 0) || !isConnected || sending || (mode !== "command" && !agent)) return;
     const btwCommand =
-      pendingAttachments.length === 0 && mode !== "command"
+      mode !== "command"
         ? parseBTWCommand(messageText)
         : { isBTW: false, question: "" };
     if (btwCommand.isBTW || isBTWModeActive) {
+      if (pendingAttachments.length > 0) {
+        reportError("session.create_failed", t("btw.errorAttachmentsUnsupported"));
+        return;
+      }
       if (!supportsBTW) {
-        reportError("session.create_failed", t("btw.errorUnsupported"));
+        const reason = !btwAgentSupported
+          ? t("btw.errorUnsupported")
+          : isCurrentSessionBTW
+            ? t("btw.errorNestedNotAllowed")
+            : t("btw.errorSessionRequired");
+        reportError("session.create_failed", reason);
         return;
       }
       const question = btwCommand.isBTW ? btwCommand.question : messageText;
@@ -1280,20 +1295,24 @@ export function ActionBar({
       setCandidates([]);
       setActiveCandidateIndex(0);
       try {
-        await onSendBTW?.(question, {
+        const ok = await onSendBTW?.(question, {
           anchorSeq: btwMode?.anchorSeq,
           quote: btwMode?.quote,
         });
-        editorRef.current?.clear();
-        setSerializedInput("");
-        setInputHistoryIndex(null);
-        inputHistoryDraftRef.current = "";
-        setActiveToken(null);
-        setIsMultiLine(false);
-        onExitBTWMode?.();
-        if (isMobile) {
-          requestAnimationFrame(() => editorRef.current?.blur());
+        if (ok !== false) {
+          editorRef.current?.clear();
+          setSerializedInput("");
+          setInputHistoryIndex(null);
+          inputHistoryDraftRef.current = "";
+          setActiveToken(null);
+          setIsMultiLine(false);
+          onExitBTWMode?.();
+          if (isMobile) {
+            requestAnimationFrame(() => editorRef.current?.blur());
+          }
         }
+      } catch {
+        // Error already reported by caller; keep draft and BTW mode intact.
       } finally {
         setSending(false);
         if (!isMobile) {
@@ -1402,7 +1421,7 @@ export function ActionBar({
         requestAnimationFrame(() => editorRef.current?.focus());
       }
     }
-  }, [serializedInput, pendingAttachments, isConnected, sending, mode, agent, currentRootId, planSessionKey, planRootId, onSetPlanMode, isMobile, model, agentMode, onSendMessage, onClearFileContext, supportsEffort, effort, supportsServiceTier, fastService, shell, t, currentSession, currentRootIsGitRepo, createWorktree, worktreeBranchMode, worktreeBranch, isBTWModeActive, supportsBTW, onEnterBTWMode, onExitBTWMode, onSendBTW, btwMode]);
+  }, [serializedInput, pendingAttachments, isConnected, sending, mode, agent, currentRootId, planSessionKey, planRootId, onSetPlanMode, isMobile, model, agentMode, onSendMessage, onClearFileContext, supportsEffort, effort, supportsServiceTier, fastService, shell, t, currentSession, currentRootIsGitRepo, createWorktree, worktreeBranchMode, worktreeBranch, isBTWModeActive, supportsBTW, btwAgentSupported, isCurrentSessionBTW, onEnterBTWMode, onExitBTWMode, onSendBTW, btwMode]);
 
   const handleCancel = useCallback(async () => {
     const sessionKey = currentSession?.key;

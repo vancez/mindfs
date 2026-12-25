@@ -64,6 +64,14 @@ export type BTWModeState = {
 };
 
 const SUPPORTED_BTW_AGENTS = new Set(["claude", "codex", "antigravity"]);
+const SUPPORTED_BTW_PROTOCOLS = new Set([
+  "claude-sdk",
+  "codex-sdk",
+  "antigravity-rpc",
+  "claude",
+  "codex",
+  "antigravity",
+]);
 
 export function parseBTWSource(
   source?: string | null,
@@ -133,17 +141,153 @@ export function isBTWAgentSupported(
   protocol?: string | null,
 ): boolean {
   const normalizedProtocol = String(protocol || "").trim().toLowerCase();
-  if (normalizedProtocol === "acp") {
-    return false;
+  if (normalizedProtocol) {
+    return SUPPORTED_BTW_PROTOCOLS.has(normalizedProtocol);
   }
   const normalizedAgent = String(agentName || "").trim().toLowerCase();
-  if (SUPPORTED_BTW_AGENTS.has(normalizedAgent)) {
-    return true;
+  return SUPPORTED_BTW_AGENTS.has(normalizedAgent);
+}
+
+export type UserExchangeLike = {
+  role?: string;
+  content?: string;
+  timestamp?: string;
+  pending_ack?: boolean;
+  [key: string]: unknown;
+};
+
+/**
+ * Determines whether an incoming server `session.user_message` exchange matches
+ * an existing optimistic user exchange (handling JS ISO millisecond vs Go
+ * RFC3339Nano timestamp differences for BTW and pending_ack entries).
+ */
+export function findDuplicateUserExchangeIndex(
+  exchanges: UserExchangeLike[],
+  incoming: UserExchangeLike | null | undefined,
+  options?: { isBTW?: boolean; windowMs?: number },
+): number {
+  if (!incoming || !exchanges.length) {
+    return -1;
   }
-  if (SUPPORTED_BTW_AGENTS.has(normalizedProtocol)) {
-    return true;
+  const incomingContent = String(incoming.content || "");
+  const incomingTrimmed = incomingContent.trim();
+  const incomingTs = String(incoming.timestamp || "");
+  const incomingTime = incomingTs ? Date.parse(incomingTs) : Number.NaN;
+  const windowMs = options?.windowMs ?? 15000;
+
+  // 1. Exact content + timestamp match
+  const exactIndex = exchanges.findIndex(
+    (item) =>
+      item.role === "user" &&
+      item.content === incomingContent &&
+      item.timestamp === incomingTs,
+  );
+  if (exactIndex >= 0) {
+    return exactIndex;
   }
-  return false;
+
+  // 2. Relaxed match for BTW sessions or pending_ack optimistic bubbles where
+  //    server RFC3339Nano timestamp differs slightly from client ISO ms.
+  if (!incomingTrimmed) {
+    return -1;
+  }
+  for (let i = exchanges.length - 1; i >= 0; i -= 1) {
+    const item = exchanges[i];
+    if (item.role !== "user") continue;
+    if (!options?.isBTW && item.pending_ack !== true) continue;
+    if (String(item.content || "").trim() !== incomingTrimmed) continue;
+    const itemTs = String(item.timestamp || "");
+    const itemTime = itemTs ? Date.parse(itemTs) : Number.NaN;
+    if (
+      Number.isNaN(incomingTime) ||
+      Number.isNaN(itemTime) ||
+      Math.abs(incomingTime - itemTime) <= windowMs
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Merges a `createBTWSession` response into any already-cached BTW session
+ * without clobbering `session.user_message` or streaming `message_chunk` events
+ * that may have arrived before the create response resolved.
+ */
+export function mergeBTWCreatedSession(
+  existing: Session | null | undefined,
+  resSession: Session | null | undefined,
+  fallback: {
+    rootId: string;
+    parentKey: string;
+    btwSessionKey: string;
+    question: string;
+    now: string;
+  },
+): Session {
+  const existingExchanges = Array.isArray(existing?.exchanges)
+    ? existing.exchanges
+    : [];
+  const resExchanges = Array.isArray(resSession?.exchanges)
+    ? resSession.exchanges
+    : [];
+  const baseExchanges =
+    existingExchanges.length > 0 ? existingExchanges : resExchanges;
+  const trimmedQuestion = fallback.question.trim();
+  const hasUserQuestion = baseExchanges.some(
+    (ex) =>
+      ex?.role === "user" &&
+      String(ex.content || "").trim() === trimmedQuestion,
+  );
+  const exchanges = hasUserQuestion
+    ? baseExchanges
+    : [
+        {
+          role: "user",
+          content: trimmedQuestion,
+          timestamp: resSession?.updated_at || resSession?.created_at || fallback.now,
+        },
+        ...baseExchanges,
+      ];
+  const hasAssistantReply = exchanges.some(
+    (ex) => ex?.role === "assistant" || ex?.role === "agent",
+  );
+  const resolvedPending =
+    existing && existing.pending === false && hasAssistantReply
+      ? false
+      : true;
+
+  return {
+    ...(resSession || {
+      key: fallback.btwSessionKey,
+      type: "chat",
+      name: trimmedQuestion.slice(0, 60),
+      created_at: fallback.now,
+      updated_at: fallback.now,
+    }),
+    ...(existing || {}),
+    ...(resSession
+      ? {
+          name: resSession.name || existing?.name || trimmedQuestion.slice(0, 60),
+          agent: resSession.agent || existing?.agent,
+          model: resSession.model || existing?.model,
+          mode: resSession.mode || existing?.mode,
+          effort: resSession.effort || existing?.effort,
+          fast_service: resSession.fast_service || existing?.fast_service,
+          source: resSession.source || existing?.source,
+          source_type: resSession.source_type || existing?.source_type || "btw",
+          created_at: resSession.created_at || existing?.created_at || fallback.now,
+        }
+      : {}),
+    key: fallback.btwSessionKey,
+    root_id: fallback.rootId,
+    parent_session_key: fallback.parentKey,
+    source_type: resSession?.source_type || existing?.source_type || "btw",
+    pending: resolvedPending,
+    exchanges,
+    updated_at:
+      existing?.updated_at || resSession?.updated_at || fallback.now,
+  };
 }
 
 export function parseBTWCommand(input: string): { isBTW: boolean; question: string } {

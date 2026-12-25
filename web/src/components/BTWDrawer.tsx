@@ -11,7 +11,7 @@ type BTWDrawerProps = {
   session: Session | null;
   btwItem?: BTWSessionListItem | null;
   onClose: () => void;
-  onSendFollowUp: (sessionKey: string, question: string) => Promise<void> | void;
+  onSendFollowUp: (sessionKey: string, question: string) => boolean | void | Promise<boolean | void>;
   onDetach: (sessionKey: string) => Promise<void> | void;
   onMergeToMain: (sessionKey: string) => Promise<void> | void;
   onDelete: (sessionKey: string) => Promise<void> | void;
@@ -85,8 +85,12 @@ export function BTWDrawer({
     if (!trimmed || submitting || busy) return;
     setSubmitting(true);
     try {
-      await onSendFollowUp(sessionKey, trimmed);
-      setFollowUp("");
+      const ok = await onSendFollowUp(sessionKey, trimmed);
+      if (ok !== false) {
+        setFollowUp("");
+      }
+    } catch {
+      // Keep draft intact if follow-up failed.
     } finally {
       setSubmitting(false);
     }
