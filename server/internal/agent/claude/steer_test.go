@@ -180,3 +180,52 @@ func TestClaudeSteerMessageErrorsWhenUnsupportedOrIdle(t *testing.T) {
 		t.Fatal("hasActiveTurn() was still true when MessageDone was emitted")
 	}
 }
+
+func TestClaudeEOFFlushesDeltasBeforeClearingOutOfTurnActive(t *testing.T) {
+	s := &session{
+		sessionKey: "claude-eof-oot-test",
+		sendWithOptions: func(_ context.Context, _ string, _ claudeagent.StreamSendOptions) error {
+			return nil
+		},
+	}
+	s.recordSystemInit(claudeagent.SystemMessage{
+		Subtype:           "init",
+		ClaudeCodeVersion: "2.1.303",
+		Capabilities:      []string{"msg_lifecycle_v1"},
+	})
+
+	var (
+		events           []types.EventType
+		activeDuringDone bool
+	)
+	s.OnUpdate(func(ev types.Event) {
+		events = append(events, ev.Type)
+		if ev.Type == types.EventTypeMessageDone {
+			activeDuringDone = s.hasActiveTurn()
+		}
+	})
+
+	// Simulate an out-of-turn stream with buffered trailing text and thinking
+	// deltas that reaches EOF without a ResultMessage.
+	s.setOutOfTurnActive(true)
+	s.pendingThinking.WriteString("trailing thought")
+	s.pendingText.WriteString("trailing answer")
+
+	s.finishConsumeMessagesEOF()
+
+	if activeDuringDone {
+		t.Fatal("hasActiveTurn() was still true when EOF MessageDone was emitted")
+	}
+	if s.isOutOfTurnActive() {
+		t.Fatal("outOfTurnActive remained true after EOF flush (stale flag would keep steer open)")
+	}
+	if s.hasActiveTurn() {
+		t.Fatal("hasActiveTurn() = true after EOF, want false")
+	}
+	if err := s.SteerMessage(context.Background(), "late steer"); !errors.Is(err, types.ErrSteerNoActiveTurn) {
+		t.Fatalf("SteerMessage after EOF err = %v, want ErrSteerNoActiveTurn", err)
+	}
+	if len(events) != 3 || events[0] != types.EventTypeMessageChunk || events[1] != types.EventTypeThoughtChunk || events[2] != types.EventTypeMessageDone {
+		t.Fatalf("EOF events = %v, want [message_chunk thought_chunk message_done]", events)
+	}
+}

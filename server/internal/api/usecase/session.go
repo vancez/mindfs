@@ -5766,6 +5766,11 @@ const (
 	SteerFallbackUnsupported  SteerFallbackReason = "unsupported"
 )
 
+// ErrSteerAuxPersist indicates the runtime already accepted the mid-turn steer
+// message, but persisting the SteerUser aux record failed. Callers must NOT
+// re-queue or restore the message, as doing so would deliver it twice.
+var ErrSteerAuxPersist = errors.New("persist steer aux failed")
+
 type SteerMessageInput struct {
 	RootID        string
 	Key           string
@@ -5962,13 +5967,15 @@ func (s *Service) SteerMessage(ctx context.Context, in SteerMessageInput) (Steer
 		// fall back to persisting onto the latest persisted agent exchange.
 		seq, line, recorded = active.recordSteer(steerAux)
 	}
+	var auxPersistErr error
 	if !recorded {
 		fallbackSeq, fallbackLine, persistErr := s.persistFallbackSteerAux(ctx, rootID, key, steerAux)
 		if persistErr != nil {
 			log.Printf("[session] steer.persist_fallback.error root=%s session=%s err=%v", rootID, key, persistErr)
-			return SteerMessageOutput{Agent: activeAgent}, fmt.Errorf("persist steer aux: %w", persistErr)
+			auxPersistErr = fmt.Errorf("%w: %w", ErrSteerAuxPersist, persistErr)
+		} else {
+			seq, line = fallbackSeq, fallbackLine
 		}
-		seq, line = fallbackSeq, fallbackLine
 	}
 	return SteerMessageOutput{
 		Steered:  true,
@@ -5982,7 +5989,7 @@ func (s *Service) SteerMessage(ctx context.Context, in SteerMessageInput) (Steer
 			Seq:       seq,
 			Line:      line,
 		},
-	}, nil
+	}, auxPersistErr
 }
 
 func (s *Service) persistFallbackSteerAux(ctx context.Context, rootID, key string, steer session.SteerUserAux) (int, int, error) {

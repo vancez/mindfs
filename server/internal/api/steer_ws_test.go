@@ -24,6 +24,7 @@ type wsTestSteerSession struct {
 	mu            sync.Mutex
 	supportsSteer bool
 	steerErr      error
+	cancelErr     error
 	onSteerCall   func()
 	steered       []string
 	canceled      int
@@ -49,8 +50,9 @@ func (s *wsTestSteerSession) ListCommands(context.Context) (agenttypes.CommandLi
 func (s *wsTestSteerSession) CancelCurrentTurn() error {
 	s.mu.Lock()
 	s.canceled++
+	err := s.cancelErr
 	s.mu.Unlock()
-	return nil
+	return err
 }
 func (s *wsTestSteerSession) OnUpdate(func(agenttypes.Event)) {}
 func (s *wsTestSteerSession) SessionID() string               { return "ws-steer-sid" }
@@ -538,6 +540,302 @@ func TestWSSessionSteerAndQueueSendNowSemantics(t *testing.T) {
 	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 1 || q[0].Content != "queued via steer fallback" {
 		t.Fatalf("expected steer fallback message in queue, got %#v", q)
 	}
+}
+
+func TestWSSteerAuxPersistErrorDoesNotRequeueOrDuplicate(t *testing.T) {
+	appCtx, rootID := newSteerTestAppContext(t)
+	manager, err := appCtx.GetSessionManager(rootID)
+	if err != nil {
+		t.Fatalf("get session manager: %v", err)
+	}
+	// Session with NO persisted agent exchanges yet, so persistFallbackSteerAux fails
+	// and SteerMessage returns Steered=true with ErrSteerAuxPersist.
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Name:  "Aux Persist Failure",
+		Agent: "codex",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	wsHandler := &WSHandler{AppContext: appCtx}
+	conn, closeWS := dialTestWS(t, wsHandler)
+	defer closeWS()
+
+	hub := appCtx.GetSessionStreamHub()
+	hub.SetPendingReplyAt(rootID, created.Key, created.Name, 1)
+	defer hub.ClearSessionPending(created.Key)
+
+	sess := &wsTestSteerSession{supportsSteer: true}
+	cleanup := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", sess, func(session.SteerUserAux) (int, int, bool) {
+		return 0, 0, false
+	})
+	defer cleanup()
+
+	// 1. session.steer: runtime accepted -> must return steered=true, NOT re-queue.
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-aux-fail-steer",
+		Type: "session.steer",
+		Payload: map[string]any{
+			"root_id":           rootID,
+			"session_key":       created.Key,
+			"content":           "deliver once only",
+			"agent":             "codex",
+			"fallback_to_queue": true,
+		},
+	}); err != nil {
+		t.Fatalf("write session.steer: %v", err)
+	}
+	steerResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-aux-fail-steer" && r.Type == "session.steer.accepted"
+	})
+	if steered, _ := steerResp.Payload["steered"].(bool); !steered {
+		t.Fatalf("expected steered=true on ErrSteerAuxPersist, got %#v", steerResp.Payload)
+	}
+	if queued, _ := steerResp.Payload["queued"].(bool); queued {
+		t.Fatalf("expected queued=false on ErrSteerAuxPersist, got %#v", steerResp.Payload)
+	}
+	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 0 {
+		t.Fatalf("queue must remain empty after runtime accepted steer, got %#v", q)
+	}
+
+	// 2. session.queue.send_now: runtime accepted -> must return steered=true, NOT restore item to queue.
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID: "q-aux-fail-1",
+		PendingUserMessage: PendingUserMessage{
+			Agent:   "codex",
+			Content: "queued deliver once only",
+		},
+	})
+	if err := conn.WriteJSON(WSRequest{
+		ID:   "req-aux-fail-sendnow",
+		Type: "session.queue.send_now",
+		Payload: map[string]any{
+			"root_id":     rootID,
+			"session_key": created.Key,
+			"queue_id":    "q-aux-fail-1",
+		},
+	}); err != nil {
+		t.Fatalf("write send_now: %v", err)
+	}
+	sendNowResp := readWSResponseMatching(t, conn, func(r WSResponse) bool {
+		return r.ID == "req-aux-fail-sendnow" && r.Type == "session.accepted"
+	})
+	if steered, _ := sendNowResp.Payload["steered"].(bool); !steered {
+		t.Fatalf("send_now expected steered=true on ErrSteerAuxPersist, got %#v", sendNowResp.Payload)
+	}
+	if _, q, _ := hub.queueSnapshot(created.Key); len(q) != 0 {
+		t.Fatalf("send_now must not restore queue item after runtime accepted steer, got %#v", q)
+	}
+}
+
+func TestWSSendNowFallbacksBroadcastLatestQueueAndPreserveFreeze(t *testing.T) {
+	appCtx, rootID := newSteerTestAppContext(t)
+	manager, err := appCtx.GetSessionManager(rootID)
+	if err != nil {
+		t.Fatalf("get session manager: %v", err)
+	}
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Name:  "Queue Fallback Snapshot",
+		Agent: "codex",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	wsHandler := &WSHandler{AppContext: appCtx}
+	conn, closeWS := dialTestWS(t, wsHandler)
+	defer closeWS()
+
+	hub := appCtx.GetSessionStreamHub()
+	hub.SetPendingReplyAt(rootID, created.Key, created.Name, 1)
+	defer hub.ClearSessionPending(created.Key)
+
+	readQueueAndReply := func(reqID, replyType string, wantIDs ...string) WSResponse {
+		t.Helper()
+		var (
+			gotQueue bool
+			gotReply bool
+			reply    WSResponse
+		)
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for !gotQueue || !gotReply {
+			var resp WSResponse
+			if err := conn.ReadJSON(&resp); err != nil {
+				t.Fatalf("waiting for queue %v and %s(%s): %v", wantIDs, replyType, reqID, err)
+			}
+			if resp.Type == "session.queue.updated" {
+				qRaw, _ := resp.Payload["queue"].([]any)
+				if len(qRaw) == len(wantIDs) {
+					match := true
+					for i, want := range wantIDs {
+						item, _ := qRaw[i].(map[string]any)
+						if item["id"] != want {
+							match = false
+							break
+						}
+					}
+					if match {
+						gotQueue = true
+					}
+				}
+			}
+			if resp.ID == reqID && resp.Type == replyType {
+				gotReply = true
+				reply = resp
+			}
+		}
+		return reply
+	}
+
+	// Case 1: delivery error restores item, broadcasts latest snapshot including concurrent enqueue, preserves freeze.
+	errSess := &wsTestSteerSession{
+		supportsSteer: true,
+		steerErr:      errors.New("rpc timeout"),
+		onSteerCall: func() {
+			hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+				ID:                 "q-err-conc",
+				PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "concurrent"},
+			})
+		},
+	}
+	cleanup1 := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", errSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID:                 "q-err-1",
+		PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "first"},
+	})
+	hub.FreezeQueuedSessionMessages(created.Key)
+	if err := conn.WriteJSON(WSRequest{
+		ID:      "req-fb-err",
+		Type:    "session.queue.send_now",
+		Payload: map[string]any{"root_id": rootID, "session_key": created.Key, "queue_id": "q-err-1"},
+	}); err != nil {
+		t.Fatalf("write err send_now: %v", err)
+	}
+	errReply := readQueueAndReply("req-fb-err", "session.error", "q-err-1", "q-err-conc")
+	if errReply.Error == nil || errReply.Error.Code != "session.steer_failed" {
+		t.Fatalf("expected session.steer_failed error, got %#v", errReply)
+	}
+	if _, _, frozen := hub.queueSnapshot(created.Key); !frozen {
+		t.Fatal("QueueFrozen must stay true after delivery error restore")
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "q-err-1")
+	hub.RemoveQueuedSessionMessage(created.Key, "q-err-conc")
+	cleanup1()
+
+	// Case 2: no_active_turn while session still Active preserves QueueFrozen and broadcasts latest snapshot.
+	noTurnSess := &wsTestSteerSession{
+		supportsSteer: true,
+		steerErr:      agenttypes.ErrSteerNoActiveTurn,
+		onSteerCall: func() {
+			hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+				ID:                 "q-noturn-conc",
+				PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "concurrent"},
+			})
+		},
+	}
+	cleanup2 := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", noTurnSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID:                 "q-noturn-1",
+		PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "first"},
+	})
+	hub.FreezeQueuedSessionMessages(created.Key)
+	if err := conn.WriteJSON(WSRequest{
+		ID:      "req-fb-noturn",
+		Type:    "session.queue.send_now",
+		Payload: map[string]any{"root_id": rootID, "session_key": created.Key, "queue_id": "q-noturn-1"},
+	}); err != nil {
+		t.Fatalf("write noturn send_now: %v", err)
+	}
+	_ = readQueueAndReply("req-fb-noturn", "session.accepted", "q-noturn-1", "q-noturn-conc")
+	if _, _, frozen := hub.queueSnapshot(created.Key); !frozen {
+		t.Fatal("QueueFrozen must stay true on no_active_turn fallback while session is still active")
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "q-noturn-1")
+	hub.RemoveQueuedSessionMessage(created.Key, "q-noturn-conc")
+	cleanup2()
+
+	// Case 3: unsupported fallback while Active with cancel failing preserves QueueFrozen and broadcasts latest snapshot.
+	unsupSess := &wsTestSteerSession{
+		supportsSteer: true,
+		steerErr:      agenttypes.ErrSteerUnsupported,
+		cancelErr:     errors.New("cancel failed"),
+		onSteerCall: func() {
+			hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+				ID:                 "q-unsup-conc",
+				PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "concurrent"},
+			})
+		},
+	}
+	cleanup3 := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", unsupSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID:                 "q-unsup-1",
+		PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "first"},
+	})
+	hub.FreezeQueuedSessionMessages(created.Key)
+	if err := conn.WriteJSON(WSRequest{
+		ID:      "req-fb-unsup",
+		Type:    "session.queue.send_now",
+		Payload: map[string]any{"root_id": rootID, "session_key": created.Key, "queue_id": "q-unsup-1"},
+	}); err != nil {
+		t.Fatalf("write unsup send_now: %v", err)
+	}
+	_ = readQueueAndReply("req-fb-unsup", "session.accepted", "q-unsup-1", "q-unsup-conc")
+	if _, _, frozen := hub.queueSnapshot(created.Key); !frozen {
+		t.Fatal("QueueFrozen must stay true on unsupported fallback when CancelSessionTurn fails")
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "q-unsup-1")
+	hub.RemoveQueuedSessionMessage(created.Key, "q-unsup-conc")
+	cleanup3()
+
+	// Case 4: unsupported fallback while Active when cancel succeeds unfreezes so the promoted head can run next.
+	unsupOKSess := &wsTestSteerSession{
+		supportsSteer: true,
+		steerErr:      agenttypes.ErrSteerUnsupported,
+		onSteerCall: func() {
+			hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+				ID:                 "q-unsup-ok-conc",
+				PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "concurrent"},
+			})
+		},
+	}
+	cleanup4 := usecase.RegisterTestActiveTurn(rootID, created.Key, "codex", unsupOKSess, func(session.SteerUserAux) (int, int, bool) {
+		return 2, 1, true
+	})
+	hub.EnqueueSessionMessage(rootID, created.Key, created.Name, QueuedUserMessage{
+		ID:                 "q-unsup-ok-1",
+		PendingUserMessage: PendingUserMessage{Agent: "codex", Content: "first"},
+	})
+	hub.FreezeQueuedSessionMessages(created.Key)
+	if err := conn.WriteJSON(WSRequest{
+		ID:      "req-fb-unsup-ok",
+		Type:    "session.queue.send_now",
+		Payload: map[string]any{"root_id": rootID, "session_key": created.Key, "queue_id": "q-unsup-ok-1"},
+	}); err != nil {
+		t.Fatalf("write unsup-ok send_now: %v", err)
+	}
+	_ = readQueueAndReply("req-fb-unsup-ok", "session.accepted", "q-unsup-ok-1", "q-unsup-ok-conc")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, frozen := hub.queueSnapshot(created.Key); !frozen {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, _, frozen := hub.queueSnapshot(created.Key); frozen {
+		t.Fatal("QueueFrozen should be cleared on unsupported fallback once CancelSessionTurn succeeds")
+	}
+	hub.RemoveQueuedSessionMessage(created.Key, "q-unsup-ok-1")
+	hub.RemoveQueuedSessionMessage(created.Key, "q-unsup-ok-conc")
+	cleanup4()
 }
 
 func TestSupportsSteerExposedInSessionResponses(t *testing.T) {
