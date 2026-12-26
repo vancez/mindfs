@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -1192,6 +1193,8 @@ func truncateRawJSON(v any) string {
 	return string(raw)
 }
 
+const maxACPInlineImageBase64Bytes = 1536 * 1024
+
 func convertToolCallContent(items []acpsdk.ToolCallContent) []types.ToolCallContentItem {
 	if len(items) == 0 {
 		return nil
@@ -1199,11 +1202,8 @@ func convertToolCallContent(items []acpsdk.ToolCallContent) []types.ToolCallCont
 	out := make([]types.ToolCallContentItem, 0, len(items))
 	for _, item := range items {
 		if item.Content != nil {
-			contentItem := types.ToolCallContentItem{Type: "text"}
-			block := item.Content.Content
-			if block.Text != nil {
-				contentItem.Text = block.Text.Text
-				out = append(out, contentItem)
+			if converted, ok := convertContentBlock(item.Content.Content); ok {
+				out = append(out, converted)
 			}
 			continue
 		}
@@ -1211,6 +1211,201 @@ func convertToolCallContent(items []acpsdk.ToolCallContent) []types.ToolCallCont
 			out = append(out, convertDiffContent(item.Diff))
 			continue
 		}
+		if item.Terminal != nil {
+			out = append(out, convertTerminalContent(item.Terminal))
+			continue
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
+}
+
+func convertContentBlock(block acpsdk.ContentBlock) (types.ToolCallContentItem, bool) {
+	if block.Text != nil {
+		return types.ToolCallContentItem{Type: "text", Text: block.Text.Text}, true
+	}
+	if block.Resource != nil {
+		return convertResourceContent(block.Resource.Resource)
+	}
+	if block.ResourceLink != nil {
+		return convertResourceLinkContent(block.ResourceLink)
+	}
+	if block.Image != nil {
+		return convertImageContent(block.Image), true
+	}
+	if block.Audio != nil {
+		return convertAudioContent(block.Audio), true
+	}
+	return types.ToolCallContentItem{}, false
+}
+
+func convertResourceContent(res acpsdk.EmbeddedResourceResource) (types.ToolCallContentItem, bool) {
+	if res.TextResourceContents != nil {
+		return types.ToolCallContentItem{
+			Type: "text",
+			Text: res.TextResourceContents.Text,
+		}, true
+	}
+	if res.BlobResourceContents != nil {
+		return convertBlobResourceContent(res.BlobResourceContents), true
+	}
+	return types.ToolCallContentItem{}, false
+}
+
+func convertBlobResourceContent(blobRes *acpsdk.BlobResourceContents) types.ToolCallContentItem {
+	uri := strings.TrimSpace(blobRes.Uri)
+	mime := stringPtrValue(blobRes.MimeType)
+	blob := strings.TrimSpace(blobRes.Blob)
+	if isACPImageMimeType(mime) && blob != "" && len(blob) <= maxACPInlineImageBase64Bytes {
+		return types.ToolCallContentItem{
+			Type: "image",
+			Path: "data:" + strings.ToLower(mime) + ";base64," + blob,
+			Text: "image",
+		}
+	}
+	return types.ToolCallContentItem{
+		Type: "text",
+		Text: formatACPResourceBlobPlaceholder(uri, mime, base64DecodedByteCount(blob)),
+	}
+}
+
+func convertResourceLinkContent(link *acpsdk.ContentBlockResourceLink) (types.ToolCallContentItem, bool) {
+	uri := strings.TrimSpace(link.Uri)
+	label := firstNonEmpty(stringPtrValue(link.Title), strings.TrimSpace(link.Name), uri)
+	if uri == "" {
+		if label == "" {
+			return types.ToolCallContentItem{}, false
+		}
+		return types.ToolCallContentItem{Type: "text", Text: label}, true
+	}
+	return types.ToolCallContentItem{
+		Type: "text",
+		Text: fmt.Sprintf("[%s](%s)", label, uri),
+	}, true
+}
+
+func convertImageContent(img *acpsdk.ContentBlockImage) types.ToolCallContentItem {
+	mime := strings.TrimSpace(img.MimeType)
+	data := strings.TrimSpace(img.Data)
+	uri := stringPtrValue(img.Uri)
+	if isACPImageMimeType(mime) && data != "" && len(data) <= maxACPInlineImageBase64Bytes {
+		return types.ToolCallContentItem{
+			Type: "image",
+			Path: "data:" + strings.ToLower(mime) + ";base64," + data,
+			Text: "image",
+		}
+	}
+	if data == "" && isACPDirectImageURL(uri) {
+		return types.ToolCallContentItem{
+			Type: "image",
+			Path: uri,
+			Text: "image",
+		}
+	}
+	return types.ToolCallContentItem{
+		Type: "text",
+		Text: formatACPImagePlaceholder(uri, mime, base64DecodedByteCount(data)),
+	}
+}
+
+func convertAudioContent(audio *acpsdk.ContentBlockAudio) types.ToolCallContentItem {
+	mime := strings.TrimSpace(audio.MimeType)
+	if mime == "" {
+		return types.ToolCallContentItem{Type: "text", Text: "[audio]"}
+	}
+	return types.ToolCallContentItem{
+		Type: "text",
+		Text: fmt.Sprintf("[audio %s]", mime),
+	}
+}
+
+func convertTerminalContent(term *acpsdk.ToolCallContentTerminal) types.ToolCallContentItem {
+	terminalID := strings.TrimSpace(term.TerminalId)
+	if terminalID == "" {
+		return types.ToolCallContentItem{Type: "text", Text: "Terminal"}
+	}
+	return types.ToolCallContentItem{
+		Type: "text",
+		Text: "Terminal " + terminalID,
+	}
+}
+
+func isACPImageMimeType(mime string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "image/")
+}
+
+func isACPDirectImageURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "blob:")
+}
+
+func formatACPResourceBlobPlaceholder(uri, mime string, byteCount int) string {
+	parts := make([]string, 0, 4)
+	parts = append(parts, "resource")
+	if uri != "" {
+		parts = append(parts, uri)
+	}
+	if mime != "" {
+		parts = append(parts, mime)
+	}
+	parts = append(parts, fmt.Sprintf("%d bytes", byteCount))
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+func formatACPImagePlaceholder(uri, mime string, byteCount int) string {
+	parts := make([]string, 0, 4)
+	parts = append(parts, "image")
+	if uri != "" {
+		parts = append(parts, uri)
+	}
+	if mime != "" {
+		parts = append(parts, mime)
+	}
+	if byteCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d bytes", byteCount))
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+func base64DecodedByteCount(encoded string) int {
+	if encoded == "" {
+		return 0
+	}
+	nonWS := 0
+	var last1, last2 byte
+	for i := 0; i < len(encoded); i++ {
+		ch := encoded[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			continue
+		}
+		nonWS++
+		last2 = last1
+		last1 = ch
+	}
+	if nonWS == 0 {
+		return 0
+	}
+	decoded := (nonWS / 4) * 3
+	switch nonWS % 4 {
+	case 0:
+		if last1 == '=' {
+			decoded--
+			if last2 == '=' {
+				decoded--
+			}
+		}
+	case 2:
+		decoded++
+	case 3:
+		decoded += 2
+	}
+	if decoded < 0 {
+		return 0
+	}
+	return decoded
 }

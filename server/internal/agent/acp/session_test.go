@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -1050,4 +1051,334 @@ func TestProbeModelThoughtLevelsDiscoversWhenInitialHasNoneAndStopsEarlyWhenUnsu
 			t.Fatalf("restored model = %q, want m1", got)
 		}
 	})
+}
+
+func TestConvertToolCallContentHandlesAllVariants(t *testing.T) {
+	smallPNG := "iVBORw0KGgo=" // 8 bytes
+	oversizedBase64 := strings.Repeat("A", maxACPInlineImageBase64Bytes+4)
+	oversizedBytes := (len(oversizedBase64) / 4) * 3
+
+	t.Run("text block preserves existing behavior", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.TextBlock("hello world")),
+		})
+		if len(got) != 1 || got[0].Type != "text" || got[0].Text != "hello world" {
+			t.Fatalf("got = %#v, want single text item", got)
+		}
+	})
+
+	t.Run("embedded text resource extracts text", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.ResourceBlock(acpsdk.EmbeddedResourceResource{
+				TextResourceContents: &acpsdk.TextResourceContents{
+					Uri:      "file:///repo/main.go",
+					MimeType: acpsdk.Ptr("text/x-go"),
+					Text:     "package main\n\nfunc main() {}\n",
+				},
+			})),
+		})
+		if len(got) != 1 || got[0].Type != "text" || got[0].Text != "package main\n\nfunc main() {}\n" || got[0].Path != "" {
+			t.Fatalf("got = %#v, want text item with resource text", got)
+		}
+	})
+
+	t.Run("embedded blob resource image within limit emits image item", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.ResourceBlock(acpsdk.EmbeddedResourceResource{
+				BlobResourceContents: &acpsdk.BlobResourceContents{
+					Uri:      "file:///repo/chart.png",
+					MimeType: acpsdk.Ptr("image/png"),
+					Blob:     smallPNG,
+				},
+			})),
+		})
+		want := types.ToolCallContentItem{
+			Type: "image",
+			Path: "data:image/png;base64," + smallPNG,
+			Text: "image",
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("got = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("embedded blob resource oversized image degrades to placeholder", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.ResourceBlock(acpsdk.EmbeddedResourceResource{
+				BlobResourceContents: &acpsdk.BlobResourceContents{
+					Uri:      "file:///repo/huge.png",
+					MimeType: acpsdk.Ptr("image/png"),
+					Blob:     oversizedBase64,
+				},
+			})),
+		})
+		wantText := "[resource file:///repo/huge.png image/png 1179651 bytes]"
+		if oversizedBytes != 1179651 {
+			t.Fatalf("unexpected oversizedBytes = %d", oversizedBytes)
+		}
+		if len(got) != 1 || got[0].Type != "text" || got[0].Text != wantText || got[0].Path != "" {
+			t.Fatalf("got = %#v, want text placeholder %q", got, wantText)
+		}
+	})
+
+	t.Run("embedded blob resource non-image emits placeholder", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.ResourceBlock(acpsdk.EmbeddedResourceResource{
+				BlobResourceContents: &acpsdk.BlobResourceContents{
+					Uri:      "file:///repo/report.pdf",
+					MimeType: acpsdk.Ptr("application/pdf"),
+					Blob:     "JVBERi0=", // 5 bytes
+				},
+			})),
+			acpsdk.ToolContent(acpsdk.ResourceBlock(acpsdk.EmbeddedResourceResource{
+				BlobResourceContents: &acpsdk.BlobResourceContents{
+					Uri:  "file:///repo/data.bin",
+					Blob: "YWJj", // 3 bytes
+				},
+			})),
+		})
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2 (%#v)", len(got), got)
+		}
+		if got[0].Type != "text" || got[0].Text != "[resource file:///repo/report.pdf application/pdf 5 bytes]" {
+			t.Fatalf("got[0] = %#v", got[0])
+		}
+		if got[1].Type != "text" || got[1].Text != "[resource file:///repo/data.bin 3 bytes]" {
+			t.Fatalf("got[1] = %#v", got[1])
+		}
+	})
+
+	t.Run("resource link formats markdown link with title then name then uri", func(t *testing.T) {
+		withTitle := acpsdk.ResourceLinkBlock("spec.md", "file:///repo/spec.md")
+		withTitle.ResourceLink.Title = acpsdk.Ptr("Design Spec")
+
+		withName := acpsdk.ResourceLinkBlock("README.md", "file:///repo/README.md")
+
+		uriOnly := acpsdk.ResourceLinkBlock("", "https://example.com/docs")
+
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(withTitle),
+			acpsdk.ToolContent(withName),
+			acpsdk.ToolContent(uriOnly),
+		})
+		want := []string{
+			"[Design Spec](file:///repo/spec.md)",
+			"[README.md](file:///repo/README.md)",
+			"[https://example.com/docs](https://example.com/docs)",
+		}
+		if len(got) != len(want) {
+			t.Fatalf("len(got) = %d, want %d (%#v)", len(got), len(want), got)
+		}
+		for i, wantText := range want {
+			if got[i].Type != "text" || got[i].Text != wantText {
+				t.Fatalf("got[%d] = %#v, want text %q", i, got[i], wantText)
+			}
+		}
+	})
+
+	t.Run("image block within limit emits image item and oversized degrades to placeholder", func(t *testing.T) {
+		oversizedImg := acpsdk.ImageBlock(oversizedBase64, "image/webp")
+		oversizedImg.Image.Uri = acpsdk.Ptr("file:///repo/big.webp")
+
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.ImageBlock(smallPNG, "image/png")),
+			acpsdk.ToolContent(acpsdk.ImageBlock(oversizedBase64, "image/jpeg")),
+			acpsdk.ToolContent(oversizedImg),
+		})
+		if len(got) != 3 {
+			t.Fatalf("len(got) = %d, want 3 (%#v)", len(got), got)
+		}
+		wantSmall := types.ToolCallContentItem{
+			Type: "image",
+			Path: "data:image/png;base64," + smallPNG,
+			Text: "image",
+		}
+		if got[0] != wantSmall {
+			t.Fatalf("got[0] = %#v, want %#v", got[0], wantSmall)
+		}
+		if got[1].Type != "text" || got[1].Text != "[image image/jpeg 1179651 bytes]" {
+			t.Fatalf("got[1] = %#v", got[1])
+		}
+		if got[2].Type != "text" || got[2].Text != "[image file:///repo/big.webp image/webp 1179651 bytes]" {
+			t.Fatalf("got[2] = %#v", got[2])
+		}
+	})
+
+	t.Run("audio block emits text placeholder", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolContent(acpsdk.AudioBlock("UklGRg==", "audio/wav")),
+			acpsdk.ToolContent(acpsdk.AudioBlock("UklGRg==", "")),
+		})
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2 (%#v)", len(got), got)
+		}
+		if got[0].Type != "text" || got[0].Text != "[audio audio/wav]" {
+			t.Fatalf("got[0] = %#v", got[0])
+		}
+		if got[1].Type != "text" || got[1].Text != "[audio]" {
+			t.Fatalf("got[1] = %#v", got[1])
+		}
+	})
+
+	t.Run("terminal ref emits placeholder without fabricating output", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolTerminalRef("term-42"),
+			acpsdk.ToolTerminalRef(""),
+		})
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2 (%#v)", len(got), got)
+		}
+		if got[0].Type != "text" || got[0].Text != "Terminal term-42" {
+			t.Fatalf("got[0] = %#v", got[0])
+		}
+		if got[1].Type != "text" || got[1].Text != "Terminal" {
+			t.Fatalf("got[1] = %#v", got[1])
+		}
+	})
+
+	t.Run("diff item stays compatible alongside other variants", func(t *testing.T) {
+		got := convertToolCallContent([]acpsdk.ToolCallContent{
+			acpsdk.ToolDiffContent("app.go", "a\nc\n", "a\nb\n"),
+			acpsdk.ToolContent(acpsdk.TextBlock("done")),
+		})
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2 (%#v)", len(got), got)
+		}
+		if got[0].Type != "text" || got[0].ChangeKind != "update" || got[0].Path != "app.go" || !strings.Contains(got[0].Text, "+c") {
+			t.Fatalf("got[0] = %#v, want unified diff item", got[0])
+		}
+		if got[1].Type != "text" || got[1].Text != "done" {
+			t.Fatalf("got[1] = %#v", got[1])
+		}
+	})
+}
+
+func TestACPEventConverterPreservesResourceContentAndWireJSON(t *testing.T) {
+	wireJSON := `[
+		{"type":"content","content":{"type":"resource","resource":{"uri":"file:///repo/notes.txt","mimeType":"text/plain","text":"line 1\nline 2"}}},
+		{"type":"content","content":{"type":"resource_link","name":"notes.txt","title":"Notes","uri":"file:///repo/notes.txt"}},
+		{"type":"content","content":{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}},
+		{"type":"content","content":{"type":"audio","mimeType":"audio/mpeg","data":"SUQz"}},
+		{"type":"terminal","terminalId":"term-9"}
+	]`
+	var wireItems []acpsdk.ToolCallContent
+	if err := json.Unmarshal([]byte(wireJSON), &wireItems); err != nil {
+		t.Fatalf("json.Unmarshal wireItems failed: %v", err)
+	}
+
+	var conv acpEventConverter
+	start := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolCall,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCall: &acpsdk.SessionUpdateToolCall{
+				ToolCallId: "call-read-res",
+				Title:      "Read notes.txt",
+				Kind:       acpsdk.ToolKindRead,
+				Status:     acpsdk.ToolCallStatusInProgress,
+				Content:    wireItems,
+			},
+		},
+	})
+	startCall, ok := start.Data.(types.ToolCall)
+	if !ok {
+		t.Fatalf("start.Data = %T, want ToolCall", start.Data)
+	}
+	if len(startCall.Content) != 5 {
+		t.Fatalf("len(startCall.Content) = %d, want 5 (%#v)", len(startCall.Content), startCall.Content)
+	}
+	if startCall.Content[0].Text != "line 1\nline 2" {
+		t.Fatalf("content[0] = %#v", startCall.Content[0])
+	}
+	if startCall.Content[1].Text != "[Notes](file:///repo/notes.txt)" {
+		t.Fatalf("content[1] = %#v", startCall.Content[1])
+	}
+	if startCall.Content[2].Type != "image" || startCall.Content[2].Path != "data:image/png;base64,iVBORw0KGgo=" || startCall.Content[2].Text != "image" {
+		t.Fatalf("content[2] = %#v", startCall.Content[2])
+	}
+	if startCall.Content[3].Text != "[audio audio/mpeg]" {
+		t.Fatalf("content[3] = %#v", startCall.Content[3])
+	}
+	if startCall.Content[4].Text != "Terminal term-9" {
+		t.Fatalf("content[4] = %#v", startCall.Content[4])
+	}
+
+	// Trailing completion update with rawOutput="OK" and no content must NOT
+	// overwrite the previously emitted content (hasCallContent semantics).
+	done := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-read-res",
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+				RawOutput:  "OK",
+			},
+		},
+	})
+	doneCall, ok := done.Data.(types.ToolCall)
+	if !ok {
+		t.Fatalf("done.Data = %T, want ToolCall", done.Data)
+	}
+	if len(doneCall.Content) != 0 {
+		t.Fatalf("doneCall.Content = %#v, want empty so prior resource content is preserved", doneCall.Content)
+	}
+
+	// Empty/unrecognized ContentBlock leaves Content empty so rawOutput fallback still fires.
+	fallbackEv := conv.Convert(SessionUpdate{
+		Type:      UpdateTypeToolUpdate,
+		SessionID: "session-1",
+		Raw: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "call-empty-block",
+				Kind:       acpsdk.Ptr(acpsdk.ToolKindOther),
+				Status:     acpsdk.Ptr(acpsdk.ToolCallStatusCompleted),
+				Content:    []acpsdk.ToolCallContent{{Content: &acpsdk.ToolCallContentContent{}}},
+				RawOutput:  "fallback output",
+			},
+		},
+	})
+	fallbackCall, ok := fallbackEv.Data.(types.ToolCall)
+	if !ok || len(fallbackCall.Content) != 1 || fallbackCall.Content[0].Text != "fallback output" {
+		t.Fatalf("fallbackCall = %#v, want rawOutput fallback", fallbackCall)
+	}
+}
+
+func TestConvertToolCallContentImageBoundaryAndBase64Size(t *testing.T) {
+	exactLimit := strings.Repeat("A", maxACPInlineImageBase64Bytes)
+	gotExact := convertToolCallContent([]acpsdk.ToolCallContent{
+		acpsdk.ToolContent(acpsdk.ImageBlock(exactLimit, "IMAGE/PNG")),
+	})
+	if len(gotExact) != 1 || gotExact[0].Type != "image" || gotExact[0].Text != "image" || !strings.HasPrefix(gotExact[0].Path, "data:image/png;base64,") {
+		t.Fatalf("exact limit image = %#v, want inline image item", gotExact)
+	}
+
+	emptyBlob := convertToolCallContent([]acpsdk.ToolCallContent{
+		acpsdk.ToolContent(acpsdk.ResourceBlock(acpsdk.EmbeddedResourceResource{
+			BlobResourceContents: &acpsdk.BlobResourceContents{
+				Uri:      "file:///repo/empty.png",
+				MimeType: acpsdk.Ptr("image/png"),
+				Blob:     "",
+			},
+		})),
+	})
+	if len(emptyBlob) != 1 || emptyBlob[0].Type != "text" || emptyBlob[0].Text != "[resource file:///repo/empty.png image/png 0 bytes]" {
+		t.Fatalf("empty image blob = %#v", emptyBlob)
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want int
+	}{
+		{in: "", want: 0},
+		{in: "YQ==", want: 1},
+		{in: "YWI=", want: 2},
+		{in: "YWJj", want: 3},
+		{in: "YWJj\r\nZA==", want: 4},
+		{in: "YQ", want: 1},
+	} {
+		if got := base64DecodedByteCount(tc.in); got != tc.want {
+			t.Fatalf("base64DecodedByteCount(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
 }
