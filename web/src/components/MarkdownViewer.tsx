@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -23,6 +23,7 @@ import { scrollElementIntoCenter } from "../services/fileNavigation";
 
 const EMPTY_OUTLINE: ReturnType<typeof extractMarkdownOutline> = [];
 import { DiagramPreview } from "./DiagramPreview";
+import { ImagePreview } from "./ImagePreview";
 import {
   highlightCodeToHtml,
   renderHighlightedCodeWithMarks,
@@ -539,6 +540,8 @@ const markdownSanitizeSchema = {
   },
 };
 
+const MarkdownLinkContext = createContext(false);
+
 function MarkdownImage({
   src = "",
   alt = "",
@@ -546,6 +549,7 @@ function MarkdownImage({
   width,
   currentPath = "",
   root,
+  onFileClick,
 }: {
   src?: string;
   alt?: string;
@@ -553,12 +557,26 @@ function MarkdownImage({
   width?: number | string;
   currentPath?: string;
   root?: string;
+  onFileClick?: (path: string) => void;
 }) {
-  const [resolvedSrc, setResolvedSrc] = useState(() => {
-    const trimmed = src.trim();
-    return isDirectImageSrc(trimmed) ? trimmed : "";
-  });
+  const isInsideLink = useContext(MarkdownLinkContext);
+  const trimmedSrc = src.trim();
+  const isDirect = isDirectImageSrc(trimmedSrc);
+  const isExternal = isExternalHref(trimmedSrc);
+  const resolvedFilePath = useMemo(() => {
+    if (!trimmedSrc || isDirect) return "";
+    return resolveMarkdownHref(currentPath, trimmedSrc);
+  }, [currentPath, isDirect, trimmedSrc]);
+
+  const [resolvedSrc, setResolvedSrc] = useState(() => (
+    isDirect ? trimmedSrc : ""
+  ));
   const [loadFailed, setLoadFailed] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    setPreviewOpen(false);
+  }, [src, root, currentPath]);
 
   useEffect(() => {
     let cancelled = false;
@@ -566,13 +584,12 @@ function MarkdownImage({
     setLoadFailed(false);
 
     async function loadImage() {
-      const trimmedSrc = src.trim();
       if (!trimmedSrc) {
         setResolvedSrc("");
         return;
       }
 
-      if (isDirectImageSrc(trimmedSrc)) {
+      if (isDirect) {
         setResolvedSrc(trimmedSrc);
         return;
       }
@@ -583,12 +600,11 @@ function MarkdownImage({
       }
 
       try {
-        const resolvedPath = resolveMarkdownHref(currentPath, trimmedSrc);
-        if (!resolvedPath) {
+        if (!resolvedFilePath) {
           setResolvedSrc("");
           return;
         }
-        const blob = await fetchProofProtectedBlob({ rootId: root, path: resolvedPath });
+        const blob = await fetchProofProtectedBlob({ rootId: root, path: resolvedFilePath });
         if (cancelled) return;
         objectURL = URL.createObjectURL(blob);
         setResolvedSrc(objectURL);
@@ -607,11 +623,11 @@ function MarkdownImage({
         URL.revokeObjectURL(objectURL);
       }
     };
-  }, [currentPath, root, src]);
+  }, [isDirect, resolvedFilePath, root, trimmedSrc]);
 
   if (!resolvedSrc || loadFailed) {
     const fallbackText =
-      alt || title || (/^data:/i.test(src.trim()) ? "image" : src);
+      alt || title || (/^data:/i.test(trimmedSrc) ? "image" : src);
     return (
       <span
         style={{
@@ -625,14 +641,53 @@ function MarkdownImage({
     );
   }
 
+  const canOpenLocalFile = !isInsideLink && Boolean(onFileClick && resolvedFilePath);
+  const canOpenExternal = !isInsideLink && isExternal;
+  const canPreviewInline = !isInsideLink && !canOpenLocalFile && !canOpenExternal && Boolean(resolvedSrc);
+  const isInteractive = canOpenLocalFile || canOpenExternal || canPreviewInline;
+
+  const handleOpen = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    if (!isInteractive) return;
+    if (event.currentTarget.closest("a")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (canOpenLocalFile) {
+      onFileClick?.(resolvedFilePath);
+    } else if (canOpenExternal) {
+      openExternalURL(trimmedSrc);
+    } else if (canPreviewInline) {
+      setPreviewOpen(true);
+    }
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLImageElement>) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    handleOpen(event);
+  };
+
   return (
-    <img
-      src={resolvedSrc}
-      alt={alt}
-      title={title}
-      width={width}
-      onError={() => setLoadFailed(true)}
-    />
+    <>
+      <img
+        src={resolvedSrc}
+        alt={alt}
+        title={title || (isInteractive ? alt || resolvedFilePath || (canOpenExternal ? trimmedSrc : undefined) : undefined)}
+        width={width}
+        onError={() => setLoadFailed(true)}
+        onClick={isInteractive ? handleOpen : undefined}
+        onKeyDown={isInteractive ? handleKeyDown : undefined}
+        role={isInteractive ? "button" : undefined}
+        tabIndex={isInteractive ? 0 : undefined}
+        style={isInteractive ? { cursor: "pointer" } : undefined}
+      />
+      {previewOpen ? (
+        <ImagePreview
+          src={resolvedSrc}
+          alt={alt}
+          title={title || alt || undefined}
+          onClose={() => setPreviewOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -864,6 +919,9 @@ function MarkdownViewerInner({
   };
 
   const hasFileClick = Boolean(onFileClick);
+  const handleOpenFile = useCallback((path: string) => {
+    onFileClickRef.current?.(path);
+  }, []);
   // Component types must not change with each streamed chunk: that remounts
   // unchanged paragraphs, images, and code blocks instead of updating them.
   const markdownComponents = useMemo<NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>>(() => ({
@@ -899,6 +957,7 @@ function MarkdownViewerInner({
               width={width}
               currentPath={currentPath}
               root={root}
+              onFileClick={hasFileClick ? handleOpenFile : undefined}
             />
           ),
           a: ({ node: _node, href = "", children, ...props }: any) => {
@@ -919,7 +978,9 @@ function MarkdownViewerInner({
                       : undefined
                   }
                 >
-                  {children}
+                  <MarkdownLinkContext.Provider value={true}>
+                    {children}
+                  </MarkdownLinkContext.Provider>
                 </a>
               );
             }
@@ -936,7 +997,9 @@ function MarkdownViewerInner({
                 style={{ color: "var(--accent-color)", cursor: "pointer" }}
                 {...props}
               >
-                {children}
+                <MarkdownLinkContext.Provider value={true}>
+                  {children}
+                </MarkdownLinkContext.Provider>
               </a>
             );
           },
@@ -1069,7 +1132,7 @@ function MarkdownViewerInner({
               />
             );
           },
-  }), [currentPath, headingsByLine, hasFileClick, root]);
+  }), [currentPath, headingsByLine, hasFileClick, handleOpenFile, root]);
 
   const renderedMarkdown = useMemo(() => (
     <ReactMarkdown

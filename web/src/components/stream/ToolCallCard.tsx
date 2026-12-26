@@ -3,7 +3,9 @@ import { bootstrapService } from "../../services/bootstrap";
 import { fetchProofProtectedBlob } from "../../services/file";
 import { sessionService, type ToolCall, type ToolCallContentItem, type ToolCallLocation } from "../../services/session";
 import { MarkdownViewer } from "../MarkdownViewer";
-import { isSafeDataImageUrl } from "../markdownLinks";
+import { ImagePreview } from "../ImagePreview";
+import { isExternalHref, isSafeDataImageUrl } from "../markdownLinks";
+import { openExternalURL } from "../../services/platformNavigation";
 import {
   countHighlightOccurrences,
   SearchHighlightedText,
@@ -658,6 +660,7 @@ function ToolCallImage({
   displayPath,
   isDirectUrl,
   rootId,
+  onFileClick,
   onImageLoad,
 }: {
   src: string;
@@ -665,10 +668,16 @@ function ToolCallImage({
   displayPath?: string;
   isDirectUrl: boolean;
   rootId?: string | null;
+  onFileClick?: (path: string) => void;
   onImageLoad?: () => void;
 }) {
   const [resolvedSrc, setResolvedSrc] = useState(() => (isDirectUrl ? src : ""));
   const [loadFailed, setLoadFailed] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    setPreviewOpen(false);
+  }, [isDirectUrl, rootId, src]);
 
   useEffect(() => {
     let cancelled = false;
@@ -727,19 +736,58 @@ function ToolCallImage({
     );
   }
 
+  const canOpenLocalFile = !isDirectUrl && Boolean(onFileClick && src);
+  const canOpenExternal = isDirectUrl && isExternalHref(src);
+  const canPreviewInline = !canOpenLocalFile && !canOpenExternal && Boolean(resolvedSrc);
+  const isInteractive = canOpenLocalFile || canOpenExternal || canPreviewInline;
+
+  const handleOpen = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    if (!isInteractive) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (canOpenLocalFile) {
+      onFileClick?.(src);
+    } else if (canOpenExternal) {
+      openExternalURL(src);
+    } else if (canPreviewInline) {
+      setPreviewOpen(true);
+    }
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLImageElement>) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    handleOpen(event);
+  };
+
   return (
-    <img
-      src={resolvedSrc}
-      alt={alt || displayPath || ""}
-      onError={() => setLoadFailed(true)}
-      onLoad={onImageLoad}
-      style={{
-        display: "block",
-        maxWidth: "100%",
-        height: "auto",
-        borderRadius: "8px",
-      }}
-    />
+    <>
+      <img
+        src={resolvedSrc}
+        alt={alt || displayPath || ""}
+        title={isInteractive ? alt || displayPath || (canOpenExternal ? src : undefined) : undefined}
+        onError={() => setLoadFailed(true)}
+        onLoad={onImageLoad}
+        onClick={isInteractive ? handleOpen : undefined}
+        onKeyDown={isInteractive ? handleKeyDown : undefined}
+        role={isInteractive ? "button" : undefined}
+        tabIndex={isInteractive ? 0 : undefined}
+        style={{
+          display: "block",
+          maxWidth: "100%",
+          height: "auto",
+          borderRadius: "8px",
+          cursor: isInteractive ? "pointer" : undefined,
+        }}
+      />
+      {previewOpen ? (
+        <ImagePreview
+          src={resolvedSrc}
+          alt={alt || displayPath || ""}
+          title={alt || displayPath || undefined}
+          onClose={() => setPreviewOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -1474,6 +1522,7 @@ export const ToolCallCard = memo(function ToolCallCard({
                         displayPath={section.displayPath}
                         isDirectUrl={section.isDirectUrl}
                         rootId={rootId}
+                        onFileClick={onFileClick}
                         onImageLoad={() => layoutAdjustRef.current?.()}
                       />
                     </div>

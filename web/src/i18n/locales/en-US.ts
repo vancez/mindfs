@@ -82,6 +82,7 @@ export const enUS = {
   "common.cancel": "Cancel",
   "diagram.expand": "Enlarge diagram",
   "diagram.preview": "Diagram preview",
+  "image.preview": "Image preview",
   "diagram.zoomIn": "Zoom in",
   "diagram.zoomOut": "Zoom out",
   "diagram.reset": "Reset to fit screen",

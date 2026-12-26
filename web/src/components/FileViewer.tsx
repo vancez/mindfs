@@ -585,6 +585,11 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
 
   const relatedSessions = normalizeRelatedSessions((file as any).file_meta);
   const visibleRelatedSessions = relatedSessions.slice(0, isMobile ? 2 : 3);
+  const isImage = Boolean(
+    file.mime?.startsWith("image/") ||
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif"].includes(ext.toLowerCase()),
+  );
+  const fillsViewport = documentPreviewKind === "powerpoint" || isImage;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, background: "transparent" }}>
@@ -705,14 +710,14 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
         </div>
       )}
 
-      {editSession ? <FileEditor key={editKey} actionsTarget={editorActions} store={editStore} editKey={editKey} session={editSession} isVisible={isVisible} onFileUpdated={onFileUpdated} onFileSaved={onFileSaved} onExitError={(error) => showToast(error, false)} /> : <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflow: documentPreviewKind === "powerpoint" ? "hidden" : "auto", position: "relative", WebkitOverflowScrolling: "touch" }}>
-        <div style={{ minWidth: "100%", height: documentPreviewKind === "powerpoint" ? "100%" : undefined, display: "block", background: "transparent" }}>
+      {editSession ? <FileEditor key={editKey} actionsTarget={editorActions} store={editStore} editKey={editKey} session={editSession} isVisible={isVisible} onFileUpdated={onFileUpdated} onFileSaved={onFileSaved} onExitError={(error) => showToast(error, false)} /> : <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflow: fillsViewport ? "hidden" : "auto", position: "relative", WebkitOverflowScrolling: "touch" }}>
+        <div style={{ minWidth: "100%", height: fillsViewport ? "100%" : undefined, display: isImage ? "flex" : "block", flexDirection: isImage ? "column" : undefined, background: "transparent" }}>
           {isVideo && file.root ? (
             <VideoViewer key={`${file.root}:${file.path}`} root={file.root} path={file.path} />
           ) : documentPreviewKind ? (
             <DocumentViewer key={`${file.root || ""}:${file.path}`} path={file.path} root={file.root} kind={documentPreviewKind} />
-          ) : file.mime?.startsWith("image/") || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(ext.toLowerCase()) ? (
-            <div style={{ padding: "24px 16px" }}><ImageViewer path={file.path} root={file.root} /></div>
+          ) : isImage ? (
+            <ImageViewer path={file.path} root={file.root} />
           ) : file.encoding === "binary" ? (
             <div style={{ padding: "24px 16px" }}><BinaryViewer /></div>
           ) : usesMarkdownViewer ? (

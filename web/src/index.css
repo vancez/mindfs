@@ -1046,6 +1046,20 @@ body[data-plugin-theme="1"] [data-slot="drawer-content"] {
   box-shadow: 0 12px 24px rgba(31, 37, 48, 0.08);
 }
 
+.markdown-viewer img[role="button"] {
+  cursor: pointer;
+  transition: box-shadow 0.15s ease;
+}
+
+.markdown-viewer img[role="button"]:hover {
+  box-shadow: 0 14px 28px rgba(31, 37, 48, 0.14);
+}
+
+.markdown-viewer img[role="button"]:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
 .markdown-viewer .katex-display {
   margin: 1em 0;
   overflow-x: auto;

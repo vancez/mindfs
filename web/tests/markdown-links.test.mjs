@@ -153,6 +153,70 @@ test("allows data:image and blob: URLs on img src while still blocking unsafe da
 
   const dataHrefHtml = renderMarkdownWithFileClick(`[link](${pngData})`);
   assert.doesNotMatch(dataHrefHtml, /data:image/i);
+  assert.match(mdImgHtml, /<img[^>]*role="button"[^>]*tabindex="0"[^>]*style="cursor:pointer"/);
+  assert.match(blobImgHtml, /<img[^>]*role="button"[^>]*tabindex="0"[^>]*style="cursor:pointer"/);
+  assert.doesNotMatch(mdImgHtml, /title="data:image/i);
+});
+
+test("standalone markdown images are clickable while images inside links defer to the link", () => {
+  const standaloneExternal = renderMarkdownWithFileClick("![desktop](https://example.com/desktop.webp)");
+  assert.match(
+    standaloneExternal,
+    /<img[^>]*src="https:\/\/example\.com\/desktop\.webp"[^>]*role="button"[^>]*tabindex="0"[^>]*style="cursor:pointer"/,
+    `expected interactive standalone external image, got: ${standaloneExternal}`,
+  );
+
+  const linkedExternal = renderMarkdownWithFileClick(
+    "[![desktop](https://example.com/desktop.webp)](https://example.com/docs)",
+  );
+  assert.match(linkedExternal, /<a href="https:\/\/example\.com\/docs"/);
+  assert.doesNotMatch(
+    linkedExternal,
+    /<img[^>]*role="button"/,
+    `image inside external link must not become a nested button: ${linkedExternal}`,
+  );
+
+  const linkedInline = renderMarkdownWithFileClick(
+    "[![inline](data:image/png;base64,iVBORw0KGgo=)](README.md)",
+  );
+  assert.match(linkedInline, /<a href="#"[^>]*style="[^"]*cursor:pointer/);
+  assert.doesNotMatch(
+    linkedInline,
+    /<img[^>]*role="button"/,
+    `inline image inside local link must not become a nested button: ${linkedInline}`,
+  );
+
+  const linkedLocal = renderMarkdownWithFileClick(
+    "[![desktop](https://example.com/desktop.webp)](README.md)",
+  );
+  assert.match(linkedLocal, /<a href="#"[^>]*style="[^"]*cursor:pointer/);
+  assert.doesNotMatch(
+    linkedLocal,
+    /<img[^>]*role="button"/,
+    `image inside local link must not become a nested button: ${linkedLocal}`,
+  );
+
+  const markdownViewer = readFileSync(new URL("../src/components/MarkdownViewer.tsx", import.meta.url), "utf8");
+  const btwDrawer = readFileSync(new URL("../src/components/BTWDrawer.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  assert.match(
+    markdownViewer,
+    /<MarkdownImage[\s\S]*?onFileClick=\{hasFileClick \? handleOpenFile : undefined\}/,
+    "MarkdownViewer should pass onFileClick into MarkdownImage",
+  );
+  assert.match(
+    markdownViewer,
+    /if \(canOpenLocalFile\) \{\s*onFileClick\?\.\(resolvedFilePath\);/,
+    "MarkdownImage click should open resolved local image files via onFileClick",
+  );
+  assert.match(
+    markdownViewer,
+    /else if \(canPreviewInline\) \{\s*setPreviewOpen\(true\);/,
+    "MarkdownImage click should open inline images in ImagePreview",
+  );
+  assert.match(btwDrawer, /<MarkdownViewer[\s\S]*?onFileClick=\{onFileClick\}/);
+  assert.match(app, /<BTWDrawer[\s\S]*?onFileClick=\{handleBTWDrawerFileClick\}/);
 });
 
 test("session markdown file links open directly without switching sidebar to related files", () => {

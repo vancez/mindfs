@@ -60,6 +60,7 @@ type BTWDrawerProps = {
   onMergeToMain: (sessionKey: string) => Promise<void> | void;
   onDelete: (sessionKey: string) => Promise<void> | void;
   onOpenAsSession?: (sessionKey: string) => void;
+  onFileClick?: (path: string) => void;
 };
 
 export function BTWDrawer({
@@ -73,6 +74,7 @@ export function BTWDrawer({
   onMergeToMain,
   onDelete,
   onOpenAsSession,
+  onFileClick,
 }: BTWDrawerProps) {
   const { t } = useI18n();
   const [followUp, setFollowUp] = useState("");
@@ -514,6 +516,7 @@ export function BTWDrawer({
                   <MarkdownViewer
                     content={item.content || ""}
                     root={rootId || undefined}
+                    onFileClick={onFileClick}
                   />
                 </div>
               );

@@ -14346,6 +14346,32 @@ export function App({ onGoHome }: AppProps) {
     void actionHandlersRef.current.open({ path: trimmed, root });
   }, []);
 
+  const handleBTWDrawerFileClick = useCallback((path: string) => {
+    const trimmed = String(path || "").trim();
+    if (!trimmed) return;
+    const targetRoot =
+      activeBTWDrawerTargetRef.current?.rootId ||
+      currentRootIdRef.current;
+    if (!targetRoot) return;
+    const btwSessionKey = String(
+      activeBTWDrawerTargetRef.current?.sessionKey || "",
+    ).trim();
+    setActiveBTWDrawerTarget(null);
+    if (btwSessionKey) {
+      const cached =
+        sessionCacheRef.current[rootSessionKey(targetRoot, btwSessionKey)];
+      setSessionReturnTarget({
+        rootId: targetRoot,
+        sessionKey: btwSessionKey,
+        sessionName: String(cached?.name || "").trim() || undefined,
+        mode: "main",
+        viewport: null,
+        nonce: ++sessionReturnNonceRef.current,
+      });
+    }
+    void actionHandlersRef.current.open({ path: trimmed, root: targetRoot });
+  }, [rootSessionKey]);
+
   const handleReturnToSession = useCallback(() => {
     const target = sessionReturnTargetRef.current;
     if (!target) return;
@@ -18407,6 +18433,7 @@ export function App({ onGoHome }: AppProps) {
         onMergeToMain={handleMergeBTWToMain}
         onDelete={handleDeleteBTW}
         onOpenAsSession={handleOpenBTWSession}
+        onFileClick={handleBTWDrawerFileClick}
       />
       <HandoffPackDialog
         session={handoffPackSession}

@@ -80,6 +80,7 @@ export const zhCN = {
   "common.cancel": "取消",
   "diagram.expand": "放大查看",
   "diagram.preview": "图表预览",
+  "image.preview": "图片预览",
   "diagram.zoomIn": "放大",
   "diagram.zoomOut": "缩小",
   "diagram.reset": "重置为适合屏幕",

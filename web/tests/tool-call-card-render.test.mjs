@@ -83,6 +83,11 @@ test("buildDetailSections and ToolCallCard render direct http(s), data:image, an
     assert.ok(html.includes(`src="${item.path}"`), `expected src=${item.path} in ${html}`);
     assert.ok(html.includes(`alt="${item.text}"`), `expected alt=${item.text} in ${html}`);
     assert.match(html, /max-width:\s*100%/i);
+    assert.match(html, /<img[^>]*role="button"[^>]*tabindex="0"/);
+    assert.match(html, /cursor:\s*pointer/i);
+    if (item.path.startsWith("data:")) {
+      assert.doesNotMatch(html, /title="data:image/i);
+    }
   }
 });
 
