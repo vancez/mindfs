@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -490,4 +492,504 @@ func TestCodexAskUserAnswerValuesSplitsSelectionsAndCustomText(t *testing.T) {
 			t.Fatalf("codexAskUserAnswerValues(%q) = %q, want %q", tc.value, got, tc.want)
 		}
 	}
+}
+
+func TestMapMcpToolCallRendersResultAndStructuredContent(t *testing.T) {
+	t.Run("content blocks text and image", func(t *testing.T) {
+		var item codexsdk.McpToolCallItem
+		raw := `{"id":"mcp-1","server":"docs","tool":"search_docs","arguments":{"q":"codex"},"result":{"content":[{"type":"text","text":"match 1"},{"type":"image","data":"AAAA","mimeType":"image/png"}]},"status":"completed"}`
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := mapToolItem(&item, false)
+		if !ok {
+			t.Fatal("mapToolItem returned false")
+		}
+		if got.Title != "search_docs" || got.Status != "complete" || got.RawType != "mcpToolCall" {
+			t.Fatalf("tool call = %#v", got)
+		}
+		if got.Meta["input"] != `{"q":"codex"}` {
+			t.Fatalf("meta.input = %#v, want arguments JSON", got.Meta["input"])
+		}
+		if len(got.Content) != 2 {
+			t.Fatalf("content = %#v, want 2 items", got.Content)
+		}
+		if got.Content[0].Type != "text" || got.Content[0].Text != "match 1" {
+			t.Fatalf("content[0] = %#v", got.Content[0])
+		}
+		if got.Content[1].Type != "image" || got.Content[1].Path != "data:image/png;base64,AAAA" || got.Content[1].Text != "image" {
+			t.Fatalf("content[1] = %#v", got.Content[1])
+		}
+	})
+
+	t.Run("plain string and structuredContent", func(t *testing.T) {
+		var item codexsdk.McpToolCallItem
+		raw := `{"id":"mcp-2","server":"api","tool":"status","result":{"content":"healthy","structuredContent":{"ok":true,"count":3}},"status":"completed"}`
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := mapToolItem(&item, false)
+		if !ok {
+			t.Fatal("mapToolItem returned false")
+		}
+		if len(got.Content) != 2 {
+			t.Fatalf("content = %#v, want 2 items", got.Content)
+		}
+		if got.Content[0].Type != "text" || got.Content[0].Text != "healthy" {
+			t.Fatalf("content[0] = %#v", got.Content[0])
+		}
+		wantJSON := "{\n  \"count\": 3,\n  \"ok\": true\n}"
+		if got.Content[1].Type != "text" || got.Content[1].Text != wantJSON {
+			t.Fatalf("content[1] = %#v, want %q", got.Content[1], wantJSON)
+		}
+	})
+
+	t.Run("error preserved", func(t *testing.T) {
+		var item codexsdk.McpToolCallItem
+		raw := `{"id":"mcp-3","server":"api","tool":"fail","error":{"message":"boom"},"status":"failed"}`
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := mapToolItem(&item, false)
+		if !ok {
+			t.Fatal("mapToolItem returned false")
+		}
+		if got.Status != "failed" || len(got.Content) != 1 || got.Content[0].Text != "boom" {
+			t.Fatalf("tool call = %#v", got)
+		}
+	})
+
+	t.Run("truncates text over 32KiB", func(t *testing.T) {
+		longText := strings.Repeat("a", 32*1024) + "你好world"
+		got, ok := mapToolItem(&codexsdk.McpToolCallItem{
+			ID:     "mcp-4",
+			Server: "docs",
+			Tool:   "read_big",
+			Status: codextypes.McpToolCallStatusCompleted,
+			Result: &codexsdk.McpToolCallResult{
+				Content: []any{map[string]any{"type": "text", "text": longText}},
+			},
+		}, false)
+		if !ok {
+			t.Fatal("mapToolItem returned false")
+		}
+		want := strings.Repeat("a", 32*1024) + "\n… [truncated 7 chars]"
+		if len(got.Content) != 1 {
+			t.Fatalf("content = %#v, want 1 item", got.Content)
+		}
+		if got.Content[0].Text != want {
+			t.Fatalf("truncated len=%d, want len=%d", len(got.Content[0].Text), len(want))
+		}
+	})
+
+	t.Run("truncates on UTF-8 rune boundary", func(t *testing.T) {
+		// 32766 ASCII bytes + 3-byte rune '中' (crosses 32768) + '文'
+		longText := strings.Repeat("x", 32*1024-2) + "中文"
+		got, ok := mapToolItem(&codexsdk.McpToolCallItem{
+			ID:     "mcp-5",
+			Server: "docs",
+			Tool:   "utf8_big",
+			Status: codextypes.McpToolCallStatusCompleted,
+			Result: &codexsdk.McpToolCallResult{
+				Content: longText,
+			},
+		}, false)
+		if !ok || len(got.Content) != 1 {
+			t.Fatalf("tool call = %#v", got)
+		}
+		want := strings.Repeat("x", 32*1024-2) + "\n… [truncated 2 chars]"
+		if got.Content[0].Text != want {
+			t.Fatalf("got suffix %q, want %q", got.Content[0].Text[len(got.Content[0].Text)-30:], "\n… [truncated 2 chars]")
+		}
+	})
+}
+
+func TestMapToolItemImageView(t *testing.T) {
+	t.Run("workspace path", func(t *testing.T) {
+		item := &codexsdk.ImageViewItem{
+			ID:   "img-1",
+			Type: "imageView",
+			Path: "docs/screenshot.png",
+		}
+		if !isToolItem(item) {
+			t.Fatal("isToolItem(ImageViewItem) = false, want true")
+		}
+		got, ok := mapToolItem(item, false)
+		if !ok {
+			t.Fatal("mapToolItem(ImageViewItem) returned false")
+		}
+		if got.CallID != "img-1" || got.Kind != agenttypes.ToolKindRead || got.Title != "screenshot.png" || got.Status != "complete" || got.RawType != "imageView" {
+			t.Fatalf("tool call = %#v", got)
+		}
+		if len(got.Content) != 1 || got.Content[0].Type != "image" || got.Content[0].Path != "docs/screenshot.png" || got.Content[0].Text != "image" {
+			t.Fatalf("content = %#v", got.Content)
+		}
+		if len(got.Locations) != 1 || got.Locations[0].Path != "docs/screenshot.png" {
+			t.Fatalf("locations = %#v", got.Locations)
+		}
+	})
+
+	t.Run("url fallback", func(t *testing.T) {
+		got, ok := mapToolItem(&codexsdk.ImageViewItem{
+			ID:   "img-2",
+			Type: "imageView",
+			URL:  "https://example.com/assets/diagram.webp?v=2",
+		}, true)
+		if !ok {
+			t.Fatal("mapToolItem(ImageViewItem) returned false")
+		}
+		if got.Title != "diagram.webp" || got.Status != "running" {
+			t.Fatalf("tool call = %#v", got)
+		}
+		if len(got.Content) != 1 || got.Content[0].Type != "image" || got.Content[0].Path != "https://example.com/assets/diagram.webp?v=2" || got.Content[0].Text != "image" {
+			t.Fatalf("content = %#v", got.Content)
+		}
+	})
+
+	t.Run("data url uses image title", func(t *testing.T) {
+		got, ok := mapToolItem(&codexsdk.ImageViewItem{
+			ID:   "img-3",
+			Type: "imageView",
+			URL:  "data:image/png;base64,AAAA",
+		}, false)
+		if !ok {
+			t.Fatal("mapToolItem(ImageViewItem) returned false")
+		}
+		if got.Title != "image" {
+			t.Fatalf("title = %q, want image", got.Title)
+		}
+		if len(got.Content) != 1 || got.Content[0].Type != "image" || got.Content[0].Path != "data:image/png;base64,AAAA" {
+			t.Fatalf("content = %#v", got.Content)
+		}
+	})
+}
+
+func TestHandleNonToolItemIgnoresReviewModeAndUserMessageWithoutCard(t *testing.T) {
+	s := &session{}
+	var updates []agenttypes.Event
+	s.OnUpdate(func(event agenttypes.Event) {
+		updates = append(updates, event)
+	})
+
+	for _, item := range []codexsdk.ThreadItem{
+		&codexsdk.EnteredReviewModeItem{ID: "rev-1", Type: "enteredReviewMode"},
+		&codexsdk.ExitedReviewModeItem{ID: "rev-2", Type: "exitedReviewMode"},
+		&codexsdk.UserMessageItem{ID: "usr-1", Type: "userMessage", Text: "hello"},
+	} {
+		if _, mapped := mapToolItem(item, false); mapped {
+			t.Fatalf("mapToolItem(%T) unexpectedly produced a tool card", item)
+		}
+		if !s.handleNonToolItem(item, false) {
+			t.Fatalf("handleNonToolItem(%T) = false, want true", item)
+		}
+	}
+	if len(updates) != 0 {
+		t.Fatalf("updates = %#v, want no emitted cards", updates)
+	}
+}
+
+func TestCodexBackgroundTerminalsTrackPollAndSettle(t *testing.T) {
+	var listCalls atomic.Int32
+	var allowClear atomic.Bool
+
+	exec := &closeSessionRPCExec{call: func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method != "thread/backgroundTerminals/list" {
+			t.Fatalf("unexpected RPC method: %s", method)
+		}
+		if params["threadId"] != "thread-bg-1" {
+			t.Fatalf("threadId = %v, want thread-bg-1", params["threadId"])
+		}
+		call := listCalls.Add(1)
+		if !allowClear.Load() {
+			if cursor, _ := params["cursor"].(string); cursor == "" {
+				return json.RawMessage(`{"data":[{"itemId":"cmd-bg-1","processId":"proc-1","command":"npm run dev --port 3000","cwd":"/repo","osPid":4242}],"nextCursor":"page-2"}`), nil
+			}
+			if params["cursor"] != "page-2" {
+				t.Fatalf("cursor = %v, want page-2", params["cursor"])
+			}
+			return json.RawMessage(`{"data":[{"itemId":"cmd-bg-2","processId":"proc-2","command":"` + strings.Repeat("z", 140) + `"}]}`), nil
+		}
+		_ = call
+		return json.RawMessage(`{"data":[]}`), nil
+	}}
+	client := codexsdk.NewCodexWithExec(exec, codexsdk.CodexOptions{})
+	s := &session{
+		client:         client,
+		threadID:       "thread-bg-1",
+		sessionKey:     "sess-bg-1",
+		bgPollInterval: 10 * time.Millisecond,
+	}
+	defer s.Close()
+
+	var (
+		mu      sync.Mutex
+		updates []agenttypes.Event
+	)
+	settledCh := make(chan struct{}, 1)
+	s.OnUpdate(func(event agenttypes.Event) {
+		mu.Lock()
+		updates = append(updates, event)
+		mu.Unlock()
+		if event.Type == agenttypes.EventTypeBackgroundTasks {
+			if bg, ok := event.Data.(agenttypes.BackgroundTasksUpdate); ok && len(bg.Tasks) == 0 {
+				select {
+				case settledCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	})
+
+	events := make(chan codextypes.ThreadEvent, 3)
+	events <- &codextypes.ItemStartedEvent{
+		Type: "item.started",
+		Item: &codextypes.CommandExecutionItem{
+			ID:      "cmd-bg-1",
+			Type:    "commandExecution",
+			Command: "npm run dev --port 3000",
+			Source:  "unifiedExecStartup",
+			Status:  codextypes.CommandExecutionStatusInProgress,
+		},
+	}
+	events <- &codextypes.TurnCompletedEvent{Type: "turn.completed"}
+	close(events)
+
+	if err := s.handleStreamedEvents(events); err != nil {
+		t.Fatalf("handleStreamedEvents: %v", err)
+	}
+
+	var tracker agenttypes.BackgroundTaskTracker = s
+	if !tracker.HasBackgroundTasks() {
+		t.Fatal("HasBackgroundTasks() = false, want true")
+	}
+	tasks := tracker.BackgroundTasks()
+	if len(tasks) != 2 {
+		t.Fatalf("BackgroundTasks() = %#v, want 2 tasks", tasks)
+	}
+	if tasks[0].TaskID != "proc-1" || tasks[0].ToolUseID != "cmd-bg-1" || tasks[0].TaskType != "backgroundTerminal" || tasks[0].Description != "npm run dev --port 3000" {
+		t.Fatalf("tasks[0] = %#v", tasks[0])
+	}
+	if tasks[1].TaskID != "proc-2" || tasks[1].ToolUseID != "cmd-bg-2" || !strings.HasSuffix(tasks[1].Description, "...") || len([]rune(tasks[1].Description)) != 123 {
+		t.Fatalf("tasks[1] = %#v", tasks[1])
+	}
+
+	// Verify the commandExecution card was marked backgrounded and kept running (not complete).
+	mu.Lock()
+	var sawBgToolUpdate, sawInitialBgEvent, sawDone bool
+	for _, ev := range updates {
+		switch ev.Type {
+		case agenttypes.EventTypeToolUpdate:
+			tc, ok := ev.Data.(agenttypes.ToolCall)
+			if ok && tc.CallID == "cmd-bg-1" {
+				if tc.Status != "running" {
+					mu.Unlock()
+					t.Fatalf("commandExecution status = %q, want running", tc.Status)
+				}
+				if tc.Meta["backgrounded"] == true && tc.Meta["backgroundTaskId"] == "proc-1" {
+					sawBgToolUpdate = true
+				}
+			}
+		case agenttypes.EventTypeBackgroundTasks:
+			bg, ok := ev.Data.(agenttypes.BackgroundTasksUpdate)
+			if ok && len(bg.Tasks) == 2 {
+				sawInitialBgEvent = true
+			}
+		case agenttypes.EventTypeMessageDone:
+			sawDone = true
+		}
+	}
+	mu.Unlock()
+	if !sawBgToolUpdate {
+		t.Fatal("expected tool_update marking cmd-bg-1 as backgrounded with backgroundTaskId=proc-1")
+	}
+	if !sawInitialBgEvent {
+		t.Fatal("expected initial EventTypeBackgroundTasks snapshot")
+	}
+	if !sawDone {
+		t.Fatal("expected EventTypeMessageDone")
+	}
+
+	// Allow list RPC to return empty and wait for poller to settle and emit empty snapshot.
+	allowClear.Store(true)
+	select {
+	case <-settledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background terminals to settle")
+	}
+	if tracker.HasBackgroundTasks() {
+		t.Fatalf("HasBackgroundTasks() = true after settle, tasks = %#v", tracker.BackgroundTasks())
+	}
+	if got := tracker.BackgroundTasks(); len(got) != 0 {
+		t.Fatalf("BackgroundTasks() = %#v, want empty", got)
+	}
+}
+
+func TestCodexBackgroundTerminalsDegradesQuietlyOnRPCError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "method not found", err: &codexsdk.RPCError{Code: -32601, Message: "Method not found"}},
+		{name: "generic error", err: errors.New("experimental api disabled")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &closeSessionRPCExec{call: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+				if method != "thread/backgroundTerminals/list" {
+					t.Fatalf("unexpected RPC method: %s", method)
+				}
+				return nil, tc.err
+			}}
+			client := codexsdk.NewCodexWithExec(exec, codexsdk.CodexOptions{})
+			s := &session{
+				client:         client,
+				threadID:       "thread-err-1",
+				sessionKey:     "sess-err-1",
+				bgPollInterval: 10 * time.Millisecond,
+			}
+			defer s.Close()
+
+			var updates []agenttypes.Event
+			s.OnUpdate(func(event agenttypes.Event) {
+				updates = append(updates, event)
+			})
+
+			events := make(chan codextypes.ThreadEvent, 2)
+			events <- &codextypes.ItemStartedEvent{
+				Type: "item.started",
+				Item: &codextypes.CommandExecutionItem{
+					ID:      "cmd-1",
+					Type:    "commandExecution",
+					Command: "sleep 60",
+					Source:  "unifiedExecStartup",
+					Status:  codextypes.CommandExecutionStatusInProgress,
+				},
+			}
+			events <- &codextypes.TurnCompletedEvent{Type: "turn.completed"}
+			close(events)
+
+			if err := s.handleStreamedEvents(events); err != nil {
+				t.Fatalf("handleStreamedEvents failed on RPC error: %v", err)
+			}
+			if s.HasBackgroundTasks() {
+				t.Fatal("HasBackgroundTasks() = true, want false on RPC error")
+			}
+			var sawDone bool
+			for _, ev := range updates {
+				if ev.Type == agenttypes.EventTypeBackgroundTasks {
+					t.Fatalf("unexpected background_tasks event on RPC error: %#v", ev)
+				}
+				if ev.Type == agenttypes.EventTypeMessageDone {
+					sawDone = true
+				}
+			}
+			if !sawDone {
+				t.Fatal("expected turn to complete with EventTypeMessageDone despite RPC error")
+			}
+		})
+	}
+}
+
+func TestCodexBackgroundTerminalsSkipsCompletedUnifiedExecAndStopsOnCancelOrClose(t *testing.T) {
+	t.Run("completed command does not query list", func(t *testing.T) {
+		var listCalls atomic.Int32
+		exec := &closeSessionRPCExec{call: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			listCalls.Add(1)
+			return json.RawMessage(`{"data":[]}`), nil
+		}}
+		client := codexsdk.NewCodexWithExec(exec, codexsdk.CodexOptions{})
+		s := &session{client: client, threadID: "thread-done-1", sessionKey: "sess-done-1"}
+
+		events := make(chan codextypes.ThreadEvent, 3)
+		events <- &codextypes.ItemStartedEvent{
+			Type: "item.started",
+			Item: &codextypes.CommandExecutionItem{
+				ID:      "cmd-fast",
+				Type:    "commandExecution",
+				Command: "echo hi",
+				Source:  "unifiedExecStartup",
+				Status:  codextypes.CommandExecutionStatusInProgress,
+			},
+		}
+		events <- &codextypes.ItemCompletedEvent{
+			Type: "item.completed",
+			Item: &codextypes.CommandExecutionItem{
+				ID:      "cmd-fast",
+				Type:    "commandExecution",
+				Command: "echo hi",
+				Source:  "unifiedExecStartup",
+				Status:  codextypes.CommandExecutionStatusCompleted,
+			},
+		}
+		events <- &codextypes.TurnCompletedEvent{Type: "turn.completed"}
+		close(events)
+
+		if err := s.handleStreamedEvents(events); err != nil {
+			t.Fatalf("handleStreamedEvents: %v", err)
+		}
+		if listCalls.Load() != 0 {
+			t.Fatalf("listCalls = %d, want 0", listCalls.Load())
+		}
+	})
+
+	t.Run("cancel and close stop polling", func(t *testing.T) {
+		var listCalls atomic.Int32
+		polledCh := make(chan struct{}, 1)
+		exec := &closeSessionRPCExec{call: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			if listCalls.Add(1) >= 2 {
+				select {
+				case polledCh <- struct{}{}:
+				default:
+				}
+			}
+			return json.RawMessage(`{"data":[{"itemId":"cmd-keep","processId":"proc-keep","command":"tail -f /dev/null"}]}`), nil
+		}}
+		client := codexsdk.NewCodexWithExec(exec, codexsdk.CodexOptions{})
+		s := &session{
+			client:         client,
+			threadID:       "thread-stop-1",
+			sessionKey:     "sess-stop-1",
+			bgPollInterval: 10 * time.Millisecond,
+		}
+
+		events := make(chan codextypes.ThreadEvent, 2)
+		events <- &codextypes.ItemStartedEvent{
+			Type: "item.started",
+			Item: &codextypes.CommandExecutionItem{
+				ID:      "cmd-keep",
+				Type:    "commandExecution",
+				Command: "tail -f /dev/null",
+				Source:  "unifiedExecStartup",
+				Status:  codextypes.CommandExecutionStatusInProgress,
+			},
+		}
+		events <- &codextypes.TurnCompletedEvent{Type: "turn.completed"}
+		close(events)
+
+		if err := s.handleStreamedEvents(events); err != nil {
+			t.Fatalf("handleStreamedEvents: %v", err)
+		}
+		select {
+		case <-polledCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected background poller to run")
+		}
+
+		if err := s.CancelCurrentTurn(); err != nil {
+			t.Fatalf("CancelCurrentTurn: %v", err)
+		}
+		time.Sleep(35 * time.Millisecond)
+		afterCancel := listCalls.Load()
+		time.Sleep(35 * time.Millisecond)
+		if listCalls.Load() != afterCancel {
+			t.Fatalf("poller continued after CancelCurrentTurn: %d -> %d", afterCancel, listCalls.Load())
+		}
+
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if s.HasBackgroundTasks() {
+			t.Fatal("HasBackgroundTasks() = true after Close, want false")
+		}
+	})
 }

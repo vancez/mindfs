@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mindfs/server/internal/agent/logs"
 	"mindfs/server/internal/agent/providermodels"
@@ -222,12 +224,20 @@ type session struct {
 	questionMu    sync.Mutex
 	questionWaits map[string]chan codexAskUserAnswerResult
 
+	bgMu           sync.Mutex
+	bgTasks        []types.BackgroundTask
+	bgPollCancel   context.CancelFunc
+	bgPollGen      uint64
+	bgPollInterval time.Duration
+	bgRPCTimeout   time.Duration
+
 	steerFn func(ctx context.Context, content string) error
 }
 
 var (
 	_ types.Steerer                 = (*session)(nil)
 	_ types.SteerCapabilityReporter = (*session)(nil)
+	_ types.BackgroundTaskTracker   = (*session)(nil)
 )
 
 type codexAskUserAnswerResult struct {
@@ -239,6 +249,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	if s == nil || s.thread == nil {
 		return errors.New("codex session not initialized")
 	}
+	s.stopBackgroundTerminalPolling()
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
 	log.Printf("[agent/codex] input session=%s content=%q", s.sessionKey, preview(content))
@@ -350,6 +361,7 @@ func (s *session) SubscribeThreadEvents(ctx context.Context) error {
 	if s == nil || s.client == nil {
 		return errors.New("codex session not initialized")
 	}
+	s.stopBackgroundTerminalPolling()
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
 	threadID := strings.TrimSpace(s.SessionID())
@@ -368,14 +380,18 @@ func (s *session) SubscribeThreadEvents(ctx context.Context) error {
 }
 
 func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error {
+	s.stopBackgroundTerminalPolling()
 	textByID := map[string]string{}
 	emittedAsyncQuestions := make(map[string]struct{})
+	inProgressUnifiedExec := make(map[string]*codexsdk.CommandExecutionItem)
 	for event := range events {
 		raw, _ := json.Marshal(event)
 		switch e := event.(type) {
 		case *codexsdk.ThreadStartedEvent:
 			s.setThreadID(e.ThreadId)
 		case *codexsdk.TurnStartedEvent:
+			s.stopBackgroundTerminalPolling()
+			clear(inProgressUnifiedExec)
 			continue
 		case *codexsdk.ThreadGoalUpdatedEvent:
 			s.setThreadID(e.ThreadID)
@@ -387,6 +403,9 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			continue
 		case *codexsdk.ItemStartedEvent:
 			s.logRawToolItem(e.Item)
+			if cmd, ok := e.Item.(*codexsdk.CommandExecutionItem); ok {
+				trackUnifiedExecCommand(inProgressUnifiedExec, cmd, true)
+			}
 			if message, ok := e.Item.(*codexsdk.AgentMessageItem); ok {
 				if toolCall, ok := s.codexAsyncAskUserToolCall(message); ok {
 					emittedAsyncQuestions[message.ID] = struct{}{}
@@ -404,6 +423,9 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			logUnhandledEvent(s.sessionKey, "item.started", raw)
 		case *codexsdk.ItemUpdatedEvent:
 			s.logRawToolItem(e.Item)
+			if cmd, ok := e.Item.(*codexsdk.CommandExecutionItem); ok {
+				trackUnifiedExecCommand(inProgressUnifiedExec, cmd, false)
+			}
 			if message, ok := e.Item.(*codexsdk.AgentMessageItem); ok && isCodexAsyncQuestionMessage(message) {
 				continue
 			}
@@ -422,6 +444,9 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			s.emitMessageDelta(msg, textByID)
 		case *codexsdk.ItemCompletedEvent:
 			s.logRawToolItem(e.Item)
+			if cmd, ok := e.Item.(*codexsdk.CommandExecutionItem); ok {
+				trackUnifiedExecCommand(inProgressUnifiedExec, cmd, false)
+			}
 			if message, ok := e.Item.(*codexsdk.AgentMessageItem); ok && isCodexAsyncQuestionMessage(message) {
 				if _, emitted := emittedAsyncQuestions[message.ID]; !emitted {
 					if toolCall, ok := s.codexAsyncAskUserToolCall(message); ok {
@@ -452,6 +477,8 @@ func (s *session) handleStreamedEvents(events <-chan codexsdk.ThreadEvent) error
 			logUnhandledEvent(s.sessionKey, "item.completed", raw)
 		case *codexsdk.TurnCompletedEvent:
 			s.updateThreadIDFromThread()
+			s.syncBackgroundTerminalsOnTurnComplete(inProgressUnifiedExec)
+			clear(inProgressUnifiedExec)
 			log.Printf("[agent/codex] output.done session=%s", s.sessionKey)
 			contextWindow, _ := s.ContextWindow(context.Background())
 			tokenUsage := codexTokenUsage(e.Usage)
@@ -551,6 +578,18 @@ func (s *session) handleNonToolItem(item codexsdk.ThreadItem, started bool) bool
 			status = "running"
 		}
 		s.emit(types.Event{Type: types.EventTypeCompact, SessionID: s.SessionID(), Data: types.CompactNotice{ID: v.ID, Status: status, Summary: v.Summary}})
+		return true
+	case *codexsdk.UserMessageItem:
+		return true
+	case *codexsdk.EnteredReviewModeItem:
+		if !started {
+			log.Printf("[agent/codex] review_mode session=%s type=%s id=%s", s.sessionKey, v.GetType(), v.ID)
+		}
+		return true
+	case *codexsdk.ExitedReviewModeItem:
+		if !started {
+			log.Printf("[agent/codex] review_mode session=%s type=%s id=%s", s.sessionKey, v.GetType(), v.ID)
+		}
 		return true
 	case *codextypes.UnknownItem:
 		switch v.GetType() {
@@ -1029,6 +1068,7 @@ func (s *session) OnUpdate(onUpdate func(types.Event)) {
 }
 
 func (s *session) CancelCurrentTurn() error {
+	s.stopBackgroundTerminalPolling()
 	s.cancelPendingQuestions(errors.New("turn canceled"))
 	s.turn.Cancel()
 	return nil
@@ -1047,7 +1087,14 @@ func (s *session) ContextWindow(_ context.Context) (types.ContextWindow, error) 
 }
 
 func (s *session) Close() error {
-	if s == nil || s.thread == nil {
+	if s == nil {
+		return nil
+	}
+	s.stopBackgroundTerminalPolling()
+	s.bgMu.Lock()
+	s.bgTasks = nil
+	s.bgMu.Unlock()
+	if s.thread == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1398,12 +1445,17 @@ func mapToolItem(item codexsdk.ThreadItem, started bool) (types.ToolCall, bool) 
 			"server":  v.Server,
 			"tool":    v.Tool,
 		}
+		if input := encodeCodexToolInput(v.Arguments); input != "" {
+			meta["input"] = input
+		}
 		title := firstNonEmpty(v.Tool, "mcp_tool")
-		content := errorContent(v.Error)
+		var content []types.ToolCallContentItem
 		if v.Server == "cua_repl" && v.Tool == "js" {
 			args := importedCodexInputObject(v.Arguments)
 			title = firstNonEmpty(asString(args["title"]), title)
 			content = codexJavaScriptContent(asString(args["code"]), v.Result, v.Error)
+		} else {
+			content = codexMcpToolContent(v.Result, v.Error)
 		}
 		return types.ToolCall{
 			CallID:  v.ID,
@@ -1413,6 +1465,41 @@ func mapToolItem(item codexsdk.ThreadItem, started bool) (types.ToolCall, bool) 
 			Content: content,
 			RawType: "mcpToolCall",
 			Meta:    meta,
+		}, true
+	case *codexsdk.ImageViewItem:
+		imgPath := strings.TrimSpace(v.Path)
+		imgURL := strings.TrimSpace(v.URL)
+		target := firstNonEmpty(imgPath, imgURL)
+		content := []types.ToolCallContentItem{}
+		if target != "" {
+			content = append(content, types.ToolCallContentItem{
+				Type: "image",
+				Path: target,
+				Text: "image",
+			})
+		}
+		var locations []types.ToolCallLocation
+		if imgPath != "" {
+			locations = []types.ToolCallLocation{{Path: imgPath}}
+		}
+		meta := map[string]any{
+			"rawType": "imageView",
+		}
+		if imgPath != "" {
+			meta["path"] = imgPath
+		}
+		if imgURL != "" {
+			meta["url"] = imgURL
+		}
+		return types.ToolCall{
+			CallID:    v.ID,
+			Title:     codexImageViewTitle(imgPath, imgURL),
+			Status:    normalizeStatus("", started),
+			Kind:      types.ToolKindRead,
+			Content:   content,
+			Locations: locations,
+			RawType:   "imageView",
+			Meta:      meta,
 		}, true
 	case *codexsdk.WebSearchItem:
 		query := strings.TrimSpace(v.Query)
@@ -1688,7 +1775,7 @@ func mapImageGeneration(raw json.RawMessage, started bool) (types.ToolCall, bool
 
 func isToolItem(item codexsdk.ThreadItem) bool {
 	switch item.(type) {
-	case *codexsdk.CommandExecutionItem, *codexsdk.FileChangeItem, *codexsdk.McpToolCallItem, *codexsdk.WebSearchItem, *codexsdk.ErrorItem, *codexsdk.CollabToolCallItem:
+	case *codexsdk.CommandExecutionItem, *codexsdk.FileChangeItem, *codexsdk.McpToolCallItem, *codexsdk.ImageViewItem, *codexsdk.WebSearchItem, *codexsdk.ErrorItem, *codexsdk.CollabToolCallItem:
 		return true
 	case *codextypes.UnknownItem:
 		switch item.GetType() {
@@ -1757,7 +1844,547 @@ func errorContent(err *codexsdk.McpToolCallError) []types.ToolCallContentItem {
 	if err == nil || strings.TrimSpace(err.Message) == "" {
 		return []types.ToolCallContentItem{}
 	}
-	return []types.ToolCallContentItem{{Type: "text", Text: err.Message}}
+	return []types.ToolCallContentItem{{Type: "text", Text: truncateCodexToolText(err.Message)}}
+}
+
+const (
+	maxCodexToolTextBytes                 = 32 * 1024
+	defaultBackgroundTerminalPollInterval = time.Second
+	defaultBackgroundTerminalRPCTimeout   = 2 * time.Second
+	maxBackgroundTerminalPollErrors       = 3
+)
+
+func truncateCodexToolText(text string) string {
+	if len(text) <= maxCodexToolTextBytes {
+		return text
+	}
+	cut := maxCodexToolTextBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	truncatedChars := utf8.RuneCountInString(text[cut:])
+	return text[:cut] + fmt.Sprintf("\n… [truncated %d chars]", truncatedChars)
+}
+
+func encodeCodexToolInput(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	if text, ok := raw.(string); ok {
+		return strings.TrimSpace(text)
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return ""
+	}
+	text := strings.TrimSpace(string(encoded))
+	if text == "" || text == "null" {
+		return ""
+	}
+	return text
+}
+
+func codexMcpToolContent(result *codexsdk.McpToolCallResult, callError *codexsdk.McpToolCallError) []types.ToolCallContentItem {
+	content := []types.ToolCallContentItem{}
+	appendText := func(text string) {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		content = append(content, types.ToolCallContentItem{
+			Type: "text",
+			Text: truncateCodexToolText(text),
+		})
+	}
+	appendJSON := func(value any) {
+		if value == nil {
+			return
+		}
+		encoded, err := json.MarshalIndent(value, "", "  ")
+		if err != nil {
+			return
+		}
+		text := strings.TrimSpace(string(encoded))
+		if text == "" || text == "null" {
+			return
+		}
+		appendText(text)
+	}
+	appendBlock := func(value any) {
+		if value == nil {
+			return
+		}
+		if plain, ok := value.(string); ok {
+			appendText(plain)
+			return
+		}
+		if block, ok := value.(map[string]any); ok {
+			switch strings.ToLower(strings.TrimSpace(asString(block["type"]))) {
+			case "text":
+				if text, ok := block["text"].(string); ok {
+					appendText(text)
+					return
+				}
+			case "image":
+				if imgPath := codexMcpImageBlockPath(block); imgPath != "" {
+					alt := firstNonEmpty(strings.TrimSpace(asString(block["alt"])), strings.TrimSpace(asString(block["text"])), "image")
+					content = append(content, types.ToolCallContentItem{
+						Type: "image",
+						Path: imgPath,
+						Text: alt,
+					})
+					return
+				}
+			case "resource":
+				if res, ok := block["resource"].(map[string]any); ok {
+					if text, ok := res["text"].(string); ok && strings.TrimSpace(text) != "" {
+						appendText(text)
+						return
+					}
+				}
+			}
+			appendJSON(block)
+			return
+		}
+		appendJSON(value)
+	}
+
+	if result != nil {
+		if blocks, ok := result.Content.([]any); ok {
+			for _, block := range blocks {
+				appendBlock(block)
+			}
+		} else if result.Content != nil {
+			appendBlock(result.Content)
+		}
+		if result.StructuredContent != nil {
+			if plain, ok := result.StructuredContent.(string); ok {
+				appendText(plain)
+			} else {
+				appendJSON(result.StructuredContent)
+			}
+		}
+	}
+	content = append(content, errorContent(callError)...)
+	return content
+}
+
+func codexMcpImageBlockPath(block map[string]any) string {
+	for _, key := range []string{"path", "url", "imageUrl", "image_url"} {
+		if v := strings.TrimSpace(asString(block[key])); v != "" {
+			return v
+		}
+	}
+	data := strings.TrimSpace(asString(block["data"]))
+	if data == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(data), "data:") {
+		return data
+	}
+	mimeType := firstNonEmpty(strings.TrimSpace(asString(block["mimeType"])), strings.TrimSpace(asString(block["mime_type"])), "image/png")
+	return "data:" + mimeType + ";base64," + data
+}
+
+func codexImageViewTitle(imgPath, imgURL string) string {
+	if name := codexImageBaseName(imgPath); name != "" {
+		return name
+	}
+	lower := strings.ToLower(imgURL)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if parsed, err := url.Parse(imgURL); err == nil {
+			if name := codexImageBaseName(parsed.Path); name != "" {
+				return name
+			}
+		}
+	}
+	return "image"
+}
+
+func codexImageBaseName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	raw = strings.TrimRight(raw, "/")
+	if raw == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(raw, "/"); idx >= 0 {
+		raw = raw[idx+1:]
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "." || raw == ".." {
+		return ""
+	}
+	return raw
+}
+
+type codexBackgroundTerminal struct {
+	ItemID     string   `json:"itemId"`
+	ProcessID  string   `json:"processId"`
+	Command    string   `json:"command"`
+	Cwd        string   `json:"cwd"`
+	OSPid      *int     `json:"osPid,omitempty"`
+	CPUPercent *float64 `json:"cpuPercent,omitempty"`
+	RSSKb      *int64   `json:"rssKb,omitempty"`
+}
+
+func (s *session) HasBackgroundTasks() bool {
+	if s == nil {
+		return false
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	return len(s.bgTasks) > 0
+}
+
+func (s *session) BackgroundTasks() []types.BackgroundTask {
+	if s == nil {
+		return nil
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if len(s.bgTasks) == 0 {
+		return nil
+	}
+	out := make([]types.BackgroundTask, len(s.bgTasks))
+	copy(out, s.bgTasks)
+	return out
+}
+
+func (s *session) backgroundTerminalRPCTimeout() time.Duration {
+	if s != nil && s.bgRPCTimeout > 0 {
+		return s.bgRPCTimeout
+	}
+	return defaultBackgroundTerminalRPCTimeout
+}
+
+func (s *session) stopBackgroundTerminalPolling() {
+	if s == nil {
+		return
+	}
+	s.bgMu.Lock()
+	cancel := s.bgPollCancel
+	s.bgPollCancel = nil
+	s.bgPollGen++
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *session) startBackgroundTerminalPolling(threadID string) {
+	if s == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	s.bgMu.Lock()
+	if s.bgPollCancel != nil {
+		s.bgPollCancel()
+	}
+	s.bgPollGen++
+	gen := s.bgPollGen
+	pollCtx, cancel := context.WithCancel(context.Background())
+	s.bgPollCancel = cancel
+	interval := s.bgPollInterval
+	if interval <= 0 {
+		interval = defaultBackgroundTerminalPollInterval
+	}
+	s.bgMu.Unlock()
+
+	go s.pollBackgroundTerminals(pollCtx, gen, threadID, interval)
+}
+
+func (s *session) pollBackgroundTerminals(ctx context.Context, gen uint64, threadID string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	defer func() {
+		s.bgMu.Lock()
+		if s.bgPollGen == gen {
+			s.bgPollCancel = nil
+		}
+		s.bgMu.Unlock()
+	}()
+
+	consecutiveErrors := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		s.mu.RLock()
+		client := s.client
+		s.mu.RUnlock()
+		if client == nil {
+			return
+		}
+
+		rpcCtx, cancel := context.WithTimeout(ctx, s.backgroundTerminalRPCTimeout())
+		terminals, err := codexListBackgroundTerminals(rpcCtx, client, threadID)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Printf("[agent/codex] background_terminals.poll.error session=%s err=%v", s.sessionKey, err)
+			consecutiveErrors++
+			if isCodexRPCMethodNotFound(err) || consecutiveErrors >= maxBackgroundTerminalPollErrors {
+				if changed, active := s.updateBackgroundTasksIfGen(gen, nil); active && changed {
+					s.emitBackgroundTasks(nil)
+				}
+				return
+			}
+			continue
+		}
+		consecutiveErrors = 0
+
+		tasks := mapCodexBackgroundTerminals(terminals, nil)
+		changed, active := s.updateBackgroundTasksIfGen(gen, tasks)
+		if !active {
+			return
+		}
+		if changed {
+			s.emitBackgroundTasks(tasks)
+		}
+		if len(tasks) == 0 {
+			return
+		}
+	}
+}
+
+func (s *session) updateBackgroundTasksIfGen(gen uint64, tasks []types.BackgroundTask) (changed bool, active bool) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgPollGen != gen {
+		return false, false
+	}
+	changed = !backgroundTasksEqual(s.bgTasks, tasks)
+	if len(tasks) == 0 {
+		s.bgTasks = nil
+	} else {
+		s.bgTasks = append([]types.BackgroundTask(nil), tasks...)
+	}
+	return changed, true
+}
+
+func (s *session) syncBackgroundTerminalsOnTurnComplete(inProgressUnifiedExec map[string]*codexsdk.CommandExecutionItem) {
+	if s == nil {
+		return
+	}
+	hadTracked := s.HasBackgroundTasks()
+	if len(inProgressUnifiedExec) == 0 && !hadTracked {
+		return
+	}
+	s.mu.RLock()
+	client := s.client
+	s.mu.RUnlock()
+	threadID := strings.TrimSpace(s.SessionID())
+	if threadID == "" {
+		s.updateThreadIDFromThread()
+		threadID = strings.TrimSpace(s.SessionID())
+	}
+	if client == nil || threadID == "" {
+		return
+	}
+
+	rpcCtx, cancel := context.WithTimeout(context.Background(), s.backgroundTerminalRPCTimeout())
+	terminals, err := codexListBackgroundTerminals(rpcCtx, client, threadID)
+	cancel()
+	if err != nil {
+		log.Printf("[agent/codex] background_terminals.list.error session=%s err=%v", s.sessionKey, err)
+		return
+	}
+
+	tasks := mapCodexBackgroundTerminals(terminals, inProgressUnifiedExec)
+	s.emitBackgroundedCommandUpdates(terminals, inProgressUnifiedExec)
+
+	s.bgMu.Lock()
+	changed := !backgroundTasksEqual(s.bgTasks, tasks)
+	if len(tasks) == 0 {
+		s.bgTasks = nil
+	} else {
+		s.bgTasks = append([]types.BackgroundTask(nil), tasks...)
+	}
+	s.bgMu.Unlock()
+
+	if changed {
+		s.emitBackgroundTasks(tasks)
+	}
+	if len(tasks) > 0 {
+		s.startBackgroundTerminalPolling(threadID)
+	} else {
+		s.stopBackgroundTerminalPolling()
+	}
+}
+
+func (s *session) emitBackgroundedCommandUpdates(terminals []codexBackgroundTerminal, inProgressUnifiedExec map[string]*codexsdk.CommandExecutionItem) {
+	if len(terminals) == 0 || len(inProgressUnifiedExec) == 0 {
+		return
+	}
+	for _, term := range terminals {
+		itemID := strings.TrimSpace(term.ItemID)
+		if itemID == "" {
+			continue
+		}
+		item, ok := inProgressUnifiedExec[itemID]
+		if !ok || item == nil {
+			continue
+		}
+		taskID := firstNonEmpty(strings.TrimSpace(term.ProcessID), itemID)
+		toolCall, mapped := mapToolItem(item, true)
+		if !mapped {
+			continue
+		}
+		toolCall.Status = "running"
+		if toolCall.Meta == nil {
+			toolCall.Meta = make(map[string]any)
+		}
+		toolCall.Meta["backgrounded"] = true
+		toolCall.Meta["backgroundTaskId"] = taskID
+		if pid := strings.TrimSpace(term.ProcessID); pid != "" {
+			toolCall.Meta["processId"] = pid
+		}
+		s.emit(types.Event{
+			Type:      types.EventTypeToolUpdate,
+			SessionID: s.SessionID(),
+			Data:      toolCall,
+		})
+	}
+}
+
+func (s *session) emitBackgroundTasks(tasks []types.BackgroundTask) {
+	if tasks == nil {
+		tasks = []types.BackgroundTask{}
+	}
+	s.emit(types.Event{
+		Type:      types.EventTypeBackgroundTasks,
+		SessionID: s.SessionID(),
+		Data:      types.BackgroundTasksUpdate{Tasks: tasks},
+	})
+}
+
+func codexListBackgroundTerminals(ctx context.Context, client *codexsdk.Codex, threadID string) ([]codexBackgroundTerminal, error) {
+	threadID = strings.TrimSpace(threadID)
+	if client == nil || threadID == "" {
+		return nil, nil
+	}
+	params := map[string]any{
+		"threadId": threadID,
+	}
+	var out []codexBackgroundTerminal
+	seenCursors := make(map[string]struct{})
+	for {
+		var response struct {
+			Data       *[]codexBackgroundTerminal `json:"data"`
+			NextCursor *string                    `json:"nextCursor"`
+		}
+		if err := client.AppServerRPCTyped(ctx, "thread/backgroundTerminals/list", params, &response); err != nil {
+			return nil, err
+		}
+		if response.Data == nil {
+			return nil, errors.New("codex thread/backgroundTerminals/list returned no data")
+		}
+		out = append(out, *response.Data...)
+		if response.NextCursor == nil || strings.TrimSpace(*response.NextCursor) == "" {
+			return out, nil
+		}
+		cursor := strings.TrimSpace(*response.NextCursor)
+		if _, dup := seenCursors[cursor]; dup {
+			return out, nil
+		}
+		seenCursors[cursor] = struct{}{}
+		params["cursor"] = cursor
+	}
+}
+
+func mapCodexBackgroundTerminals(terminals []codexBackgroundTerminal, inProgressUnifiedExec map[string]*codexsdk.CommandExecutionItem) []types.BackgroundTask {
+	if len(terminals) == 0 {
+		return nil
+	}
+	tasks := make([]types.BackgroundTask, 0, len(terminals))
+	seen := make(map[string]struct{}, len(terminals))
+	for _, term := range terminals {
+		itemID := strings.TrimSpace(term.ItemID)
+		processID := strings.TrimSpace(term.ProcessID)
+		taskID := firstNonEmpty(processID, itemID)
+		if taskID == "" {
+			continue
+		}
+		if _, dup := seen[taskID]; dup {
+			continue
+		}
+		seen[taskID] = struct{}{}
+		command := strings.TrimSpace(term.Command)
+		if command == "" && inProgressUnifiedExec != nil && itemID != "" {
+			if item := inProgressUnifiedExec[itemID]; item != nil {
+				command = strings.TrimSpace(item.Command)
+			}
+		}
+		tasks = append(tasks, types.BackgroundTask{
+			TaskID:      taskID,
+			ToolUseID:   itemID,
+			TaskType:    "backgroundTerminal",
+			Description: truncateRunes(firstNonEmpty(command, "background terminal"), 120),
+		})
+	}
+	return tasks
+}
+
+func trackUnifiedExecCommand(tracked map[string]*codexsdk.CommandExecutionItem, item *codexsdk.CommandExecutionItem, started bool) {
+	if item == nil {
+		return
+	}
+	id := strings.TrimSpace(item.ID)
+	if id == "" {
+		return
+	}
+	running := normalizeStatus(string(item.Status), started) == "running"
+	if !running {
+		delete(tracked, id)
+		return
+	}
+	prev, existed := tracked[id]
+	if !existed && !isUnifiedExecStartup(item.Source) {
+		return
+	}
+	copyItem := *item
+	if strings.TrimSpace(copyItem.Source) == "" && prev != nil {
+		copyItem.Source = prev.Source
+	}
+	if strings.TrimSpace(copyItem.Command) == "" && prev != nil {
+		copyItem.Command = prev.Command
+	}
+	if len(copyItem.CommandActions) == 0 && prev != nil && len(prev.CommandActions) > 0 {
+		copyItem.CommandActions = prev.CommandActions
+	}
+	tracked[id] = &copyItem
+}
+
+func isUnifiedExecStartup(source string) bool {
+	s := strings.TrimSpace(source)
+	return strings.EqualFold(s, "unifiedExecStartup") || strings.EqualFold(s, "unified_exec_startup")
+}
+
+func backgroundTasksEqual(a, b []types.BackgroundTask) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isCodexRPCMethodNotFound(err error) bool {
+	var rpcErr *codexsdk.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == -32601
 }
 
 func collabToolContent(item *codexsdk.CollabToolCallItem) []types.ToolCallContentItem {
