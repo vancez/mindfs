@@ -352,9 +352,21 @@ func (m *Manager) GetExchangeAux(_ context.Context, key string, afterSeq int) (m
 // history compaction that strips output text from the session payload) for
 // the in-session transcript search. Results merge entries with the same callId
 // the same way GetFullToolCall does.
-func (m *Manager) SearchToolCalls(_ context.Context, key, query string) ([]agenttypes.ToolCall, error) {
-	lowerQuery := strings.ToLower(strings.TrimSpace(query))
-	if strings.TrimSpace(key) == "" || lowerQuery == "" {
+func (m *Manager) SearchToolCalls(ctx context.Context, key, query string) ([]agenttypes.ToolCall, error) {
+	return m.SearchToolCallsWithOptions(ctx, key, query, ToolCallSearchOptions{})
+}
+
+// SearchToolCallsWithOptions searches full persisted tool call content using
+// case-sensitivity, whole-word, and regex options matching the web search bar.
+func (m *Manager) SearchToolCallsWithOptions(_ context.Context, key, query string, opts ToolCallSearchOptions) ([]agenttypes.ToolCall, error) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(query) == "" {
+		return []agenttypes.ToolCall{}, nil
+	}
+	matcher, err := NewToolCallMatcher(query, opts)
+	if err != nil {
+		return nil, err
+	}
+	if matcher == nil {
 		return []agenttypes.ToolCall{}, nil
 	}
 	m.mu.Lock()
@@ -382,7 +394,7 @@ func (m *Manager) SearchToolCalls(_ context.Context, key, query string) ([]agent
 	}
 	hits := make([]agenttypes.ToolCall, 0)
 	for _, toolCall := range merged {
-		if ToolCallMatchesQuery(toolCall, lowerQuery) {
+		if ToolCallMatches(toolCall, matcher) {
 			hits = append(hits, toolCall)
 		}
 	}

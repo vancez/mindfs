@@ -843,9 +843,12 @@ func (s *Service) GetSessionToolCall(ctx context.Context, in GetSessionToolCallI
 }
 
 type SearchSessionToolCallsInput struct {
-	RootID string
-	Key    string
-	Query  string
+	RootID        string
+	Key           string
+	Query         string
+	CaseSensitive bool
+	WholeWord     bool
+	Regex         bool
 }
 
 func (s *Service) SearchSessionToolCalls(ctx context.Context, in SearchSessionToolCallsInput) ([]agenttypes.ToolCall, error) {
@@ -856,7 +859,11 @@ func (s *Service) SearchSessionToolCalls(ctx context.Context, in SearchSessionTo
 	if err != nil {
 		return nil, err
 	}
-	return manager.SearchToolCalls(ctx, in.Key, in.Query)
+	return manager.SearchToolCallsWithOptions(ctx, in.Key, in.Query, session.ToolCallSearchOptions{
+		CaseSensitive: in.CaseSensitive,
+		WholeWord:     in.WholeWord,
+		Regex:         in.Regex,
+	})
 }
 
 type GetSessionContextWindowInput struct {

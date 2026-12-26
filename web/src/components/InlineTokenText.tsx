@@ -2,6 +2,7 @@ import React from "react";
 import {
   countHighlightOccurrences,
   SearchHighlightedText,
+  type SessionSearchOptions,
 } from "./SearchHighlight";
 import {
   inlineTokenPartDisplayText,
@@ -13,6 +14,7 @@ export function InlineTokenText({
   isDark = false,
   variant = "default",
   highlightQuery,
+  highlightOptions,
   highlightActive = false,
   highlightActiveOccurrence,
 }: {
@@ -20,6 +22,7 @@ export function InlineTokenText({
   isDark?: boolean;
   variant?: "default" | "inverse";
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
   highlightActiveOccurrence?: number;
 }) {
@@ -31,7 +34,11 @@ export function InlineTokenText({
         const displayText = inlineTokenPartDisplayText(part);
         const localActiveOccurrence = remainingActive;
         if (remainingActive !== undefined) {
-          remainingActive -= countHighlightOccurrences(displayText, highlightQuery);
+          remainingActive -= countHighlightOccurrences(
+            displayText,
+            highlightQuery,
+            highlightOptions,
+          );
         }
         if (part.type === "text") {
           return (
@@ -39,6 +46,7 @@ export function InlineTokenText({
               <SearchHighlightedText
                 text={displayText}
                 query={highlightQuery}
+                options={highlightOptions}
                 active={highlightActive}
                 activeOccurrence={localActiveOccurrence}
               />
@@ -87,6 +95,7 @@ export function InlineTokenText({
               <SearchHighlightedText
                 text={displayText}
                 query={highlightQuery}
+                options={highlightOptions}
                 active={highlightActive}
                 activeOccurrence={localActiveOccurrence}
               />

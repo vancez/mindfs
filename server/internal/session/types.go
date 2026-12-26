@@ -1,8 +1,10 @@
 package session
 
 import (
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	agenttypes "mindfs/server/internal/agent/types"
 )
@@ -91,11 +93,112 @@ type ExchangeAux struct {
 	SteerUser *SteerUserAux              `json:"steer_user,omitempty"`
 }
 
-// ToolCallMatchesQuery reports whether any text the web transcript search
-// indexes for a tool call contains query (already lower-cased and trimmed).
-func ToolCallMatchesQuery(toolCall agenttypes.ToolCall, lowerQuery string) bool {
-	matches := func(text string) bool {
-		return text != "" && strings.Contains(strings.ToLower(text), lowerQuery)
+// ToolCallSearchOptions controls how SearchToolCalls matches persisted tool
+// call text. Zero value matches case-insensitive plain substrings.
+type ToolCallSearchOptions struct {
+	CaseSensitive bool
+	WholeWord     bool
+	Regex         bool
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_'
+}
+
+func satisfiesWholeWordBytes(text string, start, end int) bool {
+	if end <= start || start < 0 || end > len(text) {
+		return false
+	}
+	if isASCIIWordByte(text[start]) && start > 0 && isASCIIWordByte(text[start-1]) {
+		return false
+	}
+	if isASCIIWordByte(text[end-1]) && end < len(text) && isASCIIWordByte(text[end]) {
+		return false
+	}
+	return true
+}
+
+// NewToolCallMatcher compiles a text predicate matching the web transcript
+// search options. Empty/whitespace-only queries return (nil, nil).
+func NewToolCallMatcher(query string, opts ToolCallSearchOptions) (func(string) bool, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, nil
+	}
+	if opts.Regex {
+		flags := "(?m)"
+		if !opts.CaseSensitive {
+			flags = "(?im)"
+		}
+		re, err := regexp.Compile(flags + "(?:" + query + ")")
+		if err != nil {
+			return nil, err
+		}
+		return func(text string) bool {
+			if text == "" {
+				return false
+			}
+			for offset := 0; offset < len(text); {
+				loc := re.FindStringIndex(text[offset:])
+				if loc == nil {
+					return false
+				}
+				start := offset + loc[0]
+				end := offset + loc[1]
+				if end > start && (!opts.WholeWord || satisfiesWholeWordBytes(text, start, end)) {
+					return true
+				}
+				_, size := utf8.DecodeRuneInString(text[start:])
+				if size <= 0 {
+					size = 1
+				}
+				offset = start + size
+			}
+			return false
+		}, nil
+	}
+	needle := strings.TrimSpace(query)
+	if !opts.CaseSensitive {
+		needle = strings.ToLower(needle)
+	}
+	return func(text string) bool {
+		if text == "" {
+			return false
+		}
+		haystack := text
+		if !opts.CaseSensitive {
+			haystack = strings.ToLower(text)
+		}
+		if !opts.WholeWord {
+			return strings.Contains(haystack, needle)
+		}
+		for offset := 0; offset <= len(haystack)-len(needle); {
+			rel := strings.Index(haystack[offset:], needle)
+			if rel < 0 {
+				return false
+			}
+			start := offset + rel
+			end := start + len(needle)
+			if satisfiesWholeWordBytes(haystack, start, end) {
+				return true
+			}
+			_, size := utf8.DecodeRuneInString(haystack[start:])
+			if size <= 0 {
+				size = 1
+			}
+			offset = start + size
+		}
+		return false
+	}, nil
+}
+
+// ToolCallMatches reports whether any text the web transcript search indexes
+// for a tool call satisfies matches.
+func ToolCallMatches(toolCall agenttypes.ToolCall, matches func(string) bool) bool {
+	if matches == nil {
+		return false
 	}
 	if matches(toolCall.Title) {
 		return true
@@ -127,6 +230,14 @@ func ToolCallMatchesQuery(toolCall agenttypes.ToolCall, lowerQuery string) bool 
 		}
 	}
 	return false
+}
+
+// ToolCallMatchesQuery reports whether any text the web transcript search
+// indexes for a tool call contains query (already lower-cased and trimmed).
+func ToolCallMatchesQuery(toolCall agenttypes.ToolCall, lowerQuery string) bool {
+	return ToolCallMatches(toolCall, func(text string) bool {
+		return text != "" && strings.Contains(strings.ToLower(text), lowerQuery)
+	})
 }
 
 func CompactExchangeAux(aux ExchangeAux) (ExchangeAux, bool) {

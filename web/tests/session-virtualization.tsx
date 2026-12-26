@@ -4129,10 +4129,17 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
   await waitFor(
     () => {
       const active = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]');
-      const mark = active?.querySelector<HTMLElement>("mark.mindfs-session-search-hit-active");
-      return !!active && active.getAttribute("data-call-id") === "remote-exec-compat" && (mark?.textContent || "").toLowerCase() === "compat";
+      const allMarks = active?.querySelectorAll<HTMLElement>("mark.mindfs-session-search-hit");
+      const activeMarks = active?.querySelectorAll<HTMLElement>("mark.mindfs-session-search-hit-active");
+      return (
+        !!active &&
+        active.getAttribute("data-call-id") === "remote-exec-compat" &&
+        (allMarks?.length || 0) === 2 &&
+        (activeMarks?.length || 0) === 1 &&
+        (activeMarks?.[0]?.textContent || "") === "COMPAT"
+      );
     },
-    "loaded tool output match has no active highlight inside the tool card",
+    "loaded tool output should mark only the single active match, not all matches in the block",
   );
   await waitFor(
     () => {
@@ -4147,6 +4154,95 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
     },
     "loaded tool output match was not scrolled into view",
   );
+  // Advancing inside the same tool card moves the single active mark to the second occurrence.
+  pressKey(remoteInput!, "Enter");
+  await waitFor(() => countText() === "2/2", `Enter did not advance to 2/2 inside tool output (got "${countText()}")`);
+  await waitFor(
+    () => {
+      const active = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]');
+      const activeMarks = active?.querySelectorAll<HTMLElement>("mark.mindfs-session-search-hit-active");
+      return (activeMarks?.length || 0) === 1 && (activeMarks?.[0]?.textContent || "") === "compat";
+    },
+    "second match inside tool output did not become the sole active highlight",
+  );
+
+  // Read tool card code block: only the active occurrence is highlighted as active,
+  // and case-sensitive / whole-word / regex toggles filter matches and highlights.
+  (window as any).check.replaceSession({
+    key: "search-read-tool-options",
+    pending: false,
+    exchanges: [
+      { seq: 1, role: "user", content: "inspect session.go", timestamp: "2026-12-24T00:00:00Z" },
+      { seq: 2, role: "agent", content: "Read complete.", timestamp: "2026-12-24T00:00:01Z" },
+    ],
+    exchange_aux: {
+      2: [{
+        seq: 2,
+        line: 0,
+        toolcall: {
+          callId: "read-session-go",
+          kind: "read",
+          status: "complete",
+          title: "session.go",
+          locations: [{ path: "session.go" }],
+          content: [{
+            type: "text",
+            path: "session.go",
+            text: [
+              "SubagentType: attr.SubagentType,",
+              "ticker := time.NewTicker(subagentPollInterval)",
+              "// standalone subagent token",
+            ].join("\n"),
+          }],
+        },
+      }],
+    },
+  });
+  await settle(350);
+  const optToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!optToggle, "missing search toggle for read tool options check");
+  optToggle!.click();
+  await settle(120);
+  const optInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]')!;
+  const caseBtn = document.querySelector<HTMLButtonElement>('[data-mindfs-session-search-case="1"]')!;
+  const wordBtn = document.querySelector<HTMLButtonElement>('[data-mindfs-session-search-word="1"]')!;
+  const regexBtn = document.querySelector<HTMLButtonElement>('[data-mindfs-session-search-regex="1"]')!;
+  assert(!!caseBtn && !!wordBtn && !!regexBtn, "missing search option toggle buttons");
+
+  setInputValue(optInput, "subagent");
+  await waitFor(() => countText() === "1/4", `expected 1/4 in read tool block, got "${countText()}"`);
+  await waitFor(
+    () => {
+      const row = document.querySelector<HTMLElement>('[data-call-id="read-session-go"]');
+      const allMarks = row?.querySelectorAll("mark.mindfs-session-search-hit");
+      const activeMarks = row?.querySelectorAll("mark.mindfs-session-search-hit-active");
+      return (allMarks?.length || 0) === 4 && (activeMarks?.length || 0) === 1;
+    },
+    "read tool code block should highlight only 1 active match out of 4",
+  );
+
+  // Case-sensitive toggle
+  setInputValue(optInput, "Subagent");
+  caseBtn.click();
+  await waitFor(() => countText() === "1/2", `case-sensitive Subagent should match 1/2, got "${countText()}"`);
+  caseBtn.click();
+
+  // Whole-word toggle
+  setInputValue(optInput, "subagent");
+  wordBtn.click();
+  await waitFor(() => countText() === "1/1", `whole-word subagent should match 1/1, got "${countText()}"`);
+  wordBtn.click();
+
+  // Regex toggle + invalid regex error handling
+  regexBtn.click();
+  setInputValue(optInput, "Subagent\\w+");
+  await waitFor(() => countText() === "1/3", `regex Subagent\\w+ should match 1/3, got "${countText()}"`);
+  setInputValue(optInput, "[unclosed");
+  await waitFor(
+    () => optInput.getAttribute("aria-invalid") === "true" && (document.querySelector('[data-mindfs-session-search-next="1"]') as HTMLButtonElement).disabled,
+    "invalid regex should mark input invalid and disable next button",
+  );
+  regexBtn.click();
   return { passed: true };
 }});
 
@@ -4433,4 +4529,68 @@ Object.assign(window, { runPrependGuardWheelChecks: async () => {
     `fast upward wheel after prepend was snapped back (${topBefore} -> ${expected} expected, got ${el.scrollTop})`,
   );
   return { passed: true, rowsBefore, rowsAfter, deltaHeight, userDelta };
+}});
+
+// A reader paused at the very top edge (scrollTop === -maxScroll) must stay
+// sub-pixel steady while bottom content grows by fractional line heights
+// (26.25px / 26.4px), without clamping tailSubpixelHeight at 0.5px or falling
+// off Blink's 1/64px scrollHeight integer cliff.
+Object.assign(window, { runTopEdgeStreamingStabilityChecks: async () => {
+  const settle = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (condition: boolean, message: string) => { if (!condition) throw new Error(message); };
+  const stamp = '2026-12-26T06:00:00Z';
+  const line = '顶部静止时底部流式输出，第一条消息不能出现小幅度上下抖动。';
+  const baseExchanges: any[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    baseExchanges.push({ seq: i * 2 + 1, role: 'user', content: `历史问题 ${i}`, timestamp: stamp });
+    baseExchanges.push({ seq: i * 2 + 2, role: 'agent', content: `历史回答 ${i}\n\n${line.repeat(5)}`, timestamp: stamp });
+  }
+  baseExchanges.push({ seq: 13, role: 'user', content: '开始流式输出', timestamp: stamp });
+
+  let worstDrift = 0;
+  let worstStep = 0;
+  for (const deltaH of [26.25, 26.4]) {
+    const key = `top-edge-stream-${deltaH}`;
+    (window as any).check.replaceSession({
+      key,
+      pending: true,
+      exchanges: [...baseExchanges, { role: 'agent', content: '初始回复：', timestamp: stamp }],
+      exchange_aux: {},
+    });
+    await settle(250);
+    const el = [...document.querySelectorAll('div')].find(
+      (node) => getComputedStyle(node).overflowY === 'auto' && node.querySelector('[data-timeline-index]'),
+    ) as HTMLElement;
+    assert(!!el, 'missing transcript scroller');
+    el.style.overflowAnchor = 'none';
+    const firstRow = () => el.querySelector<HTMLElement>('[data-timeline-index="0"]')!;
+    const containerTop = () => el.getBoundingClientRect().top;
+    const rows = el.querySelectorAll<HTMLElement>('[data-timeline-index]');
+    const lastRow = rows[rows.length - 1];
+    const grower = document.createElement('div');
+    grower.style.height = '10.25px';
+    lastRow.appendChild(grower);
+    await settle(80);
+
+    el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 }));
+    el.scrollTop = -maxScrollOf(el);
+    await settle(200);
+    assert(topGapOf(el) <= 1, `should start at the very top edge (${topGapOf(el)}px)`);
+
+    const beforeTop = firstRow().getBoundingClientRect().top - containerTop();
+    let prevTop = beforeTop;
+    for (let step = 1; step <= 16; step += 1) {
+      grower.style.height = `${10.25 + step * deltaH}px`;
+      await settle(25);
+      const nowTop = firstRow().getBoundingClientRect().top - containerTop();
+      worstDrift = Math.max(worstDrift, Math.abs(nowTop - beforeTop));
+      worstStep = Math.max(worstStep, Math.abs(nowTop - prevTop));
+      prevTop = nowTop;
+    }
+  }
+  assert(
+    worstDrift <= 0.1 && worstStep <= 0.1,
+    `top-edge paused reader jittered during bottom growth (worstDrift=${worstDrift.toFixed(3)}px, worstStep=${worstStep.toFixed(3)}px)`,
+  );
+  return { passed: true, worstDrift: +worstDrift.toFixed(3), worstStep: +worstStep.toFixed(3) };
 }});

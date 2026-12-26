@@ -983,3 +983,153 @@ test("blockquote lazy list markers end the quote instead of forming multiline im
     },
   ]);
 });
+
+test("case-sensitive, whole-word, and regex search options filter matches accurately", () => {
+  const timeline = [
+    {
+      id: "t-go",
+      type: "tool",
+      toolCall: {
+        callId: "read-session-go",
+        kind: "read",
+        status: "complete",
+        title: "session.go",
+        content: [
+          {
+            type: "text",
+            text: [
+              "SubagentType: attr.SubagentType,",
+              "ticker := time.NewTicker(subagentPollInterval)",
+              "// handle subagent lifecycle --subagent-flag",
+            ].join("\n"),
+          },
+        ],
+      },
+    },
+  ];
+
+  // Default: case-insensitive substring
+  assert.equal(searchMod.searchSessionTimeline(timeline, "subagent").length, 5);
+
+  // Case-sensitive
+  const caseMatches = searchMod.searchSessionTimeline(timeline, "Subagent", {
+    caseSensitive: true,
+  });
+  assert.equal(caseMatches.length, 2);
+
+  // Whole-word (case-insensitive): matches standalone `subagent` and `-subagent-`
+  const wordMatches = searchMod.searchSessionTimeline(timeline, "subagent", {
+    wholeWord: true,
+  });
+  assert.equal(wordMatches.length, 2);
+  assert.deepEqual(
+    wordMatches.map((m) => timeline[0].toolCall.content[0].text.slice(m.start, m.start + m.length)),
+    ["subagent", "subagent"],
+  );
+
+  // Whole-word with punctuation prefix (`--subagent-flag`)
+  const flagMatches = searchMod.searchSessionTimeline(timeline, "--subagent-flag", {
+    wholeWord: true,
+  });
+  assert.equal(flagMatches.length, 1);
+
+  // Regex (case-insensitive vs case-sensitive)
+  const regexInsensitive = searchMod.searchSessionTimeline(timeline, "Subagent\\w+", {
+    regex: true,
+  });
+  assert.equal(regexInsensitive.length, 3);
+  const regexSensitive = searchMod.searchSessionTimeline(timeline, "Subagent\\w+", {
+    regex: true,
+    caseSensitive: true,
+  });
+  assert.equal(regexSensitive.length, 2);
+
+  // Regex + whole-word backtracking: `sub|subagent` matches whole word `subagent`
+  const regexWord = searchMod.searchSessionTimeline(timeline, "sub|subagent", {
+    regex: true,
+    wholeWord: true,
+  });
+  assert.equal(regexWord.length, 2);
+  assert.deepEqual(
+    regexWord.map((m) => timeline[0].toolCall.content[0].text.slice(m.start, m.start + m.length)),
+    ["subagent", "subagent"],
+  );
+
+  // Zero-length regex patterns never infinite-loop and return no empty matches
+  assert.deepEqual(searchMod.searchSessionTimeline(timeline, "^", { regex: true }), []);
+  assert.deepEqual(searchMod.searchSessionTimeline(timeline, "a*", { regex: true }).every((m) => m.length > 0), true);
+
+  // Invalid regex reports error cleanly and returns no matches
+  const compiledInvalid = highlightMod.compileSessionSearchMatcher("[unclosed", {
+    regex: true,
+  });
+  assert.ok(compiledInvalid.error);
+  assert.deepEqual(
+    searchMod.searchSessionTimeline(timeline, "[unclosed", { regex: true }),
+    [],
+  );
+});
+
+test("rehype highlight and computeProseMatchOccurrence agree under case, whole-word, and regex options", async () => {
+  const markdown = "SubagentType and `subagent` and Subagent end";
+  const check = async (query, opts, expectedTexts) => {
+    const matcher = highlightMod.compileSessionSearchMatcher(query, opts);
+    const matches = highlightMod.findSessionSearchMatches(markdown, matcher);
+    const ordinals = matches.map((m) =>
+      searchMod.computeProseMatchOccurrence(markdown, query, m.start, opts),
+    );
+    assert.deepEqual(
+      ordinals,
+      expectedTexts.map((_, i) => i),
+    );
+    const processor = unified()
+      .use(remarkParse)
+      .use(remarkGfm, { singleTilde: false })
+      .use(remarkMath)
+      .use(remarkRepairAutolinks)
+      .use(remarkRehype, { allowDangerousHtml: true })
+      .use(rehypeRaw)
+      .use(rehypeSanitize, defaultSchema)
+      .use(rehypeKatex)
+      .use(() =>
+        highlightMod.rehypeHighlightSessionSearch({
+          query,
+          active: true,
+          activeOccurrence: expectedTexts.length - 1,
+          ...opts,
+        }),
+      );
+    const tree = await processor.run(processor.parse(normalizeMarkdownMathDelimiters(markdown)));
+    const summary = summarizeMarks(tree);
+    assert.deepEqual(summary.texts, expectedTexts);
+    assert.equal(summary.active, expectedTexts.length > 0 ? 1 : 0);
+  };
+
+  await check("Subagent", { caseSensitive: true }, ["Subagent", "Subagent"]);
+  await check("subagent", { wholeWord: true }, ["subagent", "Subagent"]);
+  await check("Subagent", { caseSensitive: true, wholeWord: true }, ["Subagent"]);
+  await check("subagent\\w*", { regex: true }, ["SubagentType", "subagent", "Subagent"]);
+});
+
+test("repeated fields in one item get distinct fieldIndex and match keys", () => {
+  const timeline = [
+    {
+      id: "td",
+      type: "todo",
+      todoUpdate: {
+        items: [
+          { content: "alpha first", status: "pending" },
+          { content: "alpha second", status: "pending" },
+        ],
+      },
+    },
+  ];
+  const matches = searchMod.searchSessionTimeline(timeline, "alpha");
+  assert.equal(matches.length, 2);
+  assert.equal(matches[0].fieldIndex, 0);
+  assert.equal(matches[1].fieldIndex, 1);
+  assert.notEqual(
+    searchMod.sessionSearchMatchKey(matches[0]),
+    searchMod.sessionSearchMatchKey(matches[1]),
+  );
+});

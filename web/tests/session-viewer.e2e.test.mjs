@@ -633,4 +633,10 @@ registerSessionViewerChecks([
     run: "runInSessionSearchChecks",
     label: "in-session search jumps, highlights, cycles, and reveals collapsed matches",
   },
+  // A paused reader at the very top edge (scrollTop === -maxScroll) must stay
+  // sub-pixel steady while bottom text streams in fractional line heights.
+  {
+    run: "runTopEdgeStreamingStabilityChecks",
+    label: "top-edge paused reader does not jitter during fractional bottom streaming",
+  },
 ]);

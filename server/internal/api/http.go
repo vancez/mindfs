@@ -1172,22 +1172,40 @@ func (h *HTTPHandler) handleSessionToolCallGet(w http.ResponseWriter, r *http.Re
 	respondJSON(w, http.StatusOK, map[string]any{"toolcall": toolCall})
 }
 
+func parseQueryBool(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *HTTPHandler) handleSessionToolCallSearch(w http.ResponseWriter, r *http.Request) {
-	rootID := r.URL.Query().Get("root")
+	q := r.URL.Query()
+	rootID := q.Get("root")
 	key := chi.URLParam(r, "key")
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	regex := parseQueryBool(q.Get("regex"))
+	rawQuery := q.Get("q")
+	query := rawQuery
+	if !regex {
+		query = strings.TrimSpace(rawQuery)
+	}
 	if strings.TrimSpace(key) == "" {
 		respondError(w, http.StatusBadRequest, errInvalidRequest("session key required"))
 		return
 	}
-	if query == "" {
+	if strings.TrimSpace(query) == "" {
 		respondJSON(w, http.StatusOK, map[string]any{"toolcalls": []agenttypes.ToolCall{}})
 		return
 	}
 	toolCalls, err := h.service().SearchSessionToolCalls(r.Context(), usecase.SearchSessionToolCallsInput{
-		RootID: rootID,
-		Key:    key,
-		Query:  query,
+		RootID:        rootID,
+		Key:           key,
+		Query:         query,
+		CaseSensitive: parseQueryBool(q.Get("case_sensitive")),
+		WholeWord:     parseQueryBool(q.Get("whole_word")),
+		Regex:         regex,
 	})
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err)

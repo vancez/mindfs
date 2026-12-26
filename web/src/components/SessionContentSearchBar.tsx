@@ -4,6 +4,13 @@ import { useI18n } from "../i18n";
 type Props = {
   query: string;
   onQueryChange: (value: string) => void;
+  caseSensitive: boolean;
+  onToggleCaseSensitive: () => void;
+  wholeWord: boolean;
+  onToggleWholeWord: () => void;
+  regex: boolean;
+  onToggleRegex: () => void;
+  regexError?: string | null;
   activeIndex: number;
   totalMatches: number;
   onPrevious: () => void;
@@ -28,9 +35,41 @@ const iconButtonStyle: React.CSSProperties = {
   outline: "none",
 };
 
+function optionToggleStyle(active: boolean): React.CSSProperties {
+  return {
+    width: "24px",
+    height: "22px",
+    borderRadius: "5px",
+    border: active
+      ? "1px solid rgba(59, 130, 246, 0.45)"
+      : "1px solid transparent",
+    background: active ? "rgba(59, 130, 246, 0.16)" : "transparent",
+    color: active ? "var(--accent-color, #2563eb)" : "var(--text-secondary)",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "pointer",
+    flexShrink: 0,
+    padding: 0,
+    outline: "none",
+    fontSize: "11px",
+    fontWeight: active ? 700 : 500,
+    lineHeight: 1,
+    fontFamily:
+      'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+  };
+}
+
 export function SessionContentSearchBar({
   query,
   onQueryChange,
+  caseSensitive,
+  onToggleCaseSensitive,
+  wholeWord,
+  onToggleWholeWord,
+  regex,
+  onToggleRegex,
+  regexError,
   activeIndex,
   totalMatches,
   onPrevious,
@@ -40,7 +79,8 @@ export function SessionContentSearchBar({
 }: Props) {
   const { t } = useI18n();
   const trimmedQuery = query.trim();
-  const hasMatches = totalMatches > 0;
+  const hasRegexError = Boolean(trimmedQuery && regexError);
+  const hasMatches = !hasRegexError && totalMatches > 0;
   const displayIndex = hasMatches
     ? Math.min(Math.max(activeIndex, 0), totalMatches - 1) + 1
     : 0;
@@ -75,9 +115,11 @@ export function SessionContentSearchBar({
           alignItems: "center",
           gap: "6px",
           height: "30px",
-          padding: "0 8px",
+          padding: "0 6px 0 8px",
           borderRadius: "8px",
-          border: "1px solid var(--border-color)",
+          border: hasRegexError
+            ? "1px solid #dc2626"
+            : "1px solid var(--border-color)",
           background: "var(--content-bg)",
           boxSizing: "border-box",
         }}
@@ -107,6 +149,24 @@ export function SessionContentSearchBar({
             if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
               return;
             }
+            if (event.altKey && !event.ctrlKey && !event.metaKey) {
+              const lowerKey = event.key.toLowerCase();
+              if (event.code === "KeyC" || lowerKey === "c") {
+                event.preventDefault();
+                onToggleCaseSensitive();
+                return;
+              }
+              if (event.code === "KeyW" || lowerKey === "w") {
+                event.preventDefault();
+                onToggleWholeWord();
+                return;
+              }
+              if (event.code === "KeyR" || lowerKey === "r") {
+                event.preventDefault();
+                onToggleRegex();
+                return;
+              }
+            }
             if (event.key === "Enter") {
               event.preventDefault();
               if (!hasMatches) return;
@@ -120,6 +180,7 @@ export function SessionContentSearchBar({
           }}
           placeholder={t("session.searchPlaceholder")}
           aria-label={t("session.searchPlaceholder")}
+          aria-invalid={hasRegexError || undefined}
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
@@ -139,6 +200,7 @@ export function SessionContentSearchBar({
           <span
             data-mindfs-session-search-count="1"
             aria-live="polite"
+            title={hasRegexError ? regexError || undefined : undefined}
             style={{
               flexShrink: 0,
               fontSize: "12px",
@@ -148,11 +210,79 @@ export function SessionContentSearchBar({
               fontVariantNumeric: "tabular-nums",
             }}
           >
-            {hasMatches
-              ? `${displayIndex}/${totalMatches}`
-              : t("session.searchNoMatches")}
+            {hasRegexError
+              ? t("session.searchInvalidRegex")
+              : hasMatches
+                ? `${displayIndex}/${totalMatches}`
+                : t("session.searchNoMatches")}
           </span>
         ) : null}
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "2px",
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            data-mindfs-session-search-case="1"
+            aria-pressed={caseSensitive}
+            aria-label={t("session.searchCaseSensitive")}
+            title={t("session.searchCaseSensitive")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onToggleCaseSensitive}
+            style={optionToggleStyle(caseSensitive)}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            data-mindfs-session-search-word="1"
+            aria-pressed={wholeWord}
+            aria-label={t("session.searchWholeWord")}
+            title={t("session.searchWholeWord")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onToggleWholeWord}
+            style={optionToggleStyle(wholeWord)}
+          >
+            <span
+              style={{
+                display: "inline-flex",
+                flexDirection: "column",
+                alignItems: "center",
+                lineHeight: 1,
+                gap: "1px",
+              }}
+            >
+              <span>ab</span>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: "14px",
+                  height: "3px",
+                  borderLeft: "1.25px solid currentColor",
+                  borderRight: "1.25px solid currentColor",
+                  borderBottom: "1.25px solid currentColor",
+                  boxSizing: "border-box",
+                }}
+              />
+            </span>
+          </button>
+          <button
+            type="button"
+            data-mindfs-session-search-regex="1"
+            aria-pressed={regex}
+            aria-label={t("session.searchRegex")}
+            title={t("session.searchRegex")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onToggleRegex}
+            style={optionToggleStyle(regex)}
+          >
+            .*
+          </button>
+        </div>
       </div>
       <button
         type="button"

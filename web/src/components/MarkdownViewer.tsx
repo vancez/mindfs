@@ -30,6 +30,7 @@ import {
 import {
   SESSION_SEARCH_HIT_ACTIVE_CLASS,
   rehypeHighlightSessionSearch,
+  type SessionSearchOptions,
 } from "./SearchHighlight";
 import { normalizeMarkdownMathDelimiters } from "./markdownMathDelimiters";
 import { shouldScrollMarkdownTarget } from "./markdownTargetScroll";
@@ -632,6 +633,7 @@ function MarkdownViewerInner({
   compactOutline = false,
   showOutline = false,
   highlightQuery = "",
+  highlightOptions,
   highlightActive = false,
   highlightActiveOccurrence,
 }: {
@@ -647,6 +649,7 @@ function MarkdownViewerInner({
   compactOutline?: boolean;
   showOutline?: boolean;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
   highlightActiveOccurrence?: number;
 }) {
@@ -667,7 +670,13 @@ function MarkdownViewerInner({
     }
     return count;
   }, [normalizedContent]);
-  const normalizedSearchQuery = useMemo(() => highlightQuery.trim(), [highlightQuery]);
+  const normalizedSearchQuery = useMemo(
+    () => (highlightOptions?.regex ? highlightQuery : highlightQuery.trim()),
+    [highlightQuery, highlightOptions?.regex],
+  );
+  const highlightCaseSensitive = Boolean(highlightOptions?.caseSensitive);
+  const highlightWholeWord = Boolean(highlightOptions?.wholeWord);
+  const highlightRegex = Boolean(highlightOptions?.regex);
   const outline = useMemo(
     () => (showOutline ? extractMarkdownOutline(normalizedContent) : EMPTY_OUTLINE),
     [normalizedContent, showOutline],
@@ -1051,13 +1060,38 @@ function MarkdownViewerInner({
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
         remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkRepairAutolinks]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
-        rehypePlugins={[rehypeRaw, rehypeNormalizeLocalLinks, [rehypeSanitize, markdownSanitizeSchema], rehypeKatex, [rehypeHighlightSessionSearch, { query: normalizedSearchQuery, active: highlightActive, activeOccurrence: highlightActiveOccurrence }]]}
+        rehypePlugins={[
+          rehypeRaw,
+          rehypeNormalizeLocalLinks,
+          [rehypeSanitize, markdownSanitizeSchema],
+          rehypeKatex,
+          [
+            rehypeHighlightSessionSearch,
+            {
+              query: normalizedSearchQuery,
+              active: highlightActive,
+              activeOccurrence: highlightActiveOccurrence,
+              caseSensitive: highlightCaseSensitive,
+              wholeWord: highlightWholeWord,
+              regex: highlightRegex,
+            },
+          ],
+        ]}
         urlTransform={transformMarkdownUrl}
         components={markdownComponents}
       >
         {normalizedContent}
     </ReactMarkdown>
-  ), [markdownComponents, normalizedContent, normalizedSearchQuery, highlightActive, highlightActiveOccurrence]);
+  ), [
+    markdownComponents,
+    normalizedContent,
+    normalizedSearchQuery,
+    highlightActive,
+    highlightActiveOccurrence,
+    highlightCaseSensitive,
+    highlightWholeWord,
+    highlightRegex,
+  ]);
 
   const viewer = (
     <div
@@ -1154,6 +1188,9 @@ export const MarkdownViewer = memo(MarkdownViewerInner, (prev, next) => (
   prev.compactOutline === next.compactOutline &&
   prev.showOutline === next.showOutline &&
   prev.highlightQuery === next.highlightQuery &&
+  Boolean(prev.highlightOptions?.caseSensitive) === Boolean(next.highlightOptions?.caseSensitive) &&
+  Boolean(prev.highlightOptions?.wholeWord) === Boolean(next.highlightOptions?.wholeWord) &&
+  Boolean(prev.highlightOptions?.regex) === Boolean(next.highlightOptions?.regex) &&
   Boolean(prev.highlightActive) === Boolean(next.highlightActive) &&
   prev.highlightActiveOccurrence === next.highlightActiveOccurrence
 ));

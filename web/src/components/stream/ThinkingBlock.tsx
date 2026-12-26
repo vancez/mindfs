@@ -1,12 +1,16 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import { SearchHighlightedText } from "../SearchHighlight";
+import {
+  SearchHighlightedText,
+  type SessionSearchOptions,
+} from "../SearchHighlight";
 
 type ThinkingBlockProps = {
   content: string;
   defaultExpanded?: boolean;
   revealToken?: number;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
   highlightActiveOccurrence?: number;
   onExpandedChange?: (expanded: boolean) => void;
@@ -32,6 +36,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   defaultExpanded = false,
   revealToken,
   highlightQuery,
+  highlightOptions,
   highlightActive = false,
   highlightActiveOccurrence,
   onExpandedChange,
@@ -147,6 +152,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
           <SearchHighlightedText
             text={content}
             query={highlightQuery}
+            options={highlightOptions}
             active={highlightActive}
             activeOccurrence={highlightActiveOccurrence}
           />

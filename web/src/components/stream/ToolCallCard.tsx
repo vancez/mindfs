@@ -2,7 +2,13 @@ import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { bootstrapService } from "../../services/bootstrap";
 import { sessionService, type ToolCall, type ToolCallContentItem, type ToolCallLocation } from "../../services/session";
 import { MarkdownViewer } from "../MarkdownViewer";
-import { SearchHighlightedText } from "../SearchHighlight";
+import {
+  countHighlightOccurrences,
+  SearchHighlightedText,
+  type ActiveSearchHighlightMatch,
+  type SessionSearchOptions,
+} from "../SearchHighlight";
+import { computeProseMatchOccurrence } from "../sessionSearch";
 import { languageForPath } from "../codeHighlight";
 import { useI18n } from "../../i18n";
 
@@ -24,7 +30,9 @@ type ToolCallCardProps = {
   // jumping from a background task row to its tool card).
   revealToken?: number;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  highlightActiveMatch?: ActiveSearchHighlightMatch;
   viewCache?: ToolCallViewCache;
   viewCacheKey?: string;
   getFallbackResult?: (toolCall: Partial<ToolCall>) => string;
@@ -51,7 +59,12 @@ type ToolDetailSourceSignature = {
 
 type DetailSection =
   | { type: "diff"; path: string; markdown: string }
-  | { type: "text"; markdown: string };
+  | {
+      type: "text";
+      markdown: string;
+      isVerbatimCode: boolean;
+      contentFieldIndex: number;
+    };
 
 function basename(path: string): string {
   const normalized = (path || "").replace(/\\/g, "/");
@@ -388,22 +401,70 @@ const statusColors: Record<string, string> = {
 const terminalFontFamily =
   '"Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "Noto Sans Mono CJK SC", monospace';
 
+function computeJoinedContentActiveOccurrence(
+  content: ToolCallContentItem[] | undefined,
+  title: string,
+  activeMatch: ActiveSearchHighlightMatch,
+  query?: string,
+  options?: SessionSearchOptions,
+): number {
+  if (activeMatch.field !== "content") {
+    return activeMatch.occurrence;
+  }
+  const seen = new Set<string>();
+  if (title.trim()) {
+    seen.add(title);
+  }
+  let nextContentFieldIndex = 0;
+  let precedingOccurrences = 0;
+  for (const item of content || []) {
+    if (!item) continue;
+    if (item.type === "diff") {
+      if (typeof item.oldText === "string" && item.oldText.trim()) {
+        seen.add(item.oldText);
+      }
+      if (typeof item.newText === "string" && item.newText.trim()) {
+        seen.add(item.newText);
+      }
+      continue;
+    }
+    if (typeof item.text === "string" && item.text.trim()) {
+      const isIndexed = !seen.has(item.text);
+      const fieldIdx = isIndexed ? nextContentFieldIndex++ : -1;
+      if (isIndexed) {
+        seen.add(item.text);
+      }
+      if (fieldIdx === activeMatch.fieldIndex) {
+        return precedingOccurrences + activeMatch.occurrence;
+      }
+      precedingOccurrences += countHighlightOccurrences(item.text, query, options);
+    }
+  }
+  return activeMatch.occurrence;
+}
+
 function AnsiOutput({
   text,
   onRendered,
   highlightQuery,
+  highlightOptions,
   highlightActive = false,
+  highlightActiveOccurrence,
 }: {
   text: string;
   onRendered?: () => void;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  highlightActiveOccurrence?: number;
 }) {
   const segments = useMemo(() => parseAnsiSegments(text), [text]);
 
   useLayoutEffect(() => {
     onRendered?.();
   }, [onRendered, segments]);
+
+  let remainingActive = highlightActive ? highlightActiveOccurrence : undefined;
 
   return (
     <div
@@ -432,15 +493,27 @@ function AnsiOutput({
           whiteSpace: "pre",
         }}
       >
-        {segments.map((segment, index) => (
-          <span key={index} style={segment.style}>
-            <SearchHighlightedText
-              text={segment.text}
-              query={highlightQuery}
-              active={highlightActive}
-            />
-          </span>
-        ))}
+        {segments.map((segment, index) => {
+          const localActiveOccurrence = remainingActive;
+          if (remainingActive !== undefined) {
+            remainingActive -= countHighlightOccurrences(
+              segment.text,
+              highlightQuery,
+              highlightOptions,
+            );
+          }
+          return (
+            <span key={index} style={segment.style}>
+              <SearchHighlightedText
+                text={segment.text}
+                query={highlightQuery}
+                options={highlightOptions}
+                active={highlightActive}
+                activeOccurrence={localActiveOccurrence}
+              />
+            </span>
+          );
+        })}
       </pre>
     </div>
   );
@@ -451,13 +524,23 @@ function ExecuteToolDetails({
   output,
   onOutputRendered,
   highlightQuery,
+  highlightOptions,
   highlightActive = false,
+  commandActive = false,
+  commandActiveOccurrence,
+  outputActive = false,
+  outputActiveOccurrence,
 }: {
   command: string;
   output: string;
   onOutputRendered?: () => void;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  commandActive?: boolean;
+  commandActiveOccurrence?: number;
+  outputActive?: boolean;
+  outputActiveOccurrence?: number;
 }) {
   const hasCommand = command.length > 0;
   const hasOutput = output.trim().length > 0;
@@ -488,7 +571,9 @@ function ExecuteToolDetails({
             <SearchHighlightedText
               text={command}
               query={highlightQuery}
-              active={highlightActive}
+              options={highlightOptions}
+              active={highlightActive && commandActive}
+              activeOccurrence={commandActiveOccurrence}
             />
           </pre>
         </div>
@@ -498,7 +583,9 @@ function ExecuteToolDetails({
           text={output}
           onRendered={onOutputRendered}
           highlightQuery={highlightQuery}
-          highlightActive={highlightActive}
+          highlightOptions={highlightOptions}
+          highlightActive={highlightActive && outputActive}
+          highlightActiveOccurrence={outputActiveOccurrence}
         />
       ) : null}
     </div>
@@ -535,7 +622,9 @@ export const ToolCallCard = memo(function ToolCallCard({
   defaultExpanded = false,
   revealToken,
   highlightQuery,
+  highlightOptions,
   highlightActive = false,
+  highlightActiveMatch,
   viewCache,
   viewCacheKey,
   getFallbackResult,
@@ -687,7 +776,13 @@ export const ToolCallCard = memo(function ToolCallCard({
   const normalizedStatus = (effectiveStatus || "").toLowerCase();
   const detailSections = useMemo(() => {
     if (!expanded) return [];
-    const sections = buildDetailSections(effectiveContent, effectiveLocations, rootPath, normalizedKind);
+    const sections = buildDetailSections(
+      effectiveContent,
+      effectiveLocations,
+      rootPath,
+      normalizedKind,
+      effectiveTitle,
+    );
     if (sections.length > 0 || !result || !isDiffLikeText(result)) {
       return sections;
     }
@@ -699,7 +794,7 @@ export const ToolCallCard = memo(function ToolCallCard({
         markdown: `~~~diff\n${result.trim()}\n~~~`,
       },
     ];
-  }, [expanded, effectiveContent, effectiveLocations, result, rootPath, normalizedKind]);
+  }, [expanded, effectiveContent, effectiveLocations, effectiveTitle, result, rootPath, normalizedKind]);
   // Command output may contain a unified diff (e.g. `git diff`), but it is
   // rendered as terminal output rather than a file-change section. Keep those
   // cards on the normal background so highlighting stays consistent.
@@ -934,6 +1029,50 @@ export const ToolCallCard = memo(function ToolCallCard({
   ]);
   
   const statusColor = statusColors[normalizedStatus] || "#9ca3af";
+  const headerHighlightActive =
+    highlightActive &&
+    (!highlightActiveMatch ||
+      highlightActiveMatch.field === "title" ||
+      (isUserShell && highlightActiveMatch.field === "command"));
+  const headerHighlightOccurrence =
+    headerHighlightActive && highlightActiveMatch
+      ? highlightActiveMatch.occurrence
+      : undefined;
+  const executeCommandActive =
+    !highlightActiveMatch || highlightActiveMatch.field === "command";
+  const executeCommandActiveOccurrence =
+    highlightActive && executeCommandActive && highlightActiveMatch
+      ? highlightActiveMatch.occurrence
+      : undefined;
+  const outputFieldActive =
+    !highlightActiveMatch ||
+    highlightActiveMatch.field === "content" ||
+    highlightActiveMatch.field === "output" ||
+    highlightActiveMatch.field === "input";
+  const outputActiveOccurrence =
+    highlightActive && outputFieldActive && highlightActiveMatch
+      ? computeJoinedContentActiveOccurrence(
+          effectiveContent,
+          effectiveTitle || "",
+          highlightActiveMatch,
+          highlightQuery,
+          highlightOptions,
+        )
+      : undefined;
+  const fallbackResultActive =
+    highlightActive &&
+    (!highlightActiveMatch ||
+      highlightActiveMatch.field === "input" ||
+      highlightActiveMatch.field === "output");
+  const fallbackResultOccurrence =
+    fallbackResultActive && highlightActiveMatch
+      ? computeProseMatchOccurrence(
+          result || "",
+          highlightQuery || "",
+          highlightActiveMatch.start,
+          highlightOptions,
+        )
+      : undefined;
 
   return (
     <>
@@ -988,7 +1127,9 @@ export const ToolCallCard = memo(function ToolCallCard({
               <SearchHighlightedText
                 text={label}
                 query={highlightQuery}
-                active={highlightActive}
+                options={highlightOptions}
+                active={headerHighlightActive}
+                activeOccurrence={headerHighlightOccurrence}
               />
             </span>
           ) : null}
@@ -1072,7 +1213,9 @@ export const ToolCallCard = memo(function ToolCallCard({
                 text={userShellText}
                 onRendered={scrollUserShellDetailsToBottom}
                 highlightQuery={highlightQuery}
-                highlightActive={highlightActive}
+                highlightOptions={highlightOptions}
+                highlightActive={highlightActive && outputFieldActive}
+                highlightActiveOccurrence={outputActiveOccurrence}
               />
             ) : loadingDetails ? (
               <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
@@ -1083,7 +1226,9 @@ export const ToolCallCard = memo(function ToolCallCard({
                 text={userShellText}
                 onRendered={scrollUserShellDetailsToBottom}
                 highlightQuery={highlightQuery}
-                highlightActive={highlightActive}
+                highlightOptions={highlightOptions}
+                highlightActive={highlightActive && outputFieldActive}
+                highlightActiveOccurrence={outputActiveOccurrence}
               />
             ) : (
               <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.noOutput")}</div>
@@ -1094,7 +1239,12 @@ export const ToolCallCard = memo(function ToolCallCard({
                 command={executeCommand}
                 output={executeOutputText}
                 highlightQuery={highlightQuery}
+                highlightOptions={highlightOptions}
                 highlightActive={highlightActive}
+                commandActive={executeCommandActive}
+                commandActiveOccurrence={executeCommandActiveOccurrence}
+                outputActive={outputFieldActive}
+                outputActiveOccurrence={outputActiveOccurrence}
               />
               {!hasExecuteOutput && loadingDetails ? (
                 <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
@@ -1112,14 +1262,16 @@ export const ToolCallCard = memo(function ToolCallCard({
               rootId={rootId}
               onFileClick={onFileClick}
               highlightQuery={highlightQuery}
+              highlightOptions={highlightOptions}
               highlightActive={highlightActive}
+              highlightActiveMatch={highlightActiveMatch}
             />
           ) : hasStructuredDetails ? (
             <div style={{ display: "flex", flexDirection: "column", gap: "14px", marginTop: "10px" }}>
-              {detailSections.map((section, index) => (
-                <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
-                  {section.type === "diff" ? (
-                    <>
+              {detailSections.map((section, index) => {
+                if (section.type === "diff") {
+                  return (
+                    <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
                       <div
                         style={{
                           marginBottom: "6px",
@@ -1136,20 +1288,42 @@ export const ToolCallCard = memo(function ToolCallCard({
                         root={rootId || undefined}
                         onFileClick={onFileClick}
                         highlightQuery={highlightQuery}
-                        highlightActive={highlightActive}
+                        highlightOptions={highlightOptions}
+                        highlightActive={false}
                       />
-                    </>
-                  ) : (
+                    </div>
+                  );
+                }
+                const isSectionActive =
+                  highlightActive &&
+                  (!highlightActiveMatch ||
+                    (highlightActiveMatch.field === "content" &&
+                      section.contentFieldIndex === highlightActiveMatch.fieldIndex));
+                const sectionActiveOccurrence =
+                  !isSectionActive || !highlightActiveMatch
+                    ? undefined
+                    : section.isVerbatimCode
+                      ? highlightActiveMatch.occurrence
+                      : computeProseMatchOccurrence(
+                          section.markdown,
+                          highlightQuery || "",
+                          highlightActiveMatch.start,
+                          highlightOptions,
+                        );
+                return (
+                  <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
                     <MarkdownViewer
                       content={section.markdown}
                       root={rootId || undefined}
                       onFileClick={onFileClick}
                       highlightQuery={highlightQuery}
-                      highlightActive={highlightActive}
+                      highlightOptions={highlightOptions}
+                      highlightActive={isSectionActive}
+                      highlightActiveOccurrence={sectionActiveOccurrence}
                     />
-                  )}
-                </div>
-              ))}
+                  </div>
+                );
+              })}
             </div>
           ) : hasLocations ? (
             <div
@@ -1163,19 +1337,55 @@ export const ToolCallCard = memo(function ToolCallCard({
                 minWidth: 0,
               }}
             >
-              {effectiveLocations!.slice(0, 3).map((loc, idx) => (
-                <div
-                  key={`${loc.path}-${loc.line ?? 0}-${idx}`}
-                  style={{ wordBreak: "break-all", whiteSpace: "normal" }}
-                >
-                  <SearchHighlightedText
-                    text={normalizeDisplayPath(loc.path, rootPath)}
-                    query={highlightQuery}
-                    active={highlightActive}
-                  />
-                  {typeof loc.line === "number" ? `:${loc.line}` : ""}
-                </div>
-              ))}
+              {(() => {
+                const seenPaths = new Set<string>();
+                if (effectiveTitle?.trim()) seenPaths.add(effectiveTitle);
+                let nextLocationFieldIndex = 0;
+                return effectiveLocations!.slice(0, 3).map((loc, idx) => {
+                  const isIndexed = Boolean(loc.path?.trim()) && !seenPaths.has(loc.path);
+                  const locationFieldIndex = isIndexed ? nextLocationFieldIndex++ : -1;
+                  if (isIndexed) seenPaths.add(loc.path);
+                  const displayPath = normalizeDisplayPath(loc.path, rootPath);
+                  const isLocationActive =
+                    highlightActive &&
+                    (!highlightActiveMatch ||
+                      (highlightActiveMatch.field === "location" &&
+                        locationFieldIndex === highlightActiveMatch.fieldIndex));
+                  let locationOccurrence: number | undefined;
+                  if (isLocationActive && highlightActiveMatch) {
+                    if (displayPath === loc.path) {
+                      locationOccurrence = highlightActiveMatch.occurrence;
+                    } else {
+                      const strippedPrefix = loc.path.slice(
+                        0,
+                        Math.max(0, loc.path.length - displayPath.length),
+                      );
+                      locationOccurrence =
+                        highlightActiveMatch.occurrence -
+                        countHighlightOccurrences(
+                          strippedPrefix,
+                          highlightQuery,
+                          highlightOptions,
+                        );
+                    }
+                  }
+                  return (
+                    <div
+                      key={`${loc.path}-${loc.line ?? 0}-${idx}`}
+                      style={{ wordBreak: "break-all", whiteSpace: "normal" }}
+                    >
+                      <SearchHighlightedText
+                        text={displayPath}
+                        query={highlightQuery}
+                        options={highlightOptions}
+                        active={isLocationActive}
+                        activeOccurrence={locationOccurrence}
+                      />
+                      {typeof loc.line === "number" ? `:${loc.line}` : ""}
+                    </div>
+                  );
+                });
+              })()}
               {effectiveLocations!.length > 3 && <div>{t("common.moreLocations", { count: effectiveLocations!.length - 3 })}</div>}
             </div>
           ) : !hasResultText ? (
@@ -1188,7 +1398,9 @@ export const ToolCallCard = memo(function ToolCallCard({
                 root={rootId || undefined}
                 onFileClick={onFileClick}
                 highlightQuery={highlightQuery}
-                highlightActive={highlightActive}
+                highlightOptions={highlightOptions}
+                highlightActive={fallbackResultActive}
+                highlightActiveOccurrence={fallbackResultOccurrence}
               />
             </div>
           )}
@@ -1247,15 +1459,33 @@ function CollabToolDetails({
   rootId,
   onFileClick,
   highlightQuery,
+  highlightOptions,
   highlightActive,
+  highlightActiveMatch,
 }: {
   meta?: Record<string, unknown>;
   rootId?: string | null;
   onFileClick?: (path: string) => void;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  highlightActiveMatch?: ActiveSearchHighlightMatch;
 }) {
-  const prompt = typeof meta?.prompt === "string" ? meta.prompt.trim() : "";
+  const rawPrompt = typeof meta?.prompt === "string" ? meta.prompt : "";
+  const prompt = rawPrompt.trim();
+  const trimOffset = prompt ? rawPrompt.indexOf(prompt) : 0;
+  const isPromptActive =
+    Boolean(highlightActive) &&
+    (!highlightActiveMatch || highlightActiveMatch.field === "prompt");
+  const promptActiveOccurrence =
+    isPromptActive && highlightActiveMatch
+      ? computeProseMatchOccurrence(
+          prompt,
+          highlightQuery || "",
+          highlightActiveMatch.start - trimOffset,
+          highlightOptions,
+        )
+      : undefined;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "10px", minWidth: 0 }}>
       {prompt ? (
@@ -1264,7 +1494,9 @@ function CollabToolDetails({
           root={rootId || undefined}
           onFileClick={onFileClick}
           highlightQuery={highlightQuery}
-          highlightActive={highlightActive}
+          highlightOptions={highlightOptions}
+          highlightActive={isPromptActive}
+          highlightActiveOccurrence={promptActiveOccurrence}
         />
       ) : null}
     </div>
@@ -1334,18 +1566,35 @@ function buildDetailSections(
   locations?: ToolCallLocation[],
   rootPath?: string,
   kind?: string,
+  title?: string,
 ): DetailSection[] {
   if (!content || content.length === 0) return [];
   const sections: DetailSection[] = [];
+  const seen = new Set<string>();
+  if (typeof title === "string" && title.trim()) {
+    seen.add(title);
+  }
+  let nextContentFieldIndex = 0;
   let locationIndex = 0;
   for (const item of content) {
     if (item.type === "diff") {
+      if (typeof item.oldText === "string" && item.oldText.trim()) {
+        seen.add(item.oldText);
+      }
+      if (typeof item.newText === "string" && item.newText.trim()) {
+        seen.add(item.newText);
+      }
       const path = normalizeDisplayPath(item.path || locations?.[locationIndex]?.path || "(unknown)", rootPath);
       sections.push({ type: "diff", path, markdown: renderStructuredDiff(path, item.oldText, item.newText) });
       locationIndex += 1;
       continue;
     }
     if (item.type === "text" && item.text?.trim()) {
+      const isIndexed = !seen.has(item.text);
+      const contentFieldIndex = isIndexed ? nextContentFieldIndex++ : -1;
+      if (isIndexed) {
+        seen.add(item.text);
+      }
       const fallbackPath = normalizeDisplayPath(locations?.[locationIndex]?.path || "(unknown)", rootPath);
       const path = normalizeDisplayPath(item.path || fallbackPath, rootPath);
       if (kind === "read" || kind === "search") {
@@ -1355,7 +1604,12 @@ function buildDetailSections(
         // underlines. Show it verbatim in a fenced code block (highlighted by
         // file extension for read).
         const sourcePath = kind === "read" ? item.path || locations?.[locationIndex]?.path : undefined;
-        sections.push({ type: "text", markdown: renderVerbatimCode(item.text, sourcePath) });
+        sections.push({
+          type: "text",
+          markdown: renderVerbatimCode(item.text, sourcePath),
+          isVerbatimCode: true,
+          contentFieldIndex,
+        });
         locationIndex += 1;
         continue;
       }
@@ -1377,7 +1631,12 @@ function buildDetailSections(
         });
         locationIndex += 1;
       } else {
-        sections.push({ type: "text", markdown: item.text });
+        sections.push({
+          type: "text",
+          markdown: item.text,
+          isVerbatimCode: false,
+          contentFieldIndex,
+        });
       }
     }
   }

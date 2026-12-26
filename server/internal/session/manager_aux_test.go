@@ -175,4 +175,32 @@ func TestSearchToolCallsSearchesFullPersistedContent(t *testing.T) {
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("empty query hits = %#v, err = %v", empty, err)
 	}
+
+	// Case-sensitive search distinguishes case in persisted content.
+	caseMiss, err := manager.SearchToolCallsWithOptions(ctx, created.Key, "COMPAT", ToolCallSearchOptions{CaseSensitive: true})
+	if err != nil || len(caseMiss) != 0 {
+		t.Fatalf("case-sensitive COMPAT hits = %#v, err = %v, want 0", caseMiss, err)
+	}
+	caseHit, err := manager.SearchToolCallsWithOptions(ctx, created.Key, "compat", ToolCallSearchOptions{CaseSensitive: true})
+	if err != nil || len(caseHit) != 2 {
+		t.Fatalf("case-sensitive compat hits = %d, err = %v, want 2", len(caseHit), err)
+	}
+
+	// Whole-word search matches hyphen-bounded `compat` in `--edge-skip-compat-layer-relaunch`,
+	// but rejects `compat_adapter` because `_` is a word character.
+	wordHits, err := manager.SearchToolCallsWithOptions(ctx, created.Key, "compat", ToolCallSearchOptions{WholeWord: true})
+	if err != nil || len(wordHits) != 1 || wordHits[0].CallID != "call-exec" {
+		t.Fatalf("whole-word compat hits = %#v, err = %v, want only call-exec", wordHits, err)
+	}
+
+	// Regex search matches pattern across persisted tool output.
+	regexHits, err := manager.SearchToolCallsWithOptions(ctx, created.Key, "skip-compat-\\w+", ToolCallSearchOptions{Regex: true})
+	if err != nil || len(regexHits) != 1 || regexHits[0].CallID != "call-exec" {
+		t.Fatalf("regex hits = %#v, err = %v, want only call-exec", regexHits, err)
+	}
+
+	// Invalid regex returns an error cleanly.
+	if _, err := manager.SearchToolCallsWithOptions(ctx, created.Key, "[unclosed", ToolCallSearchOptions{Regex: true}); err == nil {
+		t.Fatalf("expected error for invalid regex")
+	}
 }

@@ -46,6 +46,9 @@ import {
   SESSION_SEARCH_HIT_ACTIVE_CLASS,
   SESSION_SEARCH_HIT_CLASS,
   SearchHighlightedText,
+  compileSessionSearchMatcher,
+  type ActiveSearchHighlightMatch,
+  type SessionSearchOptions,
 } from "./SearchHighlight";
 import {
   computeProseMatchOccurrence,
@@ -501,6 +504,7 @@ function PlanUpdateCard({
   rootId,
   onFileClick,
   highlightQuery,
+  highlightOptions,
   highlightActive,
   highlightActiveOccurrence,
 }: {
@@ -508,6 +512,7 @@ function PlanUpdateCard({
   rootId?: string | null;
   onFileClick?: (path: string) => void;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
   highlightActiveOccurrence?: number;
 }) {
@@ -539,6 +544,7 @@ function PlanUpdateCard({
           root={rootId || undefined}
           onFileClick={onFileClick}
           highlightQuery={highlightQuery}
+          highlightOptions={highlightOptions}
           highlightActive={highlightActive}
           highlightActiveOccurrence={highlightActiveOccurrence}
         />
@@ -652,13 +658,19 @@ function CompactNoticeCard({
 function TodoUpdateCard({
   todoUpdate,
   highlightQuery,
+  highlightOptions,
   highlightActive,
+  highlightActiveMatch,
 }: {
   todoUpdate: TodoUpdate;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  highlightActiveMatch?: ActiveSearchHighlightMatch;
 }) {
   const items = Array.isArray(todoUpdate?.items) ? todoUpdate.items : [];
+  const seenLabels = new Set<string>();
+  let nextFieldIndex = 0;
   return (
     <div
       style={{
@@ -698,6 +710,16 @@ function TodoUpdateCard({
             status === "in_progress" && activeForm
               ? activeForm
               : content || activeForm;
+          const isIndexed = Boolean(label) && !seenLabels.has(label);
+          const fieldIndex = isIndexed ? nextFieldIndex++ : -1;
+          if (isIndexed) {
+            seenLabels.add(label);
+          }
+          const isRowActive =
+            Boolean(highlightActive) &&
+            (!highlightActiveMatch ||
+              (highlightActiveMatch.field === "todo" &&
+                fieldIndex === highlightActiveMatch.fieldIndex));
           const checked = status === "completed";
           const skipped = status === "skipped";
           const failed = status === "failed";
@@ -724,7 +746,13 @@ function TodoUpdateCard({
               <SearchHighlightedText
                 text={label}
                 query={highlightQuery}
-                active={highlightActive}
+                options={highlightOptions}
+                active={isRowActive}
+                activeOccurrence={
+                  isRowActive && highlightActiveMatch
+                    ? highlightActiveMatch.occurrence
+                    : undefined
+                }
               />
               {suffix}
             </div>
@@ -738,11 +766,15 @@ function TodoUpdateCard({
 function TaskListCard({
   tasksUpdate,
   highlightQuery,
+  highlightOptions,
   highlightActive,
+  highlightActiveMatch,
 }: {
   tasksUpdate: TaskListUpdate;
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  highlightActiveMatch?: ActiveSearchHighlightMatch;
 }) {
   const { t } = useI18n();
   const items = Array.isArray(tasksUpdate?.items) ? tasksUpdate.items : [];
@@ -780,7 +812,9 @@ function TaskListCard({
         <TaskListRows
           items={items}
           highlightQuery={highlightQuery}
+          highlightOptions={highlightOptions}
           highlightActive={highlightActive}
+          highlightActiveMatch={highlightActiveMatch}
         />
       </div>
     </div>
@@ -790,13 +824,19 @@ function TaskListCard({
 function TaskListRows({
   items,
   highlightQuery,
+  highlightOptions,
   highlightActive,
+  highlightActiveMatch,
 }: {
   items: TaskItem[];
   highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
   highlightActive?: boolean;
+  highlightActiveMatch?: ActiveSearchHighlightMatch;
 }) {
   const { t } = useI18n();
+  const seenLabels = new Set<string>();
+  let nextFieldIndex = 0;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
       {items.map((item, index) => {
@@ -813,10 +853,18 @@ function TaskListRows({
           status === "canceled";
         const subject = `${item?.subject || ""}`.trim();
         const activeForm = `${item?.activeForm || ""}`.trim();
-        const label =
-          running && activeForm
-            ? activeForm
-            : subject || activeForm || `#${item?.id || index + 1}`;
+        const indexedLabel = running && activeForm ? activeForm : subject || activeForm;
+        const isIndexed = Boolean(indexedLabel) && !seenLabels.has(indexedLabel);
+        const fieldIndex = isIndexed ? nextFieldIndex++ : -1;
+        if (isIndexed) {
+          seenLabels.add(indexedLabel);
+        }
+        const isRowActive =
+          Boolean(highlightActive) &&
+          (!highlightActiveMatch ||
+            (highlightActiveMatch.field === "task" &&
+              fieldIndex === highlightActiveMatch.fieldIndex));
+        const label = indexedLabel || `#${item?.id || index + 1}`;
         const statusSuffix = running
           ? t("taskList.inProgress")
           : skipped
@@ -859,7 +907,13 @@ function TaskListRows({
               <SearchHighlightedText
                 text={label}
                 query={highlightQuery}
-                active={highlightActive}
+                options={highlightOptions}
+                active={isRowActive}
+                activeOccurrence={
+                  isRowActive && highlightActiveMatch
+                    ? highlightActiveMatch.occurrence
+                    : undefined
+                }
               />
               {statusSuffix ? (
                 <span
@@ -1920,6 +1974,9 @@ function SessionViewerInner({
   const reconcileSessionTokenRef = useRef(0);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const [sessionSearchQuery, setSessionSearchQuery] = useState("");
+  const [sessionSearchCaseSensitive, setSessionSearchCaseSensitive] = useState(false);
+  const [sessionSearchWholeWord, setSessionSearchWholeWord] = useState(false);
+  const [sessionSearchRegex, setSessionSearchRegex] = useState(false);
   const [sessionSearchActive, setSessionSearchActive] = useState(0);
   const [sessionSearchRevealToken, setSessionSearchRevealToken] = useState(0);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -2109,26 +2166,48 @@ function SessionViewerInner({
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
 
+  const sessionSearchOptions = useMemo<SessionSearchOptions>(
+    () => ({
+      caseSensitive: sessionSearchCaseSensitive,
+      wholeWord: sessionSearchWholeWord,
+      regex: sessionSearchRegex,
+    }),
+    [sessionSearchCaseSensitive, sessionSearchWholeWord, sessionSearchRegex],
+  );
+  const sessionSearchCompiled = useMemo(
+    () => compileSessionSearchMatcher(sessionSearchQuery, sessionSearchOptions),
+    [sessionSearchQuery, sessionSearchOptions],
+  );
+  const sessionSearchRegexError = sessionSearchCompiled.error;
+
   // In-session search should also see tool output that compacted session
   // history stripped away. Ask the server for tool calls whose full content
   // matches the query, so text inside unexpanded cards is searchable too.
   useEffect(() => {
-    const query = sessionSearchQuery.trim();
+    const query = sessionSearchRegex
+      ? sessionSearchQuery
+      : sessionSearchQuery.trim();
     const root = String(rootId || "");
     const key = String(sessionKey || "");
-    if (!sessionSearchOpen || !query || !root || !key) {
+    if (
+      !sessionSearchOpen ||
+      !query.trim() ||
+      sessionSearchRegexError ||
+      !root ||
+      !key
+    ) {
       return;
     }
     const controller =
       typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = window.setTimeout(() => {
       void sessionService
-        .searchToolCalls(
-          root,
-          key,
-          query,
-          controller ? { signal: controller.signal } : undefined,
-        )
+        .searchToolCalls(root, key, query, {
+          signal: controller?.signal,
+          caseSensitive: sessionSearchCaseSensitive,
+          wholeWord: sessionSearchWholeWord,
+          regex: sessionSearchRegex,
+        })
         .then((toolCalls) => {
           if (controller?.signal.aborted) return;
           if (toolCalls.length > 0) {
@@ -2143,6 +2222,10 @@ function SessionViewerInner({
   }, [
     sessionSearchOpen,
     sessionSearchQuery,
+    sessionSearchCaseSensitive,
+    sessionSearchWholeWord,
+    sessionSearchRegex,
+    sessionSearchRegexError,
     rootId,
     sessionKey,
     mergeLoadedToolCalls,
@@ -2169,9 +2252,18 @@ function SessionViewerInner({
   const sessionSearchMatches: SessionSearchMatch[] = useMemo(
     () =>
       sessionSearchOpen
-        ? searchSessionTimeline(sessionSearchTimeline, sessionSearchQuery)
+        ? searchSessionTimeline(
+            sessionSearchTimeline,
+            sessionSearchQuery,
+            sessionSearchOptions,
+          )
         : [],
-    [sessionSearchOpen, sessionSearchTimeline, sessionSearchQuery],
+    [
+      sessionSearchOpen,
+      sessionSearchTimeline,
+      sessionSearchQuery,
+      sessionSearchOptions,
+    ],
   );
   const sessionSearchMatchCount = sessionSearchMatches.length;
   const activeSessionSearchIndex =
@@ -2182,7 +2274,9 @@ function SessionViewerInner({
     activeSessionSearchIndex >= 0
       ? sessionSearchMatches[activeSessionSearchIndex]
       : null;
-  const sessionSearchHighlightQuery = sessionSearchQuery.trim();
+  const sessionSearchHighlightQuery = sessionSearchCompiled.empty || sessionSearchCompiled.error
+    ? ""
+    : sessionSearchCompiled.query;
   const sessionSearchMatchesByItem = useMemo(() => {
     const byItem = new Map<number, SessionSearchMatch[]>();
     for (const match of sessionSearchMatches) {
@@ -2208,6 +2302,21 @@ function SessionViewerInner({
   const handleSessionSearchQueryChange = useCallback((value: string) => {
     setSessionSearchQuery(value);
     setSessionSearchActive(0);
+  }, []);
+  const toggleSessionSearchCaseSensitive = useCallback(() => {
+    setSessionSearchCaseSensitive((prev) => !prev);
+    setSessionSearchActive(0);
+    lastSessionSearchJumpKeyRef.current = "";
+  }, []);
+  const toggleSessionSearchWholeWord = useCallback(() => {
+    setSessionSearchWholeWord((prev) => !prev);
+    setSessionSearchActive(0);
+    lastSessionSearchJumpKeyRef.current = "";
+  }, []);
+  const toggleSessionSearchRegex = useCallback(() => {
+    setSessionSearchRegex((prev) => !prev);
+    setSessionSearchActive(0);
+    lastSessionSearchJumpKeyRef.current = "";
   }, []);
   const stepSessionSearch = useCallback(
     (delta: number) => {
@@ -3001,7 +3110,10 @@ function SessionViewerInner({
 
         let nextHeight = prevHeight + residual;
         let scrollAdjust = 0;
-        while (nextHeight < 1 && container.scrollTop + scrollAdjust - 1 >= -maxScroll) {
+        // Growing the bottom spacer by +1px increases maxScroll by +1px too,
+        // so wrapping nextHeight up from < 1 remains valid even when the
+        // reader is already resting at the top edge (scrollTop === -maxScroll).
+        while (nextHeight < 1 && maxScroll > 0) {
           nextHeight += 1;
           scrollAdjust -= 1;
         }
@@ -3010,7 +3122,10 @@ function SessionViewerInner({
           scrollAdjust += 1;
         }
         nextHeight = Math.max(0.5, Math.min(4, nextHeight));
-        const roundedHeight = Math.round(nextHeight * 1000) / 1000;
+        // Preserve 1/64px LayoutUnit precision (6 decimals): truncating to 3
+        // decimals can drop contentHeight 1/64px below an integer scrollHeight
+        // at the top edge, causing Blink to clamp scrollTop by 1px.
+        const roundedHeight = Math.round(nextHeight * 1000000) / 1000000;
         tailSubpixelHeightRef.current = roundedHeight;
         scrollEndRef.current.style.height = `${roundedHeight}px`;
         if (scrollAdjust !== 0) {
@@ -3046,6 +3161,30 @@ function SessionViewerInner({
                 matchedNode.getBoundingClientRect().top - containerTop - targetTop;
             }
           }
+        }
+
+        // If shrinking the spacer at the top edge pushed contentHeight a hair
+        // below an integer scrollHeight and Blink clamped scrollTop upward by
+        // 1px, nudge the spacer up by 1/32px to restore maxScroll and scrollTop.
+        if (
+          afterSpacerResidual <= -0.5 &&
+          Math.abs(afterSpacerResidual) > prevAbsResidual + 0.05
+        ) {
+          const nudgedHeight = Math.min(
+            4,
+            Math.round((roundedHeight + 0.03125) * 1000000) / 1000000,
+          );
+          tailSubpixelHeightRef.current = nudgedHeight;
+          scrollEndRef.current.style.height = `${nudgedHeight}px`;
+          const targetScrollTop = clampReverseScrollTop(
+            container,
+            prevScrollTop + scrollAdjust,
+          );
+          if (Math.abs(container.scrollTop - targetScrollTop) > 0.02) {
+            writeScrollTop(container, targetScrollTop, "auto");
+          }
+          afterSpacerResidual =
+            matchedNode.getBoundingClientRect().top - containerTop - targetTop;
         }
 
         if (Math.abs(afterSpacerResidual) > prevAbsResidual + 0.05) {
@@ -5114,8 +5253,20 @@ function SessionViewerInner({
         ? itemSearchMatches.filter(
             (match) =>
               match.field === activeSessionSearchMatch.field &&
+              (match.fieldIndex ?? 0) === (activeSessionSearchMatch.fieldIndex ?? 0) &&
               match.start < activeSessionSearchMatch.start,
           ).length
+        : undefined;
+    const activeSearchHighlightMatch: ActiveSearchHighlightMatch | undefined =
+      isActiveSessionSearchMatch &&
+      activeSessionSearchMatch &&
+      activeSearchFieldOccurrence !== undefined
+        ? {
+            field: activeSessionSearchMatch.field,
+            fieldIndex: activeSessionSearchMatch.fieldIndex ?? 0,
+            occurrence: activeSearchFieldOccurrence,
+            start: activeSessionSearchMatch.start,
+          }
         : undefined;
     const itemSearchQuery = hasSessionSearchMatch
       ? sessionSearchHighlightQuery
@@ -5155,6 +5306,7 @@ function SessionViewerInner({
             defaultExpanded={toolViewCache.expanded.get(thoughtCacheKey) ?? false}
             revealToken={itemSearchRevealToken}
             highlightQuery={itemSearchQuery}
+            highlightOptions={sessionSearchOptions}
             highlightActive={isActiveSessionSearchMatch}
             highlightActiveOccurrence={activeSearchFieldOccurrence}
             onExpandedChange={(expanded) => {
@@ -5241,7 +5393,9 @@ function SessionViewerInner({
                 isLocatedToolCard ? locatedToolCall?.token : itemSearchRevealToken
               }
               highlightQuery={itemSearchQuery}
+              highlightOptions={sessionSearchOptions}
               highlightActive={isActiveSessionSearchMatch}
+              highlightActiveMatch={activeSearchHighlightMatch}
               onExpand={pauseSessionFollowing}
               onCollapse={prepareCollapseAnchor}
               onLayoutAdjust={reconcileReadingAnchor}
@@ -5262,7 +5416,9 @@ function SessionViewerInner({
           <TodoUpdateCard
             todoUpdate={item.todoUpdate}
             highlightQuery={itemSearchQuery}
+            highlightOptions={sessionSearchOptions}
             highlightActive={isActiveSessionSearchMatch}
+            highlightActiveMatch={activeSearchHighlightMatch}
           />
         </div>
       );
@@ -5277,7 +5433,9 @@ function SessionViewerInner({
           <TaskListCard
             tasksUpdate={item.tasksUpdate}
             highlightQuery={itemSearchQuery}
+            highlightOptions={sessionSearchOptions}
             highlightActive={isActiveSessionSearchMatch}
+            highlightActiveMatch={activeSearchHighlightMatch}
           />
         </div>
       );
@@ -5290,6 +5448,7 @@ function SessionViewerInner({
               item.planUpdate?.content || "",
               sessionSearchHighlightQuery,
               activeSessionSearchMatch.start,
+              sessionSearchOptions,
             )
           : undefined;
       return (
@@ -5303,6 +5462,7 @@ function SessionViewerInner({
             rootId={rootId}
             onFileClick={handleMarkdownFileClick}
             highlightQuery={itemSearchQuery}
+            highlightOptions={sessionSearchOptions}
             highlightActive={isActiveSessionSearchMatch}
             highlightActiveOccurrence={planProseOccurrence}
           />
@@ -5480,7 +5640,9 @@ function SessionViewerInner({
                 <InlineTokenText
                   content={steerDisplayContent}
                   highlightQuery={itemSearchQuery}
+                  highlightOptions={sessionSearchOptions}
                   highlightActive={isActiveSessionSearchMatch}
+                  highlightActiveOccurrence={activeSearchFieldOccurrence}
                 />
               </div>
             ) : null}
@@ -5497,6 +5659,7 @@ function SessionViewerInner({
             item.content || "",
             sessionSearchHighlightQuery,
             activeSessionSearchMatch.start,
+            sessionSearchOptions,
           )
         : undefined;
     const userMessageIndex = isUser
@@ -5743,6 +5906,7 @@ function SessionViewerInner({
                       isDark={false}
                       variant="inverse"
                       highlightQuery={itemSearchQuery}
+                      highlightOptions={sessionSearchOptions}
                       highlightActive={isActiveSessionSearchMatch}
                       highlightActiveOccurrence={activeSearchFieldOccurrence}
                     />
@@ -5773,6 +5937,7 @@ function SessionViewerInner({
                   isDark={false}
                   variant="inverse"
                   highlightQuery={itemSearchQuery}
+                  highlightOptions={sessionSearchOptions}
                   highlightActive={isActiveSessionSearchMatch}
                   highlightActiveOccurrence={activeSearchFieldOccurrence}
                 />
@@ -5985,6 +6150,7 @@ function SessionViewerInner({
                 root={rootId || undefined}
                 onFileClick={handleMarkdownFileClick}
                 highlightQuery={itemSearchQuery}
+                highlightOptions={sessionSearchOptions}
                 highlightActive={isActiveSessionSearchMatch}
                 highlightActiveOccurrence={assistantHighlightOccurrence}
               />
@@ -6475,6 +6641,13 @@ function SessionViewerInner({
         <SessionContentSearchBar
           query={sessionSearchQuery}
           onQueryChange={handleSessionSearchQueryChange}
+          caseSensitive={sessionSearchCaseSensitive}
+          onToggleCaseSensitive={toggleSessionSearchCaseSensitive}
+          wholeWord={sessionSearchWholeWord}
+          onToggleWholeWord={toggleSessionSearchWholeWord}
+          regex={sessionSearchRegex}
+          onToggleRegex={toggleSessionSearchRegex}
+          regexError={sessionSearchRegexError}
           activeIndex={activeSessionSearchIndex}
           totalMatches={sessionSearchMatchCount}
           onPrevious={() => stepSessionSearch(-1)}

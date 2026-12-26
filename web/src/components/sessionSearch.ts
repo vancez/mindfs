@@ -5,11 +5,19 @@ import {
   inlineTokenVisibleText,
   stripImageAttachmentTokens,
 } from "./inlineTokenModel";
+import {
+  compileSessionSearchMatcher,
+  findSessionSearchMatches,
+  type SessionSearchOptions,
+} from "./SearchHighlight";
+
+export type { SessionSearchOptions } from "./SearchHighlight";
 
 export type SessionSearchMatch = {
   itemIndex: number;
   itemType: TimelineItem["type"];
   field: string;
+  fieldIndex: number;
   start: number;
   length: number;
   snippet: string;
@@ -199,7 +207,7 @@ export function buildSessionSearchSnippet(
 }
 
 export function sessionSearchMatchKey(match: SessionSearchMatch): string {
-  return `${match.itemIndex}:${match.field}:${match.start}:${match.length}`;
+  return `${match.itemIndex}:${match.field}:${match.fieldIndex ?? 0}:${match.start}:${match.length}`;
 }
 
 // Raw HTML tags that remain in the sanitized tree (GitHub default schema) and
@@ -1426,35 +1434,72 @@ export function computeProseMatchOccurrence(
   source: string,
   query: string,
   matchStart: number,
+  options?: SessionSearchOptions,
 ): number {
   const text = `${source || ""}`;
-  const needle = `${query || ""}`.trim().toLowerCase();
-  if (!text || !needle || matchStart < 0 || matchStart >= text.length) {
+  const matcher = compileSessionSearchMatcher(query, options);
+  if (
+    !text ||
+    matcher.empty ||
+    matcher.error ||
+    matchStart < 0 ||
+    matchStart >= text.length
+  ) {
     return -1;
   }
-  const { lower } = getMaskedMarkdownSource(text);
-  if (lower.slice(matchStart, matchStart + needle.length) !== needle) {
-    return -1;
+  const { masked, lower } = getMaskedMarkdownSource(text);
+  // Fast path for default case-insensitive plain substring search (reuses the
+  // cached lower-cased mask without allocating an array of matches).
+  if (
+    !matcher.options.regex &&
+    !matcher.options.caseSensitive &&
+    !matcher.options.wholeWord
+  ) {
+    const needle = matcher.lowerNeedle || "";
+    if (
+      !needle ||
+      lower.slice(matchStart, matchStart + needle.length) !== needle
+    ) {
+      return -1;
+    }
+    let ordinal = 0;
+    let cursor = 0;
+    for (;;) {
+      const at = lower.indexOf(needle, cursor);
+      if (at < 0 || at >= matchStart) {
+        break;
+      }
+      ordinal += 1;
+      cursor = at + needle.length;
+    }
+    return ordinal;
   }
-  let ordinal = 0;
-  let cursor = 0;
-  for (;;) {
-    const at = lower.indexOf(needle, cursor);
-    if (at < 0 || at >= matchStart) {
+  const matches = findSessionSearchMatches(masked, matcher, {
+    splitOnNul: matcher.options.regex,
+  });
+  for (let i = 0; i < matches.length; i += 1) {
+    if (matches[i].start === matchStart) {
+      return i;
+    }
+    if (matches[i].start > matchStart) {
       break;
     }
-    ordinal += 1;
-    cursor = at + needle.length;
   }
-  return ordinal;
+  return -1;
 }
 
 export function searchSessionTimeline(
   timeline: TimelineItem[],
   query: string,
+  options?: SessionSearchOptions,
 ): SessionSearchMatch[] {
-  const needle = String(query || "").trim().toLowerCase();
-  if (!needle || !Array.isArray(timeline) || timeline.length === 0) {
+  const matcher = compileSessionSearchMatcher(query, options);
+  if (
+    matcher.empty ||
+    matcher.error ||
+    !Array.isArray(timeline) ||
+    timeline.length === 0
+  ) {
     return [];
   }
   const matches: SessionSearchMatch[] = [];
@@ -1462,28 +1507,26 @@ export function searchSessionTimeline(
     const item = timeline[itemIndex];
     if (!item) continue;
     const fields = collectSessionSearchFields(item);
+    const fieldIndexByName = new Map<string, number>();
     for (const field of fields) {
-      const lower = field.text.toLowerCase();
-      let cursor = 0;
-      for (;;) {
-        const index = lower.indexOf(needle, cursor);
-        if (index < 0) {
-          break;
-        }
+      const fieldIndex = fieldIndexByName.get(field.field) ?? 0;
+      fieldIndexByName.set(field.field, fieldIndex + 1);
+      const fieldMatches = findSessionSearchMatches(field.text, matcher);
+      for (const found of fieldMatches) {
         matches.push({
           itemIndex,
           itemType: item.type,
           field: field.field,
-          start: index,
-          length: needle.length,
+          fieldIndex,
+          start: found.start,
+          length: found.length,
           snippet: buildSessionSearchSnippet(
             field.text,
-            index,
-            needle.length,
+            found.start,
+            found.length,
           ),
           requiresExpand: field.requiresExpand,
         });
-        cursor = index + needle.length;
       }
     }
   }

@@ -1911,16 +1911,25 @@ class SessionService {
     rootId: string,
     sessionKey: string,
     query: string,
-    options?: { signal?: AbortSignal },
+    options?: {
+      signal?: AbortSignal;
+      caseSensitive?: boolean;
+      wholeWord?: boolean;
+      regex?: boolean;
+    },
   ): Promise<ToolCall[]> {
     try {
-      const needle = `${query || ""}`.trim();
-      if (!rootId || !sessionKey || !needle) return [];
+      const raw = `${query || ""}`;
+      const needle = options?.regex ? raw : raw.trim();
+      if (!rootId || !sessionKey || !needle.trim()) return [];
       if (!protectedAPIReady() && bootstrapService.snapshot().phase === "pending") {
         await bootstrapService.start();
       }
       if (options?.signal?.aborted) return [];
       const params = new URLSearchParams({ root: rootId, q: needle });
+      if (options?.caseSensitive) params.set("case_sensitive", "1");
+      if (options?.wholeWord) params.set("whole_word", "1");
+      if (options?.regex) params.set("regex", "1");
       const data = await protectedJSON<{ toolcalls?: ToolCall[] } | ToolCall[]>(
         appURL(
           `/api/sessions/${encodeURIComponent(sessionKey)}/toolcalls`,
