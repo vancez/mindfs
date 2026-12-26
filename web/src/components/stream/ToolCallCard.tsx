@@ -1,7 +1,9 @@
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { bootstrapService } from "../../services/bootstrap";
+import { fetchProofProtectedBlob } from "../../services/file";
 import { sessionService, type ToolCall, type ToolCallContentItem, type ToolCallLocation } from "../../services/session";
 import { MarkdownViewer } from "../MarkdownViewer";
+import { isSafeDataImageUrl } from "../markdownLinks";
 import {
   countHighlightOccurrences,
   SearchHighlightedText,
@@ -57,14 +59,62 @@ type ToolDetailSourceSignature = {
   updateSeq?: number;
 };
 
-type DetailSection =
+export type DetailSection =
   | { type: "diff"; path: string; markdown: string }
   | {
       type: "text";
       markdown: string;
       isVerbatimCode: boolean;
       contentFieldIndex: number;
+    }
+  | {
+      type: "image";
+      src: string;
+      alt: string;
+      isDirectUrl: boolean;
+      displayPath?: string;
     };
+
+export const MAX_TOOL_DETAIL_CHARS = 128 * 1024;
+const MAX_VERBATIM_HIGHLIGHT_CHARS = 64 * 1024;
+const MARKDOWN_IMAGE_SEGMENT =
+  "!\\[(?:\\\\.|[^\\]\\\\\\r\\n])*\\]\\((?:<[^>\\r\\n]+>|[^\\s()\\r\\n]+(?:\\([^\\s()\\r\\n]*\\)[^\\s()\\r\\n]*)*)(?:\\s+(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'))?\\)";
+const MARKDOWN_IMAGE_LINE_RE = new RegExp(
+  `^${MARKDOWN_IMAGE_SEGMENT}(?:\\s+${MARKDOWN_IMAGE_SEGMENT})*$`,
+);
+
+function isDirectImageUrl(path: string): boolean {
+  const trimmed = (path || "").trim();
+  return /^(https?:|blob:)/i.test(trimmed) || isSafeDataImageUrl(trimmed);
+}
+
+export function isMarkdownImageOnlyText(text: string): boolean {
+  const trimmed = (text || "").trim();
+  if (!trimmed || !trimmed.startsWith("![")) {
+    return false;
+  }
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return lines.length > 0 && lines.every((line) => MARKDOWN_IMAGE_LINE_RE.test(line));
+}
+
+export function truncateToolDetailText(
+  text: string,
+  maxChars = MAX_TOOL_DETAIL_CHARS,
+): string {
+  if (!text || text.length <= maxChars) {
+    return text;
+  }
+  let cut = maxChars;
+  const lastNewline = text.lastIndexOf("\n", maxChars);
+  if (lastNewline >= Math.max(0, maxChars - 256)) {
+    cut = lastNewline;
+  }
+  const omitted = text.length - cut;
+  return `${text.slice(0, cut)}\n… [truncated ${omitted} chars]`;
+}
 
 function basename(path: string): string {
   const normalized = (path || "").replace(/\\/g, "/");
@@ -95,7 +145,14 @@ function isRunningStatus(status?: string): boolean {
 
 function hasRemoteToolDetails(toolCall: ToolCall | null | undefined): boolean {
   if (!toolCall || isRunningStatus(toolCall.status)) return false;
-  if ((toolCall.content || []).some((item) => item.type === "diff" || Boolean(item.text?.trim()))) {
+  if (
+    (toolCall.content || []).some(
+      (item) =>
+        item.type === "diff" ||
+        (item.type === "image" && Boolean(item.path?.trim() || item.text?.trim())) ||
+        Boolean(item.text?.trim()),
+    )
+  ) {
     return true;
   }
   return typeof toolCall.meta?.output === "string" && toolCall.meta.output.trim().length > 0;
@@ -428,6 +485,9 @@ function computeJoinedContentActiveOccurrence(
       }
       continue;
     }
+    if (item.type === "image") {
+      continue;
+    }
     if (typeof item.text === "string" && item.text.trim()) {
       const isIndexed = !seen.has(item.text);
       const fieldIdx = isIndexed ? nextContentFieldIndex++ : -1;
@@ -592,6 +652,97 @@ function ExecuteToolDetails({
   );
 }
 
+function ToolCallImage({
+  src,
+  alt,
+  displayPath,
+  isDirectUrl,
+  rootId,
+  onImageLoad,
+}: {
+  src: string;
+  alt: string;
+  displayPath?: string;
+  isDirectUrl: boolean;
+  rootId?: string | null;
+  onImageLoad?: () => void;
+}) {
+  const [resolvedSrc, setResolvedSrc] = useState(() => (isDirectUrl ? src : ""));
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectURL = "";
+    setLoadFailed(false);
+
+    if (!src) {
+      setResolvedSrc("");
+      return;
+    }
+    if (isDirectUrl) {
+      setResolvedSrc(src);
+      return;
+    }
+    if (!rootId || /^(?:javascript|vbscript|data):/i.test(src)) {
+      setResolvedSrc("");
+      return;
+    }
+
+    setResolvedSrc("");
+    fetchProofProtectedBlob({ rootId, path: src })
+      .then((blob) => {
+        if (cancelled) return;
+        objectURL = URL.createObjectURL(blob);
+        setResolvedSrc(objectURL);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolvedSrc("");
+          setLoadFailed(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectURL) {
+        URL.revokeObjectURL(objectURL);
+      }
+    };
+  }, [isDirectUrl, rootId, src]);
+
+  const fallbackLabel =
+    alt || displayPath || (/^data:/i.test(src) ? "image" : src);
+
+  if (!resolvedSrc || loadFailed) {
+    return (
+      <div
+        style={{
+          fontSize: "12px",
+          color: "var(--text-secondary)",
+          wordBreak: "break-all",
+        }}
+      >
+        {fallbackLabel}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt || displayPath || ""}
+      onError={() => setLoadFailed(true)}
+      onLoad={onImageLoad}
+      style={{
+        display: "block",
+        maxWidth: "100%",
+        height: "auto",
+        borderRadius: "8px",
+      }}
+    />
+  );
+}
+
 const TOOL_BODY_BASE_PADDING_BOTTOM = 22;
 
 function snapBodyHeightToInteger(el: HTMLElement | null, basePaddingBottom: number) {
@@ -704,19 +855,29 @@ export const ToolCallCard = memo(function ToolCallCard({
   const isUserShell = isExecute && effectiveMeta?.source === "userShell";
   const executeCommand = isExecute ? extractExecuteCommand(effectiveMeta, labelTitle) : "";
   const userShellText = useMemo(
-    () => expanded ? (effectiveContent || []).map((item) => ("text" in item ? item.text || "" : "")).join("") || result || "" : "",
+    () =>
+      expanded
+        ? (effectiveContent || [])
+            .map((item) => (item.type === "text" ? item.text || "" : ""))
+            .join("") ||
+          result ||
+          ""
+        : "",
     [expanded, effectiveContent, result],
   );
   const executeOutputText = useMemo(
     () => {
       if (!expanded) return "";
-      const contentText = (effectiveContent || []).map((item) => ("text" in item ? item.text || "" : "")).join("");
-      if (contentText) return contentText;
+      const contentText = (effectiveContent || [])
+        .map((item) => (item.type === "text" ? item.text || "" : ""))
+        .join("");
+      if (contentText) return truncateToolDetailText(contentText);
       const metaOutput = typeof effectiveMeta?.output === "string" ? effectiveMeta.output : "";
-      if (metaOutput.trim()) return metaOutput;
+      if (metaOutput.trim()) return truncateToolDetailText(metaOutput);
       if (!result) return "";
       const rawInput = stringMeta(effectiveMeta, "input");
-      return result === rawInput || result === executeCommand ? "" : result;
+      if (result === rawInput || result === executeCommand) return "";
+      return truncateToolDetailText(result);
     },
     [expanded, effectiveContent, effectiveMeta, executeCommand, result],
   );
@@ -737,7 +898,12 @@ export const ToolCallCard = memo(function ToolCallCard({
   // successful load sets hasContent and the card stops refreshing, while the
   // old reset-on-every-update code blanked it back to the loading row instead.
   const sourceText = useMemo(
-    () => (expanded ? (content || []).map((item) => ("text" in item ? item.text || "" : "")).join("") : ""),
+    () =>
+      expanded
+        ? (content || [])
+            .map((item) => (item.type === "text" ? item.text || "" : ""))
+            .join("")
+        : "",
     [expanded, content],
   );
   // `sourceFallbackResult` is the fallback text the card can render on its own
@@ -791,10 +957,14 @@ export const ToolCallCard = memo(function ToolCallCard({
       {
         type: "diff" as const,
         path: normalizeDisplayPath(extractDiffPath(result, fallbackPath), rootPath),
-        markdown: `~~~diff\n${result.trim()}\n~~~`,
+        markdown: `~~~diff\n${truncateToolDetailText(result.trim())}\n~~~`,
       },
     ];
   }, [expanded, effectiveContent, effectiveLocations, effectiveTitle, result, rootPath, normalizedKind]);
+  const displayFallbackResult = useMemo(() => {
+    if (!result) return "";
+    return isMarkdownImageOnlyText(result) ? result : truncateToolDetailText(result);
+  }, [result]);
   // Command output may contain a unified diff (e.g. `git diff`), but it is
   // rendered as terminal output rather than a file-change section. Keep those
   // cards on the normal background so highlighting stays consistent.
@@ -805,6 +975,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     (!isExecute && detailSections.some((section) => section.type === "diff"));
   const fileNames = useMemo(() => {
     const diffNames = (effectiveContent || [])
+      .filter((item) => item.path && !isDirectImageUrl(item.path))
       .map((item) => basename(normalizeDisplayPath(item.path || "", rootPath)))
       .filter(Boolean);
     const locationNames = (effectiveLocations || [])
@@ -1294,6 +1465,20 @@ export const ToolCallCard = memo(function ToolCallCard({
                     </div>
                   );
                 }
+                if (section.type === "image") {
+                  return (
+                    <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
+                      <ToolCallImage
+                        src={section.src}
+                        alt={section.alt}
+                        displayPath={section.displayPath}
+                        isDirectUrl={section.isDirectUrl}
+                        rootId={rootId}
+                        onImageLoad={() => layoutAdjustRef.current?.()}
+                      />
+                    </div>
+                  );
+                }
                 const isSectionActive =
                   highlightActive &&
                   (!highlightActiveMatch ||
@@ -1394,7 +1579,7 @@ export const ToolCallCard = memo(function ToolCallCard({
           {!isUserShell && !isExecute && !loadingDetails && !isCollabTool && !hasStructuredDetails && hasResultText && (
             <div style={{ marginTop: "10px" }}>
               <MarkdownViewer
-                content={result || ""}
+                content={displayFallbackResult}
                 root={rootId || undefined}
                 onFileClick={onFileClick}
                 highlightQuery={highlightQuery}
@@ -1509,11 +1694,26 @@ function prefixDiffLines(text: string, prefix: "+" | "-"): string[] {
 
 function renderStructuredDiff(path: string, oldText?: string, newText?: string): string {
   const lines: string[] = [`--- a/${path}`, `+++ b/${path}`];
+  const oldLen = typeof oldText === "string" ? oldText.length : 0;
+  const newLen = typeof newText === "string" ? newText.length : 0;
+  const needsCap = oldLen + newLen > MAX_TOOL_DETAIL_CHARS;
+  const oldLimit = needsCap
+    ? newLen === 0
+      ? MAX_TOOL_DETAIL_CHARS
+      : Math.floor(MAX_TOOL_DETAIL_CHARS / 2)
+    : MAX_TOOL_DETAIL_CHARS;
+  const newLimit = needsCap
+    ? oldLen === 0
+      ? MAX_TOOL_DETAIL_CHARS
+      : Math.floor(MAX_TOOL_DETAIL_CHARS / 2)
+    : MAX_TOOL_DETAIL_CHARS;
   if (typeof oldText === "string" && oldText !== "") {
-    lines.push(...prefixDiffLines(oldText, "-"));
+    const displayOld = needsCap ? truncateToolDetailText(oldText, oldLimit) : oldText;
+    lines.push(...prefixDiffLines(displayOld, "-"));
   }
   if (typeof newText === "string" && newText !== "") {
-    lines.push(...prefixDiffLines(newText, "+"));
+    const displayNew = needsCap ? truncateToolDetailText(newText, newLimit) : newText;
+    lines.push(...prefixDiffLines(displayNew, "+"));
   }
   return `~~~diff\n${lines.join("\n")}\n~~~`;
 }
@@ -1561,7 +1761,12 @@ function normalizeDisplayPath(path: string, rootPath?: string): string {
   return path;
 }
 
-function buildDetailSections(
+function normalizeWorkspaceImagePath(path: string, rootPath?: string): string {
+  const display = normalizeDisplayPath(path, rootPath).replace(/\\/g, "/").trim();
+  return display.replace(/^\.\//, "");
+}
+
+export function buildDetailSections(
   content?: ToolCallContentItem[],
   locations?: ToolCallLocation[],
   rootPath?: string,
@@ -1589,6 +1794,34 @@ function buildDetailSections(
       locationIndex += 1;
       continue;
     }
+    if (item.type === "image") {
+      const trimmedPath = (item.path || "").trim();
+      const altText = (item.text || "").trim();
+      if (!trimmedPath && !altText) {
+        continue;
+      }
+      if (trimmedPath && isDirectImageUrl(trimmedPath)) {
+        sections.push({
+          type: "image",
+          src: trimmedPath,
+          alt: altText,
+          isDirectUrl: true,
+        });
+      } else {
+        const normalizedPath = trimmedPath
+          ? normalizeWorkspaceImagePath(trimmedPath, rootPath)
+          : "";
+        sections.push({
+          type: "image",
+          src: normalizedPath,
+          alt: altText,
+          displayPath: normalizedPath || trimmedPath,
+          isDirectUrl: false,
+        });
+      }
+      locationIndex += 1;
+      continue;
+    }
     if (item.type === "text" && item.text?.trim()) {
       const isIndexed = !seen.has(item.text);
       const contentFieldIndex = isIndexed ? nextContentFieldIndex++ : -1;
@@ -1598,6 +1831,16 @@ function buildDetailSections(
       const fallbackPath = normalizeDisplayPath(locations?.[locationIndex]?.path || "(unknown)", rootPath);
       const path = normalizeDisplayPath(item.path || fallbackPath, rootPath);
       if (kind === "read" || kind === "search") {
+        if (isMarkdownImageOnlyText(item.text)) {
+          sections.push({
+            type: "text",
+            markdown: item.text,
+            isVerbatimCode: false,
+            contentFieldIndex,
+          });
+          locationIndex += 1;
+          continue;
+        }
         // Read returns raw file text and search returns raw grep/glob output.
         // Rendering either as Markdown mangles it: tabs become indented code
         // blocks, and grep's "--" chunk separators parse as setext heading
@@ -1627,13 +1870,15 @@ function buildDetailSections(
         sections.push({
           type: "diff",
           path: normalizeDisplayPath(extractDiffPath(item.text, fallbackPath), rootPath),
-          markdown: `~~~diff\n${item.text.trim()}\n~~~`,
+          markdown: `~~~diff\n${truncateToolDetailText(item.text.trim())}\n~~~`,
         });
         locationIndex += 1;
       } else {
         sections.push({
           type: "text",
-          markdown: item.text,
+          markdown: isMarkdownImageOnlyText(item.text)
+            ? item.text
+            : truncateToolDetailText(item.text),
           isVerbatimCode: false,
           contentFieldIndex,
         });
@@ -1644,8 +1889,15 @@ function buildDetailSections(
 }
 
 function renderVerbatimCode(text: string, path?: string): string {
-  const language = languageForPath(path || "");
-  const longestFence = (text.match(/`+/g) || []).reduce((longest, run) => Math.max(longest, run.length), 0);
+  const displayText = truncateToolDetailText(text);
+  const language =
+    displayText.length > MAX_VERBATIM_HIGHLIGHT_CHARS
+      ? ""
+      : languageForPath(path || "");
+  const longestFence = (displayText.match(/`+/g) || []).reduce(
+    (longest, run) => Math.max(longest, run.length),
+    0,
+  );
   const fence = "`".repeat(Math.max(3, longestFence + 1));
-  return `${fence}${language}\n${text}\n${fence}`;
+  return `${fence}${language}\n${displayText}\n${fence}`;
 }

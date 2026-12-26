@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	claudeagent "github.com/roasbeef/claude-agent-sdk-go"
 
@@ -2380,6 +2381,485 @@ func TestClaudeSubagentCommandTaskStartedCarriesAttribution(t *testing.T) {
 	for _, item := range s.BackgroundTasks() {
 		if strings.HasPrefix(item.TaskID, subagentToolBackgroundTaskPrefix) {
 			t.Fatalf("completed subagent command still listed: %#v", item)
+		}
+	}
+}
+
+func TestClaudeToolResultUpdateRealTranscriptShapes(t *testing.T) {
+	cases := []struct {
+		name           string
+		toolName       string
+		input          string
+		toolUseResult  any
+		wantText       string
+		wantContains   []string
+		wantNoContent  bool
+		wantNoMetaOut  bool
+		wantKeepDiff   bool
+		wantKind       types.ToolKind
+	}{
+		{
+			name:     "WebFetch success extracts result markdown",
+			toolName: "WebFetch",
+			input:    `{"url":"https://example.com/docs","prompt":"summarize"}`,
+			toolUseResult: map[string]any{
+				"bytes":      137718,
+				"code":       200,
+				"codeText":   "OK",
+				"durationMs": 512,
+				"result":     "# Example Docs\n\nFetched summary content.",
+				"url":        "https://example.com/docs",
+			},
+			wantKind: types.ToolKindFetch,
+			wantText: "# Example Docs\n\nFetched summary content.",
+		},
+		{
+			name:     "CronList formats jobs one per line",
+			toolName: "CronList",
+			input:    `{}`,
+			toolUseResult: map[string]any{
+				"jobs": []any{
+					map[string]any{
+						"cron":          "42 18 25 12 *",
+						"durable":       false,
+						"humanSchedule": "42 18 25 12 *",
+						"id":            "efb80b2d",
+						"prompt":        "Check deploy status",
+						"recurring":     false,
+					},
+					map[string]any{
+						"cron":          "0 9 * * *",
+						"durable":       true,
+						"humanSchedule": "Every day at 9:00 AM",
+						"id":            "abc12345",
+						"prompt":        "Daily standup digest",
+						"recurring":     true,
+					},
+				},
+			},
+			wantKind: types.ToolKindOther,
+			wantText: "- efb80b2d — 42 18 25 12 * (42 18 25 12 *) [one-shot] [session-only]: Check deploy status\n" +
+				"- abc12345 — 0 9 * * * (Every day at 9:00 AM) [recurring] [durable]: Daily standup digest",
+		},
+		{
+			name:          "CronList empty jobs is readable",
+			toolName:      "CronList",
+			input:         `{}`,
+			toolUseResult: map[string]any{"jobs": []any{}},
+			wantKind:      types.ToolKindOther,
+			wantText:      "No scheduled jobs.",
+		},
+		{
+			name:     "CronCreate falls back to indented JSON",
+			toolName: "CronCreate",
+			input:    `{"cron":"42 18 25 12 *","prompt":"ping"}`,
+			toolUseResult: map[string]any{
+				"durable":       false,
+				"humanSchedule": "42 18 25 12 *",
+				"id":            "efb80b2d",
+				"recurring":     false,
+			},
+			wantKind: types.ToolKindOther,
+			wantContains: []string{
+				`"durable": false`,
+				`"humanSchedule": "42 18 25 12 *"`,
+				`"id": "efb80b2d"`,
+				`"recurring": false`,
+			},
+		},
+		{
+			name:     "CronDelete unknown shape falls back to indented JSON",
+			toolName: "CronDelete",
+			input:    `{"id":"efb80b2d"}`,
+			toolUseResult: map[string]any{
+				"deleted": true,
+				"id":      "efb80b2d",
+			},
+			wantKind: types.ToolKindOther,
+			wantContains: []string{
+				`"deleted": true`,
+				`"id": "efb80b2d"`,
+			},
+		},
+		{
+			name:     "ToolSearch extracts matches",
+			toolName: "ToolSearch",
+			input:    `{"query":"select:CronList"}`,
+			toolUseResult: map[string]any{
+				"matches":              []any{"CronList"},
+				"query":                "select:CronList",
+				"total_deferred_tools": 23,
+			},
+			wantKind: types.ToolKindOther,
+			wantText: "CronList",
+		},
+		{
+			name:     "ToolSearch empty matches is readable",
+			toolName: "ToolSearch",
+			input:    `{"query":"select:NonExistent"}`,
+			toolUseResult: map[string]any{
+				"matches":              []any{},
+				"query":                "select:NonExistent",
+				"total_deferred_tools": 23,
+			},
+			wantKind: types.ToolKindOther,
+			wantText: "No matching tools.",
+		},
+		{
+			name:     "Skill extracts commandName",
+			toolName: "Skill",
+			input:    `{"skill":"frontend-design:frontend-design"}`,
+			toolUseResult: map[string]any{
+				"success":     true,
+				"commandName": "frontend-design:frontend-design",
+			},
+			wantKind: types.ToolKindOther,
+			wantText: "frontend-design:frontend-design",
+		},
+		{
+			name:     "ExitPlanMode extracts raw plan markdown",
+			toolName: "ExitPlanMode",
+			input:    `{}`,
+			toolUseResult: map[string]any{
+				"plan":     "# Implementation Plan\n\n- Step 1\n- Step 2",
+				"filePath": "/tmp/plan.md",
+				"isAgent":  false,
+			},
+			wantKind: types.ToolKindThink,
+			wantText: "# Implementation Plan\n\n- Step 1\n- Step 2",
+		},
+		{
+			name:     "EnterPlanMode extracts message",
+			toolName: "EnterPlanMode",
+			input:    `{}`,
+			toolUseResult: map[string]any{
+				"message": "Entered plan mode. Explore the codebase before editing.",
+			},
+			wantKind: types.ToolKindThink,
+			wantText: "Entered plan mode. Explore the codebase before editing.",
+		},
+		{
+			name:     "Glob zero matches without mode returns No matching files",
+			toolName: "Glob",
+			input:    `{"pattern":"**/*.nonexistent"}`,
+			toolUseResult: map[string]any{
+				"filenames":       []any{},
+				"durationMs":      341,
+				"numFiles":        0,
+				"truncated":       false,
+				"totalMatches":    0,
+				"countIsComplete": true,
+			},
+			wantKind: types.ToolKindSearch,
+			wantText: "No matching files.",
+		},
+		{
+			name:     "Grep content mode empty preserves empty output without JSON dump",
+			toolName: "Grep",
+			input:    `{"pattern":"nevermatches"}`,
+			toolUseResult: map[string]any{
+				"mode":      "content",
+				"filenames": []any{},
+				"content":   "",
+				"numFiles":  0,
+			},
+			wantKind:      types.ToolKindSearch,
+			wantNoContent: true,
+			wantNoMetaOut: true,
+		},
+		{
+			name:     "Bash empty stdout and stderr does not dump JSON",
+			toolName: "Bash",
+			input:    `{"command":"true"}`,
+			toolUseResult: map[string]any{
+				"stdout":           "",
+				"stderr":           "",
+				"interrupted":      false,
+				"noOutputExpected": true,
+			},
+			wantKind:      types.ToolKindExecute,
+			wantNoContent: true,
+			wantNoMetaOut: true,
+		},
+		{
+			name:     "Edit structuredPatch preserves diff and does not dump JSON into output",
+			toolName: "Edit",
+			input:    `{"file_path":"a.go","old_string":"old","new_string":"new"}`,
+			toolUseResult: map[string]any{
+				"filePath":        "a.go",
+				"oldString":       "old",
+				"newString":       "new",
+				"originalFile":    "package a\n// old\n",
+				"structuredPatch": []any{map[string]any{"oldStart": 1}},
+			},
+			wantKind:      types.ToolKindEdit,
+			wantKeepDiff:  true,
+			wantNoMetaOut: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &session{}
+			call := newRunningToolCall("call-1", tc.toolName, "tool_use", json.RawMessage(tc.input))
+			if call.Kind != tc.wantKind {
+				t.Fatalf("call.Kind = %q, want %q", call.Kind, tc.wantKind)
+			}
+			s.trackPendingToolCall(call)
+
+			update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+				ToolUseResult: tc.toolUseResult,
+			})
+			if !ok {
+				t.Fatalf("toolResultUpdate returned ok=false")
+			}
+			if update.CallID != "call-1" || update.Status != "complete" {
+				t.Fatalf("update = %#v, want call-1 complete", update)
+			}
+			if tc.wantKeepDiff {
+				if len(update.Content) != 1 || update.Content[0].Type != "diff" {
+					t.Fatalf("content = %#v, want preserved diff item", update.Content)
+				}
+			} else if tc.wantNoContent {
+				if len(update.Content) != 0 {
+					t.Fatalf("content = %#v, want empty", update.Content)
+				}
+			} else {
+				if len(update.Content) != 1 || update.Content[0].Type != "text" {
+					t.Fatalf("content = %#v, want single text item", update.Content)
+				}
+				got := update.Content[0].Text
+				if tc.wantText != "" && got != tc.wantText {
+					t.Fatalf("text = %q, want %q", got, tc.wantText)
+				}
+				for _, substr := range tc.wantContains {
+					if !strings.Contains(got, substr) {
+						t.Fatalf("text = %q, want substring %q", got, substr)
+					}
+				}
+			}
+			if tc.wantNoMetaOut {
+				if out, exists := update.Meta["output"]; exists {
+					t.Fatalf("meta.output = %#v, want absent", out)
+				}
+			}
+		})
+	}
+}
+
+func TestToolResultUpdateCapturesReadImage(t *testing.T) {
+	cases := []struct {
+		name     string
+		filePath string
+		wantText string
+	}{
+		{
+			name:     "posix path",
+			filePath: "/workspace/screenshots/banner.png",
+			wantText: "banner.png (1257×205)",
+		},
+		{
+			name:     "windows path",
+			filePath: `D:\mindfs\assets\diagram.png`,
+			wantText: "diagram.png (1257×205)",
+		},
+	}
+
+	rawResult := map[string]any{
+		"type": "image",
+		"file": map[string]any{
+			"base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+			"dimensions": map[string]any{
+				"displayHeight":  205,
+				"displayWidth":   1257,
+				"originalHeight": 205,
+				"originalWidth":  1257,
+			},
+			"originalSize": 32945,
+			"type":         "image/png",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &session{}
+			input, _ := json.Marshal(map[string]any{"file_path": tc.filePath})
+			call := newRunningToolCall("call-read-img", "Read", "tool_use", input)
+			s.trackPendingToolCall(call)
+
+			update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+				ToolUseResult: rawResult,
+			})
+			if !ok {
+				t.Fatal("toolResultUpdate returned ok=false")
+			}
+			if update.Status != "complete" {
+				t.Fatalf("status = %q, want complete", update.Status)
+			}
+			if len(update.Content) != 1 {
+				t.Fatalf("content = %#v, want 1 image item", update.Content)
+			}
+			item := update.Content[0]
+			if item.Type != "image" || item.Path != tc.filePath || item.Text != tc.wantText {
+				t.Fatalf("image item = %#v, want {Type:image Path:%q Text:%q}", item, tc.filePath, tc.wantText)
+			}
+			if out, _ := update.Meta["output"].(string); strings.Contains(out, "iVBORw0KGgo") {
+				t.Fatalf("meta.output leaked base64: %q", out)
+			}
+		})
+	}
+
+	// Direct summarizeToolResult on Read image must also avoid dumping base64 JSON.
+	if got := summarizeToolResult(types.ToolKindRead, rawResult); strings.Contains(got, "iVBORw0KGgo") || got != "image (1257×205)" {
+		t.Fatalf("summarizeToolResult(Read, image) = %q, want %q", got, "image (1257×205)")
+	}
+}
+
+func TestClaudeToolResultTruncationAndReadExemption(t *testing.T) {
+	t.Run("WebFetch truncates ascii result over 32KiB", func(t *testing.T) {
+		longBody := strings.Repeat("a", maxGenericToolResultBytes+123)
+		s := &session{}
+		call := newRunningToolCall("call-fetch-long", "WebFetch", "tool_use", json.RawMessage(`{"url":"https://example.com"}`))
+		s.trackPendingToolCall(call)
+
+		update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+			ToolUseResult: map[string]any{
+				"bytes":      len(longBody),
+				"code":       200,
+				"codeText":   "OK",
+				"durationMs": 100,
+				"result":     longBody,
+				"url":        "https://example.com",
+			},
+		})
+		if !ok {
+			t.Fatal("toolResultUpdate returned ok=false")
+		}
+		want := strings.Repeat("a", maxGenericToolResultBytes) + "\n… [truncated 123 chars]"
+		if len(update.Content) != 1 || update.Content[0].Text != want {
+			t.Fatalf("truncated len=%d suffix=%q, want len=%d suffix=%q",
+				len(update.Content[0].Text),
+				update.Content[0].Text[max(0, len(update.Content[0].Text)-40):],
+				len(want),
+				want[len(want)-40:],
+			)
+		}
+	})
+
+	t.Run("WebFetch truncates UTF-8 safely on rune boundary", func(t *testing.T) {
+		// Each CJK rune is 3 bytes; 32768 % 3 == 2, so cutoff must back up to 32766 (10922 runes).
+		totalRunes := 11000
+		longBody := strings.Repeat("汉", totalRunes)
+		got := summarizeToolResult(types.ToolKindFetch, map[string]any{
+			"url":    "https://example.com",
+			"result": longBody,
+		})
+		if !utf8.ValidString(got) {
+			t.Fatal("truncated string is not valid UTF-8")
+		}
+		keptRunes := maxGenericToolResultBytes / 3
+		droppedRunes := totalRunes - keptRunes
+		wantSuffix := fmt.Sprintf("\n… [truncated %d chars]", droppedRunes)
+		if !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("suffix = %q, want %q", got[max(0, len(got)-40):], wantSuffix)
+		}
+		prefix := strings.TrimSuffix(got, wantSuffix)
+		if len(prefix) > maxGenericToolResultBytes {
+			t.Fatalf("prefix byte len = %d, exceeds %d", len(prefix), maxGenericToolResultBytes)
+		}
+	})
+
+	t.Run("WebFetch exact 32KiB is not truncated", func(t *testing.T) {
+		exactBody := strings.Repeat("b", maxGenericToolResultBytes)
+		got := summarizeToolResult(types.ToolKindFetch, map[string]any{
+			"url":    "https://example.com",
+			"result": exactBody,
+		})
+		if got != exactBody {
+			t.Fatalf("exact 32KiB result was modified (len=%d)", len(got))
+		}
+	})
+
+	t.Run("Read file content over 32KiB is not truncated", func(t *testing.T) {
+		bigFile := strings.Repeat("x", maxGenericToolResultBytes+5000)
+		s := &session{}
+		call := newRunningToolCall("call-read-big", "Read", "tool_use", json.RawMessage(`{"file_path":"big.go"}`))
+		s.trackPendingToolCall(call)
+
+		update, ok := s.toolResultUpdate(claudeagent.UserMessage{
+			ToolUseResult: map[string]any{
+				"type": "text",
+				"file": map[string]any{
+					"filePath": "big.go",
+					"content":  bigFile,
+				},
+			},
+		})
+		if !ok {
+			t.Fatal("toolResultUpdate returned ok=false")
+		}
+		if len(update.Content) != 1 || update.Content[0].Text != bigFile {
+			t.Fatalf("read content len = %d, want full %d bytes", len(update.Content[0].Text), len(bigFile))
+		}
+	})
+
+	t.Run("Read empty text file returns empty instead of JSON fallback", func(t *testing.T) {
+		got := summarizeToolResult(types.ToolKindRead, map[string]any{
+			"type": "text",
+			"file": map[string]any{
+				"filePath": "empty.txt",
+				"content":  "",
+			},
+		})
+		if got != "" {
+			t.Fatalf("empty Read result = %q, want empty", got)
+		}
+	})
+}
+
+func TestSummarizeGenericToolResultValueEdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  any
+		want string
+	}{
+		{name: "empty map returns empty", raw: map[string]any{}, want: ""},
+		{name: "empty slice returns empty", raw: []any{}, want: ""},
+		{name: "nil returns empty", raw: nil, want: ""},
+		{name: "blank string returns empty", raw: "   ", want: ""},
+		{
+			name: "existing priority key output beats result",
+			raw:  map[string]any{"output": "from output", "result": "from result"},
+			want: "from output",
+		},
+		{
+			name: "existing priority key message beats commandName",
+			raw:  map[string]any{"message": "skill failed", "commandName": "foo:bar"},
+			want: "skill failed",
+		},
+		{
+			name: "existing priority key error beats plan",
+			raw:  map[string]any{"error": "plan rejected", "plan": "# Plan"},
+			want: "plan rejected",
+		},
+		{
+			name: "unrecognized non-empty slice falls back to indented JSON",
+			raw:  []any{map[string]any{"id": 1}, map[string]any{"id": 2}},
+			want: "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 2\n  }\n]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := summarizeGenericToolResult(tc.raw); got != tc.want {
+				t.Fatalf("summarizeGenericToolResult = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// AskUser / Todo / SwitchMode keep default empty behavior in summarizeToolResult.
+	for _, kind := range []types.ToolKind{types.ToolKindAskUser, types.ToolKindTodo, types.ToolKindSwitchMode} {
+		if got := summarizeToolResult(kind, map[string]any{"message": "should stay empty"}); got != "" {
+			t.Fatalf("summarizeToolResult(%q) = %q, want empty", kind, got)
 		}
 	}
 }

@@ -8,6 +8,7 @@ type HastNode = {
 };
 
 const EXTERNAL_HREF_RE = /^(https?:|mailto:|tel:)/i;
+const SAFE_DATA_IMAGE_URL_RE = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=+-]+)*,/i;
 const DISALLOWED_SCHEME_RE = /^(javascript|vbscript|data|blob|about|irc|ircs|xmpp):/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
 const ENCODED_BACKSLASH_RE = /%5c/gi;
@@ -151,8 +152,15 @@ export function rehypeNormalizeLocalLinks() {
   };
 }
 
+export function isSafeDataImageUrl(url: string): boolean {
+  return SAFE_DATA_IMAGE_URL_RE.test(url.trim());
+}
+
 export function transformMarkdownUrl(url: string, key: string): string {
   if ((key === "href" || key === "src") && /^file:\/\//i.test(url)) {
+    return url;
+  }
+  if (key === "src" && (isSafeDataImageUrl(url) || /^blob:/i.test(url.trim()))) {
     return url;
   }
   return defaultUrlTransform(url);

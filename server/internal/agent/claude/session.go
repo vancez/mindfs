@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mindfs/server/internal/agent/logs"
 	"mindfs/server/internal/agent/providermodels"
@@ -3094,20 +3095,32 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 		return s.taskListToolResultUpdate(base, msg.ToolUseResult)
 	}
 
-	result := summarizeToolResult(base.Kind, msg.ToolUseResult)
-	if result == "" {
-		result = summarizeUserToolResultMessage(msg)
-	}
 	failed := claudeToolResultIsError(msg.ToolUseResult)
 	update := base
 	update.Status = "complete"
 	if failed {
 		update.Status = "failed"
 	}
-	if result != "" {
-		update.Meta = mergeToolCallMeta(update.Meta, map[string]any{"output": result})
-		if failed || base.Kind != types.ToolKindEdit || len(base.Content) == 0 {
-			update.Content = []types.ToolCallContentItem{{Type: "text", Text: result}}
+	handledContent := false
+	if !failed && base.Kind == types.ToolKindRead {
+		if imageItem, ok := summarizeReadImageToolResult(base, msg.ToolUseResult); ok {
+			update.Content = []types.ToolCallContentItem{imageItem}
+			if imageItem.Text != "" {
+				update.Meta = mergeToolCallMeta(update.Meta, map[string]any{"output": imageItem.Text})
+			}
+			handledContent = true
+		}
+	}
+	if !handledContent {
+		result := summarizeToolResult(base.Kind, msg.ToolUseResult)
+		if result == "" {
+			result = summarizeUserToolResultMessage(msg)
+		}
+		if result != "" {
+			update.Meta = mergeToolCallMeta(update.Meta, map[string]any{"output": result})
+			if failed || base.Kind != types.ToolKindEdit || len(base.Content) == 0 {
+				update.Content = []types.ToolCallContentItem{{Type: "text", Text: result}}
+			}
 		}
 	}
 	if bgTaskID := extractBackgroundTaskID(msg.ToolUseResult); bgTaskID != "" {
@@ -3354,9 +3367,7 @@ func computeTaskListToolResultUpdate(base types.ToolCall, raw any) (types.ToolCa
 	case "TaskList":
 		items, parsed := parseTaskListResult(raw)
 		if parsed {
-			if text := formatTaskListText(items); text != "" {
-				result = text
-			}
+			result = formatTaskListText(items)
 		}
 		update := base
 		update.Status = "complete"
@@ -4098,6 +4109,10 @@ func claudeToolResultKind(raw any) (types.ToolKind, bool) {
 		return types.ToolKindSearch, true
 	case has("query") && has("results"):
 		return types.ToolKindWebSearch, true
+	case has("url") && (has("result") || has("code")):
+		return types.ToolKindFetch, true
+	case has("jobs"), has("matches") && has("total_deferred_tools"), has("humanSchedule"):
+		return types.ToolKindOther, true
 	case has("questions") && has("answers"):
 		return types.ToolKindAskUser, true
 	case has("agentId", "agentType", "totalToolUseCount", "task", "tasks", "statusChange", "taskId"):
@@ -4486,6 +4501,20 @@ func pendingTaskID(meta map[string]any) string {
 	return strings.TrimSpace(input.TaskID)
 }
 
+const maxGenericToolResultBytes = 32 * 1024
+
+func truncateGenericToolResult(text string) string {
+	if len(text) <= maxGenericToolResultBytes {
+		return text
+	}
+	cutoff := maxGenericToolResultBytes
+	for cutoff > 0 && !utf8.RuneStart(text[cutoff]) {
+		cutoff--
+	}
+	truncatedChars := utf8.RuneCountInString(text[cutoff:])
+	return fmt.Sprintf("%s\n… [truncated %d chars]", text[:cutoff], truncatedChars)
+}
+
 func summarizeToolResult(kind types.ToolKind, raw any) string {
 	switch kind {
 	case types.ToolKindExecute:
@@ -4493,56 +4522,147 @@ func summarizeToolResult(kind types.ToolKind, raw any) string {
 	case types.ToolKindEdit:
 		return summarizeEditToolResult(raw)
 	case types.ToolKindRead:
-		if text := summarizeReadToolResult(raw); text != "" {
+		if text, handled := summarizeReadToolResult(raw); handled {
 			return text
 		}
 		return summarizeGenericToolResult(raw)
 	case types.ToolKindSearch:
-		if text := summarizeSearchToolResult(raw); text != "" {
+		if text, handled := summarizeSearchToolResult(raw); handled {
 			return text
 		}
 		return summarizeGenericToolResult(raw)
 	case types.ToolKindWebSearch:
-		if text := summarizeWebSearchToolResult(raw); text != "" {
+		if text, handled := summarizeWebSearchToolResult(raw); handled {
 			return text
 		}
 		return summarizeGenericToolResult(raw)
-	case types.ToolKindFetch, types.ToolKindOther:
+	case types.ToolKindFetch, types.ToolKindOther, types.ToolKindThink:
 		return summarizeGenericToolResult(raw)
 	default:
 		return ""
 	}
 }
 
+type readImageToolResultPayload struct {
+	Type string `json:"type"`
+	File struct {
+		Base64     string `json:"base64"`
+		Type       string `json:"type"`
+		FilePath   string `json:"filePath"`
+		Dimensions struct {
+			DisplayHeight  int `json:"displayHeight"`
+			DisplayWidth   int `json:"displayWidth"`
+			OriginalHeight int `json:"originalHeight"`
+			OriginalWidth  int `json:"originalWidth"`
+		} `json:"dimensions"`
+	} `json:"file"`
+}
+
+func decodeReadImageToolResult(raw any) (readImageToolResultPayload, bool) {
+	var payload readImageToolResultPayload
+	if !decodeToolResult(raw, &payload) {
+		return readImageToolResultPayload{}, false
+	}
+	isImageType := strings.EqualFold(strings.TrimSpace(payload.Type), "image")
+	isImageMime := strings.HasPrefix(strings.ToLower(strings.TrimSpace(payload.File.Type)), "image/")
+	if !isImageType && !isImageMime {
+		return readImageToolResultPayload{}, false
+	}
+	return payload, true
+}
+
+func toolFileBaseName(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	normalized = strings.TrimRight(normalized, "/")
+	if normalized == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
+		normalized = normalized[idx+1:]
+	}
+	if normalized == "" || normalized == "." {
+		return ""
+	}
+	return normalized
+}
+
+func formatReadImageCaption(name string, payload readImageToolResultPayload) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "image"
+	}
+	width := payload.File.Dimensions.OriginalWidth
+	height := payload.File.Dimensions.OriginalHeight
+	if width <= 0 || height <= 0 {
+		width = payload.File.Dimensions.DisplayWidth
+		height = payload.File.Dimensions.DisplayHeight
+	}
+	if width > 0 && height > 0 {
+		return fmt.Sprintf("%s (%d×%d)", name, width, height)
+	}
+	return name
+}
+
+func summarizeReadImageToolResult(base types.ToolCall, raw any) (types.ToolCallContentItem, bool) {
+	payload, ok := decodeReadImageToolResult(raw)
+	if !ok {
+		return types.ToolCallContentItem{}, false
+	}
+	filePath := firstNonEmpty(
+		stringMeta(base.Meta, "filePath"),
+		strings.TrimSpace(payload.File.FilePath),
+	)
+	if filePath == "" && len(base.Locations) > 0 {
+		filePath = strings.TrimSpace(base.Locations[0].Path)
+	}
+	name := firstNonEmpty(toolFileBaseName(filePath), strings.TrimSpace(base.Title), "image")
+	return types.ToolCallContentItem{
+		Type: "image",
+		Path: filePath,
+		Text: formatReadImageCaption(name, payload),
+	}, true
+}
+
 // Claude surfaces tool output only through tool_use_result structures: the SDK
 // drops the readable tool_result text block. Read/Glob/Grep/WebSearch results
 // therefore need to be pulled out of their per-tool shapes explicitly.
-func summarizeReadToolResult(raw any) string {
+func summarizeReadToolResult(raw any) (string, bool) {
+	if payload, ok := decodeReadImageToolResult(raw); ok {
+		name := firstNonEmpty(toolFileBaseName(payload.File.FilePath), "image")
+		return formatReadImageCaption(name, payload), true
+	}
 	var payload struct {
-		File struct {
+		File *struct {
 			Content string `json:"content"`
 		} `json:"file"`
 	}
-	if !decodeToolResult(raw, &payload) {
-		return ""
+	if !decodeToolResult(raw, &payload) || payload.File == nil {
+		return "", false
 	}
 	if strings.TrimSpace(payload.File.Content) == "" {
-		return ""
+		return "", true
 	}
-	return payload.File.Content
+	return payload.File.Content, true
 }
 
-func summarizeSearchToolResult(raw any) string {
+func summarizeSearchToolResult(raw any) (string, bool) {
 	var payload struct {
-		Mode      string   `json:"mode"`
-		Filenames []string `json:"filenames"`
-		Content   string   `json:"content"`
+		Mode            string   `json:"mode"`
+		Filenames       []string `json:"filenames"`
+		Content         string   `json:"content"`
+		NumFiles        *int     `json:"numFiles"`
+		TotalMatches    *int     `json:"totalMatches"`
+		CountIsComplete *bool    `json:"countIsComplete"`
 	}
 	if !decodeToolResult(raw, &payload) {
-		return ""
+		return "", false
 	}
 	if strings.TrimSpace(payload.Content) != "" {
-		return payload.Content
+		return payload.Content, true
 	}
 	filenames := make([]string, 0, len(payload.Filenames))
 	for _, name := range payload.Filenames {
@@ -4551,20 +4671,23 @@ func summarizeSearchToolResult(raw any) string {
 		}
 	}
 	if len(filenames) > 0 {
-		return strings.Join(filenames, "\n")
+		return strings.Join(filenames, "\n"), true
 	}
-	if payload.Mode == "files_with_matches" {
-		return "No matching files."
+	if payload.Mode == "files_with_matches" || (payload.Mode == "" && payload.Filenames != nil) {
+		return "No matching files.", true
 	}
-	return ""
+	if payload.Mode != "" || payload.Filenames != nil || payload.NumFiles != nil || payload.TotalMatches != nil || payload.CountIsComplete != nil {
+		return "", true
+	}
+	return "", false
 }
 
-func summarizeWebSearchToolResult(raw any) string {
+func summarizeWebSearchToolResult(raw any) (string, bool) {
 	var payload struct {
 		Results []any `json:"results"`
 	}
-	if !decodeToolResult(raw, &payload) {
-		return ""
+	if !decodeToolResult(raw, &payload) || payload.Results == nil {
+		return "", false
 	}
 	// Claude mixes link objects and a trailing plain-text summary in the same
 	// results array, so each entry has to be handled by its actual type.
@@ -4607,31 +4730,45 @@ func summarizeWebSearchToolResult(raw any) string {
 	if len(links) > 0 {
 		parts = append(parts, strings.Join(links, "\n"))
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n"), true
 }
 
 func summarizeExecuteToolResult(raw any) string {
 	var payload struct {
-		Stdout string `json:"stdout"`
-		Stderr string `json:"stderr"`
+		Stdout *string `json:"stdout"`
+		Stderr *string `json:"stderr"`
 	}
-	if decodeToolResult(raw, &payload) {
-		if strings.TrimSpace(payload.Stdout) != "" {
-			return payload.Stdout
+	if decodeToolResult(raw, &payload) && (payload.Stdout != nil || payload.Stderr != nil) {
+		if payload.Stdout != nil && strings.TrimSpace(*payload.Stdout) != "" {
+			return *payload.Stdout
 		}
-		if strings.TrimSpace(payload.Stderr) != "" {
-			return payload.Stderr
+		if payload.Stderr != nil && strings.TrimSpace(*payload.Stderr) != "" {
+			return *payload.Stderr
 		}
+		if m, ok := toolResultPayload(raw); ok {
+			return truncateGenericToolResult(extractGenericToolResultValue(m))
+		}
+		return ""
 	}
 	return summarizeGenericToolResult(raw)
 }
 
 func summarizeEditToolResult(raw any) string {
 	var payload struct {
-		Content string `json:"content"`
+		Content         string `json:"content"`
+		FilePath        string `json:"filePath"`
+		OldString       string `json:"oldString"`
+		NewString       string `json:"newString"`
+		OriginalFile    string `json:"originalFile"`
+		StructuredPatch []any  `json:"structuredPatch"`
 	}
-	if decodeToolResult(raw, &payload) && strings.TrimSpace(payload.Content) != "" {
-		return payload.Content
+	if decodeToolResult(raw, &payload) {
+		if strings.TrimSpace(payload.Content) != "" {
+			return payload.Content
+		}
+		if payload.FilePath != "" || payload.OldString != "" || payload.NewString != "" || payload.OriginalFile != "" || payload.StructuredPatch != nil {
+			return ""
+		}
 	}
 	return summarizeGenericToolResult(raw)
 }
@@ -4669,7 +4806,7 @@ func summarizeUserToolResultMessage(msg claudeagent.UserMessage) string {
 			if text := summarizeGenericToolResult(block.Text); strings.TrimSpace(text) != "" {
 				return text
 			}
-			return block.Text
+			return truncateGenericToolResult(block.Text)
 		}
 	}
 	return ""
@@ -4683,14 +4820,21 @@ func summarizeGenericToolResult(raw any) string {
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		if text, ok := raw.(string); ok {
-			return strings.TrimSpace(text)
+			return truncateGenericToolResult(strings.TrimSpace(text))
 		}
 		return ""
 	}
-	return summarizeGenericToolResultValue(payload)
+	return truncateGenericToolResult(summarizeGenericToolResultValue(payload))
 }
 
 func summarizeGenericToolResultValue(value any) string {
+	if text := extractGenericToolResultValue(value); text != "" {
+		return text
+	}
+	return formatFallbackToolResultJSON(value)
+}
+
+func extractGenericToolResultValue(value any) string {
 	switch v := value.(type) {
 	case string:
 		trimmed := strings.TrimSpace(v)
@@ -4699,7 +4843,7 @@ func summarizeGenericToolResultValue(value any) string {
 		}
 		var nested any
 		if err := json.Unmarshal([]byte(trimmed), &nested); err == nil {
-			if text := summarizeGenericToolResultValue(nested); text != "" {
+			if text := extractGenericToolResultValue(nested); text != "" {
 				return text
 			}
 		}
@@ -4707,7 +4851,7 @@ func summarizeGenericToolResultValue(value any) string {
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, item := range v {
-			if text := summarizeGenericToolResultValue(item); text != "" {
+			if text := extractGenericToolResultValue(item); text != "" {
 				parts = append(parts, text)
 			}
 		}
@@ -4715,17 +4859,118 @@ func summarizeGenericToolResultValue(value any) string {
 	case map[string]any:
 		// TaskOutput nests the command output under task.output.
 		if task, ok := v["task"].(map[string]any); ok {
-			if text := summarizeGenericToolResultValue(task["output"]); text != "" {
+			if text := extractGenericToolResultValue(task["output"]); text != "" {
 				return text
 			}
 		}
 		for _, key := range []string{"stdout", "stderr", "output", "content", "text", "error", "message"} {
-			if text := summarizeGenericToolResultValue(v[key]); text != "" {
+			if text := extractGenericToolResultValue(v[key]); text != "" {
+				return text
+			}
+		}
+		if text := extractGenericToolResultValue(v["result"]); text != "" {
+			return text
+		}
+		if rawJobs, ok := v["jobs"]; ok {
+			if text, ok := formatCronJobsResult(rawJobs); ok {
+				return text
+			}
+		}
+		if rawMatches, ok := v["matches"]; ok {
+			if text := extractGenericToolResultValue(rawMatches); text != "" {
+				return text
+			}
+			if matches, ok := rawMatches.([]any); ok && len(matches) == 0 {
+				if _, hasDeferred := v["total_deferred_tools"]; hasDeferred {
+					return "No matching tools."
+				}
+			}
+		}
+		for _, key := range []string{"commandName", "plan"} {
+			if text := extractGenericToolResultValue(v[key]); text != "" {
 				return text
 			}
 		}
 	}
 	return ""
+}
+
+func formatCronJobsResult(rawJobs any) (string, bool) {
+	jobs, ok := rawJobs.([]any)
+	if !ok {
+		return "", false
+	}
+	if len(jobs) == 0 {
+		return "No scheduled jobs.", true
+	}
+	lines := make([]string, 0, len(jobs))
+	for _, entry := range jobs {
+		job, ok := entry.(map[string]any)
+		if !ok {
+			if text := extractGenericToolResultValue(entry); text != "" {
+				lines = append(lines, "- "+text)
+			}
+			continue
+		}
+		id := strings.TrimSpace(stringField(job, "id"))
+		cron := strings.TrimSpace(stringField(job, "cron"))
+		human := strings.TrimSpace(stringField(job, "humanSchedule"))
+		prompt := strings.TrimSpace(stringField(job, "prompt"))
+
+		recurrence := "one-shot"
+		if recurring, _ := job["recurring"].(bool); recurring {
+			recurrence = "recurring"
+		}
+		durability := "session-only"
+		if durable, _ := job["durable"].(bool); durable {
+			durability = "durable"
+		}
+
+		var b strings.Builder
+		b.WriteString("- ")
+		if id != "" {
+			b.WriteString(id)
+		} else {
+			b.WriteString("(unknown)")
+		}
+		switch {
+		case cron != "" && human != "":
+			fmt.Fprintf(&b, " — %s (%s)", cron, human)
+		case cron != "":
+			fmt.Fprintf(&b, " — %s", cron)
+		case human != "":
+			fmt.Fprintf(&b, " — %s", human)
+		}
+		fmt.Fprintf(&b, " [%s] [%s]", recurrence, durability)
+		if prompt != "" {
+			fmt.Fprintf(&b, ": %s", prompt)
+		}
+		lines = append(lines, b.String())
+	}
+	if len(lines) == 0 {
+		return "No scheduled jobs.", true
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+func formatFallbackToolResultJSON(value any) string {
+	switch v := value.(type) {
+	case map[string]any:
+		if len(v) == 0 {
+			return ""
+		}
+	case []any:
+		if len(v) == 0 {
+			return ""
+		}
+	default:
+		return ""
+	}
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 func (s *session) emitMessageChunk(content string) {

@@ -4405,3 +4405,76 @@ func TestAttachBackgroundSessionUpdatesConcurrentFinishMatchesDeliveredEvents(t 
 		}
 	}
 }
+
+func TestNormalizeAgentUpdatePathsPreservesDirectResourceURLs(t *testing.T) {
+	rootDir := t.TempDir()
+	root := rootfs.NewRootInfo("test", "test", rootDir)
+
+	absImagePath := filepath.Join(rootDir, "images", "shot.png")
+	dataURL := "data:image/png;base64,AAA//BBB"
+	upperDataURL := "DATA:image/png;base64,CCC//DDD"
+	httpsURL := "https://example.com/a.png"
+	httpURL := "HTTP://example.com/b.png"
+	blobURL := "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000"
+	upperBlobURL := "BLOB:https://example.com/1234"
+
+	ev := agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID: "call-img",
+			Kind:   agenttypes.ToolKindRead,
+			Status: "complete",
+			Locations: []agenttypes.ToolCallLocation{
+				{Path: absImagePath},
+			},
+			Content: []agenttypes.ToolCallContentItem{
+				{Type: "image", Path: dataURL, Text: "image"},
+				{Type: "image", Path: upperDataURL, Text: "image"},
+				{Type: "image", Path: httpsURL, Text: "image"},
+				{Type: "image", Path: httpURL, Text: "image"},
+				{Type: "image", Path: blobURL, Text: "image"},
+				{Type: "image", Path: upperBlobURL, Text: "image"},
+				{Type: "image", Path: absImagePath, Text: "shot.png"},
+				{Type: "diff", Path: "./sub/doc.txt", NewText: "hello"},
+			},
+			Meta: map[string]any{
+				"filePath": absImagePath,
+				"path":     "./sub/doc.txt",
+			},
+		},
+	}
+
+	normalized := normalizeAgentUpdatePaths(root, ev)
+	toolCall, ok := normalized.Data.(agenttypes.ToolCall)
+	if !ok {
+		t.Fatalf("normalized.Data = %T, want ToolCall", normalized.Data)
+	}
+
+	wantPaths := []string{
+		dataURL,
+		upperDataURL,
+		httpsURL,
+		httpURL,
+		blobURL,
+		upperBlobURL,
+		"images/shot.png",
+		"sub/doc.txt",
+	}
+	if len(toolCall.Content) != len(wantPaths) {
+		t.Fatalf("len(toolCall.Content) = %d, want %d", len(toolCall.Content), len(wantPaths))
+	}
+	for i, want := range wantPaths {
+		if got := toolCall.Content[i].Path; got != want {
+			t.Fatalf("Content[%d].Path = %q, want %q", i, got, want)
+		}
+	}
+	if got := toolCall.Locations[0].Path; got != "images/shot.png" {
+		t.Fatalf("Locations[0].Path = %q, want %q", got, "images/shot.png")
+	}
+	if got := toolCall.Meta["filePath"]; got != "images/shot.png" {
+		t.Fatalf("Meta[filePath] = %#v, want %q", got, "images/shot.png")
+	}
+	if got := toolCall.Meta["path"]; got != "sub/doc.txt" {
+		t.Fatalf("Meta[path] = %#v, want %q", got, "sub/doc.txt")
+	}
+}

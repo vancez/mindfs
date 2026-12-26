@@ -5652,11 +5652,22 @@ func normalizeToolPath(root pathNormalizer, path string) string {
 	if path == "" {
 		return ""
 	}
+	if isDirectResourceURL(path) {
+		return path
+	}
 	normalized, err := root.NormalizePath(path)
 	if err != nil {
 		return path
 	}
 	return normalized
+}
+
+func isDirectResourceURL(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "blob:")
 }
 
 func relatedFileRecordPath(managedRootAbs, runtimeRootAbs, path string) string {
