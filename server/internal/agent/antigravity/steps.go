@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	types "mindfs/server/internal/agent/types"
 )
@@ -292,21 +293,57 @@ type TrajectoryStep struct {
 		ReviewAbsoluteUris  []string `json:"reviewAbsoluteUris,omitempty"`
 	} `json:"notifyUser,omitempty"`
 	RunCommand *TrajectoryRunCommand `json:"runCommand,omitempty"`
-	ViewFile   *struct {
-		AbsolutePathURI string `json:"absolutePathUri,omitempty"`
-		StartLine       int    `json:"startLine,omitempty"`
-		EndLine         int    `json:"endLine,omitempty"`
+	ViewFile *struct {
+		AbsolutePathURI string    `json:"absolutePathUri,omitempty"`
+		StartLine       int       `json:"startLine,omitempty"`
+		EndLine         int       `json:"endLine,omitempty"`
+		Content         string    `json:"content,omitempty"`
+		NumLines        int       `json:"numLines,omitempty"`
+		NumBytes        flexInt64 `json:"numBytes,omitempty"`
+		LineRangeBytes  flexInt64 `json:"lineRangeBytes,omitempty"`
+		MediaData       *struct {
+			MimeType          string `json:"mimeType,omitempty"`
+			InlineData        string `json:"inlineData,omitempty"`
+			URI               string `json:"uri,omitempty"`
+			DisplayName       string `json:"displayName,omitempty"`
+			MediaResolution   string `json:"mediaResolution,omitempty"`
+			SourceURI         string `json:"sourceUri,omitempty"`
+			IntrinsicMetadata *struct {
+				SizeBytes flexInt64 `json:"sizeBytes,omitempty"`
+				WidthPx   int       `json:"widthPx,omitempty"`
+				HeightPx  int       `json:"heightPx,omitempty"`
+			} `json:"intrinsicMetadata,omitempty"`
+		} `json:"mediaData,omitempty"`
 	} `json:"viewFile,omitempty"`
 	GrepSearch *struct {
 		Query        string `json:"query,omitempty"`
 		TotalResults int    `json:"totalResults,omitempty"`
+		RawOutput    string `json:"rawOutput,omitempty"`
+		Output       string `json:"output,omitempty"`
+		Results      []struct {
+			RelativePath    string `json:"relativePath,omitempty"`
+			AbsolutePath    string `json:"absolutePath,omitempty"`
+			AbsolutePathURI string `json:"absolutePathUri,omitempty"`
+			LineNumber      int    `json:"lineNumber,omitempty"`
+			LineContent     string `json:"lineContent,omitempty"`
+			MatchCount      int    `json:"matchCount,omitempty"`
+		} `json:"results,omitempty"`
 	} `json:"grepSearch,omitempty"`
 	CodeSearch *struct {
-		Query string `json:"query,omitempty"`
+		Query     string            `json:"query,omitempty"`
+		RawOutput string            `json:"rawOutput,omitempty"`
+		Output    string            `json:"output,omitempty"`
+		Summary   string            `json:"summary,omitempty"`
+		Results   []json.RawMessage `json:"results,omitempty"`
+		CodeItems []json.RawMessage `json:"codeItems,omitempty"`
 	} `json:"codeSearch,omitempty"`
 	Find *struct {
-		Pattern      string `json:"pattern,omitempty"`
-		TotalResults int    `json:"totalResults,omitempty"`
+		Pattern      string            `json:"pattern,omitempty"`
+		TotalResults int               `json:"totalResults,omitempty"`
+		RawOutput    string            `json:"rawOutput,omitempty"`
+		Output       string            `json:"output,omitempty"`
+		Files        []json.RawMessage `json:"files,omitempty"`
+		Results      []json.RawMessage `json:"results,omitempty"`
 	} `json:"find,omitempty"`
 	ListDirectory *struct {
 		DirectoryPathURI string `json:"directoryPathUri,omitempty"`
@@ -316,11 +353,28 @@ type TrajectoryStep struct {
 		} `json:"results,omitempty"`
 	} `json:"listDirectory,omitempty"`
 	SearchWeb *struct {
-		Query  string `json:"query,omitempty"`
-		Domain string `json:"domain,omitempty"`
+		Query        string `json:"query,omitempty"`
+		Domain       string `json:"domain,omitempty"`
+		Summary      string `json:"summary,omitempty"`
+		WebDocuments []struct {
+			DocumentID string `json:"documentId,omitempty"`
+			URL        string `json:"url,omitempty"`
+			Title      string `json:"title,omitempty"`
+		} `json:"webDocuments,omitempty"`
 	} `json:"searchWeb,omitempty"`
 	ReadURLContent *struct {
-		URL string `json:"url,omitempty"`
+		URL         string `json:"url,omitempty"`
+		Content     string `json:"content,omitempty"`
+		Markdown    string `json:"markdown,omitempty"`
+		Text        string `json:"text,omitempty"`
+		RawOutput   string `json:"rawOutput,omitempty"`
+		WebDocument *struct {
+			URL      string `json:"url,omitempty"`
+			Title    string `json:"title,omitempty"`
+			Content  string `json:"content,omitempty"`
+			Markdown string `json:"markdown,omitempty"`
+			Text     string `json:"text,omitempty"`
+		} `json:"webDocument,omitempty"`
 	} `json:"readUrlContent,omitempty"`
 	InvokeSubagent *struct {
 		Subagents []struct {
@@ -1163,23 +1217,64 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 				}
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
 					Type: "text",
-					Text: b.String(),
+					Text: truncateToolResultText(b.String()),
 				})
 			}
 		}
 
 	case step.ViewFile != nil || step.Type == "CORTEX_STEP_TYPE_VIEW_FILE":
 		tc.Kind = types.ToolKindRead
-		if step.ViewFile != nil && step.ViewFile.AbsolutePathURI != "" {
-			p := FileURIToPath(step.ViewFile.AbsolutePathURI)
-			loc := types.ToolCallLocation{Path: p}
-			if step.ViewFile.StartLine > 0 {
-				line := step.ViewFile.StartLine
-				loc.Line = &line
+		if step.ViewFile != nil {
+			vf := step.ViewFile
+			filePath := FileURIToPath(vf.AbsolutePathURI)
+			if filePath == "" && vf.MediaData != nil {
+				filePath = FileURIToPath(vf.MediaData.SourceURI)
 			}
-			tc.Locations = append(tc.Locations, loc)
-			if tc.Title == toolName {
-				tc.Title = "Read " + filepath.Base(p)
+			if filePath != "" {
+				loc := types.ToolCallLocation{Path: filePath}
+				// viewFile.startLine is 0-based (absent/0 for line 1; 919 for line 920).
+				if vf.StartLine > 0 {
+					line := vf.StartLine + 1
+					loc.Line = &line
+				}
+				tc.Locations = append(tc.Locations, loc)
+				if tc.Title == toolName {
+					tc.Title = "Read " + filepath.Base(filePath)
+				}
+			}
+			if vf.MediaData != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(vf.MediaData.MimeType)), "image/") {
+				imgPath := FileURIToPath(vf.AbsolutePathURI)
+				if imgPath == "" {
+					imgPath = FileURIToPath(vf.MediaData.SourceURI)
+				}
+				if imgPath == "" && strings.TrimSpace(vf.MediaData.InlineData) != "" {
+					imgPath = "data:" + strings.TrimSpace(vf.MediaData.MimeType) + ";base64," + strings.TrimSpace(vf.MediaData.InlineData)
+				}
+				if imgPath != "" {
+					alt := strings.TrimSpace(vf.MediaData.DisplayName)
+					if alt == "" {
+						alt = filepath.Base(imgPath)
+					}
+					tc.Content = append(tc.Content, types.ToolCallContentItem{
+						Type: "image",
+						Path: imgPath,
+						Text: alt,
+					})
+				}
+			}
+			if vf.Content != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: vf.Content,
+				})
+			}
+		} else if argsMap := extractGenericArgsMap(step); len(argsMap) > 0 {
+			if rawPath := firstNonEmpty(argStringValue(argsMap, "Path"), argStringValue(argsMap, "path")); rawPath != "" {
+				p := FileURIToPath(rawPath)
+				tc.Locations = append(tc.Locations, types.ToolCallLocation{Path: p})
+				if tc.Title == toolName {
+					tc.Title = "Read " + filepath.Base(p)
+				}
 			}
 		}
 
@@ -1221,31 +1316,81 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 			tc.Content = append(tc.Content, diffItems...)
 		}
 
-	case step.GrepSearch != nil || step.CodeSearch != nil || step.Find != nil || step.ListDirectory != nil:
+	case step.GrepSearch != nil || step.CodeSearch != nil || step.Find != nil || step.ListDirectory != nil ||
+		step.Type == "CORTEX_STEP_TYPE_GREP_SEARCH" || step.Type == "CORTEX_STEP_TYPE_CODE_SEARCH" ||
+		step.Type == "CORTEX_STEP_TYPE_FIND" || step.Type == "CORTEX_STEP_TYPE_LIST_DIRECTORY":
 		tc.Kind = types.ToolKindSearch
 		switch {
-		case step.GrepSearch != nil && step.GrepSearch.Query != "":
-			tc.Title = "Search " + step.GrepSearch.Query
-		case step.CodeSearch != nil && step.CodeSearch.Query != "":
-			tc.Title = "Search " + step.CodeSearch.Query
-		case step.Find != nil && step.Find.Pattern != "":
-			tc.Title = "Find " + step.Find.Pattern
-		case step.ListDirectory != nil && step.ListDirectory.DirectoryPathURI != "":
-			p := FileURIToPath(step.ListDirectory.DirectoryPathURI)
-			tc.Locations = append(tc.Locations, types.ToolCallLocation{Path: p})
-			tc.Title = "List " + filepath.Base(p)
+		case step.GrepSearch != nil:
+			if step.GrepSearch.Query != "" {
+				tc.Title = "Search " + step.GrepSearch.Query
+			}
+			if out := formatGrepSearchOutput(step); out != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: truncateToolResultText(out),
+				})
+			}
+		case step.CodeSearch != nil:
+			if step.CodeSearch.Query != "" {
+				tc.Title = "Search " + step.CodeSearch.Query
+			}
+			if out := formatCodeSearchOutput(step); out != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: truncateToolResultText(out),
+				})
+			}
+		case step.Find != nil:
+			if step.Find.Pattern != "" {
+				tc.Title = "Find " + step.Find.Pattern
+			}
+			if out := formatFindOutput(step); out != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: truncateToolResultText(out),
+				})
+			}
+		case step.ListDirectory != nil:
+			if step.ListDirectory.DirectoryPathURI != "" {
+				p := FileURIToPath(step.ListDirectory.DirectoryPathURI)
+				tc.Locations = append(tc.Locations, types.ToolCallLocation{Path: p})
+				tc.Title = "List " + filepath.Base(p)
+			}
+			if out := formatListDirectoryOutput(step); out != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: truncateToolResultText(out),
+				})
+			}
 		}
 
-	case step.SearchWeb != nil:
+	case step.SearchWeb != nil || step.Type == "CORTEX_STEP_TYPE_SEARCH_WEB":
 		tc.Kind = types.ToolKindWebSearch
-		if step.SearchWeb.Query != "" {
-			tc.Title = "Search Web: " + step.SearchWeb.Query
+		if step.SearchWeb != nil {
+			if step.SearchWeb.Query != "" {
+				tc.Title = "Search Web: " + step.SearchWeb.Query
+			}
+			if out := formatSearchWebOutput(step); out != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: truncateToolResultText(out),
+				})
+			}
 		}
 
-	case step.ReadURLContent != nil:
+	case step.ReadURLContent != nil || step.Type == "CORTEX_STEP_TYPE_READ_URL_CONTENT":
 		tc.Kind = types.ToolKindFetch
-		if step.ReadURLContent.URL != "" {
-			tc.Title = "Fetch " + step.ReadURLContent.URL
+		if step.ReadURLContent != nil {
+			if step.ReadURLContent.URL != "" {
+				tc.Title = "Fetch " + step.ReadURLContent.URL
+			}
+			if out := formatReadURLContentOutput(step); out != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{
+					Type: "text",
+					Text: truncateToolResultText(out),
+				})
+			}
 		}
 
 	case step.McpTool != nil:
@@ -1257,15 +1402,24 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 				tc.Title = step.McpTool.ToolName
 			}
 		}
+		if argsJSON := formatStepInputJSON(step, step.McpTool.ArgumentsJson); argsJSON != "" {
+			setToolCallMetaInput(&tc, argsJSON)
+		}
 		if strings.TrimSpace(step.McpTool.ResultString) != "" {
 			tc.Content = append(tc.Content, types.ToolCallContentItem{
 				Type: "text",
-				Text: step.McpTool.ResultString,
+				Text: truncateToolResultText(step.McpTool.ResultString),
 			})
 		}
 
 	default:
 		tc.Kind = inferToolKindFromName(toolName)
+		maybeTruncate := func(s string) string {
+			if tc.Kind == types.ToolKindRead {
+				return s
+			}
+			return truncateToolResultText(s)
+		}
 		if step.Generic != nil && step.Generic.Result != nil && step.Generic.Result.StepRenderInfo != nil {
 			ri := step.Generic.Result.StepRenderInfo
 			if ri.Title != "" {
@@ -1276,16 +1430,16 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 				}
 			}
 			if strings.TrimSpace(ri.Markdown) != "" {
-				tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: ri.Markdown})
+				tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: maybeTruncate(ri.Markdown)})
 			}
 			for _, cb := range ri.ContentBlocks {
 				blockAdded := false
 				if strings.TrimSpace(cb.Markdown) != "" {
-					tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: cb.Markdown})
+					tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: maybeTruncate(cb.Markdown)})
 					blockAdded = true
 				}
 				if strings.TrimSpace(cb.Text) != "" {
-					tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: cb.Text})
+					tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: maybeTruncate(cb.Text)})
 					blockAdded = true
 				}
 				if cb.Terminal != nil {
@@ -1301,13 +1455,13 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 						b.WriteString(cb.Terminal.Output)
 					}
 					if b.Len() > 0 {
-						tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: b.String()})
+						tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: maybeTruncate(b.String())})
 						blockAdded = true
 					}
 				}
 				if !blockAdded && len(cb.Extra) > 0 {
 					if extraText := extractReadableFromMap(cb.Extra, 0); extraText != "" {
-						tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: extraText})
+						tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: maybeTruncate(extraText)})
 					}
 				}
 			}
@@ -1319,13 +1473,12 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 				tc.Title = toolName + " (" + action + ")"
 			}
 		}
+		if argsJSON := formatGenericArgsJSON(argsMap); argsJSON != "" {
+			setToolCallMetaInput(&tc, argsJSON)
+		}
 		if len(tc.Content) == 0 {
-			argsMD := formatGenericArgsMarkdown(argsMap)
-			if argsMD != "" {
-				tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: argsMD})
-			}
-			if outText := extractGenericOutputText(step); outText != "" && outText != argsMD {
-				tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: outText})
+			if outText := extractGenericOutputText(step); outText != "" {
+				tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: maybeTruncate(outText)})
 			}
 		}
 	}
@@ -1333,7 +1486,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 	if step.Error != nil {
 		errMsg := firstNonEmpty(step.Error.UserErrorMessage, step.Error.ShortError, step.Error.FullError)
 		if errMsg != "" {
-			tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: errMsg})
+			tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: truncateToolResultText(errMsg)})
 		}
 	}
 	return tc, true
@@ -1515,12 +1668,224 @@ func inferToolKindFromName(name string) types.ToolKind {
 func toolCallContentLen(tc types.ToolCall) int {
 	total := 0
 	for _, item := range tc.Content {
-		total += len(item.Text) + len(item.NewText)
+		total += len(item.Text) + len(item.Path) + len(item.NewText)
 		if item.OldText != nil {
 			total += len(*item.OldText)
 		}
 	}
 	return total
+}
+
+const maxToolResultBytes = 32 * 1024
+
+func truncateToolResultText(s string) string {
+	if len(s) <= maxToolResultBytes {
+		return s
+	}
+	cut := maxToolResultBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	remaining := utf8.RuneCountInString(s[cut:])
+	return fmt.Sprintf("%s\n… [truncated %d chars]", s[:cut], remaining)
+}
+
+func setToolCallMetaInput(tc *types.ToolCall, input string) {
+	if tc == nil || strings.TrimSpace(input) == "" {
+		return
+	}
+	if tc.Meta == nil {
+		tc.Meta = make(map[string]any)
+	}
+	tc.Meta["input"] = input
+}
+
+func argStringValue(args map[string]any, key string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	raw, ok := args[key]
+	if !ok {
+		return ""
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func formatSearchWebOutput(step TrajectoryStep) string {
+	if step.SearchWeb == nil {
+		return ""
+	}
+	var parts []string
+	if summary := strings.TrimSpace(step.SearchWeb.Summary); summary != "" {
+		parts = append(parts, summary)
+	}
+	var sources []string
+	for _, doc := range step.SearchWeb.WebDocuments {
+		u := strings.TrimSpace(doc.URL)
+		title := strings.TrimSpace(doc.Title)
+		if u != "" {
+			if title == "" {
+				title = u
+			}
+			sources = append(sources, fmt.Sprintf("- [%s](%s)", title, u))
+		} else if title != "" {
+			sources = append(sources, "- "+title)
+		}
+	}
+	if len(sources) > 0 {
+		parts = append(parts, strings.Join(sources, "\n"))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func formatListDirectoryOutput(step TrajectoryStep) string {
+	if step.ListDirectory == nil || len(step.ListDirectory.Results) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(step.ListDirectory.Results))
+	for _, r := range step.ListDirectory.Results {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			continue
+		}
+		if r.IsDir && !strings.HasSuffix(name, "/") {
+			name += "/"
+		}
+		lines = append(lines, name)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatGrepSearchOutput(step TrajectoryStep) string {
+	if step.GrepSearch == nil {
+		return ""
+	}
+	if out := firstNonEmpty(step.GrepSearch.RawOutput, step.GrepSearch.Output); out != "" {
+		return out
+	}
+	if len(step.GrepSearch.Results) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(step.GrepSearch.Results))
+	for _, r := range step.GrepSearch.Results {
+		p := firstNonEmpty(r.RelativePath, r.AbsolutePath, FileURIToPath(r.AbsolutePathURI))
+		switch {
+		case p != "" && r.LineNumber > 0 && r.LineContent != "":
+			lines = append(lines, fmt.Sprintf("%s:%d: %s", p, r.LineNumber, r.LineContent))
+		case p != "" && r.LineNumber > 0:
+			lines = append(lines, fmt.Sprintf("%s:%d", p, r.LineNumber))
+		case p != "" && r.MatchCount > 0:
+			lines = append(lines, fmt.Sprintf("%s (%d)", p, r.MatchCount))
+		case p != "":
+			lines = append(lines, p)
+		case strings.TrimSpace(r.LineContent) != "":
+			lines = append(lines, r.LineContent)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatFindOutput(step TrajectoryStep) string {
+	if step.Find == nil {
+		return ""
+	}
+	if out := firstNonEmpty(step.Find.RawOutput, step.Find.Output); out != "" {
+		return out
+	}
+	if out := formatPathResultItems(step.Find.Files); out != "" {
+		return out
+	}
+	return formatPathResultItems(step.Find.Results)
+}
+
+func formatCodeSearchOutput(step TrajectoryStep) string {
+	if step.CodeSearch == nil {
+		return ""
+	}
+	if out := firstNonEmpty(step.CodeSearch.RawOutput, step.CodeSearch.Output, step.CodeSearch.Summary); out != "" {
+		return out
+	}
+	if out := formatPathResultItems(step.CodeSearch.Results); out != "" {
+		return out
+	}
+	return formatPathResultItems(step.CodeSearch.CodeItems)
+}
+
+func formatPathResultItems(items []json.RawMessage) string {
+	if len(items) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(items))
+	for _, raw := range items {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		if trimmed[0] == '"' {
+			var s string
+			if json.Unmarshal(trimmed, &s) == nil && strings.TrimSpace(s) != "" {
+				lines = append(lines, strings.TrimSpace(s))
+			}
+			continue
+		}
+		var item struct {
+			RelativePath    string `json:"relativePath,omitempty"`
+			AbsolutePath    string `json:"absolutePath,omitempty"`
+			AbsolutePathURI string `json:"absolutePathUri,omitempty"`
+			AbsoluteURI     string `json:"absoluteUri,omitempty"`
+			Path            string `json:"path,omitempty"`
+			Name            string `json:"name,omitempty"`
+			IsDir           bool   `json:"isDir,omitempty"`
+			Snippet         string `json:"snippet,omitempty"`
+			Content         string `json:"content,omitempty"`
+		}
+		if json.Unmarshal(trimmed, &item) != nil {
+			continue
+		}
+		p := firstNonEmpty(
+			item.RelativePath,
+			item.AbsolutePath,
+			FileURIToPath(item.AbsolutePathURI),
+			FileURIToPath(item.AbsoluteURI),
+			item.Path,
+			item.Name,
+		)
+		if p != "" && item.IsDir && !strings.HasSuffix(p, "/") {
+			p += "/"
+		}
+		body := firstNonEmpty(item.Snippet, item.Content)
+		switch {
+		case p != "" && body != "":
+			lines = append(lines, p+": "+body)
+		case p != "":
+			lines = append(lines, p)
+		case body != "":
+			lines = append(lines, body)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatReadURLContentOutput(step TrajectoryStep) string {
+	if step.ReadURLContent == nil {
+		return ""
+	}
+	if out := firstNonEmpty(
+		step.ReadURLContent.Markdown,
+		step.ReadURLContent.Content,
+		step.ReadURLContent.Text,
+		step.ReadURLContent.RawOutput,
+	); out != "" {
+		return out
+	}
+	if doc := step.ReadURLContent.WebDocument; doc != nil {
+		return firstNonEmpty(doc.Markdown, doc.Content, doc.Text)
+	}
+	return ""
 }
 
 var stepPlanMarkdownLineRe = regexp.MustCompile(`^\s*[-*]\s+\[([ >xX\-!])\]\s+(.+?)\s*$`)
@@ -1646,7 +2011,7 @@ func extractGenericTitleHint(args map[string]any) string {
 	return ""
 }
 
-func formatGenericArgsMarkdown(args map[string]any) string {
+func formatGenericArgsJSON(args map[string]any) string {
 	if len(args) == 0 {
 		return ""
 	}
@@ -1654,7 +2019,20 @@ func formatGenericArgsMarkdown(args map[string]any) string {
 	if err != nil {
 		return ""
 	}
-	return wrapFencedBlock("json", string(pretty))
+	return string(pretty)
+}
+
+func formatStepInputJSON(step TrajectoryStep, preferredRaw string) string {
+	if raw := strings.TrimSpace(preferredRaw); raw != "" && raw != "{}" && raw != "null" {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(raw), &parsed) == nil && len(parsed) > 0 {
+			if pretty, err := json.MarshalIndent(parsed, "", "  "); err == nil {
+				return string(pretty)
+			}
+		}
+		return raw
+	}
+	return formatGenericArgsJSON(extractGenericArgsMap(step))
 }
 
 func wrapFencedBlock(lang, body string) string {

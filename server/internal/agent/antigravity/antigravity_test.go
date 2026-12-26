@@ -2189,18 +2189,19 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 		if tc.Title != "manage_task (kill)" {
 			t.Fatalf("title = %q, want %q", tc.Title, "manage_task (kill)")
 		}
-		if len(tc.Content) != 2 {
-			t.Fatalf("expected 2 content items (args + output), got %#v", tc.Content)
+		inputMeta, _ := tc.Meta["input"].(string)
+		if !strings.Contains(inputMeta, `"Action": "kill"`) || !strings.Contains(inputMeta, `"TaskId": "conv-1/task-4"`) {
+			t.Fatalf("unexpected meta.input: %q", inputMeta)
 		}
-		if !strings.Contains(tc.Content[0].Text, `"Action": "kill"`) || !strings.Contains(tc.Content[0].Text, `"TaskId": "conv-1/task-4"`) {
-			t.Fatalf("unexpected args content: %q", tc.Content[0].Text)
+		if len(tc.Content) != 1 {
+			t.Fatalf("expected 1 content item (output only, args in meta.input), got %#v", tc.Content)
 		}
-		if !strings.Contains(tc.Content[1].Text, `Task "conv-1/task-4" is not running (status: DONE); nothing to kill.`) {
-			t.Fatalf("unexpected output content: %q", tc.Content[1].Text)
+		if tc.Content[0].Text != `Task "conv-1/task-4" is not running (status: DONE); nothing to kill.` {
+			t.Fatalf("unexpected output content: %q", tc.Content[0].Text)
 		}
 	})
 
-	t.Run("partial stepRenderInfo falls back to args and nested result parts", func(t *testing.T) {
+	t.Run("partial stepRenderInfo puts args in meta.input and extracts nested result parts", func(t *testing.T) {
 		raw := `{
 			"type": "CORTEX_STEP_TYPE_GENERIC",
 			"status": "CORTEX_STEP_STATUS_DONE",
@@ -2235,14 +2236,15 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 		if tc.Title != "List tasks" {
 			t.Fatalf("title = %q, want %q", tc.Title, "List tasks")
 		}
-		if len(tc.Content) != 2 {
-			t.Fatalf("expected 2 content items, got %#v", tc.Content)
+		inputMeta, _ := tc.Meta["input"].(string)
+		if !strings.Contains(inputMeta, `"Action": "list"`) {
+			t.Fatalf("unexpected meta.input: %q", inputMeta)
 		}
-		if !strings.Contains(tc.Content[0].Text, `"Action": "list"`) {
-			t.Fatalf("unexpected args content: %q", tc.Content[0].Text)
+		if len(tc.Content) != 1 {
+			t.Fatalf("expected 1 content item (output only), got %#v", tc.Content)
 		}
-		if tc.Content[1].Text != "No active background tasks." {
-			t.Fatalf("unexpected output content: %q", tc.Content[1].Text)
+		if tc.Content[0].Text != "No active background tasks." {
+			t.Fatalf("unexpected output content: %q", tc.Content[0].Text)
 		}
 	})
 
@@ -2268,11 +2270,15 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 		if !ok {
 			t.Fatal("expected tool call to be emitted")
 		}
-		if len(tc.Content) != 2 {
-			t.Fatalf("expected 2 content items, got %#v", tc.Content)
+		inputMeta, _ := tc.Meta["input"].(string)
+		if !strings.Contains(inputMeta, `"Action": "status"`) || !strings.Contains(inputMeta, `"TaskId": "task-9"`) {
+			t.Fatalf("unexpected meta.input: %q", inputMeta)
 		}
-		if tc.Content[1].Text != "Task task-9 is running." {
-			t.Fatalf("unexpected output content: %q", tc.Content[1].Text)
+		if len(tc.Content) != 1 {
+			t.Fatalf("expected 1 content item (output only), got %#v", tc.Content)
+		}
+		if tc.Content[0].Text != "Task task-9 is running." {
+			t.Fatalf("unexpected output content: %q", tc.Content[0].Text)
 		}
 	})
 
@@ -2302,7 +2308,11 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 		if !ok {
 			t.Fatal("expected tool call to be emitted")
 		}
-		if len(tc.Content) != 2 || tc.Content[1].Text != "Killed task-4." {
+		inputMeta, _ := tc.Meta["input"].(string)
+		if !strings.Contains(inputMeta, `"Action": "kill"`) {
+			t.Fatalf("unexpected meta.input: %q", inputMeta)
+		}
+		if len(tc.Content) != 1 || tc.Content[0].Text != "Killed task-4." {
 			t.Fatalf("unexpected content: %#v", tc.Content)
 		}
 	})
@@ -2338,6 +2348,9 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 		if !ok {
 			t.Fatal("expected tool call to be emitted")
 		}
+		if inputMeta, _ := tc.Meta["input"].(string); !strings.Contains(inputMeta, `"Action": "list"`) {
+			t.Fatalf("expected args in meta.input, got %#v", tc.Meta)
+		}
 		if len(tc.Content) != 1 || tc.Content[0].Text != "All clear" {
 			t.Fatalf("expected only stepRenderInfo content, got %#v", tc.Content)
 		}
@@ -2358,8 +2371,11 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 			t.Fatalf("diff1 events = %#v, want 1 ToolCall", diff1.Events)
 		}
 		tc1 := diff1.Events[0].Data.(types.ToolCall)
-		if len(tc1.Content) != 1 || !strings.Contains(tc1.Content[0].Text, `"Action": "kill"`) {
-			t.Fatalf("running tool call should include args, got %#v", tc1.Content)
+		if len(tc1.Content) != 0 {
+			t.Fatalf("running tool call must not put args in Content, got %#v", tc1.Content)
+		}
+		if inputMeta, _ := tc1.Meta["input"].(string); !strings.Contains(inputMeta, `"Action": "kill"`) {
+			t.Fatalf("running tool call should store args in meta.input, got %#v", tc1.Meta)
 		}
 
 		var doneStep TrajectoryStep
@@ -2376,8 +2392,11 @@ func TestBuildToolCallFromStepGenericToolArgsAndOutputFallback(t *testing.T) {
 			t.Fatalf("diff2 events = %#v, want 1 ToolUpdate", diff2.Events)
 		}
 		tc2 := diff2.Events[0].Data.(types.ToolCall)
-		if len(tc2.Content) != 2 || tc2.Content[1].Text != `Task "task-4" is not running.` {
-			t.Fatalf("done tool update should include args + result, got %#v", tc2.Content)
+		if len(tc2.Content) != 1 || tc2.Content[0].Text != `Task "task-4" is not running.` {
+			t.Fatalf("done tool update should contain only result in Content, got %#v", tc2.Content)
+		}
+		if inputMeta, _ := tc2.Meta["input"].(string); !strings.Contains(inputMeta, `"Action": "kill"`) {
+			t.Fatalf("done tool update should keep args in meta.input, got %#v", tc2.Meta)
 		}
 	})
 }
