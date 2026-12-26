@@ -14,6 +14,7 @@ import { extractMarkdownOutline } from "./markdownOutline";
 import { remarkRepairAutolinks } from "./markdownAutolinks";
 import {
   isExternalHref,
+  isSafeDataImageUrl,
   rehypeNormalizeLocalLinks,
   resolveMarkdownHref,
   transformMarkdownUrl,
@@ -521,7 +522,7 @@ function MarkdownCodeBlock({
 }
 
 function isDirectImageSrc(src: string): boolean {
-  return /^(https?:|data:|blob:)/i.test(src);
+  return /^(https?:|blob:)/i.test(src) || isSafeDataImageUrl(src);
 }
 
 const markdownSanitizeSchema = {
@@ -529,7 +530,7 @@ const markdownSanitizeSchema = {
   protocols: {
     ...defaultSchema.protocols,
     href: [...(defaultSchema.protocols?.href || []), "file"],
-    src: [...(defaultSchema.protocols?.src || []), "file"],
+    src: [...(defaultSchema.protocols?.src || []), "file", "data", "blob"],
   },
   attributes: {
     ...defaultSchema.attributes,
@@ -553,11 +554,16 @@ function MarkdownImage({
   currentPath?: string;
   root?: string;
 }) {
-  const [resolvedSrc, setResolvedSrc] = useState("");
+  const [resolvedSrc, setResolvedSrc] = useState(() => {
+    const trimmed = src.trim();
+    return isDirectImageSrc(trimmed) ? trimmed : "";
+  });
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     let objectURL = "";
+    setLoadFailed(false);
 
     async function loadImage() {
       const trimmedSrc = src.trim();
@@ -603,7 +609,9 @@ function MarkdownImage({
     };
   }, [currentPath, root, src]);
 
-  if (!resolvedSrc) {
+  if (!resolvedSrc || loadFailed) {
+    const fallbackText =
+      alt || title || (/^data:/i.test(src.trim()) ? "image" : src);
     return (
       <span
         style={{
@@ -612,12 +620,20 @@ function MarkdownImage({
           fontSize: "13px",
         }}
       >
-        {alt || title || src}
+        {fallbackText}
       </span>
     );
   }
 
-  return <img src={resolvedSrc} alt={alt} title={title} width={width} />;
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt}
+      title={title}
+      width={width}
+      onError={() => setLoadFailed(true)}
+    />
+  );
 }
 
 function MarkdownViewerInner({
