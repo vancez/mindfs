@@ -84,6 +84,15 @@ function collectToolFields(
       }
       continue;
     }
+    if (entry.type === "image") {
+      if (
+        (typeof entry.path === "string" && entry.path.trim()) ||
+        (typeof entry.text === "string" && entry.text.trim())
+      ) {
+        hasStructuredContent = true;
+      }
+      continue;
+    }
     if (typeof entry.text === "string" && entry.text.trim()) {
       hasStructuredContent = true;
       addField(fields, seen, "content", entry.text, true);
@@ -102,11 +111,11 @@ function collectToolFields(
         addField(fields, seen, "input", meta.input, true);
       }
     }
-  } else if (!hasStructuredContent) {
-    if (typeof meta.input === "string" && meta.input.trim()) {
-      addField(fields, seen, "input", meta.input, true);
-    } else if (typeof meta.output === "string" && meta.output.trim()) {
+  } else if (!hasStructuredContent && kind !== "read") {
+    if (typeof meta.output === "string" && meta.output.trim()) {
       addField(fields, seen, "output", meta.output, true);
+    } else if (typeof meta.input === "string" && meta.input.trim()) {
+      addField(fields, seen, "input", meta.input, true);
     }
   }
   for (const location of toolCall.locations || []) {

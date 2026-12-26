@@ -244,6 +244,11 @@ export type ToolCallContentItem =
       oldText?: string;
       newText?: string;
       changeKind?: string;
+    }
+  | {
+      type: "image";
+      path?: string;
+      text?: string;
     };
 
 export type ToolCall = {

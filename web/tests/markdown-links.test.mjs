@@ -133,6 +133,28 @@ test("keeps external links intact", () => {
   assert.match(html, /<a href="https:\/\/example\.com\/docs"[^>]*cursor:pointer/);
 });
 
+test("allows data:image and blob: URLs on img src while still blocking unsafe data: URLs", () => {
+  const pngData = "data:image/png;base64,iVBORw0KGgo=";
+  const webpData = "data:image/webp;base64,UklGRg==";
+  const blobUrl = "blob:https://example.com/preview-1";
+
+  const mdImgHtml = renderMarkdownWithFileClick(`![shot](${pngData})`);
+  assert.match(mdImgHtml, /<img[^>]*src="data:image\/png;base64,iVBORw0KGgo="[^>]*alt="shot"/);
+
+  const rawImgHtml = renderMarkdownWithFileClick(`<img src="${webpData}" alt="raw" />`);
+  assert.match(rawImgHtml, /<img[^>]*src="data:image\/webp;base64,UklGRg=="[^>]*alt="raw"/);
+
+  const blobImgHtml = renderMarkdownWithFileClick(`![blob](${blobUrl})`);
+  assert.match(blobImgHtml, /<img[^>]*src="blob:https:\/\/example\.com\/preview-1"[^>]*alt="blob"/);
+
+  const badImgHtml = renderMarkdownWithFileClick("![bad](data:text/html;base64,PHNjcmlwdD4=)");
+  assert.doesNotMatch(badImgHtml, /data:text\/html/i);
+  assert.doesNotMatch(badImgHtml, /<img\b/i);
+
+  const dataHrefHtml = renderMarkdownWithFileClick(`[link](${pngData})`);
+  assert.doesNotMatch(dataHrefHtml, /data:image/i);
+});
+
 test("session markdown file links open directly without switching sidebar to related files", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const sessionViewer = readFileSync(

@@ -438,18 +438,18 @@ const formatTime = (isoString: string | undefined, locale: Locale) => {
   }
 };
 
-const formatToolCallFallbackResult = (toolCall: Partial<ToolCall>): string => {
+export const formatToolCallFallbackResult = (toolCall: Partial<ToolCall>): string => {
   const kind = (toolCall.kind || "").toLowerCase();
   if (kind === "read") return "";
+  const rawOutput = toolCall.meta?.output;
+  if (typeof rawOutput === "string" && rawOutput.trim() !== "")
+    return rawOutput;
   const rawInput = toolCall.meta?.input;
   if (typeof rawInput === "string" && rawInput.trim() !== "") {
     const todoMarkdown = formatTodoToolCallInput(rawInput);
     if (todoMarkdown) return todoMarkdown;
     return rawInput;
   }
-  const rawOutput = toolCall.meta?.output;
-  if (typeof rawOutput === "string" && rawOutput.trim() !== "")
-    return rawOutput;
   return "";
 };
 
