@@ -2487,12 +2487,160 @@ func TestMergeCandidateItemsPreferSlash(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("expected 2 unique candidates, got %d: %#v", len(items), items)
 	}
-	if items[0].Type != CandidateTypeSlashCommand || items[0].Name != "review" {
-		t.Fatalf("expected slash command to win dedupe, got %#v", items[0])
+	if items[0].Type != CandidateTypeSkill || items[0].Name != "refactor" {
+		t.Fatalf("expected refactor first in lexicographical order, got %#v", items[0])
 	}
-	if items[1].Name != "refactor" {
-		t.Fatalf("expected refactor to remain, got %#v", items[1])
+	if items[1].Type != CandidateTypeSlashCommand || items[1].Name != "review" {
+		t.Fatalf("expected slash command to win dedupe for review, got %#v", items[1])
 	}
+}
+
+func TestSortAndLimitSlashSkillCandidates(t *testing.T) {
+	// Empty query: alphabetical order regardless of length, and up to maxSlashCandidateItems (100).
+	slashItems := make([]CandidateItem, 0, 20)
+	for i := 0; i < 15; i++ {
+		slashItems = append(slashItems, CandidateItem{
+			Type: CandidateTypeSlashCommand,
+			Name: "z" + strconv.Itoa(i),
+		})
+	}
+	skillItems := []CandidateItem{
+		{Type: CandidateTypeSkill, Name: "frontend-design"},
+		{Type: CandidateTypeSkill, Name: "acemusic"},
+		{Type: CandidateTypeSkill, Name: "brainstorming"},
+	}
+	emptyQueryMerged := mergeCandidateItemsPreferSlash(slashItems, skillItems, "")
+	if len(emptyQueryMerged) != 18 {
+		t.Fatalf("expected all 18 merged items without 10-item truncation, got %d", len(emptyQueryMerged))
+	}
+	if emptyQueryMerged[0].Name != "acemusic" || emptyQueryMerged[1].Name != "brainstorming" || emptyQueryMerged[2].Name != "frontend-design" {
+		t.Fatalf("unexpected empty-query alphabetical order: %#v", emptyQueryMerged[:3])
+	}
+
+	// Non-empty query: match quality first (exact > exact child > prefix > segment prefix > substring), then alphabetical.
+	queryItems := []CandidateItem{
+		{Type: CandidateTypeSkill, Name: "mybrain"},
+		{Type: CandidateTypeSkill, Name: "aegis:brainstorming"},
+		{Type: CandidateTypeSkill, Name: "brainstorming"},
+		{Type: CandidateTypeSkill, Name: "aegis:brain"},
+		{Type: CandidateTypeSlashCommand, Name: "brain"},
+		{Type: CandidateTypeSkill, Name: "brain-alpha"},
+		{Type: CandidateTypeSkill, Name: "use-brain-tool"},
+	}
+	sortCandidateItems(queryItems, "brain")
+	gotNames := make([]string, len(queryItems))
+	for i, item := range queryItems {
+		gotNames[i] = item.Name
+	}
+	wantNames := []string{
+		"brain",               // exact
+		"aegis:brain",         // exact child after ':'
+		"brain-alpha",         // prefix (alphabetical before brainstorming)
+		"brainstorming",       // prefix
+		"aegis:brainstorming", // segment prefix (alphabetical before use-brain-tool)
+		"use-brain-tool",      // segment prefix
+		"mybrain",             // substring
+	}
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("query sort order = %v, want %v", gotNames, wantNames)
+	}
+
+	// Cap at maxSlashCandidateItems (100) and report accurate total/truncated metadata.
+	many := make([]CandidateItem, 0, maxSlashCandidateItems+25)
+	for i := 0; i < maxSlashCandidateItems+25; i++ {
+		many = append(many, CandidateItem{
+			Type: CandidateTypeSkill,
+			Name: "skill-" + strconv.Itoa(1000+i),
+		})
+	}
+	capped, total, truncated := mergeCandidateItemsPreferSlashWithMeta(nil, many, "")
+	if len(capped) != maxSlashCandidateItems {
+		t.Fatalf("capped len = %d, want %d", len(capped), maxSlashCandidateItems)
+	}
+	if total != maxSlashCandidateItems+25 || !truncated {
+		t.Fatalf("total=%d truncated=%v, want total=%d truncated=true", total, truncated, maxSlashCandidateItems+25)
+	}
+}
+
+func TestSearchCandidatesReportsAccurateMetaWhenTruncated(t *testing.T) {
+	homeDir := t.TempDir()
+	testutil.IsolateUserDirs(t, homeDir)
+	rootDir := t.TempDir()
+	for i := 0; i < 65; i++ {
+		name := "skill-" + strconv.Itoa(100+i)
+		mustWriteFile(t, filepath.Join(rootDir, ".claude", "skills", name, "SKILL.md"), "---\nname: "+name+"\ndescription: Skill\n---\n")
+	}
+	for i := 0; i < 15; i++ {
+		mustWriteFile(t, filepath.Join(rootDir, "file-"+strconv.Itoa(10+i)+".txt"), "x")
+	}
+
+	commands := make([]agenttypes.CommandInfo, 0, 50)
+	for i := 0; i < 50; i++ {
+		commands = append(commands, agenttypes.CommandInfo{
+			Name:        "cmd-" + strconv.Itoa(100+i),
+			Description: "Command",
+		})
+	}
+
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+	registry := NewCandidateRegistry()
+	registry.Register(NewFileCandidateProvider())
+	registry.Register(NewSkillCandidateProvider())
+	registry.Register(NewSlashCommandCandidateProvider(func(agentName string) (agent.Status, bool) {
+		return agent.Status{Name: agentName, Commands: commands}, true
+	}))
+
+	service := Service{
+		Registry: candidateTestRegistry{root: root, candidates: registry},
+	}
+
+	// 65 skills + 50 commands + 1 built-in plan = 116 total -> capped at 100, truncated = true.
+	skillOut, err := service.SearchCandidates(context.Background(), SearchCandidatesInput{
+		RootID: "mindfs",
+		Type:   CandidateTypeSkill,
+		Agent:  "claude",
+	})
+	if err != nil {
+		t.Fatalf("SearchCandidates(skill) returned error: %v", err)
+	}
+	if len(skillOut.Items) != maxSlashCandidateItems {
+		t.Fatalf("skill items = %d, want %d", len(skillOut.Items), maxSlashCandidateItems)
+	}
+	if skillOut.Total != 116 || !skillOut.Truncated {
+		t.Fatalf("skill meta = (total=%d, truncated=%v), want (116, true)", skillOut.Total, skillOut.Truncated)
+	}
+
+	// 15 files -> default cap 10, truncated = true.
+	fileOut, err := service.SearchCandidates(context.Background(), SearchCandidatesInput{
+		RootID: "mindfs",
+		Type:   CandidateTypeFile,
+	})
+	if err != nil {
+		t.Fatalf("SearchCandidates(file) returned error: %v", err)
+	}
+	if len(fileOut.Items) != maxCandidateItems {
+		t.Fatalf("file items = %d, want %d", len(fileOut.Items), maxCandidateItems)
+	}
+	if fileOut.Total != 15 || !fileOut.Truncated {
+		t.Fatalf("file meta = (total=%d, truncated=%v), want (15, true)", fileOut.Total, fileOut.Truncated)
+	}
+}
+
+type candidateTestRegistry struct {
+	uploadTestRegistry
+	root       rootfs.RootInfo
+	candidates *CandidateRegistry
+}
+
+func (r candidateTestRegistry) GetRoot(id string) (rootfs.RootInfo, error) {
+	if id != r.root.ID {
+		return rootfs.RootInfo{}, errors.New("root not found")
+	}
+	return r.root, nil
+}
+
+func (r candidateTestRegistry) GetCandidateRegistry() *CandidateRegistry {
+	return r.candidates
 }
 
 func TestPromptStoreAppendMovesExistingToLatestAndLimits(t *testing.T) {

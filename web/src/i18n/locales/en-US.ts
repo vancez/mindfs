@@ -1015,6 +1015,7 @@ export const enUS = {
   "action.closePlanMode": "Close Plan mode",
   "action.noCommandHistory": "No command history yet. Successful commands will appear here.",
   "action.noPromptFavorites": "Favorite user messages to insert prompts quickly",
+  "action.candidatesTruncated": "Showing first {shown} of {total} items. Type to filter.",
   "action.addPrompt": "Add quick input",
   "action.addPromptPlaceholder": "Enter quick input",
   "action.addPromptFailed": "Failed to add quick input",

@@ -855,6 +855,18 @@ func (h *HTTPHandler) handleCandidates(w http.ResponseWriter, r *http.Request) {
 		respondError(w, status, err)
 		return
 	}
+	if truthyQuery(r, "meta") {
+		items := out.Items
+		if items == nil {
+			items = []usecase.CandidateItem{}
+		}
+		respondJSON(w, http.StatusOK, map[string]any{
+			"items":     items,
+			"total":     out.Total,
+			"truncated": out.Truncated,
+		})
+		return
+	}
 	respondJSON(w, http.StatusOK, out.Items)
 }
 

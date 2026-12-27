@@ -1013,6 +1013,7 @@ export const zhCN = {
   "action.closePlanMode": "关闭 Plan 模式",
   "action.noCommandHistory": "暂无命令历史，成功执行后会出现在这里",
   "action.noPromptFavorites": "收藏用户消息后，可快速插入提示词",
+  "action.candidatesTruncated": "仅显示前 {shown} 项（共 {total} 项），继续输入以筛选",
   "action.addPrompt": "添加快捷输入",
   "action.addPromptPlaceholder": "输入快捷内容",
   "action.addPromptFailed": "添加快捷输入失败",

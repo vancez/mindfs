@@ -5,7 +5,7 @@ import { ModeSelector } from "./ModeSelector";
 import { AgentSelector } from "./AgentSelector";
 import { useViewportMenuPosition } from "../hooks/useViewportMenuPosition";
 import { fetchAgents, fetchShells, restartAgent, type AgentStatus, type ShellStatus } from "../services/agents";
-import { fetchCandidates, type CandidateItem } from "../services/candidates";
+import { fetchCandidatesWithMeta, type CandidateItem } from "../services/candidates";
 import { fuzzyMatch, splitFuzzyHighlightSegments } from "../services/fuzzyMatch";
 import { formatLineRanges } from "../services/codeLineSelection";
 import { reportError } from "../services/error";
@@ -553,6 +553,7 @@ export function ActionBar({
   const [placeholderVariant, setPlaceholderVariant] = useState(0);
   const [isDark, setIsDark] = useState(() => getEffectiveAppearanceMode() === "dark");
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
+  const [candidatesTruncatedInfo, setCandidatesTruncatedInfo] = useState<{ shown: number; total: number } | null>(null);
   const [activeCandidateIndex, setActiveCandidateIndex] = useState(0);
   const [addingPrompt, setAddingPrompt] = useState(false);
   const [newPromptText, setNewPromptText] = useState("");
@@ -975,6 +976,7 @@ export function ActionBar({
     if (!activeToken || !currentRootId || (activeToken.type === "slash" && mode !== "command" && !agent)) {
       candidateAbortRef.current?.abort();
       setCandidates([]);
+      setCandidatesTruncatedInfo(null);
       setActiveCandidateIndex(0);
       return;
     }
@@ -1001,7 +1003,7 @@ export function ActionBar({
     candidateAbortRef.current?.abort();
     candidateAbortRef.current = controller;
     const timer = window.setTimeout(() => {
-      fetchCandidates({
+      fetchCandidatesWithMeta({
         rootId: currentRootId,
         type: activeToken.type === "file"
           ? "file"
@@ -1015,7 +1017,8 @@ export function ActionBar({
         sessionKey: activeToken.type === "slash" && mode !== "command" ? activeSessionKey : undefined,
         signal: controller.signal,
       })
-        .then((items) => {
+        .then((result) => {
+          const items = result.items;
           const supportsPlanCommand =
             activeToken.type !== "slash" ||
             mode === "command" ||
@@ -1040,12 +1043,22 @@ export function ActionBar({
             ? mergedItems.filter((item) => item.name.trim() !== activeToken.query.trim())
             : mergedItems;
           setCandidates(nextItems);
+          if (result.truncated && nextItems.length > 0) {
+            const delta = nextItems.length - items.length;
+            setCandidatesTruncatedInfo({
+              shown: nextItems.length,
+              total: Math.max(nextItems.length, result.total + delta),
+            });
+          } else {
+            setCandidatesTruncatedInfo(null);
+          }
           setActiveCandidateIndex(activeToken.type === "command" ? -1 : 0);
         })
         .catch((err) => {
           if (controller.signal.aborted) return;
           console.error("Failed to fetch candidates:", err);
           setCandidates(btwCandidateItem ? [btwCandidateItem] : []);
+          setCandidatesTruncatedInfo(null);
           setActiveCandidateIndex(0);
         });
     }, CANDIDATE_FETCH_DEBOUNCE_MS);
@@ -2502,6 +2515,26 @@ export function ActionBar({
                     </div>
                   ))
                 )}
+                {candidates.length > 0 && candidatesTruncatedInfo ? (
+                  <div
+                    role="status"
+                    style={{
+                      position: "sticky",
+                      bottom: 0,
+                      padding: "4px 12px",
+                      borderTop: "1px solid var(--menu-divider)",
+                      background: "var(--menu-bg)",
+                      fontSize: "11px",
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.3,
+                    }}
+                  >
+                    {t("action.candidatesTruncated", {
+                      shown: candidatesTruncatedInfo.shown,
+                      total: candidatesTruncatedInfo.total,
+                    })}
+                  </div>
+                ) : null}
                 {activeToken.type === "prompt" ? (
                   <div
                     style={{

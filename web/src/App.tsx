@@ -250,7 +250,7 @@ import {
   type ProjectAddMode,
 } from "./components/ProjectAddPopover";
 import { fetchAgents, refreshAgents, restartAgent, type AgentStatus } from "./services/agents";
-import { fetchCandidates, type CandidateItem } from "./services/candidates";
+import { fetchCandidatesWithMeta, type CandidateItem } from "./services/candidates";
 import {
   createTask,
   deleteTask,
@@ -1838,6 +1838,7 @@ export function App({ onGoHome }: AppProps) {
   const [taskSessionErrorDialog, setTaskSessionErrorDialog] = useState<{ title: string; message: string; details: string[] } | null>(null);
   const [taskInlineActiveToken, setTaskInlineActiveToken] = useState<{ type: "file" | "slash" | "prompt" | "command"; query: string } | null>(null);
   const [taskInlineCandidates, setTaskInlineCandidates] = useState<CandidateItem[]>([]);
+  const [taskInlineCandidatesTruncatedInfo, setTaskInlineCandidatesTruncatedInfo] = useState<{ shown: number; total: number } | null>(null);
   const [taskInlineCandidateIndex, setTaskInlineCandidateIndex] = useState(0);
   const [taskInlineSaving, setTaskInlineSaving] = useState(false);
   const [taskInlineUploadProgress, setTaskInlineUploadProgress] = useState<UploadProgress | null>(null);
@@ -2093,14 +2094,22 @@ export function App({ onGoHome }: AppProps) {
   useEffect(() => {
     if (!taskInlineActiveToken || !currentRootId) {
       setTaskInlineCandidates([]);
+      setTaskInlineCandidatesTruncatedInfo(null);
+      setTaskInlineCandidateIndex(0);
+      return;
+    }
+    const selectedTemplate =
+      taskTemplates.find((template) => template.id === (taskInlineEdit?.templateId || taskTemplateFilter)) || null;
+    const agent = (taskInlineEdit?.agent || firstAgentStage(selectedTemplate)?.agent || "").trim();
+    if (taskInlineActiveToken.type === "slash" && !agent) {
+      setTaskInlineCandidates([]);
+      setTaskInlineCandidatesTruncatedInfo(null);
       setTaskInlineCandidateIndex(0);
       return;
     }
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      const selectedTemplate = taskTemplates.find((template) => template.id === taskTemplateFilter) || null;
-      const agent = firstAgentStage(selectedTemplate)?.agent || "";
-      fetchCandidates({
+      fetchCandidatesWithMeta({
         rootId: currentRootId,
         type: taskInlineActiveToken.type === "file"
           ? "file"
@@ -2113,14 +2122,20 @@ export function App({ onGoHome }: AppProps) {
         agent: taskInlineActiveToken.type === "slash" ? agent : undefined,
         signal: controller.signal,
       })
-        .then((items) => {
-          setTaskInlineCandidates(items);
+        .then((result) => {
+          setTaskInlineCandidates(result.items);
+          setTaskInlineCandidatesTruncatedInfo(
+            result.truncated && result.items.length > 0
+              ? { shown: result.items.length, total: result.total }
+              : null,
+          );
           setTaskInlineCandidateIndex(0);
         })
         .catch((err) => {
           if (controller.signal.aborted) return;
           console.error("Failed to fetch task candidates:", err);
           setTaskInlineCandidates([]);
+          setTaskInlineCandidatesTruncatedInfo(null);
           setTaskInlineCandidateIndex(0);
         });
     }, CANDIDATE_FETCH_DEBOUNCE_MS);
@@ -2128,7 +2143,7 @@ export function App({ onGoHome }: AppProps) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [currentRootId, taskInlineActiveToken, taskTemplateFilter, taskTemplates]);
+  }, [currentRootId, taskInlineActiveToken, taskInlineEdit?.agent, taskInlineEdit?.templateId, taskTemplateFilter, taskTemplates]);
 
   const applyTaskDetails = useCallback((rootId: string, details: TaskDetail[], persist = true) => {
     const accepted = details.filter(
@@ -18844,13 +18859,33 @@ export function App({ onGoHome }: AppProps) {
                       onMouseEnter={() => setTaskInlineCandidateIndex(index)}
                     >
                       <span style={{ fontSize: "13px", fontWeight: 700 }}>
-                        {candidate.type === "file" ? `@${candidate.name}` : candidate.type === "prompt" ? `#${candidate.name}` : candidate.type === "slash_command" ? `/${candidate.name}` : candidate.name}
+                        {candidate.type === "file" ? `@${candidate.name}` : candidate.type === "prompt" ? `#${candidate.name}` : candidate.type === "command" ? candidate.name : `/${candidate.name}`}
                       </span>
                       {candidate.description ? (
                         <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>{candidate.description}</span>
                       ) : null}
                     </button>
                   ))}
+                  {taskInlineCandidates.length > 0 && taskInlineCandidatesTruncatedInfo ? (
+                    <div
+                      role="status"
+                      style={{
+                        position: "sticky",
+                        bottom: 0,
+                        padding: "4px 10px",
+                        borderTop: "1px solid var(--menu-divider)",
+                        background: "var(--menu-bg)",
+                        fontSize: "11px",
+                        color: "var(--text-secondary)",
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      {t("action.candidatesTruncated", {
+                        shown: taskInlineCandidatesTruncatedInfo.shown,
+                        total: taskInlineCandidatesTruncatedInfo.total,
+                      })}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               {taskInlineEdit.previousInputs.length > 0 ? (

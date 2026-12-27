@@ -45,11 +45,14 @@ type SearchCandidatesInput struct {
 }
 
 type SearchCandidatesOutput struct {
-	Items []CandidateItem
+	Items     []CandidateItem
+	Total     int
+	Truncated bool
 }
 
 const (
 	maxCandidateItems       = 10
+	maxSlashCandidateItems  = 100
 	maxSearchCandidateLimit = 100
 )
 
@@ -143,24 +146,79 @@ func (s *Service) SearchCandidates(ctx context.Context, in SearchCandidatesInput
 	}
 	registry := s.Registry.GetCandidateRegistry()
 	if in.Type == CandidateTypeSkill {
-		skillItems, err := registry.Search(ctx, CandidateTypeSkill, root, in.Agent, in.Query)
+		var (
+			skillItems []CandidateItem
+			slashItems []CandidateItem
+			err        error
+		)
+		if provider, ok := registry.providers[CandidateTypeSkill].(*SkillCandidateProvider); ok {
+			skillItems, err = provider.searchAll(ctx, root, in.Agent, in.Query)
+		} else {
+			skillItems, err = registry.Search(ctx, CandidateTypeSkill, root, in.Agent, in.Query)
+		}
 		if err != nil {
 			return SearchCandidatesOutput{}, err
 		}
-		slashItems, err := registry.SearchWithSession(ctx, CandidateTypeSlashCommand, root, in.Agent, in.SessionKey, in.Query, 0)
+		if provider, ok := registry.providers[CandidateTypeSlashCommand].(*SlashCommandCandidateProvider); ok {
+			slashItems, err = provider.searchAllWithSession(ctx, root, in.Agent, in.SessionKey, in.Query)
+		} else {
+			slashItems, err = registry.SearchWithSession(ctx, CandidateTypeSlashCommand, root, in.Agent, in.SessionKey, in.Query, 0)
+		}
 		if err != nil {
 			return SearchCandidatesOutput{}, err
 		}
-		return SearchCandidatesOutput{Items: mergeCandidateItemsPreferSlash(slashItems, skillItems, in.Query)}, nil
+		items, total, truncated := mergeCandidateItemsPreferSlashWithMeta(slashItems, skillItems, in.Query)
+		return SearchCandidatesOutput{
+			Items:     items,
+			Total:     total,
+			Truncated: truncated,
+		}, nil
+	}
+	if in.Type == CandidateTypeSlashCommand {
+		if provider, ok := registry.providers[CandidateTypeSlashCommand].(*SlashCommandCandidateProvider); ok {
+			items, err := provider.searchAllWithSession(ctx, root, in.Agent, in.SessionKey, in.Query)
+			if err != nil {
+				return SearchCandidatesOutput{}, err
+			}
+			sortCandidateItems(items, in.Query)
+			total := len(items)
+			limited := limitCandidateItems(items, maxSlashCandidateItems)
+			return SearchCandidatesOutput{
+				Items:     limited,
+				Total:     total,
+				Truncated: total > len(limited),
+			}, nil
+		}
+	}
+	if in.Type == CandidateTypeFile {
+		if provider, ok := registry.providers[CandidateTypeFile].(*FileCandidateProvider); ok {
+			items, total, truncated, err := provider.searchWithLimitMeta(ctx, root, in.Agent, in.Query, in.Limit)
+			if err != nil {
+				return SearchCandidatesOutput{}, err
+			}
+			return SearchCandidatesOutput{
+				Items:     items,
+				Total:     total,
+				Truncated: truncated,
+			}, nil
+		}
 	}
 	items, err := registry.SearchWithSession(ctx, in.Type, root, in.Agent, in.SessionKey, in.Query, in.Limit)
 	if err != nil {
 		return SearchCandidatesOutput{}, err
 	}
-	return SearchCandidatesOutput{Items: items}, nil
+	return SearchCandidatesOutput{
+		Items: items,
+		Total: len(items),
+	}, nil
 }
 
 func mergeCandidateItemsPreferSlash(primary []CandidateItem, secondary []CandidateItem, query string) []CandidateItem {
+	items, _, _ := mergeCandidateItemsPreferSlashWithMeta(primary, secondary, query)
+	return items
+}
+
+func mergeCandidateItemsPreferSlashWithMeta(primary []CandidateItem, secondary []CandidateItem, query string) ([]CandidateItem, int, bool) {
 	items := make([]CandidateItem, 0, len(primary)+len(secondary))
 	seen := make(map[string]struct{}, len(primary)+len(secondary))
 	appendUnique := func(list []CandidateItem) {
@@ -179,7 +237,9 @@ func mergeCandidateItemsPreferSlash(primary []CandidateItem, secondary []Candida
 	appendUnique(primary)
 	appendUnique(secondary)
 	sortCandidateItems(items, query)
-	return limitCandidateItems(items)
+	total := len(items)
+	limited := limitCandidateItems(items, maxSlashCandidateItems)
+	return limited, total, total > len(limited)
 }
 
 type FileCandidateProvider struct{}
@@ -196,7 +256,12 @@ func (p *FileCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo
 	return p.SearchWithLimit(ctx, root, agent, query, maxCandidateItems)
 }
 
-func (p *FileCandidateProvider) SearchWithLimit(ctx context.Context, root rootfs.RootInfo, _ string, query string, limit int) ([]CandidateItem, error) {
+func (p *FileCandidateProvider) SearchWithLimit(ctx context.Context, root rootfs.RootInfo, agent string, query string, limit int) ([]CandidateItem, error) {
+	items, _, _, err := p.searchWithLimitMeta(ctx, root, agent, query, limit)
+	return items, err
+}
+
+func (p *FileCandidateProvider) searchWithLimitMeta(ctx context.Context, root rootfs.RootInfo, _ string, query string, limit int) ([]CandidateItem, int, bool, error) {
 	if limit <= 0 {
 		limit = maxCandidateItems
 	} else if limit > maxSearchCandidateLimit {
@@ -204,7 +269,7 @@ func (p *FileCandidateProvider) SearchWithLimit(ctx context.Context, root rootfs
 	}
 	rootDir, err := root.RootDir()
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	query = strings.TrimSpace(query)
 	type scoredFileCandidate struct {
@@ -254,7 +319,7 @@ func (p *FileCandidateProvider) SearchWithLimit(ctx context.Context, root rootfs
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	lowerQuery := strings.ToLower(query)
 	sort.Slice(scored, func(i, j int) bool {
@@ -273,14 +338,15 @@ func (p *FileCandidateProvider) SearchWithLimit(ctx context.Context, root rootfs
 		}
 		return scored[i].item.Name < scored[j].item.Name
 	})
-	items := make([]CandidateItem, 0, len(scored))
+	total := len(scored)
+	items := make([]CandidateItem, 0, min(total, limit))
 	for _, entry := range scored {
 		items = append(items, entry.item)
 		if len(items) >= limit {
 			break
 		}
 	}
-	return items, nil
+	return items, total, total > len(items), nil
 }
 
 type SkillCandidateProvider struct{}
@@ -294,6 +360,15 @@ func (p *SkillCandidateProvider) Type() CandidateType {
 }
 
 func (p *SkillCandidateProvider) Search(ctx context.Context, root rootfs.RootInfo, agent, query string) ([]CandidateItem, error) {
+	items, err := p.searchAll(ctx, root, agent, query)
+	if err != nil {
+		return nil, err
+	}
+	sortCandidateItems(items, query)
+	return limitCandidateItems(items, maxSlashCandidateItems), nil
+}
+
+func (p *SkillCandidateProvider) searchAll(ctx context.Context, root rootfs.RootInfo, agent, query string) ([]CandidateItem, error) {
 	query = strings.TrimSpace(strings.ToLower(query))
 	items := make([]CandidateItem, 0, 16)
 	seen := make(map[string]struct{})
@@ -314,8 +389,7 @@ func (p *SkillCandidateProvider) Search(ctx context.Context, root rootfs.RootInf
 			items = append(items, item)
 		}
 	}
-	sortCandidateItems(items, query)
-	return limitCandidateItems(items), nil
+	return items, nil
 }
 
 func discoverSkillCandidates(ctx context.Context, dir, query string) ([]CandidateItem, error) {
@@ -452,6 +526,15 @@ func (p *SlashCommandCandidateProvider) Search(ctx context.Context, root rootfs.
 }
 
 func (p *SlashCommandCandidateProvider) SearchWithSession(ctx context.Context, root rootfs.RootInfo, agentName, sessionKey, query string) ([]CandidateItem, error) {
+	items, err := p.searchAllWithSession(ctx, root, agentName, sessionKey, query)
+	if err != nil {
+		return nil, err
+	}
+	sortCandidateItems(items, query)
+	return limitCandidateItems(items, maxSlashCandidateItems), nil
+}
+
+func (p *SlashCommandCandidateProvider) searchAllWithSession(ctx context.Context, root rootfs.RootInfo, agentName, sessionKey, query string) ([]CandidateItem, error) {
 	if p == nil || (p.getStatus == nil && p.getSessionCommands == nil) {
 		return nil, nil
 	}
@@ -462,7 +545,7 @@ func (p *SlashCommandCandidateProvider) SearchWithSession(ctx context.Context, r
 			return
 		}
 		for _, item := range items {
-			if item.Name == name {
+			if strings.EqualFold(item.Name, name) {
 				return
 			}
 		}
@@ -480,8 +563,7 @@ func (p *SlashCommandCandidateProvider) SearchWithSession(ctx context.Context, r
 	}
 	commands := p.resolveCommands(ctx, root, trimmedAgent, strings.TrimSpace(sessionKey))
 	if len(commands) == 0 {
-		sortCandidateItems(items, query)
-		return limitCandidateItems(items), nil
+		return items, nil
 	}
 	for _, command := range commands {
 		select {
@@ -490,20 +572,12 @@ func (p *SlashCommandCandidateProvider) SearchWithSession(ctx context.Context, r
 		default:
 		}
 		name := strings.TrimSpace(command.Name)
-		if name == "plan" {
+		if name == "" || strings.EqualFold(name, "plan") {
 			continue
 		}
-		if name == "" || !matchesCandidateName(name, query) {
-			continue
-		}
-		items = append(items, CandidateItem{
-			Type:        CandidateTypeSlashCommand,
-			Name:        name,
-			Description: strings.TrimSpace(command.Description),
-		})
+		appendSlash(name, strings.TrimSpace(command.Description))
 	}
-	sortCandidateItems(items, query)
-	return limitCandidateItems(items), nil
+	return items, nil
 }
 
 func (p *SlashCommandCandidateProvider) resolveCommands(ctx context.Context, root rootfs.RootInfo, agentName, sessionKey string) []agenttypes.CommandInfo {
@@ -601,9 +675,9 @@ func normalizeCandidateName(name string) string {
 	return strings.TrimSpace(strings.ToLower(name))
 }
 
-func limitCandidateItems(items []CandidateItem) []CandidateItem {
-	if len(items) > maxCandidateItems {
-		return items[:maxCandidateItems]
+func limitCandidateItems(items []CandidateItem, limit int) []CandidateItem {
+	if limit > 0 && len(items) > limit {
+		return items[:limit]
 	}
 	return items
 }
@@ -637,18 +711,54 @@ func matchesCandidateName(name, query string) bool {
 	return strings.HasPrefix(lower, query) || strings.Contains(lower, query)
 }
 
+func candidateMatchRank(lowerName, lowerQuery string) int {
+	if lowerQuery == "" {
+		return 0
+	}
+	if lowerName == lowerQuery {
+		return 5
+	}
+	if colon := strings.LastIndexByte(lowerName, ':'); colon >= 0 && lowerName[colon+1:] == lowerQuery {
+		return 4
+	}
+	if strings.HasPrefix(lowerName, lowerQuery) {
+		return 3
+	}
+	if hasCandidateSegmentPrefix(lowerName, lowerQuery) {
+		return 2
+	}
+	if strings.Contains(lowerName, lowerQuery) {
+		return 1
+	}
+	return 0
+}
+
+func hasCandidateSegmentPrefix(lowerName, lowerQuery string) bool {
+	for i := 0; i < len(lowerName); i++ {
+		switch lowerName[i] {
+		case ':', '-', '_', '/':
+			if strings.HasPrefix(lowerName[i+1:], lowerQuery) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func sortCandidateItems(items []CandidateItem, query string) {
 	query = strings.ToLower(strings.TrimSpace(query))
 	sort.Slice(items, func(i, j int) bool {
 		left := strings.ToLower(items[i].Name)
 		right := strings.ToLower(items[j].Name)
-		leftPrefix := query != "" && strings.HasPrefix(left, query)
-		rightPrefix := query != "" && strings.HasPrefix(right, query)
-		if leftPrefix != rightPrefix {
-			return leftPrefix
+		if query != "" {
+			leftRank := candidateMatchRank(left, query)
+			rightRank := candidateMatchRank(right, query)
+			if leftRank != rightRank {
+				return leftRank > rightRank
+			}
 		}
-		if len(items[i].Name) != len(items[j].Name) {
-			return len(items[i].Name) < len(items[j].Name)
+		if left != right {
+			return left < right
 		}
 		return items[i].Name < items[j].Name
 	})
