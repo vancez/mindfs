@@ -204,3 +204,38 @@ func TestSearchToolCallsSearchesFullPersistedContent(t *testing.T) {
 		t.Fatalf("expected error for invalid regex")
 	}
 }
+
+func TestUpsertPendingExchangeAuxPreservesAskUserKindAgainstOther(t *testing.T) {
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := NewManager(root)
+	created, err := manager.Create(context.Background(), CreateInput{Type: TypeChat, Name: "Ask"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	askCall := agenttypes.ToolCall{
+		CallID: "call-ask-1",
+		Title:  "Ask User Question",
+		Status: "in_progress",
+		Kind:   agenttypes.ToolKindAskUser,
+		Meta:   map[string]any{"questions": []agenttypes.AskUserQuestionItem{{Question: "Pick"}}},
+	}
+	if err := manager.UpsertPendingExchangeAux(context.Background(), created.Key, ExchangeAux{ToolCall: &askCall}); err != nil {
+		t.Fatal(err)
+	}
+	downgraded := agenttypes.ToolCall{
+		CallID: "call-ask-1",
+		Title:  "ask_question",
+		Status: "in_progress",
+		Kind:   agenttypes.ToolKindOther,
+	}
+	if err := manager.UpsertPendingExchangeAux(context.Background(), created.Key, ExchangeAux{ToolCall: &downgraded}); err != nil {
+		t.Fatal(err)
+	}
+	full, err := manager.GetFullToolCall(context.Background(), created.Key, "call-ask-1")
+	if err != nil {
+		t.Fatalf("get full tool call: %v", err)
+	}
+	if full.Kind != agenttypes.ToolKindAskUser {
+		t.Fatalf("kind = %q, want %q", full.Kind, agenttypes.ToolKindAskUser)
+	}
+}

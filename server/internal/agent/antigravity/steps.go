@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	types "mindfs/server/internal/agent/types"
@@ -679,9 +680,11 @@ type dispatchedSubagent struct {
 
 type pendingAskQuestion struct {
 	CallID       string
+	CascadeID    string // empty means parent session cascadeID
 	TrajectoryID string
 	StepIndex    int
 	Questions    []UpstreamAskQuestion
+	Attr         subagentAttribution
 }
 
 type stepCursor struct {
@@ -691,6 +694,7 @@ type stepCursor struct {
 	toolEmitted       bool
 	toolLastStatus    string
 	toolLastOutputLen int
+	toolLastMetaSig   string
 	checkpointSent    bool
 }
 
@@ -703,6 +707,7 @@ type stepTracker struct {
 	lastTaskListSig    string
 	spawnedSubagents   map[string]bool // child conversationID -> true
 	reusedSubagentStep map[int]bool    // parent send_message step index -> true
+	waitMu             sync.Mutex
 	handledWaitSteps   map[int]bool
 }
 
@@ -717,6 +722,40 @@ func newStepTracker(sessionID string, baseStepIdx int, attr subagentAttribution)
 		reusedSubagentStep: make(map[int]bool),
 		handledWaitSteps:   make(map[int]bool),
 	}
+}
+
+func (t *stepTracker) markWaitStepHandled(idx int) bool {
+	if t == nil {
+		return false
+	}
+	t.waitMu.Lock()
+	defer t.waitMu.Unlock()
+	if t.handledWaitSteps[idx] {
+		return false
+	}
+	if t.handledWaitSteps == nil {
+		t.handledWaitSteps = make(map[int]bool)
+	}
+	t.handledWaitSteps[idx] = true
+	return true
+}
+
+func (t *stepTracker) clearHandledWaitStep(idx int) {
+	if t == nil {
+		return
+	}
+	t.waitMu.Lock()
+	delete(t.handledWaitSteps, idx)
+	t.waitMu.Unlock()
+}
+
+func (t *stepTracker) hasHandledWaitSteps() bool {
+	if t == nil {
+		return false
+	}
+	t.waitMu.Lock()
+	defer t.waitMu.Unlock()
+	return len(t.handledWaitSteps) > 0
 }
 
 func (t *stepTracker) cursor(idx int) *stepCursor {
@@ -759,43 +798,50 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 		cur := t.cursor(idx)
 
 		// 1. Waiting interactions (ask_question vs auto-approvable permissions)
-		if step.Status == "CORTEX_STEP_STATUS_WAITING" && step.RequestedInteraction != nil && !t.handledWaitSteps[idx] {
-			t.handledWaitSteps[idx] = true
+		if step.Status == "CORTEX_STEP_STATUS_WAITING" && step.RequestedInteraction != nil {
 			req := step.RequestedInteraction
 			if req.AskQuestion != nil && len(req.AskQuestion.Questions) > 0 {
-				callID := stepCallID(step, idx)
-				questions := mapAskUserQuestions(req.AskQuestion.Questions)
-				tc := types.ToolCall{
-					CallID:  callID,
-					Title:   "Ask User Question",
-					Status:  "in_progress",
-					Kind:    types.ToolKindAskUser,
-					RawType: "ask_question",
-					Meta: map[string]any{
-						"questions": questions,
-					},
+				if t.markWaitStepHandled(idx) {
+					callID := stepCallID(step, idx)
+					questions := mapAskUserQuestions(req.AskQuestion.Questions)
+					tc := types.ToolCall{
+						CallID:  callID,
+						Title:   "Ask User Question",
+						Status:  "in_progress",
+						Kind:    types.ToolKindAskUser,
+						RawType: "ask_question",
+						Meta: map[string]any{
+							"questions": questions,
+						},
+					}
+					t.stampToolMeta(&tc)
+					res.Events = append(res.Events, types.Event{
+						Type:      types.EventTypeToolCall,
+						SessionID: t.sessionID,
+						Data:      tc,
+					})
+					res.PendingAskQuestions = append(res.PendingAskQuestions, pendingAskQuestion{
+						CallID:       callID,
+						TrajectoryID: trajectoryID,
+						StepIndex:    idx,
+						Questions:    req.AskQuestion.Questions,
+						Attr:         t.attr,
+					})
+					cur.toolEmitted = true
+					cur.toolLastStatus = "in_progress"
 				}
-				t.stampToolMeta(&tc)
-				res.Events = append(res.Events, types.Event{
-					Type:      types.EventTypeToolCall,
-					SessionID: t.sessionID,
-					Data:      tc,
-				})
-				res.PendingAskQuestions = append(res.PendingAskQuestions, pendingAskQuestion{
-					CallID:       callID,
-					TrajectoryID: trajectoryID,
-					StepIndex:    idx,
-					Questions:    req.AskQuestion.Questions,
-				})
-				cur.toolEmitted = true
-				cur.toolLastStatus = "in_progress"
+				// Never fall through to buildToolCallFromStep while this ask_question
+				// step is still WAITING: generic step parsing would emit Kind=other and
+				// overwrite the pending ask_user card before the user submits an answer.
 				continue
 			}
-			res.AutoApproveSteps = append(res.AutoApproveSteps, autoApproveInteraction{
-				TrajectoryID: trajectoryID,
-				StepIndex:    idx,
-				Interaction:  req,
-			})
+			if t.markWaitStepHandled(idx) {
+				res.AutoApproveSteps = append(res.AutoApproveSteps, autoApproveInteraction{
+					TrajectoryID: trajectoryID,
+					StepIndex:    idx,
+					Interaction:  req,
+				})
+			}
 		}
 
 		// 2. User input step: skip (MindFS already owns user messages).
@@ -986,6 +1032,30 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 		// 9. Generic / concrete tool execution step.
 		tc, ok := buildToolCallFromStep(step, idx)
 		if !ok {
+			// If a generic tool step was emitted while RUNNING (before Result
+			// arrived) and later marked Hidden on completion, still emit its
+			// terminal status update so the already-rendered card does not spin
+			// in_progress forever.
+			if cur.toolEmitted && isTerminalStepStatus(step.Status) {
+				termStatus := mapStepStatus(step.Status)
+				if termStatus != cur.toolLastStatus {
+					cur.toolLastStatus = termStatus
+					toolName := extractStepToolName(step)
+					doneTC := types.ToolCall{
+						CallID:  stepCallID(step, idx),
+						Title:   firstNonEmpty(step.Metadata.ToolSummary, toolName),
+						Status:  termStatus,
+						Kind:    inferToolKindFromName(toolName),
+						RawType: toolName,
+					}
+					t.stampToolMeta(&doneTC)
+					res.Events = append(res.Events, types.Event{
+						Type:      types.EventTypeToolUpdate,
+						SessionID: t.sessionID,
+						Data:      doneTC,
+					})
+				}
+			}
 			continue
 		}
 		if t.attr.ParentToolUseID == "" && strings.EqualFold(extractStepToolName(step), "send_message") {
@@ -1013,18 +1083,21 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 		t.stampToolMeta(&tc)
 
 		outLen := toolCallContentLen(tc)
+		metaSig := toolCallMetaSignature(tc)
 		if !cur.toolEmitted {
 			cur.toolEmitted = true
 			cur.toolLastStatus = tc.Status
 			cur.toolLastOutputLen = outLen
+			cur.toolLastMetaSig = metaSig
 			res.Events = append(res.Events, types.Event{
 				Type:      types.EventTypeToolCall,
 				SessionID: t.sessionID,
 				Data:      tc,
 			})
-		} else if tc.Status != cur.toolLastStatus || outLen != cur.toolLastOutputLen {
+		} else if tc.Status != cur.toolLastStatus || outLen != cur.toolLastOutputLen || metaSig != cur.toolLastMetaSig {
 			cur.toolLastStatus = tc.Status
 			cur.toolLastOutputLen = outLen
+			cur.toolLastMetaSig = metaSig
 			res.Events = append(res.Events, types.Event{
 				Type:      types.EventTypeToolUpdate,
 				SessionID: t.sessionID,
@@ -1189,6 +1262,18 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 	}
 
 	switch {
+	case step.Type == "CORTEX_STEP_TYPE_ASK_QUESTION" ||
+		strings.EqualFold(toolName, "ask_question") ||
+		(step.RequestedInteraction != nil && step.RequestedInteraction.AskQuestion != nil):
+		tc.Kind = types.ToolKindAskUser
+		tc.RawType = "ask_question"
+		tc.Title = "Ask User Question"
+		if step.RequestedInteraction != nil && step.RequestedInteraction.AskQuestion != nil && len(step.RequestedInteraction.AskQuestion.Questions) > 0 {
+			tc.Meta = map[string]any{
+				"questions": mapAskUserQuestions(step.RequestedInteraction.AskQuestion.Questions),
+			}
+		}
+
 	case step.RunCommand != nil || step.Type == "CORTEX_STEP_TYPE_RUN_COMMAND":
 		tc.Kind = types.ToolKindExecute
 		cmdLine := ""
@@ -1674,6 +1759,27 @@ func toolCallContentLen(tc types.ToolCall) int {
 		}
 	}
 	return total
+}
+
+func toolCallMetaSignature(tc types.ToolCall) string {
+	var b strings.Builder
+	b.WriteString(tc.Title)
+	b.WriteByte(0)
+	for _, loc := range tc.Locations {
+		b.WriteString(loc.Path)
+		if loc.Line != nil {
+			b.WriteByte(':')
+			b.WriteString(strconv.Itoa(*loc.Line))
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteByte(0)
+	if tc.Meta != nil {
+		if input, ok := tc.Meta["input"].(string); ok {
+			b.WriteString(input)
+		}
+	}
+	return b.String()
 }
 
 const maxToolResultBytes = 32 * 1024

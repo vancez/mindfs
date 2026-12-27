@@ -1490,6 +1490,10 @@ func (h *HTTPHandler) sessionResponse(
 		}
 		auxPayload[strconv.Itoa(seq)] = append([]session.ExchangeAux(nil), items...)
 	}
+	agentName := strings.TrimSpace(session.InferAgentFromSession(s))
+	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent("", s.Key))
+	}
 	mode, effort, fastService := sessionDisplaySettings(s)
 	return map[string]any{
 		"key":                 s.Key,
@@ -1501,7 +1505,7 @@ func (h *HTTPHandler) sessionResponse(
 		"source":              s.Source,
 		"source_type":         usecase.ParseSessionSourceType(s.Source),
 		"task_id":             s.TaskID,
-		"agent":               session.InferAgentFromSession(s),
+		"agent":               agentName,
 		"model":               s.Model,
 		"mode":                mode,
 		"effort":              effort,
@@ -1527,6 +1531,10 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 	if s == nil {
 		return map[string]any{}
 	}
+	agentName := strings.TrimSpace(session.InferAgentFromSession(s))
+	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent("", s.Key))
+	}
 	mode, effort, fastService := sessionDisplaySettings(s)
 	return map[string]any{
 		"key":                 s.Key,
@@ -1538,7 +1546,7 @@ func (h *HTTPHandler) sessionListResponse(s *session.Session) map[string]any {
 		"source":              s.Source,
 		"source_type":         usecase.ParseSessionSourceType(s.Source),
 		"task_id":             s.TaskID,
-		"agent":               session.InferAgentFromSession(s),
+		"agent":               agentName,
 		"model":               s.Model,
 		"mode":                mode,
 		"effort":              effort,

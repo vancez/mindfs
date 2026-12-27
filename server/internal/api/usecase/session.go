@@ -892,6 +892,9 @@ func (s *Service) GetSessionContextWindow(ctx context.Context, in GetSessionCont
 	}
 	agentName := strings.TrimSpace(session.InferAgentFromSession(current))
 	if agentName == "" {
+		agentName = ActiveTurnAgent(in.RootID, in.Key)
+	}
+	if agentName == "" {
 		return current.LastContextWindow, nil
 	}
 	sess, ok := pool.Get(agentPoolSessionKey(in.Key, agentName))
@@ -1023,8 +1026,15 @@ func (s *Service) CloseSession(ctx context.Context, in CloseSessionInput) (*sess
 		return nil, err
 	}
 	if pool := s.Registry.GetAgentPool(); pool != nil && closed != nil {
+		closedAgents := make(map[string]struct{}, len(closed.AgentCtxSeq)+1)
 		for agentName := range closed.AgentCtxSeq {
+			closedAgents[agentName] = struct{}{}
 			pool.Close(agentPoolSessionKey(closed.Key, agentName))
+		}
+		if activeAgent := ActiveTurnAgent(in.RootID, closed.Key); activeAgent != "" {
+			if _, ok := closedAgents[activeAgent]; !ok {
+				pool.Close(agentPoolSessionKey(closed.Key, activeAgent))
+			}
 		}
 	}
 	s.Registry.ReleaseFileWatcher(in.RootID, in.Key)
@@ -1625,6 +1635,21 @@ func unregisterActiveTurn(rootID, sessionKey string) {
 	activeTurnsMu.Lock()
 	delete(activeTurns, activeTurnKey(rootID, sessionKey))
 	activeTurnsMu.Unlock()
+}
+
+func ActiveTurnAgent(rootID, sessionKey string) string {
+	rootID = strings.TrimSpace(rootID)
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		return ""
+	}
+	var active *activeTurnState
+	if rootID != "" {
+		active = getActiveTurn(rootID, sessionKey)
+	} else {
+		active = getActiveTurnBySessionKey(sessionKey)
+	}
+	return strings.TrimSpace(active.getAgent())
 }
 
 func getActiveTurn(rootID, sessionKey string) *activeTurnState {
@@ -4935,6 +4960,9 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 	}
 	agentName := strings.TrimSpace(in.Agent)
 	if agentName == "" {
+		agentName = ActiveTurnAgent(in.RootID, sessionKey)
+	}
+	if agentName == "" {
 		current, err := manager.Get(ctx, sessionKey, 0)
 		if err != nil {
 			return AnswerQuestionOutput{}, err
@@ -4943,6 +4971,9 @@ func (s *Service) AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (A
 			return AnswerQuestionOutput{}, errors.New("session not found")
 		}
 		agentName = strings.TrimSpace(session.InferAgentFromSession(current))
+		if agentName == "" && strings.TrimSpace(current.ParentSessionKey) != "" {
+			agentName = ActiveTurnAgent(in.RootID, current.ParentSessionKey)
+		}
 	}
 	if agentName == "" {
 		return AnswerQuestionOutput{}, errors.New("agent required")
@@ -5496,7 +5527,7 @@ func mergeBufferedToolCall(base, next agenttypes.ToolCall) agenttypes.ToolCall {
 	if strings.TrimSpace(next.Status) != "" {
 		merged.Status = next.Status
 	}
-	if next.Kind != "" {
+	if next.Kind != "" && !(base.Kind == agenttypes.ToolKindAskUser && next.Kind == agenttypes.ToolKindOther) {
 		merged.Kind = next.Kind
 	}
 	if len(next.Content) > 0 {

@@ -16,6 +16,11 @@ assert.match(
   "rejected or timed-out answers must resolve as not accepted",
 );
 assert.match(
+  service,
+  /session\.error[\s\S]*?rejectAnswerQuestionRequest\(/,
+  "server error messages must propagate to the question card",
+);
+assert.match(
   viewer,
   /accepted === false[\s\S]*?askSubmitFailed/,
   "a rejected answer must keep the question open and report the failure",
@@ -32,7 +37,7 @@ assert.match(
 );
 assert.match(
   app,
-  /typeof payload\.session\.pending === "boolean"[\s\S]*?markSessionPending\(rootID, sessionKey\)[\s\S]*?handleSessionStreamDone\(rootID, sessionKey\)/,
+  /typeof payload\.session\.pending === "boolean"[\s\S]*?markSessionPending\(rootID, sessionKey[\s\S]*?handleSessionStreamDone\(rootID, sessionKey/,
   "session metadata must keep subagent reply indicators in sync",
 );
 

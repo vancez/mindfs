@@ -600,6 +600,9 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		return
 	}
 	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent(rootID, key))
+	}
+	if agentName == "" {
 		agentName = strings.TrimSpace(session.InferAgentFromSession(current))
 	}
 	uc := &usecase.Service{Registry: h.AppContext}
@@ -611,6 +614,7 @@ func (h *WSHandler) handleSessionAnswerQuestion(ctx context.Context, conn *webso
 		Answers:    answers,
 	})
 	if err != nil {
+		log.Printf("[session.answer_question] failed root=%s session=%s agent=%s tool=%s err=%v", rootID, key, agentName, toolUseID, err)
 		h.releaseRequest(reservation)
 		h.sendWSError(conn, clientID, req.ID, "session.answer_question_failed", err.Error())
 		return
@@ -1070,7 +1074,10 @@ func (h *WSHandler) switchSessionRuntimePlanMode(ctx context.Context, key string
 	if pool == nil {
 		return
 	}
-	agentName := session.InferAgentFromSession(current)
+	agentName := strings.TrimSpace(session.InferAgentFromSession(current))
+	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent("", key))
+	}
 	if runtime, ok := pool.Get(wsAgentPoolSessionKey(key, agentName)); ok {
 		if err := runtime.SetPlanMode(ctx, enabled); err != nil {
 			log.Printf("[session/plan] runtime.switch.error session=%s agent=%s plan_mode=%t err=%v", key, agentName, enabled, err)
@@ -1530,6 +1537,9 @@ func (h *WSHandler) handleSessionSteer(ctx context.Context, conn *websocket.Conn
 	}
 	if agentName == "" {
 		agentName = strings.TrimSpace(out.Agent)
+	}
+	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent(rootID, key))
 	}
 	if agentName == "" && sessionType != session.TypeCommand {
 		h.sendWSError(conn, clientID, req.ID, "invalid_request", "agent required for steer fallback")

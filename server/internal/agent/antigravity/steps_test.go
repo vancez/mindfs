@@ -497,3 +497,141 @@ func TestBuildToolCallFromStepSearchFetchAndRunCommandOutputs(t *testing.T) {
 		}
 	})
 }
+
+func TestProcessStepsWaitingAskQuestionDoesNotFallThroughToGeneric(t *testing.T) {
+	var waitingStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "call_ask_1", "name": "ask_question"}},
+		"askQuestion": {
+			"questions": [{
+				"question": "Which precision?",
+				"options": [{"id": "ms", "text": "Milliseconds"}]
+			}]
+		},
+		"requestedInteraction": {
+			"askQuestion": {
+				"questions": [{
+					"question": "Which precision?",
+					"options": [{"id": "ms", "text": "Milliseconds"}]
+				}]
+			}
+		}
+	}`), &waitingStep); err != nil {
+		t.Fatalf("unmarshal waiting ask_question step: %v", err)
+	}
+
+	tracker := newStepTracker("cascade-1", 0, subagentAttribution{})
+
+	first := tracker.processSteps("traj-1", []TrajectoryStep{waitingStep})
+	if len(first.Events) != 1 {
+		t.Fatalf("first poll events = %d, want 1 (%#v)", len(first.Events), first.Events)
+	}
+	tc, ok := first.Events[0].Data.(types.ToolCall)
+	if !ok || tc.Kind != types.ToolKindAskUser || tc.CallID != "call_ask_1" || tc.Status != "in_progress" {
+		t.Fatalf("first poll tool call = %#v, want ask_user in_progress", first.Events[0].Data)
+	}
+	if len(first.PendingAskQuestions) != 1 || first.PendingAskQuestions[0].CallID != "call_ask_1" {
+		t.Fatalf("first poll pending asks = %#v", first.PendingAskQuestions)
+	}
+
+	// Subsequent polls while still WAITING must not fall through to
+	// buildToolCallFromStep and emit a generic ToolKindOther update.
+	second := tracker.processSteps("traj-1", []TrajectoryStep{waitingStep})
+	if len(second.Events) != 0 {
+		t.Fatalf("second poll while WAITING emitted unexpected events: %#v", second.Events)
+	}
+
+	// Once DONE, the completion update must preserve ToolKindAskUser.
+	doneStep := waitingStep
+	doneStep.Status = "CORTEX_STEP_STATUS_DONE"
+	third := tracker.processSteps("traj-1", []TrajectoryStep{doneStep})
+	if len(third.Events) != 1 {
+		t.Fatalf("done poll events = %d, want 1 (%#v)", len(third.Events), third.Events)
+	}
+	doneTC, ok := third.Events[0].Data.(types.ToolCall)
+	if !ok || doneTC.Kind != types.ToolKindAskUser || doneTC.Status != "completed" {
+		t.Fatalf("done poll tool call = %#v, want ask_user completed", third.Events[0].Data)
+	}
+}
+
+func TestProcessStepsHiddenGenericToolEmitsTerminalUpdate(t *testing.T) {
+	var runningStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_GENERIC",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "call_hidden_1", "name": "internal_tool"}},
+		"generic": {"args": {"k": "v"}}
+	}`), &runningStep); err != nil {
+		t.Fatalf("unmarshal running step: %v", err)
+	}
+	var doneHiddenStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_GENERIC",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call_hidden_1", "name": "internal_tool"}},
+		"generic": {"args": {"k": "v"}, "result": {"stepRenderInfo": {"hidden": true}}}
+	}`), &doneHiddenStep); err != nil {
+		t.Fatalf("unmarshal hidden done step: %v", err)
+	}
+	var alreadyHiddenStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_GENERIC",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call_hidden_2", "name": "internal_tool"}},
+		"generic": {"result": {"stepRenderInfo": {"hidden": true}}}
+	}`), &alreadyHiddenStep); err != nil {
+		t.Fatalf("unmarshal already hidden step: %v", err)
+	}
+
+	tracker := newStepTracker("cascade-1", 0, subagentAttribution{})
+	first := tracker.processSteps("traj-1", []TrajectoryStep{runningStep, alreadyHiddenStep})
+	if len(first.Events) != 1 {
+		t.Fatalf("first poll events = %d, want 1 (only runningStep, not alreadyHiddenStep): %#v", len(first.Events), first.Events)
+	}
+	second := tracker.processSteps("traj-1", []TrajectoryStep{doneHiddenStep, alreadyHiddenStep})
+	if len(second.Events) != 1 {
+		t.Fatalf("second poll events = %d, want 1 terminal update for previously emitted hidden step: %#v", len(second.Events), second.Events)
+	}
+	if second.Events[0].Type != types.EventTypeToolUpdate {
+		t.Fatalf("second poll event type = %q, want tool_update", second.Events[0].Type)
+	}
+	doneTC, ok := second.Events[0].Data.(types.ToolCall)
+	if !ok || doneTC.CallID != "call_hidden_1" || doneTC.Status != "completed" {
+		t.Fatalf("second poll tool call = %#v, want call_hidden_1 completed", second.Events[0].Data)
+	}
+}
+
+func TestProcessStepsEmitsUpdateWhenMetaInputChangesWhileRunning(t *testing.T) {
+	var step1 TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_GENERIC",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "call_meta_1", "name": "custom_tool"}}
+	}`), &step1); err != nil {
+		t.Fatalf("unmarshal step1: %v", err)
+	}
+	var step2 TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_GENERIC",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "call_meta_1", "name": "custom_tool", "argumentsJson": "{\"query\":\"abc\"}"}}
+	}`), &step2); err != nil {
+		t.Fatalf("unmarshal step2: %v", err)
+	}
+
+	tracker := newStepTracker("cascade-1", 0, subagentAttribution{})
+	first := tracker.processSteps("traj-1", []TrajectoryStep{step1})
+	if len(first.Events) != 1 || first.Events[0].Type != types.EventTypeToolCall {
+		t.Fatalf("first poll = %#v, want 1 ToolCall", first.Events)
+	}
+	second := tracker.processSteps("traj-1", []TrajectoryStep{step2})
+	if len(second.Events) != 1 || second.Events[0].Type != types.EventTypeToolUpdate {
+		t.Fatalf("second poll = %#v, want 1 ToolUpdate when meta.input arrives", second.Events)
+	}
+	tc, ok := second.Events[0].Data.(types.ToolCall)
+	if !ok || tc.Meta == nil || tc.Meta["input"] == "" {
+		t.Fatalf("updated tool call missing meta.input: %#v", second.Events[0].Data)
+	}
+}

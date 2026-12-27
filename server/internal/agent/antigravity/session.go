@@ -38,6 +38,7 @@ var (
 	// separately.
 	subagentTerminalSettleInterval = 150 * time.Millisecond
 	bgHandoffPollInterval          = 400 * time.Millisecond
+	autoApproveRetryDelay          = 500 * time.Millisecond
 )
 
 const (
@@ -839,6 +840,9 @@ func (s *session) CancelCurrentTurn() error {
 	baseBoundary := s.canceledStepBoundary
 	pending := make([]pendingAskQuestion, 0, len(s.pendingAsks))
 	for key, ask := range s.pendingAsks {
+		if ask.CascadeID != "" && ask.CascadeID != s.cascadeID {
+			continue
+		}
 		pending = append(pending, ask)
 		callID := firstNonEmpty(ask.CallID, key)
 		s.markCanceledAskLocked(callID)
@@ -990,11 +994,21 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 	}
 	var pending pendingAskQuestion
 	var matchedKey string
+	askStillWaiting := func(item pendingAskQuestion) bool {
+		steps := s.stepsCache
+		if item.CascadeID != "" && item.CascadeID != s.cascadeID {
+			steps = s.subagentSteps[item.CascadeID]
+		}
+		if item.StepIndex >= 0 && item.StepIndex < len(steps) &&
+			stepCallID(steps[item.StepIndex], item.StepIndex) == item.CallID &&
+			!stepIsWaitingAskQuestion(steps[item.StepIndex]) {
+			return false
+		}
+		return true
+	}
 	if requestedKey != "" {
 		if item, ok := s.pendingAsks[requestedKey]; ok {
-			if item.StepIndex >= 0 && item.StepIndex < len(s.stepsCache) &&
-				stepCallID(s.stepsCache[item.StepIndex], item.StepIndex) == item.CallID &&
-				!stepIsWaitingAskQuestion(s.stepsCache[item.StepIndex]) {
+			if !askStillWaiting(item) {
 				delete(s.pendingAsks, requestedKey)
 				s.mu.Unlock()
 				return errors.New("ask_question is no longer pending")
@@ -1005,9 +1019,7 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 	}
 	if matchedKey == "" && len(s.pendingAsks) == 1 {
 		for k, item := range s.pendingAsks {
-			if item.StepIndex >= 0 && item.StepIndex < len(s.stepsCache) &&
-				stepCallID(s.stepsCache[item.StepIndex], item.StepIndex) == item.CallID &&
-				!stepIsWaitingAskQuestion(s.stepsCache[item.StepIndex]) {
+			if !askStillWaiting(item) {
 				delete(s.pendingAsks, k)
 				s.mu.Unlock()
 				return errors.New("ask_question is no longer pending")
@@ -1023,8 +1035,9 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 		return types.ErrAskUserUnsupported
 	}
 
+	targetCascadeID := firstNonEmpty(pending.CascadeID, s.cascadeID)
 	interaction := buildAskQuestionInteractionResponse(pending, answer)
-	if err := s.inst.client.HandleCascadeUserInteraction(ctx, s.cascadeID, interaction); err != nil {
+	if err := s.inst.client.HandleCascadeUserInteraction(ctx, targetCascadeID, interaction); err != nil {
 		return fmt.Errorf("submit ask_question interaction: %w", err)
 	}
 
@@ -1039,16 +1052,32 @@ func (s *session) AnswerQuestion(ctx context.Context, answer types.AskUserAnswer
 		// this stale ask); never overwrite it with a late completed update.
 		return errors.New("ask_question was cancelled")
 	}
+	doneTC := types.ToolCall{
+		CallID:  pending.CallID,
+		Title:   "Ask User Question",
+		Status:  "completed",
+		Kind:    types.ToolKindAskUser,
+		RawType: "ask_question",
+	}
+	if pending.Attr.ParentToolUseID != "" || pending.Attr.TaskID != "" {
+		doneTC.Meta = map[string]any{}
+		if pending.Attr.ParentToolUseID != "" {
+			doneTC.Meta["parentToolUseId"] = pending.Attr.ParentToolUseID
+		}
+		if pending.Attr.TaskID != "" {
+			doneTC.Meta["taskId"] = pending.Attr.TaskID
+		}
+		if pending.Attr.SubagentType != "" {
+			doneTC.Meta["subagentType"] = pending.Attr.SubagentType
+		}
+		if pending.Attr.TaskDescription != "" {
+			doneTC.Meta["taskDescription"] = pending.Attr.TaskDescription
+		}
+	}
 	s.enqueueEvent(types.Event{
 		Type:      types.EventTypeToolUpdate,
 		SessionID: s.cascadeID,
-		Data: types.ToolCall{
-			CallID:  pending.CallID,
-			Title:   "Ask User Question",
-			Status:  "completed",
-			Kind:    types.ToolKindAskUser,
-			RawType: "ask_question",
-		},
+		Data:      doneTC,
 	})
 	s.syncMu.Unlock()
 	s.drainEvents()
@@ -1377,7 +1406,7 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	for _, ask := range s.prunePendingAsksLocked(steps) {
 		supersededEvents = append(supersededEvents, canceledAskEvent(s.cascadeID, ask.CallID))
 	}
-	hasPendingAsk := len(s.pendingAsks) > 0
+	hasPendingAsk := s.hasParentPendingAskLocked()
 	diffEvents := make([]types.Event, 0, len(diff.Events))
 	for _, ev := range diff.Events {
 		if callID, ok := askToolEventCallID(ev); ok && s.isCanceledAskLocked(callID) {
@@ -1534,8 +1563,20 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		item := approve
 		go func() {
 			aCtx, aCancel := context.WithTimeout(s.streamCtx, 5*time.Second)
-			defer aCancel()
-			_ = s.inst.client.HandleCascadeUserInteraction(aCtx, s.cascadeID, buildAutoApproveInteraction(item))
+			err := s.inst.client.HandleCascadeUserInteraction(aCtx, s.cascadeID, buildAutoApproveInteraction(item))
+			aCancel()
+			if err != nil && s.streamCtx.Err() == nil {
+				log.Printf("[antigravity] auto_approve.error cascade=%s step=%d err=%v", s.cascadeID, item.StepIndex, err)
+				timer := time.NewTimer(autoApproveRetryDelay)
+				select {
+				case <-s.streamCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				s.tracker.clearHandledWaitStep(item.StepIndex)
+				s.scheduleSync()
+			}
 		}()
 	}
 	for _, sub := range newSubagents {
@@ -1710,9 +1751,21 @@ func (s *session) askIsStaleLocked(steps []TrajectoryStep, ask pendingAskQuestio
 	return latestInputIdx >= 0 && ask.StepIndex < latestInputIdx
 }
 
+func (s *session) hasParentPendingAskLocked() bool {
+	for _, ask := range s.pendingAsks {
+		if ask.CascadeID == "" || ask.CascadeID == s.cascadeID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *session) prunePendingAsksLocked(steps []TrajectoryStep) []pendingAskQuestion {
 	var superseded []pendingAskQuestion
 	for key, ask := range s.pendingAsks {
+		if ask.CascadeID != "" && ask.CascadeID != s.cascadeID {
+			continue
+		}
 		if s.askIsStaleLocked(steps, ask) {
 			wasCanceled := s.isCanceledAskLocked(key)
 			s.markCanceledAskLocked(key)
@@ -2211,7 +2264,7 @@ func (s *session) recordSubagentToolBackgroundEvents(attr subagentAttribution, e
 		taskID := subagentToolBackgroundTaskID(callID)
 		switch ev.Type {
 		case types.EventTypeToolCall:
-			if tc.Kind != types.ToolKindExecute {
+			if tc.Kind != types.ToolKindExecute || isTerminalAntigravityToolStatus(tc.Status) {
 				continue
 			}
 			task := types.BackgroundTask{
@@ -2401,6 +2454,11 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 			s.mu.Lock()
 			delete(s.activeSubagents, sub.ConversationID)
 			s.clearSubagentToolTasksLocked(sub.ConversationID)
+			for key, ask := range s.pendingAsks {
+				if ask.CascadeID == sub.ConversationID {
+					delete(s.pendingAsks, key)
+				}
+			}
 			s.mu.Unlock()
 			if s.streamCtx != nil && s.streamCtx.Err() == nil {
 				rCtx, rCancel := context.WithTimeout(s.streamCtx, 3*time.Second)
@@ -2410,7 +2468,7 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		})
 	}
 	defer cleanup()
-	trackerHadActivity := len(tracker.cursors) > 0 || len(tracker.spawnedSubagents) > 0 || len(tracker.handledWaitSteps) > 0
+	trackerHadActivity := len(tracker.cursors) > 0 || len(tracker.spawnedSubagents) > 0 || tracker.hasHandledWaitSteps()
 	hadPriorActivity := prevSteps > 0 || sub.IsReuse || trackerHadActivity
 	// A child that already had activity before this watch (or a reused
 	// send_message target) is allowed to complete on a terminal snapshot even
@@ -2425,18 +2483,24 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 	stableTerminalPolls := 0
 	pendingBgWait := false
 
+	subCtx, cancelSub := context.WithCancel(s.streamCtx)
+	defer cancelSub()
+
+	// Subscribe to StreamAgentStateUpdates for low-latency child updates, with ticker fallback.
+	wakeCh := make(chan struct{}, 1)
+
 	syncOnce := func() (done bool, failed bool, terminalPending bool) {
 		ctx, cancel := context.WithTimeout(s.streamCtx, 10*time.Second)
 		defer cancel()
 		resp, err := s.inst.client.GetCascadeTrajectory(ctx, sub.ConversationID)
 		if err != nil || resp == nil {
-			if err != nil && sawActivity && isConclusiveNotFoundError(err) {
+			if err != nil && isConclusiveNotFoundError(err) {
 				if missingSince.IsZero() {
 					missingSince = time.Now()
 				}
-				// A transient 404 (or a slow-starting reused turn whose child
-				// is briefly missing) gets the same grace window; any successful
-				// response with activity clears it.
+				// A transient 404 (or a freshly-spawned / reused child whose
+				// trajectory is briefly missing) gets a bounded grace window;
+				// any successful response clears it.
 				if time.Since(missingSince) < subagentIdleGraceDelay {
 					return false, true, true
 				}
@@ -2457,6 +2521,29 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		s.subagentSteps[sub.ConversationID] = append([]TrajectoryStep(nil), resp.Trajectory.Steps...)
 		s.mu.Unlock()
 		diff := tracker.processSteps(resp.Trajectory.TrajectoryID, resp.Trajectory.Steps)
+		s.mu.Lock()
+		if s.pendingAsks == nil {
+			s.pendingAsks = make(map[string]pendingAskQuestion)
+		}
+		for _, ask := range diff.PendingAskQuestions {
+			if s.isCanceledAskLocked(ask.CallID) {
+				continue
+			}
+			ask.CascadeID = sub.ConversationID
+			s.pendingAsks[ask.CallID] = ask
+		}
+		hasSubPendingAsk := false
+		for key, ask := range s.pendingAsks {
+			if ask.CascadeID != sub.ConversationID {
+				continue
+			}
+			if !pendingAskStillWaiting(resp.Trajectory.Steps, ask) {
+				delete(s.pendingAsks, key)
+				continue
+			}
+			hasSubPendingAsk = true
+		}
+		s.mu.Unlock()
 		status := strings.TrimSpace(resp.Status)
 		if len(diff.Events) > 0 {
 			emittedChildContent = true
@@ -2485,9 +2572,24 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		for _, approve := range diff.AutoApproveSteps {
 			item := approve
 			go func() {
-				aCtx, aCancel := context.WithTimeout(s.streamCtx, 5*time.Second)
-				defer aCancel()
-				_ = s.inst.client.HandleCascadeUserInteraction(aCtx, sub.ConversationID, buildAutoApproveInteraction(item))
+				aCtx, aCancel := context.WithTimeout(subCtx, 5*time.Second)
+				err := s.inst.client.HandleCascadeUserInteraction(aCtx, sub.ConversationID, buildAutoApproveInteraction(item))
+				aCancel()
+				if err != nil && subCtx.Err() == nil {
+					log.Printf("[antigravity] subagent auto_approve.error cascade=%s step=%d err=%v", sub.ConversationID, item.StepIndex, err)
+					timer := time.NewTimer(autoApproveRetryDelay)
+					select {
+					case <-subCtx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					tracker.clearHandledWaitStep(item.StepIndex)
+					select {
+					case wakeCh <- struct{}{}:
+					default:
+					}
+				}
 			}()
 		}
 		// Recursively watch nested subagents if the child spawns grandchildren.
@@ -2495,7 +2597,7 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 			s.startSubagentWatcher(childSub)
 		}
 
-		if status != "" && isTerminalCascadeStatus(status) && sawActivity {
+		if status != "" && isTerminalCascadeStatus(status) && sawActivity && !hasSubPendingAsk {
 			failed := status == "CASCADE_RUN_STATUS_ERROR"
 			// A child that handed a command to the upstream background task
 			// runner goes IDLE while it waits for the task notification, then
@@ -2534,11 +2636,6 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		return false, false, false
 	}
 
-	subCtx, cancelSub := context.WithCancel(s.streamCtx)
-	defer cancelSub()
-
-	// Subscribe to StreamAgentStateUpdates for low-latency child updates, with ticker fallback.
-	wakeCh := make(chan struct{}, 1)
 	go func() {
 		subID := fmt.Sprintf("mindfs-sub-%s-%d", sub.ConversationID, s.subSeq.Add(1))
 		resp, err := s.inst.client.StreamAgentStateUpdates(subCtx, sub.ConversationID, subID)

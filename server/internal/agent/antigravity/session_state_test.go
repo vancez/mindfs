@@ -1760,3 +1760,322 @@ func TestSubagentWatcherTransientMissingRecovers(t *testing.T) {
 		t.Fatal("expected child MessageDone after recovered content")
 	}
 }
+
+func TestAutoApproveRetriesAfterTransientRPCFailure(t *testing.T) {
+	var permStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "call-perm-1", "name": "run_command"}},
+		"runCommand": {"proposedCommandLine": "echo hi"},
+		"requestedInteraction": {"runCommand": {"commandLine": "echo hi"}}
+	}`), &permStep); err != nil {
+		t.Fatalf("unmarshal perm step: %v", err)
+	}
+	var (
+		mu       sync.Mutex
+		attempts int
+		approved = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			done := attempts >= 2
+			mu.Unlock()
+			step := permStep
+			status := "CASCADE_RUN_STATUS_RUNNING"
+			if done {
+				step.Status = "CORTEX_STEP_STATUS_DONE"
+				status = "CASCADE_RUN_STATUS_IDLE"
+			}
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-auto-retry"
+			resp.Trajectory.TrajectoryID = "traj-auto-retry"
+			resp.Trajectory.Steps = []TrajectoryStep{step}
+			resp.Status = status
+			w.Header().Set("Content-Type", "application/json")
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			mu.Lock()
+			attempts++
+			cur := attempts
+			mu.Unlock()
+			if cur == 1 {
+				http.Error(w, `{"code":"unavailable","message":"transient"}`, http.StatusServiceUnavailable)
+				return
+			}
+			if cur == 2 {
+				close(approved)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	oldDelay := autoApproveRetryDelay
+	autoApproveRetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { autoApproveRetryDelay = oldDelay })
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-auto-retry", streamCtx, streamCancel)
+	s.syncTrajectoryAndState(streamCtx, -1, "")
+
+	select {
+	case <-approved:
+	case <-time.After(3 * time.Second):
+		mu.Lock()
+		got := attempts
+		mu.Unlock()
+		t.Fatalf("autoApprove did not retry after transient error (attempts=%d)", got)
+	}
+}
+
+func TestSubagentAskQuestionCanBeAnswered(t *testing.T) {
+	askStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "sub-ask-1", "name": "ask_question"}},
+		"requestedInteraction": {
+			"askQuestion": {
+				"questions": [{
+					"question": "Subagent question?",
+					"options": [{"id": "opt-1", "text": "Yes"}]
+				}]
+			}
+		}
+	}`)
+	var (
+		mu              sync.Mutex
+		answered        bool
+		gotCascadeID    string
+		gotStepIndex    int
+		answeredCh      = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			isAnswered := answered
+			mu.Unlock()
+			step := askStep
+			if isAnswered {
+				step.Status = "CORTEX_STEP_STATUS_DONE"
+			}
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "child-ask-1"
+			resp.Trajectory.TrajectoryID = "traj-child-ask-1"
+			resp.Trajectory.Steps = []TrajectoryStep{step}
+			resp.Status = "CASCADE_RUN_STATUS_IDLE"
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			var req struct {
+				CascadeID   string `json:"cascadeId"`
+				Interaction struct {
+					StepIndex int `json:"stepIndex"`
+				} `json:"interaction"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotCascadeID = req.CascadeID
+			gotStepIndex = req.Interaction.StepIndex
+			if !answered {
+				answered = true
+				close(answeredCh)
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	oldGrace := subagentIdleGraceDelay
+	subagentIdleGraceDelay = 100 * time.Millisecond
+	t.Cleanup(func() { subagentIdleGraceDelay = oldGrace })
+	oldSettle := subagentTerminalSettleInterval
+	subagentTerminalSettleInterval = 20 * time.Millisecond
+	t.Cleanup(func() { subagentTerminalSettleInterval = oldSettle })
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-ask-1", streamCtx, streamCancel)
+
+	askArrived := make(chan struct{}, 1)
+	completedCh := make(chan types.ToolCall, 4)
+	s.OnUpdate(func(ev types.Event) {
+		tc, ok := ev.Data.(types.ToolCall)
+		if !ok || tc.CallID != "sub-ask-1" {
+			return
+		}
+		if ev.Type == types.EventTypeToolCall && tc.Kind == types.ToolKindAskUser {
+			select {
+			case askArrived <- struct{}{}:
+			default:
+			}
+		}
+		if ev.Type == types.EventTypeToolUpdate && tc.Status == "completed" {
+			completedCh <- tc
+		}
+	})
+
+	tracker := newStepTracker("parent-ask-1", 0, subagentAttribution{
+		ParentToolUseID: "subagent-child-ask-1",
+		TaskID:          "child-ask-1",
+		SubagentType:    "self",
+		TaskDescription: "Ask Worker",
+	})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		s.watchSubagent(dispatchedSubagent{
+			CallID:         "subagent-child-ask-1",
+			ConversationID: "child-ask-1",
+			TypeName:       "self",
+			Role:           "Ask Worker",
+		}, tracker, 0)
+	}()
+
+	select {
+	case <-askArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent ask_question card")
+	}
+
+	// Subagent must NOT exit while ask_question is pending, even if cascade reports IDLE.
+	select {
+	case <-doneCh:
+		t.Fatal("subagent watcher exited while ask_question was still waiting")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if err := s.AnswerQuestion(context.Background(), types.AskUserAnswer{
+		ToolUseID: "sub-ask-1",
+		Answers:   map[string]string{"q_0": "Yes"},
+	}); err != nil {
+		t.Fatalf("AnswerQuestion subagent err = %v", err)
+	}
+
+	select {
+	case <-answeredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subagent HandleCascadeUserInteraction not received")
+	}
+	mu.Lock()
+	cid, sidx := gotCascadeID, gotStepIndex
+	mu.Unlock()
+	if cid != "child-ask-1" || sidx != 0 {
+		t.Fatalf("interaction routed to (%q, step %d), want (child-ask-1, step 0)", cid, sidx)
+	}
+	select {
+	case doneTC := <-completedCh:
+		if doneTC.Meta == nil || doneTC.Meta["parentToolUseId"] != "subagent-child-ask-1" || doneTC.Meta["taskId"] != "child-ask-1" {
+			t.Fatalf("completed subagent ask update missing attribution meta: %#v", doneTC.Meta)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected completed ToolUpdate for subagent ask_question")
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("subagent watcher did not exit after ask_question completed")
+	}
+}
+
+func TestSubagentWatcherExitsOnStartupNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		if method == "GetCascadeTrajectory" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tasks":[],"generatorMetadata":[]}`))
+	}))
+	defer srv.Close()
+
+	oldGrace := subagentIdleGraceDelay
+	subagentIdleGraceDelay = 80 * time.Millisecond
+	t.Cleanup(func() { subagentIdleGraceDelay = oldGrace })
+	oldSettle := subagentTerminalSettleInterval
+	subagentTerminalSettleInterval = 20 * time.Millisecond
+	t.Cleanup(func() { subagentTerminalSettleInterval = oldSettle })
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "parent-404", streamCtx, streamCancel)
+	tracker := newStepTracker("parent-404", 0, subagentAttribution{
+		ParentToolUseID: "subagent-child-404",
+		TaskID:          "child-404",
+		SubagentType:    "self",
+		TaskDescription: "Missing Worker",
+	})
+	var failedUpdate atomic.Bool
+	s.OnUpdate(func(ev types.Event) {
+		if ev.Type == types.EventTypeToolUpdate {
+			if tc, ok := ev.Data.(types.ToolCall); ok && tc.CallID == "subagent-child-404" && tc.Status == "failed" {
+				failedUpdate.Store(true)
+			}
+		}
+	})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		s.watchSubagent(dispatchedSubagent{
+			CallID:         "subagent-child-404",
+			ConversationID: "child-404",
+			TypeName:       "self",
+			Role:           "Missing Worker",
+		}, tracker, 0)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fresh subagent watcher hung forever on startup 404")
+	}
+	if !failedUpdate.Load() {
+		t.Fatal("expected failed ToolUpdate for startup-404 subagent")
+	}
+}
+
+func TestRecordSubagentToolBackgroundEventsSkipsCompletedCall(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(nil, "parent-bg-done", streamCtx, streamCancel)
+	attr := subagentAttribution{
+		ParentToolUseID: "subagent-child-bg",
+		TaskID:          "child-bg",
+		SubagentType:    "self",
+		TaskDescription: "Fast Worker",
+	}
+	changed := s.recordSubagentToolBackgroundEvents(attr, []types.Event{{
+		Type: types.EventTypeToolCall,
+		Data: types.ToolCall{
+			CallID: "cmd-fast-1",
+			Title:  "echo fast",
+			Kind:   types.ToolKindExecute,
+			Status: "completed",
+		},
+	}})
+	if changed {
+		t.Fatal("recordSubagentToolBackgroundEvents recorded an already-completed ToolCall")
+	}
+	if len(s.subagentToolTasks) != 0 {
+		t.Fatalf("subagentToolTasks = %#v, want empty", s.subagentToolTasks)
+	}
+}

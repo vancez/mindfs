@@ -13135,7 +13135,7 @@ export function App({ onGoHome }: AppProps) {
                     ? payload.session.name
                     : cached.name,
                 agent:
-                  typeof payload.session.agent === "string"
+                  typeof payload.session.agent === "string" && payload.session.agent.trim()
                     ? payload.session.agent
                     : (cached as any).agent,
                 model:
@@ -13209,7 +13209,7 @@ export function App({ onGoHome }: AppProps) {
                           ? payload.session.name
                           : prev.name,
                       agent:
-                        typeof payload.session.agent === "string"
+                        typeof payload.session.agent === "string" && payload.session.agent.trim()
                           ? payload.session.agent
                           : (prev as any).agent,
                       model:

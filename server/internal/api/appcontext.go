@@ -930,6 +930,10 @@ func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Se
 		s.GetSessionStreamHub().BroadcastAll(WSResponse{Type: "session.meta.updated"})
 		return
 	}
+	agentName := strings.TrimSpace(session.InferAgentFromSession(sess))
+	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent(rootID, sess.Key))
+	}
 	mode, effort, fastService := sessionDisplaySettings(sess)
 	s.GetSessionStreamHub().BroadcastAll(WSResponse{
 		Type: "session.meta.updated",
@@ -944,7 +948,7 @@ func (s *AppContext) BroadcastSessionMetaUpdated(rootID string, sess *session.Se
 				"source_type":         usecase.ParseSessionSourceType(sess.Source),
 				"task_id":             sess.TaskID,
 				"name":                sess.Name,
-				"agent":               session.InferAgentFromSession(sess),
+				"agent":               agentName,
 				"model":               sess.Model,
 				"mode":                mode,
 				"effort":              effort,

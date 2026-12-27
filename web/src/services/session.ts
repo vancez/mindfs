@@ -391,6 +391,7 @@ type PendingMessage = {
 
 type PendingAnswerQuestionRequest = {
   resolve: (ok: boolean) => void;
+  reject: (err: Error) => void;
   timer: number;
 };
 
@@ -971,9 +972,13 @@ class SessionService {
         this.resolveBTWCreateRequest(requestId, payload as unknown as BTWCreateResponse);
       }
     } else if (type === "session.error" && typeof msg.id === "string") {
-      this.resolveAnswerQuestionRequest(msg.id, false);
       const errCode = typeof msg.error?.code === "string" ? msg.error.code : "";
       const errMessage = typeof msg.error?.message === "string" ? msg.error.message : "Request failed";
+      if (typeof msg.error?.message === "string" && msg.error.message.trim()) {
+        this.rejectAnswerQuestionRequest(msg.id, msg.error.message.trim());
+      } else {
+        this.resolveAnswerQuestionRequest(msg.id, false);
+      }
       this.rejectBTWCreateRequest(msg.id, errCode, errMessage);
       this.pendingMessages.delete(msg.id);
       payload.request_id = msg.id;
@@ -1644,12 +1649,12 @@ class SessionService {
     };
     // Wait for the server acknowledgement so a rejected answer keeps the
     // question editable instead of closing it and losing the answer.
-    const acknowledged = new Promise<boolean>((resolve) => {
+    const acknowledged = new Promise<boolean>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.answerQuestionRequests.delete(requestId);
         resolve(false);
       }, 15000);
-      this.answerQuestionRequests.set(requestId, { resolve, timer });
+      this.answerQuestionRequests.set(requestId, { resolve, reject, timer });
     });
     let sent = false;
     try {
@@ -1676,6 +1681,19 @@ class SessionService {
     this.answerQuestionRequests.delete(requestId);
     window.clearTimeout(pending.timer);
     pending.resolve(ok);
+  }
+
+  private rejectAnswerQuestionRequest(requestId: string, message: string) {
+    if (!requestId) {
+      return;
+    }
+    const pending = this.answerQuestionRequests.get(requestId);
+    if (!pending) {
+      return;
+    }
+    this.answerQuestionRequests.delete(requestId);
+    window.clearTimeout(pending.timer);
+    pending.reject(new Error(message));
   }
 
   async markSessionReady(rootId: string, sessionKey: string): Promise<boolean> {

@@ -38,7 +38,10 @@ func (h *HTTPHandler) handleSessionUserMessage(w http.ResponseWriter, r *http.Re
 		respondError(w, http.StatusNotFound, errInvalidRequest("session not found"))
 		return
 	}
-	agentName := session.InferAgentFromSession(current)
+	agentName := strings.TrimSpace(session.InferAgentFromSession(current))
+	if agentName == "" {
+		agentName = strings.TrimSpace(usecase.ActiveTurnAgent(input.RootID, key))
+	}
 	if current.Type != session.TypeChat || current.ClosedAt != nil || agentName == "" {
 		respondError(w, http.StatusConflict, errInvalidRequest("an open chat session with an agent is required"))
 		return

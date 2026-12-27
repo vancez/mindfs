@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"mindfs/server/internal/agent"
 	agenttypes "mindfs/server/internal/agent/types"
 	rootfs "mindfs/server/internal/fs"
 	sessionpkg "mindfs/server/internal/session"
@@ -233,5 +234,69 @@ func TestPrepareAskUserFollowUpRejectsWhenMarkFails(t *testing.T) {
 	}
 	if _, answered := full.Meta["answers"]; answered {
 		t.Fatalf("card gained answers after mark failure: %#v", full.Meta)
+	}
+}
+
+type recordingAskSession struct {
+	*mockBTWAgentSession
+	answered []agenttypes.AskUserAnswer
+}
+
+func (s *recordingAskSession) AnswerQuestion(_ context.Context, answer agenttypes.AskUserAnswer) error {
+	s.answered = append(s.answered, answer)
+	return nil
+}
+
+func TestAnswerQuestionResolvesAgentFromActiveTurnOnFirstTurn(t *testing.T) {
+	ctx := context.Background()
+	root, manager, created := newAskUserTestSession(t)
+	call := agenttypes.ToolCall{
+		CallID: "call-first-turn-ask",
+		Title:  "Ask User Question",
+		Status: "in_progress",
+		Kind:   agenttypes.ToolKindAskUser,
+		Meta:   map[string]any{"questions": []agenttypes.AskUserQuestionItem{{Question: "Which precision?"}}},
+	}
+	if err := manager.UpsertPendingExchangeAux(ctx, created.Key, sessionpkg.ExchangeAux{ToolCall: &call}); err != nil {
+		t.Fatalf("upsert pending aux: %v", err)
+	}
+
+	recSess := &recordingAskSession{mockBTWAgentSession: &mockBTWAgentSession{sessionID: "cascade-1"}}
+	pool := agent.NewPool(agent.Config{Agents: []agent.Definition{{Name: "antigravity", Protocol: agent.ProtocolAntigravityRPC}}})
+	defer pool.CloseAll()
+	pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, _ agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+		return recSess, nil
+	})
+	rootDir, _ := root.RootDir()
+	if _, err := pool.GetOrCreate(ctx, agenttypes.OpenSessionInput{
+		AgentName:  "antigravity",
+		SessionKey: agentPoolSessionKey(created.Key, "antigravity"),
+		RootPath:   rootDir,
+	}); err != nil {
+		t.Fatalf("open pooled session: %v", err)
+	}
+
+	registerActiveTurn(root.ID, created.Key, func() {})
+	defer unregisterActiveTurn(root.ID, created.Key)
+	setActiveTurnMeta(root.ID, created.Key, "antigravity", nil)
+	setActiveTurnSession(root.ID, created.Key, recSess)
+
+	svc := &Service{Registry: &btwTestRegistry{
+		commandTestRegistry: &commandTestRegistry{root: root, manager: manager},
+		pool:                pool,
+	}}
+	// First turn has no persisted exchanges or bindings yet, and the client
+	// omits Agent: AnswerQuestion must fall back to the active turn's agent.
+	if _, err := svc.AnswerQuestion(ctx, AnswerQuestionInput{
+		RootID:     root.ID,
+		SessionKey: created.Key,
+		Agent:      "",
+		ToolUseID:  "call-first-turn-ask",
+		Answers:    map[string]string{"q_0": "Milliseconds"},
+	}); err != nil {
+		t.Fatalf("AnswerQuestion err = %v, want nil", err)
+	}
+	if len(recSess.answered) != 1 || recSess.answered[0].ToolUseID != "call-first-turn-ask" {
+		t.Fatalf("recorded answers = %#v, want call-first-turn-ask", recSess.answered)
 	}
 }

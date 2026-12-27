@@ -2145,7 +2145,7 @@ func mergeToolCall(base, next agenttypes.ToolCall) agenttypes.ToolCall {
 	if strings.TrimSpace(next.Status) != "" {
 		merged.Status = next.Status
 	}
-	if next.Kind != "" {
+	if next.Kind != "" && !(base.Kind == agenttypes.ToolKindAskUser && next.Kind == agenttypes.ToolKindOther) {
 		merged.Kind = next.Kind
 	}
 	if len(next.Content) > 0 {
