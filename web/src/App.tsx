@@ -8147,8 +8147,8 @@ export function App({ onGoHome }: AppProps) {
   }, []);
 
   const handleCancelCurrentTurn = useCallback(
-    async (sessionKey: string) => {
-      const activeRoot = currentRootIdRef.current;
+    async (sessionKey: string, rootIdOverride?: string | null) => {
+      const activeRoot = rootIdOverride || currentRootIdRef.current;
       if (!activeRoot || !sessionKey) return;
       const cacheKey = rootSessionKey(activeRoot, sessionKey);
       cancelRequestedBySessionRef.current[cacheKey] = true;
@@ -14922,6 +14922,7 @@ export function App({ onGoHome }: AppProps) {
           independent,
         )
       }
+      onCancelCurrentTurn={handleCancelCurrentTurn}
       onCancelPendingSteer={handleCancelPendingSteer}
       supportsBTW={selectedSessionSupportsBTW}
       btwItems={selectedSessionBTWItems}
@@ -18355,6 +18356,7 @@ export function App({ onGoHome }: AppProps) {
                     independent,
                   )
                 }
+                onCancelCurrentTurn={handleCancelCurrentTurn}
                 onCancelPendingSteer={handleCancelPendingSteer}
                 supportsBTW={Boolean(
                   drawerSessionSnapshot &&

@@ -102,7 +102,8 @@ test("resolveEmptyEnterAction branches cleanly for steer-capable vs non-steer ag
     }),
     "noop",
   );
-  // Non-steer (e.g. ACP) + busy + empty draft -> existing cancel/interrupt.
+  // Non-steer (e.g. ACP) + busy + empty draft: never interrupts without queued messages;
+  // when queued messages exist, sends/interrupts head queued message.
   assert.equal(
     steerMod.resolveEmptyEnterAction({
       hasDraft: false,
@@ -111,7 +112,7 @@ test("resolveEmptyEnterAction branches cleanly for steer-capable vs non-steer ag
       supportsSteer: false,
       queuedCount: 0,
     }),
-    "cancel",
+    "noop",
   );
   assert.equal(
     steerMod.resolveEmptyEnterAction({
@@ -121,7 +122,7 @@ test("resolveEmptyEnterAction branches cleanly for steer-capable vs non-steer ag
       supportsSteer: false,
       queuedCount: 3,
     }),
-    "cancel",
+    "send_queue_head",
   );
   // Guards: non-empty input, idle, IME composing, Shift+Enter, candidates open, /btw mode, no session.
   for (const overrides of [
@@ -146,6 +147,129 @@ test("resolveEmptyEnterAction branches cleanly for steer-capable vs non-steer ag
       `expected 'none' for ${JSON.stringify(overrides)}`,
     );
   }
+});
+
+test("prependQueuedMessagesToDraft prepends queued messages with newlines and avoids trailing newline on empty draft", () => {
+  assert.equal(steerMod.prependQueuedMessagesToDraft(["first"], ""), "first");
+  assert.equal(steerMod.prependQueuedMessagesToDraft(["first", "second"], ""), "first\nsecond");
+  assert.equal(steerMod.prependQueuedMessagesToDraft(["first", "second"], "   "), "first\nsecond");
+  assert.equal(steerMod.prependQueuedMessagesToDraft(["first"], "draft"), "first\ndraft");
+  assert.equal(
+    steerMod.prependQueuedMessagesToDraft(["first", "second"], "draft line"),
+    "first\nsecond\ndraft line",
+  );
+  assert.equal(steerMod.prependQueuedMessagesToDraft([], "draft"), "draft");
+  assert.equal(steerMod.prependQueuedMessagesToDraft([], ""), "");
+});
+
+test("resolveEscapeAction preserves single-press priority and forcefully interrupts on double-press", () => {
+  // Single press priority: queue edit -> candidates -> BTW -> restore queue -> arm double-escape
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: false,
+      canCancelSession: true,
+      isEditingQueue: true,
+      hasCandidates: true,
+      isBTWMode: true,
+      hasQueuedMessages: true,
+    }),
+    { kind: "cancel_queue_edit", recordTimestamp: true },
+  );
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: false,
+      canCancelSession: true,
+      isEditingQueue: false,
+      hasCandidates: true,
+      isBTWMode: true,
+      hasQueuedMessages: true,
+    }),
+    { kind: "close_candidates", recordTimestamp: true },
+  );
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: false,
+      canCancelSession: true,
+      isEditingQueue: false,
+      hasCandidates: false,
+      isBTWMode: true,
+      hasQueuedMessages: true,
+    }),
+    { kind: "exit_btw", recordTimestamp: true },
+  );
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: false,
+      canCancelSession: true,
+      isEditingQueue: false,
+      hasCandidates: false,
+      isBTWMode: false,
+      hasQueuedMessages: true,
+    }),
+    { kind: "restore_queue", recordTimestamp: true },
+  );
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: false,
+      canCancelSession: true,
+      isEditingQueue: false,
+      hasCandidates: false,
+      isBTWMode: false,
+      hasQueuedMessages: false,
+    }),
+    { kind: "arm_double_escape", recordTimestamp: true },
+  );
+
+  // Double press while session is pending interrupts everything including BTW mode and remaining queue
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: true,
+      canCancelSession: true,
+      isEditingQueue: false,
+      hasCandidates: false,
+      isBTWMode: true,
+      hasQueuedMessages: true,
+    }),
+    {
+      kind: "interrupt",
+      cancelQueueEdit: false,
+      closeCandidates: false,
+      exitBTW: true,
+      restoreQueue: true,
+      recordTimestamp: false,
+    },
+  );
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: true,
+      canCancelSession: true,
+      isEditingQueue: false,
+      hasCandidates: false,
+      isBTWMode: false,
+      hasQueuedMessages: false,
+    }),
+    {
+      kind: "interrupt",
+      cancelQueueEdit: false,
+      closeCandidates: false,
+      exitBTW: false,
+      restoreQueue: false,
+      recordTimestamp: false,
+    },
+  );
+
+  // Double press when session cannot be cancelled falls back to normal single-press handling
+  assert.deepEqual(
+    steerMod.resolveEscapeAction({
+      isDoublePress: true,
+      canCancelSession: false,
+      isEditingQueue: false,
+      hasCandidates: false,
+      isBTWMode: true,
+      hasQueuedMessages: true,
+    }),
+    { kind: "exit_btw", recordTimestamp: true },
+  );
 });
 
 test("resolveQueueActionMode maps steer capability and pending state to queue action semantics", () => {
@@ -586,7 +710,7 @@ test("BTW cache merge and user_message dedup prevent duplicate bubbles and strea
   assert.equal(mergedErrored.pending, false);
 });
 
-test("UI regression checks: no interrupt button on steer-capable agents, jump list & BTW badges wired", () => {
+test("UI regression checks: standalone stop button, double-Esc queue restore, overlay wrap-reverse & BTW badges wired", () => {
   const actionBarSrc = readSrc("components/ActionBar.tsx");
   const sessionViewerSrc = readSrc("components/SessionViewer.tsx");
   const sessionListSrc = readSrc("components/SessionList.tsx");
@@ -594,9 +718,17 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   const appSrc = readSrc("App.tsx");
   const btwDrawerSrc = readSrc("components/BTWDrawer.tsx");
 
-  // ActionBar hides stop button & Escape cancel when supportsSteer is true
-  assert.match(actionBarSrc, /const showCancel = !supportsSteer &&/);
-  assert.match(actionBarSrc, /if \(isMobile \|\| !showCancel\)/);
+  // ActionBar uses double-Esc + queue restore (deduplicating bubbled events), removes stop button from send slot,
+  // and lets quota/status wrap independently above left pills while staying right-aligned
+  assert.doesNotMatch(actionBarSrc, /const showCancel =/);
+  assert.match(actionBarSrc, /lastHandledEscapeEventRef\.current === event/);
+  assert.match(actionBarSrc, /resolveEscapeAction\(/);
+  assert.match(actionBarSrc, /prependQueuedMessagesToDraft\(/);
+  assert.match(actionBarSrc, /emptyEnterAction === "steer_queue_head" \|\| emptyEnterAction === "send_queue_head"/);
+  assert.match(actionBarSrc, /data-actionbar-overlay="1"[\s\S]{0,400}justifyContent: "flex-end"[\s\S]{0,120}flexWrap: "wrap-reverse"/);
+  assert.match(actionBarSrc, /data-actionbar-overlay-left="1"[\s\S]{0,250}marginRight: "auto"/);
+  assert.match(actionBarSrc, /data-actionbar-overlay-status="1"[\s\S]{0,120}order: isMobile \? 2 : 1/);
+  assert.match(actionBarSrc, /data-actionbar-overlay-quota="1"[\s\S]{0,120}order: isMobile \? 1 : 2/);
   assert.match(actionBarSrc, /action\.queueSteerNow/);
   assert.match(actionBarSrc, /data-queue-action=\{queueActionMode\}/);
   assert.match(actionBarSrc, /data-btw-mode-pill="1"/);
@@ -607,6 +739,15 @@ test("UI regression checks: no interrupt button on steer-capable agents, jump li
   assert.match(actionBarSrc, /if \(ok !== false\)/);
   assert.match(actionBarSrc, /btw\.errorAttachmentsUnsupported/);
   assert.match(actionBarSrc, /btw\.errorSessionRequired/);
+
+  // SessionViewer places standalone stop button immediately to the left of userMessageSummaries (jump list) with hover styling
+  assert.match(
+    sessionViewerSrc,
+    /data-mindfs-task-list="1"[\s\S]*?data-mindfs-stop-session="1"[\s\S]*?data-mindfs-user-summary="1"/,
+  );
+  assert.match(sessionViewerSrc, /\[data-mindfs-stop-session="1"\]:not\(:disabled\):hover/);
+  assert.match(sessionViewerSrc, /prev\.onCancelCurrentTurn === next\.onCancelCurrentTurn/);
+  assert.match(appSrc, /onCancelCurrentTurn=\{handleCancelCurrentTurn\}/);
 
   // BTWDrawer preserves follow-up draft on failure
   assert.match(btwDrawerSrc, /const ok = await onSendFollowUp\(/);

@@ -687,6 +687,8 @@ export const zhCN = {
   "session.userSummary": "用户消息摘要",
   "session.hideUserSummary": "隐藏用户消息摘要",
   "session.showUserSummary": "显示用户消息摘要",
+  "session.stopTurn": "停止当前回复",
+  "session.stopTurnHint": "停止当前回复（双击 Esc）",
 
   "scheduled.neverRun": "未执行",
   "scheduled.nameRequired": "任务名称不能为空",

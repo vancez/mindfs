@@ -689,6 +689,8 @@ export const enUS = {
   "session.userSummary": "User message summary",
   "session.hideUserSummary": "Hide user message summary",
   "session.showUserSummary": "Show user message summary",
+  "session.stopTurn": "Stop current response",
+  "session.stopTurnHint": "Stop current response (double-press Esc)",
 
   "scheduled.neverRun": "Never run",
   "scheduled.nameRequired": "Task name is required",

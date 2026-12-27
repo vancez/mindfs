@@ -80,7 +80,7 @@ export function resolveSupportsSteer(input: SupportsSteerInput): boolean {
   return false;
 }
 
-export type EmptyEnterAction = "steer_queue_head" | "cancel" | "noop" | "none";
+export type EmptyEnterAction = "steer_queue_head" | "send_queue_head" | "noop" | "none";
 
 export type EmptyEnterInput = {
   hasDraft: boolean;
@@ -98,9 +98,9 @@ export type EmptyEnterInput = {
  * Resolves what happens when the user presses Enter in the current session's
  * composer while the input is empty and the current session is busy (pending).
  *
+ * - Regular empty Enter with no queued messages -> safe no-op (never interrupts).
  * - Steer-capable agent with queued messages -> immediately steer the head queued message.
- * - Steer-capable agent with no queued messages -> safe no-op (never interrupts).
- * - Non-steer agent (e.g. ACP) -> existing interrupt behavior (session.cancel).
+ * - Non-steer agent (e.g. ACP) with queued messages -> interrupt current turn and send head queued message.
  * - Non-empty input, idle session, IME composing, Shift+Enter, candidate menu open,
  *   or /btw mode -> "none" (handled by normal input/send paths).
  */
@@ -116,10 +116,89 @@ export function resolveEmptyEnterAction(input: EmptyEnterInput): EmptyEnterActio
   ) {
     return "none";
   }
-  if (input.supportsSteer) {
-    return input.queuedCount > 0 ? "steer_queue_head" : "noop";
+  if (input.queuedCount > 0) {
+    return input.supportsSteer ? "steer_queue_head" : "send_queue_head";
   }
-  return "cancel";
+  return "noop";
+}
+
+export const ESC_DOUBLE_PRESS_WINDOW_MS = 500;
+
+/**
+ * Prepends cancelled queued messages to the front of the current composer draft.
+ * Each queued item is followed by a newline; when the current draft is empty,
+ * no trailing newline is appended after the last queued item.
+ */
+export function prependQueuedMessagesToDraft(
+  queuedContents: readonly string[],
+  currentDraft: string,
+): string {
+  const normalizedQueued = queuedContents.filter((item) => item.length > 0);
+  if (normalizedQueued.length === 0) {
+    return currentDraft;
+  }
+  const joinedQueued = normalizedQueued.join("\n");
+  if (!currentDraft || currentDraft.trim().length === 0) {
+    return joinedQueued;
+  }
+  return `${joinedQueued}\n${currentDraft}`;
+}
+
+export type EscapeActionInput = {
+  isDoublePress: boolean;
+  canCancelSession: boolean;
+  isEditingQueue: boolean;
+  hasCandidates: boolean;
+  isBTWMode: boolean;
+  hasQueuedMessages: boolean;
+};
+
+export type EscapeAction =
+  | {
+      kind: "interrupt";
+      cancelQueueEdit: boolean;
+      closeCandidates: boolean;
+      exitBTW: boolean;
+      restoreQueue: boolean;
+      recordTimestamp: false;
+    }
+  | {
+      kind: "cancel_queue_edit" | "close_candidates" | "exit_btw" | "restore_queue" | "arm_double_escape";
+      recordTimestamp: true;
+    };
+
+/**
+ * Resolves single-press vs double-press Escape behavior in the composer.
+ *
+ * - Single press preserves existing priority: queue edit -> candidate menu -> BTW mode ->
+ *   restore queued messages into the input box -> no-op (arms double-Esc window).
+ * - Double press while a session turn can be cancelled forcefully unwinds any active
+ *   mode/queue (including BTW mode and remaining queued messages) and interrupts the turn.
+ */
+export function resolveEscapeAction(input: EscapeActionInput): EscapeAction {
+  if (input.isDoublePress && input.canCancelSession) {
+    return {
+      kind: "interrupt",
+      cancelQueueEdit: input.isEditingQueue,
+      closeCandidates: input.hasCandidates,
+      exitBTW: input.isBTWMode,
+      restoreQueue: input.hasQueuedMessages,
+      recordTimestamp: false,
+    };
+  }
+  if (input.isEditingQueue) {
+    return { kind: "cancel_queue_edit", recordTimestamp: true };
+  }
+  if (input.hasCandidates) {
+    return { kind: "close_candidates", recordTimestamp: true };
+  }
+  if (input.isBTWMode) {
+    return { kind: "exit_btw", recordTimestamp: true };
+  }
+  if (input.hasQueuedMessages) {
+    return { kind: "restore_queue", recordTimestamp: true };
+  }
+  return { kind: "arm_double_escape", recordTimestamp: true };
 }
 
 export type QueueActionMode = "steer" | "interrupt";

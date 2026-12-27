@@ -32,7 +32,10 @@ import { matchesSendShortcut, type SendShortcut } from "../services/sendShortcut
 import type { BlueRingGestureConfig } from "../services/quickSwitch";
 import { SessionQuickActions, type SessionQuickActionsProps } from "./SessionQuickActions";
 import {
+  ESC_DOUBLE_PRESS_WINDOW_MS,
+  prependQueuedMessagesToDraft,
   resolveEmptyEnterAction,
+  resolveEscapeAction,
   resolveQueueActionMode,
   resolveSupportsSteer,
 } from "../services/steer";
@@ -150,7 +153,7 @@ type ActionBarProps = {
     sessionKey?: string,
     rootId?: string,
   ) => void | Promise<void>;
-  onCancelCurrentTurn?: (sessionKey: string) => void;
+  onCancelCurrentTurn?: (sessionKey: string, rootId?: string | null) => void | Promise<void>;
   onRemoveQueuedMessage?: (queueId: string) => void | Promise<void>;
   onUpdateQueuedMessage?: (queueId: string, content: string) => void | Promise<void>;
   onSendQueuedMessageNow?: (queueId: string) => void | Promise<void>;
@@ -518,6 +521,7 @@ export function ActionBar({
 }: ActionBarProps) {
   const { t } = useI18n();
   const [modelSelectorSignal, setModelSelectorSignal] = useState(0);
+  const actionBarRootRef = useRef<HTMLDivElement | null>(null);
   const overlayBarRef = useRef<HTMLDivElement | null>(null);
   const lastOverlayHeightRef = useRef(-1);
 
@@ -548,6 +552,11 @@ export function ActionBar({
   const [shells, setShells] = useState<ShellStatus[]>([]);
   const [shell, setShell] = useState("");
   const [serializedInput, setSerializedInput] = useState("");
+  const serializedInputRef = useRef("");
+  serializedInputRef.current = serializedInput;
+  const lastEscAtRef = useRef(0);
+  const lastHandledEscapeEventRef = useRef<KeyboardEvent | null>(null);
+  const restoredQueueIdsRef = useRef<Set<string>>(new Set());
   const [inputHistoryIndex, setInputHistoryIndex] = useState<number | null>(null);
   const [activeToken, setActiveToken] = useState<{ type: "file" | "slash" | "prompt" | "command"; query: string } | null>(null);
   const [sending, setSending] = useState(false);
@@ -1428,11 +1437,11 @@ export function ActionBar({
     if (!sessionKey || cancelling) return;
     setCancelling(true);
     try {
-      await onCancelCurrentTurn?.(sessionKey);
+      await onCancelCurrentTurn?.(sessionKey, currentSession?.root_id);
     } finally {
       setCancelling(false);
     }
-  }, [currentSession?.key, cancelling, onCancelCurrentTurn]);
+  }, [currentSession?.key, currentSession?.root_id, cancelling, onCancelCurrentTurn]);
 
   const startEditQueuedMessage = useCallback((item: QueuedMessageInfo) => {
     setEditingQueueId(item.id);
@@ -1460,6 +1469,21 @@ export function ActionBar({
     }
   }, [cancelEditQueuedMessage, editingQueueId, queuedMessages]);
 
+  useEffect(() => {
+    const currentIds = new Set(queuedMessages.map((item) => item.id));
+    for (const id of restoredQueueIdsRef.current) {
+      if (!currentIds.has(id)) {
+        restoredQueueIdsRef.current.delete(id);
+      }
+    }
+  }, [queuedMessages]);
+
+  useEffect(() => {
+    lastEscAtRef.current = 0;
+    lastHandledEscapeEventRef.current = null;
+    restoredQueueIdsRef.current.clear();
+  }, [activeSessionKey]);
+
   const isCompositionActive = useCallback((event?: KeyboardEvent | null) => {
     const nativeEvent = event as (KeyboardEvent & { isComposing?: boolean; keyCode?: number }) | null | undefined;
     return isComposingRef.current
@@ -1467,6 +1491,125 @@ export function ActionBar({
       || !!nativeEvent?.isComposing
       || nativeEvent?.keyCode === 229;
   }, []);
+
+  const canCancelSession =
+    !!currentSession?.pending &&
+    !!currentSession?.key &&
+    !currentSession.key.startsWith("pending-");
+
+  const restoreQueuedMessagesToInput = useCallback(() => {
+    const remaining = queuedMessages.filter(
+      (item) => item?.id && !restoredQueueIdsRef.current.has(item.id),
+    );
+    if (remaining.length === 0) {
+      return false;
+    }
+    const nextText = prependQueuedMessagesToDraft(
+      remaining.map((item) => item.content || ""),
+      serializedInputRef.current,
+    );
+    for (const item of remaining) {
+      restoredQueueIdsRef.current.add(item.id);
+    }
+    serializedInputRef.current = nextText;
+    editorRef.current?.setText(nextText);
+    setSerializedInput(nextText);
+    setActiveToken(null);
+    setCandidates([]);
+    setActiveCandidateIndex(0);
+    setInputHistoryIndex(null);
+    requestAnimationFrame(() => {
+      syncEditorHeight();
+      if (!isMobile) {
+        editorRef.current?.focus();
+      }
+    });
+    for (const item of remaining) {
+      void onRemoveQueuedMessage?.(item.id);
+    }
+    return true;
+  }, [isMobile, onRemoveQueuedMessage, queuedMessages, syncEditorHeight]);
+
+  const handleActionBarEscape = useCallback(
+    (event: KeyboardEvent) => {
+      if (lastHandledEscapeEventRef.current === event) {
+        return;
+      }
+      lastHandledEscapeEventRef.current = event;
+      const now = performance.now();
+      const hasRemainingQueued = queuedMessages.some(
+        (item) => item?.id && !restoredQueueIdsRef.current.has(item.id),
+      );
+      const isDoublePress =
+        lastEscAtRef.current > 0 && now - lastEscAtRef.current <= ESC_DOUBLE_PRESS_WINDOW_MS;
+      const action = resolveEscapeAction({
+        isDoublePress,
+        canCancelSession,
+        isEditingQueue: editingQueueId !== null,
+        hasCandidates: candidates.length > 0,
+        isBTWMode: isBTWModeActive,
+        hasQueuedMessages: hasRemainingQueued,
+      });
+
+      if (action.kind === "interrupt") {
+        lastEscAtRef.current = 0;
+        event.preventDefault();
+        event.stopPropagation();
+        if (action.cancelQueueEdit) {
+          cancelEditQueuedMessage();
+        }
+        if (action.closeCandidates) {
+          setCandidates([]);
+          setActiveCandidateIndex(0);
+        }
+        if (action.exitBTW) {
+          onExitBTWMode?.();
+        }
+        if (action.restoreQueue) {
+          restoreQueuedMessagesToInput();
+        }
+        void handleCancel();
+        return;
+      }
+
+      lastEscAtRef.current = now;
+      if (action.kind === "cancel_queue_edit") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelEditQueuedMessage();
+        return;
+      }
+      if (action.kind === "close_candidates") {
+        event.preventDefault();
+        event.stopPropagation();
+        setCandidates([]);
+        setActiveCandidateIndex(0);
+        return;
+      }
+      if (action.kind === "exit_btw") {
+        event.preventDefault();
+        event.stopPropagation();
+        onExitBTWMode?.();
+        return;
+      }
+      if (action.kind === "restore_queue") {
+        event.preventDefault();
+        event.stopPropagation();
+        restoreQueuedMessagesToInput();
+      }
+    },
+    [
+      canCancelSession,
+      cancelEditQueuedMessage,
+      candidates.length,
+      editingQueueId,
+      handleCancel,
+      isBTWModeActive,
+      onExitBTWMode,
+      queuedMessages,
+      restoreQueuedMessagesToInput,
+    ],
+  );
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
     if (isCompositionActive(e.nativeEvent)) {
@@ -1476,6 +1619,12 @@ export function ActionBar({
       e.preventDefault();
       e.stopPropagation();
       void handleSend();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (!e.repeat) {
+        handleActionBarEscape(e.nativeEvent);
+      }
       return;
     }
     if (candidates.length > 0) {
@@ -1496,19 +1645,6 @@ export function ActionBar({
         }
         return;
       }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setCandidates([]);
-        setActiveCandidateIndex(0);
-        return;
-      }
-    }
-    if (isBTWModeActive && e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      onExitBTWMode?.();
-      return;
     }
     if (!activeToken && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       if (e.key === "ArrowUp" && navigateInputHistory("previous")) {
@@ -1521,14 +1657,12 @@ export function ActionBar({
         e.stopPropagation();
       }
     }
-  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, isCompositionActive, activeToken, navigateInputHistory, sendShortcut, isBTWModeActive, onExitBTWMode]);
+  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, handleActionBarEscape, isCompositionActive, activeToken, navigateInputHistory, sendShortcut]);
 
   const isSelectedAgentUnavailable = agents.length > 0 ? agents.find((a) => a.name === agent)?.available === false : false;
   const hasDraft = !!serializedInput.trim() || pendingAttachments.length > 0;
   const canSend = hasDraft && isConnected && !sending && !currentSession?.key?.startsWith("pending-") && (mode === "command" || !!agent);
-  const showCancel = !supportsSteer && !isBTWModeActive && !!currentSession?.pending && !!currentSession?.key && !hasDraft;
-  const showSteerQueueHead =
-    supportsSteer &&
+  const showSendQueueHead =
     !isBTWModeActive &&
     !!currentSession?.pending &&
     !!currentSession?.key &&
@@ -1578,19 +1712,13 @@ export function ActionBar({
       hasCandidates: candidates.length > 0,
       isBTWMode: isBTWModeActive,
     });
-    if (emptyEnterAction === "steer_queue_head") {
+    if (emptyEnterAction === "steer_queue_head" || emptyEnterAction === "send_queue_head") {
       event?.preventDefault();
       event?.stopPropagation();
       const head = queuedMessages[0];
       if (head?.id) {
         void onSendQueuedMessageNow?.(head.id);
       }
-      return true;
-    }
-    if (emptyEnterAction === "cancel") {
-      event?.preventDefault();
-      event?.stopPropagation();
-      void handleCancel();
       return true;
     }
     if (emptyEnterAction === "noop") {
@@ -1605,7 +1733,7 @@ export function ActionBar({
       return true;
     }
     return false;
-  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, handleCancel, isCompositionActive, isMobile, mobileEnterKeySends, mode, sendShortcut, hasDraft, currentSession?.pending, activeSessionKey, supportsSteer, queuedMessages, isBTWModeActive, onSendQueuedMessageNow]);
+  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, isCompositionActive, isMobile, mobileEnterKeySends, mode, sendShortcut, hasDraft, currentSession?.pending, activeSessionKey, supportsSteer, queuedMessages, isBTWModeActive, onSendQueuedMessageNow]);
 
   const handleEditorPaste = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
     if (sending || !currentRootId) {
@@ -1624,19 +1752,23 @@ export function ActionBar({
   }, [appendPendingAttachments, currentRootId, sending]);
 
   useEffect(() => {
-    if (isMobile || !showCancel) {
-      return;
-    }
-    const cancelOnEscape = (event: KeyboardEvent) => {
+    const onWindowEscape = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.key !== "Escape" || isCompositionActive(event) || event.repeat) {
         return;
       }
-      event.preventDefault();
-      void handleCancel();
+      if (typeof document !== "undefined" && document.querySelector('[data-btw-drawer="1"], dialog[open]')) {
+        return;
+      }
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const editable = target?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]');
+      if (editable && !actionBarRootRef.current?.contains(editable)) {
+        return;
+      }
+      handleActionBarEscape(event);
     };
-    window.addEventListener("keydown", cancelOnEscape);
-    return () => window.removeEventListener("keydown", cancelOnEscape);
-  }, [handleCancel, isCompositionActive, isMobile, showCancel]);
+    window.addEventListener("keydown", onWindowEscape);
+    return () => window.removeEventListener("keydown", onWindowEscape);
+  }, [handleActionBarEscape, isCompositionActive]);
 
   const inputPlaceholder = isBTWModeActive
     ? t("btw.placeholder")
@@ -1682,10 +1814,11 @@ export function ActionBar({
   ) : null;
 
   return (
-    <div data-onboarding="action-bar" style={{ width: "100%", minWidth: 0, padding: isMobile ? "0 0 var(--mindfs-actionbar-bottom-padding, 12px)" : "0 16px 12px", display: "flex", justifyContent: "center", boxSizing: "border-box", background: "var(--content-bg)" }}>
+    <div ref={actionBarRootRef} data-onboarding="action-bar" style={{ width: "100%", minWidth: 0, padding: isMobile ? "0 0 var(--mindfs-actionbar-bottom-padding, 12px)" : "0 16px 12px", display: "flex", justifyContent: "center", boxSizing: "border-box", background: "var(--content-bg)" }}>
       <div style={{ position: "relative", width: "100%", minWidth: 0, display: "flex", flexDirection: "column", gap: 0 }}>
         <div
             ref={overlayBarRef}
+            data-actionbar-overlay="1"
             style={{
               position: "absolute",
               left: isMobile ? "8px" : "2px",
@@ -1696,18 +1829,23 @@ export function ActionBar({
               minWidth: 0,
               display: "flex",
               alignItems: "flex-end",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
+              justifyContent: "flex-end",
+              flexWrap: "wrap-reverse",
               gap: "4px 6px",
               pointerEvents: "none",
             }}
           >
             <div
+              data-actionbar-overlay-left="1"
               style={{
                 display: "flex",
                 alignItems: "flex-end",
+                flexWrap: "wrap",
                 gap: "6px",
                 minWidth: 0,
+                maxWidth: "100%",
+                marginRight: "auto",
+                order: 0,
                 pointerEvents: "auto",
               }}
             >
@@ -1784,13 +1922,39 @@ export function ActionBar({
                 </>
               ) : null}
             </div>
-            <div style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "flex-end", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 5px", minWidth: 0, maxWidth: "100%" }}>
+            <div
+              data-actionbar-overlay-status="1"
+              style={{
+                pointerEvents: "auto",
+                order: isMobile ? 2 : 1,
+                display: "inline-flex",
+                alignItems: "flex-end",
+                flexWrap: "wrap",
+                justifyContent: "flex-end",
+                gap: "4px 5px",
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               {sessionStatusBadge}
-              <div style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 5px", minWidth: 0 }}>
-                <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
-                <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
-                <AntigravityQuotaIndicator agent={agent} model={model} refreshToken={antigravityQuotaRefreshToken} compact={isMobile} />
-              </div>
+            </div>
+            <div
+              data-actionbar-overlay-quota="1"
+              style={{
+                pointerEvents: "auto",
+                order: isMobile ? 1 : 2,
+                display: "inline-flex",
+                alignItems: "center",
+                flexWrap: "wrap",
+                justifyContent: "flex-end",
+                gap: "4px 5px",
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
+              <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
+              <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
+              <AntigravityQuotaIndicator agent={agent} model={model} refreshToken={antigravityQuotaRefreshToken} compact={isMobile} />
             </div>
         </div>
         {queuedMessages.length > 0 ? (
@@ -1831,8 +1995,9 @@ export function ActionBar({
                         event.preventDefault();
                         void saveEditQueuedMessage();
                       } else if (event.key === "Escape") {
-                        event.preventDefault();
-                        cancelEditQueuedMessage();
+                        if (!event.repeat && !isCompositionActive(event.nativeEvent)) {
+                          handleActionBarEscape(event.nativeEvent);
+                        }
                       }
                     }}
                     autoFocus
@@ -2419,76 +2584,80 @@ export function ActionBar({
                 </button>
                 <button
                 data-onboarding="send-action"
-                data-send-action-mode={showCancel ? "cancel" : showSteerQueueHead ? "steer" : "send"}
+                data-send-action-mode={
+                  showSendQueueHead
+                    ? supportsSteer
+                      ? "steer"
+                      : "send_queue_head"
+                    : "send"
+                }
                 type="button"
                 aria-label={
-                  showCancel
-                    ? t("common.cancel")
-                    : showSteerQueueHead
+                  showSendQueueHead
+                    ? supportsSteer
                       ? t("action.steerQueueHead")
-                      : undefined
+                      : t("action.queueSendNow")
+                    : undefined
                 }
                 title={
-                  showCancel
-                    ? t("common.cancel")
-                    : showSteerQueueHead
+                  showSendQueueHead
+                    ? supportsSteer
                       ? t("action.steerQueueHead")
-                      : undefined
+                      : t("action.queueSendNow")
+                    : undefined
                 }
                 onClick={
-                  showCancel
-                    ? handleCancel
-                    : showSteerQueueHead
-                      ? () => {
-                          const head = queuedMessages[0];
-                          if (head?.id) {
-                            void onSendQueuedMessageNow?.(head.id);
-                          }
+                  showSendQueueHead
+                    ? () => {
+                        const head = queuedMessages[0];
+                        if (head?.id) {
+                          void onSendQueuedMessageNow?.(head.id);
                         }
-                      : handleSend
+                      }
+                    : handleSend
                 }
-                disabled={showCancel ? cancelling : showSteerQueueHead ? false : !canSend}
+                disabled={showSendQueueHead ? false : !canSend}
                 style={{
                   width: "28px",
                   height: "28px",
                   borderRadius: "8px",
                   border: "none",
-                  background: showCancel
-                    ? "rgba(239,68,68,0.14)"
-                    : showSteerQueueHead
-                      ? "color-mix(in srgb, var(--accent-color) 16%, transparent)"
-                      : canSend
-                        ? isBTWModeActive
-                          ? "#7c3aed"
-                          : "var(--accent-color)"
-                        : "transparent",
-                  color: showCancel
-                    ? "#ef4444"
-                    : showSteerQueueHead
-                      ? "var(--accent-color)"
-                      : canSend
-                        ? "#fff"
-                        : "var(--text-secondary)",
+                  background: showSendQueueHead
+                    ? "color-mix(in srgb, var(--accent-color) 16%, transparent)"
+                    : canSend
+                      ? isBTWModeActive
+                        ? "#7c3aed"
+                        : "var(--accent-color)"
+                      : "transparent",
+                  color: showSendQueueHead
+                    ? "var(--accent-color)"
+                    : canSend
+                      ? "#fff"
+                      : "var(--text-secondary)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
-                  cursor: showCancel
-                    ? cancelling
-                      ? "wait"
-                      : "pointer"
-                    : showSteerQueueHead || canSend
-                      ? "pointer"
-                      : "not-allowed",
+                  cursor: showSendQueueHead || canSend
+                    ? "pointer"
+                    : "not-allowed",
                   transition: "all 0.2s",
-                  opacity: showCancel || showSteerQueueHead ? 1 : canSend ? 1 : 0.3,
+                  opacity: showSendQueueHead ? 1 : canSend ? 1 : 0.3,
                 }}
               >
                 {sending || cancelling ? (
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" style={{ animation: "spin 1s linear infinite" }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                ) : showCancel ? (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2.5" /></svg>
-                ) : showSteerQueueHead ? (
-                  <span aria-hidden="true" style={{ fontSize: "15px", fontWeight: 700, lineHeight: 1 }}>↪</span>
+                ) : showSendQueueHead ? (
+                  supportsSteer ? (
+                    <span aria-hidden="true" style={{ fontSize: "15px", fontWeight: 700, lineHeight: 1 }}>↪</span>
+                  ) : (
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M0 0h24v24H0z" fill="none" />
+                      <g fill="currentColor" fillRule="evenodd" clipRule="evenodd">
+                        <path d="M3 14a1 1 0 0 1 1-1h12a3 3 0 0 0 3-3V6a1 1 0 1 1 2 0v4a5 5 0 0 1-5 5H4a1 1 0 0 1-1-1" />
+                        <path d="M3.293 14.707a1 1 0 0 1 0-1.414l4-4a1 1 0 0 1 1.414 1.414L5.414 14l3.293 3.293a1 1 0 1 1-1.414 1.414z" />
+                      </g>
+                    </svg>
+                  )
                 ) : (
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                 )}
@@ -2694,6 +2863,11 @@ export function ActionBar({
       <style>{`
         @keyframes spin {
           to { transform: rotate(360deg); }
+        }
+        [data-actionbar-overlay-left="1"]:empty,
+        [data-actionbar-overlay-status="1"]:empty,
+        [data-actionbar-overlay-quota="1"]:empty {
+          display: none;
         }
       `}</style>
     </div>

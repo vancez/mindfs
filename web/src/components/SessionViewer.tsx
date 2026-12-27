@@ -142,6 +142,7 @@ type SessionViewerProps = SessionHeaderActions & {
   }) => boolean | void | Promise<boolean | void>;
   onEditUserMessage?: (content: string) => void;
   onForkAgentMessage?: (seq: number, independent: boolean) => void | Promise<void>;
+  onCancelCurrentTurn?: (sessionKey: string, rootId?: string | null) => void | Promise<void>;
   onCancelPendingSteer?: (steer: {
     id?: string;
     requestId?: string;
@@ -1840,6 +1841,7 @@ function SessionViewerInner({
   onAskUserAnswer,
   onEditUserMessage,
   onForkAgentMessage,
+  onCancelCurrentTurn,
   onCancelPendingSteer,
   supportsBTW = false,
   btwItems,
@@ -1870,6 +1872,7 @@ function SessionViewerInner({
     SESSION_TAIL_CONTROLS_BADGE_OVERHANG +
     SESSION_TAIL_CONTROLS_GAP;
   const [relatedFilesCollapsed, setRelatedFilesCollapsed] = useState(false);
+  const [stoppingTurn, setStoppingTurn] = useState(false);
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window === "undefined") {
       return false;
@@ -2017,6 +2020,27 @@ function SessionViewerInner({
 
   const exchanges = Array.isArray(session?.exchanges) ? session.exchanges : EMPTY_EXCHANGES;
   const isAwaiting = !!(session as any)?.pending;
+  const showStopButton =
+    isAwaiting &&
+    !!onCancelCurrentTurn &&
+    !!sessionKey &&
+    !sessionKey.startsWith("pending-");
+
+  useEffect(() => {
+    if (!isAwaiting) {
+      setStoppingTurn(false);
+    }
+  }, [isAwaiting, sessionKey]);
+
+  const handleStopCurrentTurn = useCallback(async () => {
+    if (!sessionKey || !onCancelCurrentTurn || stoppingTurn) return;
+    setStoppingTurn(true);
+    try {
+      await onCancelCurrentTurn(sessionKey, rootId);
+    } finally {
+      setStoppingTurn(false);
+    }
+  }, [onCancelCurrentTurn, rootId, sessionKey, stoppingTurn]);
   const backgroundTasks = Array.isArray((session as any)?.background_tasks)
     ? ((session as any).background_tasks as Array<{
         taskId: string;
@@ -7079,7 +7103,7 @@ function SessionViewerInner({
           </div>
           </div>
         </div>
-        {backgroundTasks.length > 0 || userMessageSummaries.length > 0 || showJumpToLatest || taskItems.length > 0 ? (
+        {backgroundTasks.length > 0 || userMessageSummaries.length > 0 || showJumpToLatest || taskItems.length > 0 || showStopButton ? (
           <div
             style={{
               position: "absolute",
@@ -7565,6 +7589,42 @@ function SessionViewerInner({
                 </button>
               </div>
             ) : null}
+            {showStopButton ? (
+              <button
+                type="button"
+                data-mindfs-stop-session="1"
+                onClick={() => void handleStopCurrentTurn()}
+                disabled={stoppingTurn}
+                aria-label={t("session.stopTurn")}
+                title={t("session.stopTurnHint")}
+                style={{
+                  position: "relative",
+                  width: "34px",
+                  height: "34px",
+                  border: "1px solid rgba(239, 68, 68, 0.30)",
+                  borderRadius: "8px",
+                  background: "linear-gradient(rgba(239, 68, 68, 0.14), rgba(239, 68, 68, 0.14)), var(--menu-bg)",
+                  color: "#ef4444",
+                  boxShadow: "0 10px 24px rgba(15, 23, 42, 0.16)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: stoppingTurn ? "wait" : "pointer",
+                  flexShrink: 0,
+                  transition: "background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease",
+                }}
+              >
+                {stoppingTurn ? (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ animation: "spin 1s linear infinite" }}>
+                    <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                  </svg>
+                ) : (
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="4.5" y="4.5" width="15" height="15" rx="2.5" />
+                  </svg>
+                )}
+              </button>
+            ) : null}
             {userMessageSummaries.length > 0 ? (
               <div
                 ref={userSummaryRootRef}
@@ -7770,6 +7830,19 @@ function SessionViewerInner({
         @keyframes spin {
           to { transform: rotate(360deg); }
         }
+        [data-mindfs-stop-session="1"]:not(:disabled):hover {
+          background: #ef4444 !important;
+          border-color: #ef4444 !important;
+          color: #ffffff !important;
+          box-shadow: 0 10px 24px rgba(239, 68, 68, 0.32) !important;
+          transform: translateY(-1px);
+        }
+        [data-mindfs-stop-session="1"]:not(:disabled):active {
+          background: #dc2626 !important;
+          border-color: #dc2626 !important;
+          color: #ffffff !important;
+          transform: scale(0.95);
+        }
       `}</style>
     </div>
   );
@@ -7805,5 +7878,6 @@ export const SessionViewer = memo(
     prev.onOpenBTWSession === next.onOpenBTWSession &&
     prev.onMergeBTWToMain === next.onMergeBTWToMain &&
     prev.onDeleteBTW === next.onDeleteBTW &&
+    prev.onCancelCurrentTurn === next.onCancelCurrentTurn &&
     prev.onCancelPendingSteer === next.onCancelPendingSteer,
 );
