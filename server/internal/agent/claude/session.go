@@ -147,6 +147,12 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		optionList = append(optionList, claudeagent.WithPermissionMode(claudeagent.PermissionModePlan))
 	}
 
+	transport, err := newObservingSubprocessTransport(optionList, s.observeRawStdoutLine)
+	if err != nil {
+		return nil, err
+	}
+	optionList = append(optionList, claudeagent.WithTransport(transport))
+
 	client, err := claudeagent.NewClient(optionList...)
 	if err != nil {
 		return nil, err
@@ -289,6 +295,9 @@ type session struct {
 	pendingToolOrder []string
 	taskInfos        map[string]claudeTaskInfo
 	toolUseToTaskID  map[string]string
+
+	rawToolResultMu         sync.Mutex
+	observedUserToolResults []observedUserToolResults
 
 	// Session task list (Claude TaskCreate/TaskUpdate/TaskList/TaskGet).
 	// taskOrder preserves creation order for stable snapshots.
@@ -848,7 +857,8 @@ func (s *session) consumeMessages() {
 			s.handleAssistantMessage(m, s.sawDelta)
 		case claudeagent.UserMessage:
 			// Claude SDK surfaces tool execution results as a synthetic "user"
-			// message. ToolUseResult maps to the earliest pending tool_use.
+			// message. Match each tool_result by the tool_use_id observed on
+			// raw CLI stdout (falling back to heuristics when unavailable).
 			s.flushAllDeltas()
 			s.logRawToolResult(m)
 			s.handleUserMessage(m)
@@ -1500,16 +1510,15 @@ func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDe
 
 func (s *session) handleUserMessage(msg claudeagent.UserMessage) {
 	// Claude tool results do not come back on AssistantMessage. They arrive
-	// here, and we map the result onto the earliest pending tool call.
-	update, ok := s.toolResultUpdate(msg)
-	if !ok {
-		return
+	// here as synthetic user messages carrying tool_result content blocks.
+	updates := s.toolResultUpdates(msg)
+	for _, update := range updates {
+		s.emit(types.Event{
+			Type:      types.EventTypeToolUpdate,
+			SessionID: s.SessionID(),
+			Data:      update,
+		})
 	}
-	s.emit(types.Event{
-		Type:      types.EventTypeToolUpdate,
-		SessionID: s.SessionID(),
-		Data:      update,
-	})
 }
 
 func (s *session) handleTodoUpdateMessage(msg claudeagent.TodoUpdateMessage) {
@@ -3062,14 +3071,102 @@ func (s *session) cancelPendingToolCall(callID, reason string) (types.ToolCall, 
 	return toolCall, true
 }
 
-func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall, bool) {
-	if msg.ToolUseResult == nil {
-		// Subagent tool results arrive without tool_use_result. The SDK also
-		// drops the tool_result block's tool_use_id, so the only stable link is
-		// parent_tool_use_id: complete the oldest matching subagent call.
-		return s.subagentToolResultUpdate(msg)
+func (s *session) observeRawStdoutLine(line []byte) {
+	entry, ok := extractRawUserToolResults(line)
+	if !ok {
+		return
 	}
-	if update, emit, handled := s.handleAgentTaskToolResult(msg.ToolUseResult); handled {
+	s.rawToolResultMu.Lock()
+	s.observedUserToolResults = append(s.observedUserToolResults, entry)
+	if len(s.observedUserToolResults) > maxQueuedObservedToolResults {
+		drop := len(s.observedUserToolResults) - maxQueuedObservedToolResults
+		s.observedUserToolResults = append([]observedUserToolResults(nil), s.observedUserToolResults[drop:]...)
+	}
+	s.rawToolResultMu.Unlock()
+}
+
+func (s *session) consumeObservedUserToolResults(msg claudeagent.UserMessage) []rawUserToolResultBlock {
+	s.rawToolResultMu.Lock()
+	defer s.rawToolResultMu.Unlock()
+
+	if len(s.observedUserToolResults) == 0 {
+		return nil
+	}
+	if uuid := strings.TrimSpace(msg.UUID); uuid != "" {
+		for i, entry := range s.observedUserToolResults {
+			if entry.UUID != uuid {
+				continue
+			}
+			blocks := entry.Blocks
+			s.observedUserToolResults = append(s.observedUserToolResults[:i], s.observedUserToolResults[i+1:]...)
+			return blocks
+		}
+		return nil
+	}
+	if !userMessageHasToolResultBlock(msg) {
+		return nil
+	}
+	for i, entry := range s.observedUserToolResults {
+		if entry.UUID != "" {
+			continue
+		}
+		blocks := entry.Blocks
+		s.observedUserToolResults = append(s.observedUserToolResults[:i], s.observedUserToolResults[i+1:]...)
+		return blocks
+	}
+	return nil
+}
+
+func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall, bool) {
+	updates := s.toolResultUpdates(msg)
+	if len(updates) == 0 {
+		return types.ToolCall{}, false
+	}
+	return updates[0], true
+}
+
+func (s *session) toolResultUpdates(msg claudeagent.UserMessage) []types.ToolCall {
+	observedBlocks := s.consumeObservedUserToolResults(msg)
+	if len(observedBlocks) > 1 {
+		updates := make([]types.ToolCall, 0, len(observedBlocks))
+		for i := range observedBlocks {
+			block := &observedBlocks[i]
+			rawResult, _ := decodeRawJSONValue(block.Content)
+			if update, ok := s.singleToolResultUpdate(msg, rawResult, block); ok {
+				updates = append(updates, update)
+			}
+		}
+		return updates
+	}
+	var block *rawUserToolResultBlock
+	if len(observedBlocks) == 1 {
+		block = &observedBlocks[0]
+	}
+	if update, ok := s.singleToolResultUpdate(msg, msg.ToolUseResult, block); ok {
+		return []types.ToolCall{update}
+	}
+	return nil
+}
+
+func (s *session) singleToolResultUpdate(
+	msg claudeagent.UserMessage,
+	rawResult any,
+	block *rawUserToolResultBlock,
+) (types.ToolCall, bool) {
+	blockToolUseID := ""
+	blockIsError := false
+	if block != nil {
+		blockToolUseID = strings.TrimSpace(block.ToolUseID)
+		blockIsError = block.IsError
+	}
+
+	if rawResult == nil {
+		// Subagent tool results arrive without tool_use_result. Use the raw
+		// tool_result block's tool_use_id when available; otherwise fall back
+		// to the oldest matching call under parent_tool_use_id.
+		return s.subagentToolResultUpdate(msg, block)
+	}
+	if update, emit, handled := s.handleAgentTaskToolResult(rawResult, blockToolUseID); handled {
 		if !emit {
 			return types.ToolCall{}, false
 		}
@@ -3080,11 +3177,11 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 	if msg.ParentToolUseID != nil {
 		parentToolUseID = strings.TrimSpace(*msg.ParentToolUseID)
 	}
-	callID := parentToolUseID
-	if callID == "" {
-		callID = extractToolResultCallID(msg.ToolUseResult)
+	fallbackCallID := parentToolUseID
+	if fallbackCallID == "" {
+		fallbackCallID = extractToolResultCallID(rawResult)
 	}
-	base, ok := s.popPendingToolCallForResult(callID, msg.ToolUseResult)
+	base, ok := s.popPendingToolCallForResult(blockToolUseID, fallbackCallID, rawResult)
 	if !ok {
 		return types.ToolCall{}, false
 	}
@@ -3092,10 +3189,10 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 		s.settleSubagentToolBackgroundTask(base.CallID)
 	}
 	if isTaskListToolCall(base) {
-		return s.taskListToolResultUpdate(base, msg.ToolUseResult)
+		return s.taskListToolResultUpdate(base, rawResult)
 	}
 
-	failed := claudeToolResultIsError(msg.ToolUseResult)
+	failed := blockIsError || claudeToolResultIsError(rawResult)
 	update := base
 	update.Status = "complete"
 	if failed {
@@ -3103,7 +3200,7 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 	}
 	handledContent := false
 	if !failed && base.Kind == types.ToolKindRead {
-		if imageItem, ok := summarizeReadImageToolResult(base, msg.ToolUseResult); ok {
+		if imageItem, ok := summarizeReadImageToolResult(base, rawResult); ok {
 			update.Content = []types.ToolCallContentItem{imageItem}
 			if imageItem.Text != "" {
 				update.Meta = mergeToolCallMeta(update.Meta, map[string]any{"output": imageItem.Text})
@@ -3112,7 +3209,15 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 		}
 	}
 	if !handledContent {
-		result := summarizeToolResult(base.Kind, msg.ToolUseResult)
+		result := summarizeToolResult(base.Kind, rawResult)
+		if result == "" && block != nil && len(block.Content) > 0 {
+			if decoded, ok := decodeRawJSONValue(block.Content); ok {
+				result = summarizeToolResult(base.Kind, decoded)
+				if result == "" {
+					result = summarizeGenericToolResult(decoded)
+				}
+			}
+		}
 		if result == "" {
 			result = summarizeUserToolResultMessage(msg)
 		}
@@ -3123,7 +3228,7 @@ func (s *session) toolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall,
 			}
 		}
 	}
-	if bgTaskID := extractBackgroundTaskID(msg.ToolUseResult); bgTaskID != "" {
+	if bgTaskID := extractBackgroundTaskID(rawResult); bgTaskID != "" {
 		update.Meta = mergeToolCallMeta(update.Meta, map[string]any{
 			"backgroundTaskId": bgTaskID,
 			"backgrounded":     true,
@@ -3156,19 +3261,21 @@ func extractBackgroundTaskID(raw any) string {
 }
 
 // subagentToolResultUpdate completes a tool call whose result message carries
-// no tool_use_result. Claude reports the parent Task id for subagent results
-// while the SDK drops the tool_result block's tool_use_id, so neither the call
-// id nor the output is available. Completing the oldest pending call under the
-// same parent keeps later results from being attributed to a stale entry. A
-// top-level result without tool_use_result (older CLI versions) falls back to
-// the oldest top-level call so it at least drains the pending set.
-func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.ToolCall, bool) {
-	if !userMessageHasToolResultBlock(msg) {
+// no tool_use_result. When the raw stdout observer captured the tool_result
+// block's tool_use_id (and optional content/is_error), match that exact call;
+// otherwise fall back to completing the oldest pending call under the same
+// parent_tool_use_id (or oldest top-level call for older CLI versions).
+func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage, block *rawUserToolResultBlock) (types.ToolCall, bool) {
+	if block == nil && !userMessageHasToolResultBlock(msg) {
 		return types.ToolCall{}, false
 	}
 	parentToolUseID := ""
 	if msg.ParentToolUseID != nil {
 		parentToolUseID = strings.TrimSpace(*msg.ParentToolUseID)
+	}
+	exactToolUseID := ""
+	if block != nil {
+		exactToolUseID = strings.TrimSpace(block.ToolUseID)
 	}
 
 	var (
@@ -3176,22 +3283,56 @@ func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.T
 		found   bool
 	)
 	s.pendingToolMu.Lock()
-	for _, key := range s.pendingKeysInOrderLocked() {
-		toolCall, ok := s.pendingToolCalls[key]
-		if !ok || stringMeta(toolCall.Meta, "parentToolUseId") != parentToolUseID {
-			continue
+	if exactToolUseID != "" {
+		if toolCall, ok := s.pendingToolCalls[exactToolUseID]; ok {
+			s.deletePendingToolCallLocked(exactToolUseID)
+			matched = toolCall
+			found = true
 		}
-		s.deletePendingToolCallLocked(key)
-		toolCall.Status = "complete"
-		matched = toolCall
-		found = true
-		break
+	} else {
+		for _, key := range s.pendingKeysInOrderLocked() {
+			toolCall, ok := s.pendingToolCalls[key]
+			if !ok || stringMeta(toolCall.Meta, "parentToolUseId") != parentToolUseID {
+				continue
+			}
+			s.deletePendingToolCallLocked(key)
+			matched = toolCall
+			found = true
+			break
+		}
 	}
 	s.pendingToolMu.Unlock()
-	if found && subagentMetaFromToolCallMeta(matched.Meta).hasSubagentRef() {
+	if !found {
+		return types.ToolCall{}, false
+	}
+
+	var decoded any
+	hasDecoded := false
+	if block != nil && len(block.Content) > 0 {
+		decoded, hasDecoded = decodeRawJSONValue(block.Content)
+	}
+	failed := (block != nil && block.IsError) || (hasDecoded && claudeToolResultIsError(decoded))
+	if failed {
+		matched.Status = "failed"
+	} else {
+		matched.Status = "complete"
+	}
+	if hasDecoded {
+		result := summarizeToolResult(matched.Kind, decoded)
+		if result == "" {
+			result = summarizeGenericToolResult(decoded)
+		}
+		if result != "" {
+			matched.Meta = mergeToolCallMeta(matched.Meta, map[string]any{"output": result})
+			if failed || matched.Kind != types.ToolKindEdit || len(matched.Content) == 0 {
+				matched.Content = []types.ToolCallContentItem{{Type: "text", Text: result}}
+			}
+		}
+	}
+	if subagentMetaFromToolCallMeta(matched.Meta).hasSubagentRef() {
 		s.settleSubagentToolBackgroundTask(matched.CallID)
 	}
-	return matched, found
+	return matched, true
 }
 
 // handleAgentTaskToolResult recognizes Agent/Task tool results. Claude runs
@@ -3200,7 +3341,7 @@ func (s *session) subagentToolResultUpdate(msg claudeagent.UserMessage) (types.T
 // task notification reports the actual outcome. A synchronous completion is
 // likewise reported by task_updated/task_notification, which carry the
 // readable summary, so its tool result only drains the pending call.
-func (s *session) handleAgentTaskToolResult(raw any) (types.ToolCall, bool, bool) {
+func (s *session) handleAgentTaskToolResult(raw any, explicitToolUseID string) (types.ToolCall, bool, bool) {
 	payload, ok := toolResultPayload(raw)
 	if !ok {
 		return types.ToolCall{}, false, false
@@ -3216,7 +3357,7 @@ func (s *session) handleAgentTaskToolResult(raw any) (types.ToolCall, bool, bool
 	if !isAsync && status != "async_launched" && strings.TrimSpace(stringField(payload, "agentType")) == "" {
 		return types.ToolCall{}, false, false
 	}
-	base, popped := s.popPendingAgentTaskCall(agentID, stringField(payload, "description"))
+	base, popped := s.popPendingAgentTaskCall(explicitToolUseID, agentID, stringField(payload, "description"))
 	if popped && strings.TrimSpace(base.CallID) != "" {
 		s.bindToolUseToTaskID(base.CallID, agentID)
 	}
@@ -3241,10 +3382,10 @@ func (s *session) handleAgentTaskToolResult(raw any) (types.ToolCall, bool, bool
 }
 
 // popPendingAgentTaskCall removes the pending Agent/Task call a result belongs
-// to. Claude reports the agent's task id while task_started stored the
-// tool_use_id for that task, so identity comes from the tracked task info
-// instead of the result payload.
-func (s *session) popPendingAgentTaskCall(agentID, description string) (types.ToolCall, bool) {
+// to. Prefer the exact tool_use_id from the raw tool_result block; fall back
+// to task_started metadata or description when unavailable.
+func (s *session) popPendingAgentTaskCall(explicitToolUseID, agentID, description string) (types.ToolCall, bool) {
+	explicitToolUseID = strings.TrimSpace(explicitToolUseID)
 	agentID = strings.TrimSpace(agentID)
 	description = strings.TrimSpace(description)
 	toolUseID := ""
@@ -3257,6 +3398,12 @@ func (s *session) popPendingAgentTaskCall(agentID, description string) (types.To
 	isAgentCall := func(toolCall types.ToolCall) bool {
 		return toolCall.Kind == types.ToolKindTask &&
 			canonicalTaskListToolName(stringMeta(toolCall.Meta, "taskTool")) == ""
+	}
+	if explicitToolUseID != "" {
+		if toolCall, ok := s.pendingToolCalls[explicitToolUseID]; ok && isAgentCall(toolCall) {
+			s.deletePendingToolCallLocked(explicitToolUseID)
+			return toolCall, true
+		}
 	}
 	if toolUseID != "" {
 		if toolCall, ok := s.pendingToolCalls[toolUseID]; ok && isAgentCall(toolCall) {
@@ -3890,21 +4037,27 @@ func stringMeta(meta map[string]any, key string) string {
 	}
 }
 
-// popPendingToolCallForResult removes the pending tool call that a top-level
-// tool result belongs to. Claude Code streams each result as its own user
-// message and, for parallel tool calls, does not expose the tool_use_id to the
-// SDK: parent_tool_use_id is null and only parented messages identify a
-// subagent's Task. Results for parallel calls therefore have to be matched by
-// the shape of tool_use_result (and by file/query when available). Falling back
-// to the oldest matching call keeps the pending set draining; dropping
-// unmatched results would leave stale entries that poison every later result.
-func (s *session) popPendingToolCallForResult(callID string, raw any) (types.ToolCall, bool) {
+// popPendingToolCallForResult removes the pending tool call that a tool result
+// belongs to. When exactToolUseID was captured from the raw tool_result block,
+// match that exact pending call and never steal an unrelated parallel call if
+// it was already settled. Otherwise fall back to parent_tool_use_id / payload
+// heuristics for older or synthetic messages without observed wire metadata.
+func (s *session) popPendingToolCallForResult(exactToolUseID, callID string, raw any) (types.ToolCall, bool) {
 	s.pendingToolMu.Lock()
 	defer s.pendingToolMu.Unlock()
 
 	if len(s.pendingToolCalls) == 0 {
 		return types.ToolCall{}, false
 	}
+	if exactToolUseID = strings.TrimSpace(exactToolUseID); exactToolUseID != "" {
+		toolCall, ok := s.pendingToolCalls[exactToolUseID]
+		if !ok {
+			return types.ToolCall{}, false
+		}
+		s.deletePendingToolCallLocked(exactToolUseID)
+		return toolCall, true
+	}
+
 	callID = strings.TrimSpace(callID)
 	kind, hasKind := claudeToolResultKind(raw)
 	if callID != "" {
