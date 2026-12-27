@@ -11,6 +11,15 @@ import { formatLineRanges } from "../services/codeLineSelection";
 import { reportError } from "../services/error";
 import { isUploadAbortError, uploadFiles, type UploadProgress } from "../services/upload";
 import {
+  buildPendingAttachment,
+  extractClipboardImageFiles,
+  extractDroppedFiles,
+  hasDraggedFiles,
+  revokePendingAttachment,
+  revokePendingAttachments,
+  type PendingAttachment,
+} from "../services/attachments";
+import {
   APPEARANCE_CHANGE_EVENT,
   getAppearanceMode,
   getEffectiveAppearanceMode,
@@ -64,13 +73,6 @@ type SessionInfo = {
   supports_steer?: boolean;
   source?: string;
   source_type?: string;
-};
-
-type PendingAttachment = {
-  id: string;
-  file: File;
-  previewUrl?: string;
-  isImage: boolean;
 };
 
 type AttachedFileContext = {
@@ -216,24 +218,6 @@ function getAgentDefaults(agent?: AgentStatus | null) {
     effort: agent?.default_effort || "",
     fastService: (agent?.default_fast_service || "") as "" | "on" | "off",
   } as const;
-}
-
-function buildPendingAttachment(file: File): PendingAttachment {
-  const isImage = file.type.startsWith("image/");
-  const fallbackExt = file.type.split("/")[1] || "png";
-  const fileName = file.name || `pasted-image-${Date.now()}.${fallbackExt}`;
-  const normalizedFile = file.name
-    ? file
-    : new File([file], fileName, {
-      type: file.type || "image/png",
-      lastModified: file.lastModified || Date.now(),
-    });
-  return {
-    id: `${normalizedFile.name}-${normalizedFile.size}-${normalizedFile.lastModified}-${Math.random().toString(36).slice(2, 8)}`,
-    file: normalizedFile,
-    isImage,
-    previewUrl: isImage ? URL.createObjectURL(normalizedFile) : undefined,
-  };
 }
 
 function ShellSelector({
@@ -577,6 +561,10 @@ export function ActionBar({
   const [promptSaveError, setPromptSaveError] = useState("");
   const [promptCandidateRefresh, setPromptCandidateRefresh] = useState(0);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+  const fileDragDepthRef = useRef(0);
   const [createWorktree, setCreateWorktree] = useState(false);
   const [worktreeBranchMode, setWorktreeBranchMode] = useState<"new" | "existing">("new");
   const [worktreeBranch, setWorktreeBranch] = useState("");
@@ -954,13 +942,34 @@ export function ActionBar({
 
   useEffect(() => {
     return () => {
-      pendingAttachments.forEach((attachment) => {
-        if (attachment.previewUrl) {
-          URL.revokeObjectURL(attachment.previewUrl);
-        }
-      });
+      revokePendingAttachments(pendingAttachmentsRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!isFileDragOver) {
+      return;
+    }
+    const clearDragState = () => {
+      fileDragDepthRef.current = 0;
+      setIsFileDragOver(false);
+    };
+    window.addEventListener("dragend", clearDragState);
+    window.addEventListener("drop", clearDragState);
+    window.addEventListener("blur", clearDragState);
+    return () => {
+      window.removeEventListener("dragend", clearDragState);
+      window.removeEventListener("drop", clearDragState);
+      window.removeEventListener("blur", clearDragState);
+    };
+  }, [isFileDragOver]);
+
+  useEffect(() => {
+    if (sending || !currentRootId || isBTWModeActive) {
+      fileDragDepthRef.current = 0;
+      setIsFileDragOver(false);
+    }
+  }, [sending, currentRootId, isBTWModeActive]);
 
   useEffect(() => {
     if (!activeToken || !currentRootId || (activeToken.type === "slash" && mode !== "command" && !agent)) {
@@ -1101,6 +1110,18 @@ export function ActionBar({
       return;
     }
     setPendingAttachments((prev) => [...prev, ...files.map(buildPendingAttachment)]);
+  }, []);
+
+  const handleAttachmentPreviewError = useCallback((id: string) => {
+    setPendingAttachments((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) {
+          return item;
+        }
+        revokePendingAttachment(item);
+        return { ...item, previewUrl: undefined };
+      }),
+    );
   }, []);
 
   const handleEditorChange = useCallback((payload: {
@@ -1739,17 +1760,86 @@ export function ActionBar({
     if (sending || !currentRootId) {
       return;
     }
-    const clipboardItems = Array.from(event.clipboardData?.items || []);
-    const imageFiles = clipboardItems
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => !!file);
+    const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length === 0) {
       return;
     }
     event.preventDefault();
+    if (isBTWModeActive) {
+      reportError("session.create_failed", t("btw.errorAttachmentsUnsupported"));
+      return;
+    }
     appendPendingAttachments(imageFiles);
-  }, [appendPendingAttachments, currentRootId, sending]);
+  }, [appendPendingAttachments, currentRootId, isBTWModeActive, sending, t]);
+
+  const canAcceptFileDrop = !!currentRootId && !sending && !isBTWModeActive;
+
+  const handleComposerDragEnter = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    fileDragDepthRef.current += 1;
+    if (canAcceptFileDrop) {
+      setIsFileDragOver(true);
+    }
+  }, [canAcceptFileDrop]);
+
+  const handleComposerDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = canAcceptFileDrop ? "copy" : "none";
+    }
+    if (canAcceptFileDrop && !isFileDragOver) {
+      setIsFileDragOver(true);
+    }
+  }, [canAcceptFileDrop, isFileDragOver]);
+
+  const handleComposerDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (fileDragDepthRef.current === 0 && !isFileDragOver) {
+      return;
+    }
+    const related = event.relatedTarget as Node | null;
+    if (related && event.currentTarget.contains(related)) {
+      return;
+    }
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (fileDragDepthRef.current === 0 || !related) {
+      fileDragDepthRef.current = 0;
+      setIsFileDragOver(false);
+    }
+  }, [isFileDragOver]);
+
+  const handleComposerDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    fileDragDepthRef.current = 0;
+    setIsFileDragOver(false);
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (sending) {
+      return;
+    }
+    if (!currentRootId) {
+      reportError("file.write_failed", t("action.uploadNoProject"));
+      return;
+    }
+    if (isBTWModeActive) {
+      reportError("session.create_failed", t("btw.errorAttachmentsUnsupported"));
+      return;
+    }
+    const { files, skippedDirectories } = extractDroppedFiles(event.dataTransfer);
+    if (files.length > 0) {
+      appendPendingAttachments(files);
+    }
+    if (skippedDirectories > 0) {
+      reportError("file.write_failed", t("action.dropDirectoryUnsupported"));
+    }
+  }, [appendPendingAttachments, currentRootId, isBTWModeActive, sending, t]);
 
   useEffect(() => {
     const onWindowEscape = (event: KeyboardEvent) => {
@@ -1813,8 +1903,23 @@ export function ActionBar({
     </button>
   ) : null;
 
+  const imagePreviewAttachments = pendingAttachments.filter(
+    (attachment) => attachment.isImage && Boolean(attachment.previewUrl),
+  );
+  const fileChipAttachments = pendingAttachments.filter(
+    (attachment) => !(attachment.isImage && Boolean(attachment.previewUrl)),
+  );
+
   return (
-    <div ref={actionBarRootRef} data-onboarding="action-bar" style={{ width: "100%", minWidth: 0, padding: isMobile ? "0 0 var(--mindfs-actionbar-bottom-padding, 12px)" : "0 16px 12px", display: "flex", justifyContent: "center", boxSizing: "border-box", background: "var(--content-bg)" }}>
+    <div
+      ref={actionBarRootRef}
+      data-onboarding="action-bar"
+      onDragEnter={handleComposerDragEnter}
+      onDragOver={handleComposerDragOver}
+      onDragLeave={handleComposerDragLeave}
+      onDrop={handleComposerDrop}
+      style={{ width: "100%", minWidth: 0, padding: isMobile ? "0 0 var(--mindfs-actionbar-bottom-padding, 12px)" : "0 16px 12px", display: "flex", justifyContent: "center", boxSizing: "border-box", background: "var(--content-bg)" }}
+    >
       <div style={{ position: "relative", width: "100%", minWidth: 0, display: "flex", flexDirection: "column", gap: 0 }}>
         <div
             ref={overlayBarRef}
@@ -2171,17 +2276,24 @@ export function ActionBar({
             <div
               data-mindfs-command-input-width="1"
               data-onboarding="message-input"
+              data-file-drag-over={isFileDragOver ? "1" : undefined}
               style={{
-                background: "var(--panel-bg)",
-                border: isBTWModeActive
-                  ? "1px solid rgba(124, 58, 237, 0.55)"
-                  : isFocused
-                    ? "1px solid var(--accent-color)"
-                    : "1px solid var(--panel-border)",
+                background: isFileDragOver
+                  ? "color-mix(in srgb, var(--accent-color) 8%, var(--panel-bg))"
+                  : "var(--panel-bg)",
+                border: isFileDragOver
+                  ? "1.5px dashed var(--accent-color)"
+                  : isBTWModeActive
+                    ? "1px solid rgba(124, 58, 237, 0.55)"
+                    : isFocused
+                      ? "1px solid var(--accent-color)"
+                      : "1px solid var(--panel-border)",
                 borderRadius: isMobile ? "10px" : "12px",
-                boxShadow: isMobile
-                  ? "none"
-                  : (isFocused ? "var(--panel-focus-shadow)" : "var(--panel-shadow)"),
+                boxShadow: isFileDragOver
+                  ? "0 0 0 3px color-mix(in srgb, var(--accent-color) 16%, transparent)"
+                  : isMobile
+                    ? "none"
+                    : (isFocused ? "var(--panel-focus-shadow)" : "var(--panel-shadow)"),
                 display: "flex",
                 alignItems: "center",
                 position: "relative",
@@ -2192,6 +2304,34 @@ export function ActionBar({
                 overflow: "visible",
               }}
             >
+            {isFileDragOver ? (
+              <div
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  borderRadius: "inherit",
+                  background: isDark ? "rgba(15, 23, 42, 0.68)" : "rgba(255, 255, 255, 0.82)",
+                  backdropFilter: "blur(2px)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "6px",
+                  color: "var(--accent-color)",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  pointerEvents: "none",
+                  zIndex: 15,
+                }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 16V4" />
+                  <path d="m7 9 5-5 5 5" />
+                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                </svg>
+                <span>{t("action.dropFilesHint")}</span>
+              </div>
+            ) : null}
 	            <TokenEditor
 	              ref={editorRef}
 	              placeholder={inputPlaceholder}
@@ -2749,11 +2889,9 @@ export function ActionBar({
         ) : null}
         {pendingAttachments.length > 0 || uploadProgress ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", padding: isMobile ? "6px 4px 0" : "0 4px" }}>
-            {pendingAttachments.some((attachment) => attachment.isImage) ? (
+            {imagePreviewAttachments.length > 0 ? (
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(72px, 1fr))", gap: "8px" }}>
-                {pendingAttachments
-                  .filter((attachment) => attachment.isImage && attachment.previewUrl)
-                  .map((attachment) => (
+                {imagePreviewAttachments.map((attachment) => (
                     <div
                       key={attachment.id}
                       style={{
@@ -2767,6 +2905,9 @@ export function ActionBar({
                       <img
                         src={attachment.previewUrl}
                         alt={attachment.file.name}
+                        title={attachment.file.name}
+                        draggable={false}
+                        onError={() => handleAttachmentPreviewError(attachment.id)}
                         style={{ display: "block", width: "100%", height: "100%", objectFit: "cover" }}
                       />
                       <button
@@ -2774,9 +2915,7 @@ export function ActionBar({
                         onClick={() => {
                           setPendingAttachments((prev) => {
                             const target = prev.find((item) => item.id === attachment.id);
-                            if (target?.previewUrl) {
-                              URL.revokeObjectURL(target.previewUrl);
-                            }
+                            revokePendingAttachment(target);
                             return prev.filter((item) => item.id !== attachment.id);
                           });
                         }}
@@ -2804,9 +2943,7 @@ export function ActionBar({
               </div>
             ) : null}
             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-              {pendingAttachments
-                .filter((attachment) => !attachment.isImage)
-                .map((attachment) => (
+              {fileChipAttachments.map((attachment) => (
               <span
                 key={attachment.id}
                 style={{
@@ -2827,9 +2964,7 @@ export function ActionBar({
                   onClick={() => {
                     setPendingAttachments((prev) => {
                       const target = prev.find((item) => item.id === attachment.id);
-                      if (target?.previewUrl) {
-                        URL.revokeObjectURL(target.previewUrl);
-                      }
+                      revokePendingAttachment(target);
                       return prev.filter((item) => item.id !== attachment.id);
                     });
                   }}

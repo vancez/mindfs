@@ -165,6 +165,15 @@ import {
 } from "./services/directorySort";
 import { isUploadAbortError, uploadFiles, type UploadProgress } from "./services/upload";
 import {
+  buildPendingAttachment,
+  extractClipboardImageFiles,
+  extractDroppedFiles,
+  hasDraggedFiles,
+  revokePendingAttachment,
+  revokePendingAttachments,
+  type PendingAttachment,
+} from "./services/attachments";
+import {
   PluginManager,
   loadPluginsFromSources,
   scanPluginSources,
@@ -505,12 +514,7 @@ type SlashCommandResult = {
   };
 };
 
-type TaskInlineAttachment = {
-  id: string;
-  file: File;
-  previewUrl?: string;
-  isImage: boolean;
-};
+type TaskInlineAttachment = PendingAttachment;
 
 type TaskInlineEditState = {
   agent?: string;
@@ -1837,6 +1841,8 @@ export function App({ onGoHome }: AppProps) {
   const [taskInlineCandidateIndex, setTaskInlineCandidateIndex] = useState(0);
   const [taskInlineSaving, setTaskInlineSaving] = useState(false);
   const [taskInlineUploadProgress, setTaskInlineUploadProgress] = useState<UploadProgress | null>(null);
+  const [taskInlineFileDragOver, setTaskInlineFileDragOver] = useState(false);
+  const taskInlineFileDragDepthRef = useRef(0);
 	  const [directoryUploadProgress, setDirectoryUploadProgress] = useState<UploadProgress | null>(null);
 	  const [taskWorktreeBranches, setTaskWorktreeBranches] = useState<GitBranchesPayload>({ branches: [] });
 	  const [taskWorktreeBranchesLoading, setTaskWorktreeBranchesLoading] = useState(false);
@@ -2392,9 +2398,9 @@ export function App({ onGoHome }: AppProps) {
 
   const closeTaskEditDialog = useCallback(() => {
     setTaskInlineEdit((prev) => {
-      prev?.attachments.forEach((attachment) => {
-        if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
-      });
+      if (prev) {
+        revokePendingAttachments(prev.attachments);
+      }
       return null;
     });
     setTaskInlineActiveToken(null);
@@ -2402,6 +2408,8 @@ export function App({ onGoHome }: AppProps) {
     setTaskInlineCandidateIndex(0);
     setTaskInlineSaving(false);
     setTaskInlineUploadProgress(null);
+    taskInlineFileDragDepthRef.current = 0;
+    setTaskInlineFileDragOver(false);
     taskInlineUploadAbortRef.current?.abort();
     taskInlineUploadAbortRef.current = null;
   }, []);
@@ -2422,6 +2430,24 @@ export function App({ onGoHome }: AppProps) {
     activeItem?.scrollIntoView({ block: "nearest" });
   }, [taskInlineCandidates, taskInlineCandidateIndex]);
 
+  useEffect(() => {
+    if (!taskInlineFileDragOver) {
+      return;
+    }
+    const clearDragState = () => {
+      taskInlineFileDragDepthRef.current = 0;
+      setTaskInlineFileDragOver(false);
+    };
+    window.addEventListener("dragend", clearDragState);
+    window.addEventListener("drop", clearDragState);
+    window.addEventListener("blur", clearDragState);
+    return () => {
+      window.removeEventListener("dragend", clearDragState);
+      window.removeEventListener("drop", clearDragState);
+      window.removeEventListener("blur", clearDragState);
+    };
+  }, [taskInlineFileDragOver]);
+
   const appendTaskInlineAttachments = useCallback((files: File[]) => {
     if (files.length === 0) return;
     setTaskInlineEdit((prev) => {
@@ -2430,15 +2456,23 @@ export function App({ onGoHome }: AppProps) {
         ...prev,
         attachments: [
           ...prev.attachments,
-          ...files.map((file) => ({
-            id: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 8)}`,
-            file,
-            isImage: file.type.startsWith("image/"),
-            previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
-          })),
+          ...files.map(buildPendingAttachment),
         ],
       };
     });
+  }, []);
+
+  const handleTaskInlineAttachmentPreviewError = useCallback((id: string) => {
+    setTaskInlineEdit((prev) => prev
+      ? {
+          ...prev,
+          attachments: prev.attachments.map((attachment) => {
+            if (attachment.id !== id) return attachment;
+            revokePendingAttachment(attachment);
+            return { ...attachment, previewUrl: undefined };
+          }),
+        }
+      : prev);
   }, []);
 
   const handleTaskInlineAttachmentChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
@@ -2451,15 +2485,63 @@ export function App({ onGoHome }: AppProps) {
 
   const handleTaskInlinePaste = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
     if (taskInlineSaving || !currentRootIdRef.current) return;
-    const clipboardItems = Array.from(event.clipboardData?.items || []);
-    const imageFiles = clipboardItems
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => !!file);
+    const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length === 0) return;
     event.preventDefault();
     appendTaskInlineAttachments(imageFiles);
   }, [appendTaskInlineAttachments, taskInlineSaving]);
+
+  const handleTaskInlineDragEnter = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    taskInlineFileDragDepthRef.current += 1;
+    if (!taskInlineSaving && currentRootIdRef.current) {
+      setTaskInlineFileDragOver(true);
+    }
+  }, [taskInlineSaving]);
+
+  const handleTaskInlineDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    const canAccept = !taskInlineSaving && !!currentRootIdRef.current;
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = canAccept ? "copy" : "none";
+    }
+    if (canAccept && !taskInlineFileDragOver) {
+      setTaskInlineFileDragOver(true);
+    }
+  }, [taskInlineFileDragOver, taskInlineSaving]);
+
+  const handleTaskInlineDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (taskInlineFileDragDepthRef.current === 0 && !taskInlineFileDragOver) return;
+    const related = event.relatedTarget as Node | null;
+    if (related && event.currentTarget.contains(related)) return;
+    taskInlineFileDragDepthRef.current = Math.max(0, taskInlineFileDragDepthRef.current - 1);
+    if (taskInlineFileDragDepthRef.current === 0 || !related) {
+      taskInlineFileDragDepthRef.current = 0;
+      setTaskInlineFileDragOver(false);
+    }
+  }, [taskInlineFileDragOver]);
+
+  const handleTaskInlineDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    taskInlineFileDragDepthRef.current = 0;
+    setTaskInlineFileDragOver(false);
+    if (!hasDraggedFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (taskInlineSaving) return;
+    if (!currentRootIdRef.current) {
+      reportError("file.write_failed", t("action.uploadNoProject"));
+      return;
+    }
+    const { files, skippedDirectories } = extractDroppedFiles(event.dataTransfer);
+    if (files.length > 0) {
+      appendTaskInlineAttachments(files);
+    }
+    if (skippedDirectories > 0) {
+      reportError("file.write_failed", t("action.dropDirectoryUnsupported"));
+    }
+  }, [appendTaskInlineAttachments, taskInlineSaving, t]);
 
   const removeTaskInlineAttachment = useCallback((id: string) => {
     setTaskInlineEdit((prev) => prev
@@ -18817,14 +18899,49 @@ export function App({ onGoHome }: AppProps) {
                   ))}
                 </div>
               ) : null}
-              <div style={{ position: "relative" }}>
+              <div
+                style={{ position: "relative" }}
+                data-task-inline-dropzone="1"
+                data-file-drag-over={taskInlineFileDragOver ? "1" : undefined}
+                onDragEnter={handleTaskInlineDragEnter}
+                onDragOver={handleTaskInlineDragOver}
+                onDragLeave={handleTaskInlineDragLeave}
+                onDrop={handleTaskInlineDrop}
+              >
+                {taskInlineFileDragOver ? (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      borderRadius: "8px",
+                      background: "color-mix(in srgb, var(--input-bg) 82%, transparent)",
+                      backdropFilter: "blur(2px)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "6px",
+                      color: "var(--accent-color)",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      pointerEvents: "none",
+                      zIndex: 5,
+                    }}
+                  >
+                    <span>{t("action.dropFilesHint")}</span>
+                  </div>
+                ) : null}
                 <div
                   style={{
                     position: "relative",
                     height: "112px",
-                    border: "1px solid var(--border-color)",
+                    border: taskInlineFileDragOver
+                      ? "1.5px dashed var(--accent-color)"
+                      : "1px solid var(--border-color)",
                     borderRadius: "8px",
-                    background: "var(--input-bg)",
+                    background: taskInlineFileDragOver
+                      ? "color-mix(in srgb, var(--accent-color) 8%, var(--input-bg))"
+                      : "var(--input-bg)",
                     overflow: "auto",
                   }}
                 >
@@ -18898,7 +19015,14 @@ export function App({ onGoHome }: AppProps) {
                         overflow: "hidden",
                       }}
                     >
-                      <img src={attachment.previewUrl} alt={attachment.file.name} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                      <img
+                        src={attachment.previewUrl}
+                        alt={attachment.file.name}
+                        title={attachment.file.name}
+                        draggable={false}
+                        onError={() => handleTaskInlineAttachmentPreviewError(attachment.id)}
+                        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                      />
                       <button
                         type="button"
                         onClick={() => removeTaskInlineAttachment(attachment.id)}

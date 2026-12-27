@@ -1021,6 +1021,8 @@ export const enUS = {
   "action.deletePrompt": "Delete quick input {name}",
   "action.deletePromptFailed": "Failed to delete quick input",
   "action.addAttachment": "Add attachment",
+  "action.dropFilesHint": "Drop files to attach",
+  "action.dropDirectoryUnsupported": "Folders cannot be attached directly. Drop individual files instead.",
   "action.removeFileContext": "Remove file context {name}",
   "action.removeItem": "Remove {name}",
   "action.removeAttachment": "Remove attachment {name}",

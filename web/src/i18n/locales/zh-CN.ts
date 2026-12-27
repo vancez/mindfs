@@ -1019,6 +1019,8 @@ export const zhCN = {
   "action.deletePrompt": "删除快捷输入 {name}",
   "action.deletePromptFailed": "删除快捷输入失败",
   "action.addAttachment": "添加附件",
+  "action.dropFilesHint": "松开以添加文件",
+  "action.dropDirectoryUnsupported": "暂不支持直接拖入文件夹，请拖入具体文件",
   "action.removeFileContext": "移除文件上下文 {name}",
   "action.removeItem": "移除 {name}",
   "action.removeAttachment": "移除附件 {name}",

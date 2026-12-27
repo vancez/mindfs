@@ -11,7 +11,7 @@ export type UploadAttachment = {
 
 const INLINE_TOKEN_PATTERN = /\[(read file|file|use skill):\s*([^\]]+)\]/g;
 const UPLOAD_TOKEN_PATTERN = /\[(?:read file|file):\s*([^\]]+)\]/g;
-const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
 
 export function basename(path: string): string {
   const normalized = (path || "").replace(/\\/g, "/");
