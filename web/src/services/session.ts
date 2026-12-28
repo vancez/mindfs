@@ -1569,8 +1569,8 @@ class SessionService {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
+      const body = await e2eeService.parseProtectedJSONResponse<Record<string, unknown>>(res).catch(() => ({} as Record<string, unknown>));
       const err = new Error(
         typeof body?.error === "string"
           ? body.error
@@ -1582,7 +1582,7 @@ class SessionService {
       err.status = res.status;
       throw err;
     }
-    return body as BTWCreateResponse;
+    return e2eeService.parseProtectedJSONResponse<BTWCreateResponse>(res);
   }
 
   async listBTWSessions(
@@ -1621,8 +1621,8 @@ class SessionService {
     const res = await protectedFetch(
       appURL(`/api/sessions/${encodeURIComponent(sessionKey)}/btw/qa`, params),
     );
-    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
+      const body = await e2eeService.parseProtectedJSONResponse<Record<string, unknown>>(res).catch(() => ({} as Record<string, unknown>));
       const err = new Error(
         typeof body?.error === "string"
           ? body.error
@@ -1634,7 +1634,7 @@ class SessionService {
       err.status = res.status;
       throw err;
     }
-    return body as BTWQAResponse;
+    return e2eeService.parseProtectedJSONResponse<BTWQAResponse>(res);
   }
 
   async answerQuestion(

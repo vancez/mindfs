@@ -249,13 +249,15 @@ func (h *HTTPHandler) protectedEndpoint(next http.HandlerFunc) http.HandlerFunc 
 				respondError(w, http.StatusBadRequest, errInvalidRequest("invalid protected payload"))
 				return
 			}
-			plaintext, err := e2ee.OpenBytes(sess.Key, e2ee.RequestEnvelopeAAD(r.Method, proofPath, requestNonce), packet, maxJSONRequestBytes)
-			if err != nil {
-				respondError(w, http.StatusBadRequest, errInvalidRequest("e2ee_proof_invalid"))
-				return
+			if len(packet) > 0 {
+				plaintext, err := e2ee.OpenBytes(sess.Key, e2ee.RequestEnvelopeAAD(r.Method, proofPath, requestNonce), packet, maxJSONRequestBytes)
+				if err != nil {
+					respondError(w, http.StatusBadRequest, errInvalidRequest("e2ee_proof_invalid"))
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(plaintext))
+				r.ContentLength = int64(len(plaintext))
 			}
-			r.Body = io.NopCloser(bytes.NewReader(plaintext))
-			r.ContentLength = int64(len(plaintext))
 		}
 		recorder := &protectedResponseWriter{ResponseWriter: w}
 		next(recorder, r)

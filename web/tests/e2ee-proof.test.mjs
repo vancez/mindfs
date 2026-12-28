@@ -107,4 +107,8 @@ assert.match(fileSource, /e2ee_metadata_invalid/, "raw download metadata must be
 assert.match(fileSource, /E2EE_STREAM_META_HEADER/, "raw download metadata proof header must be read");
 assert.match(fileSource, /E2EE_STREAM_CONTENT_TYPE_HEADER/, "raw download MIME type header must be read");
 
+const uploadSource = readFileSync(new URL("../src/services/upload.ts", import.meta.url), "utf8");
+assert.match(uploadSource, /xhr\.responseType = "arraybuffer";/, "upload XHR must read binary E2EE responses as arraybuffer");
+assert.doesNotMatch(uploadSource, /xhr\.responseText/, "upload XHR must not decode binary E2EE responses as UTF-8 text");
+
 console.log("e2ee proof tests passed");

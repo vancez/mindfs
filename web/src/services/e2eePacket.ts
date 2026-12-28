@@ -9,10 +9,11 @@ const PACKET_TAG_SIZE = 16;
 const PACKET_HEADER_SIZE = 1 + PACKET_NONCE_SIZE;
 
 export async function compressZlib(input: Uint8Array): Promise<Uint8Array> {
+  const bytes = ownUint8Array(input);
   const source = new ReadableStream<Uint8Array>({
     start(controller) {
-      if (input.byteLength > 0) {
-        controller.enqueue(input);
+      if (bytes.byteLength > 0) {
+        controller.enqueue(bytes);
       }
       controller.close();
     },
@@ -46,10 +47,11 @@ export async function decompressZlib(
   if (!Number.isInteger(expectedLength) || expectedLength < 0 || expectedLength > maxBytes) {
     throw new Error("e2ee_plaintext_too_large");
   }
+  const bytes = ownUint8Array(input);
   const source = new ReadableStream<Uint8Array>({
     start(controller) {
-      if (input.byteLength > 0) {
-        controller.enqueue(input);
+      if (bytes.byteLength > 0) {
+        controller.enqueue(bytes);
       }
       controller.close();
     },
@@ -198,6 +200,12 @@ function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
     offset += chunk.byteLength;
   }
   return out;
+}
+
+function ownUint8Array(value: Uint8Array): Uint8Array {
+  return value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+    ? value
+    : value.slice();
 }
 
 function toArrayBuffer(value: Uint8Array): ArrayBuffer {

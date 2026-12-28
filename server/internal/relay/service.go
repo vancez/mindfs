@@ -116,23 +116,21 @@ func NewService(localAddr string, useTLS bool) (*Service, error) {
 		return nil, err
 	}
 
-	var client *http.Client
+	// Do not apply a whole-request timeout here. Relay traffic can include
+	// large static assets and streamed responses; http.Client.Timeout would
+	// abort the body read mid-transfer and surface as a 502 on the relayed
+	// path even when the local server is healthy. DisableCompression ensures
+	// the local proxy preserves Accept-Encoding / Content-Encoding verbatim.
+	localTransport := &http.Transport{
+		DisableCompression: true,
+	}
 	if useTLS {
 		// InsecureSkipVerify is used because the relay connects to the local
 		// MindFS server (loopback or same machine), which may present a
 		// self-signed certificate. No traffic leaves the host.
-		client = &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			},
-		}
-	} else {
-		// Do not apply a whole-request timeout here. Relay traffic can include
-		// large static assets and streamed responses; http.Client.Timeout would
-		// abort the body read mid-transfer and surface as a 502 on the relayed
-		// path even when the local server is healthy.
-		client = &http.Client{}
+		localTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
+	client := &http.Client{Transport: localTransport}
 
 	network := &relayNetwork{}
 	return &Service{

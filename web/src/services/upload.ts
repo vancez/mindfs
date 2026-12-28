@@ -106,6 +106,7 @@ function uploadBody(
     let lastTime = startTime;
     let lastSpeedBps = 0;
     xhr.open("POST", requestURL, true);
+    xhr.responseType = "arraybuffer";
     headers?.forEach((value, key) => {
       xhr.setRequestHeader(key, value);
     });
@@ -147,7 +148,10 @@ function uploadBody(
     xhr.onload = () => {
       cleanup();
       onProgress?.({ loaded: 1, total: 1, percent: 100, speedBps: lastSpeedBps });
-      resolve(new Response(xhr.responseText, {
+      const responseBody = xhr.status === 204 || xhr.status === 205 || xhr.status === 304
+        ? null
+        : (xhr.response instanceof ArrayBuffer ? xhr.response : new ArrayBuffer(0));
+      resolve(new Response(responseBody, {
         status: xhr.status,
         statusText: xhr.statusText,
         headers: parseXHRHeaders(xhr.getAllResponseHeaders()),
