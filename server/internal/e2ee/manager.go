@@ -11,12 +11,11 @@ import (
 const idleTTL = 24 * time.Hour
 
 type Session struct {
-	ID           string
-	NodeID       string
-	Key          []byte
-	ProtoVersion int
-	CreatedAt    time.Time
-	LastSeenAt   time.Time
+	ID         string
+	NodeID     string
+	Key        []byte
+	CreatedAt  time.Time
+	LastSeenAt time.Time
 }
 
 type Manager struct {
@@ -71,12 +70,6 @@ func (m *Manager) PairingSecret() string {
 }
 
 func (m *Manager) OpenSessionForClient(clientID string, key DerivedKey) (*Session, error) {
-	return m.OpenSessionForClientWithProtocol(clientID, key, WSFrameProtocolVersion)
-}
-
-// OpenSessionForClientWithProtocol opens an E2EE session and records the
-// negotiated WebSocket frame protocol version for that session.
-func (m *Manager) OpenSessionForClientWithProtocol(clientID string, key DerivedKey, protoVersion int) (*Session, error) {
 	if !m.Enabled() {
 		return nil, errors.New("e2ee disabled")
 	}
@@ -89,12 +82,11 @@ func (m *Manager) OpenSessionForClientWithProtocol(clientID string, key DerivedK
 	}
 	now := time.Now().UTC()
 	sess := &Session{
-		ID:           sessionID,
-		NodeID:       m.cfg.NodeID,
-		Key:          append([]byte(nil), key.Transport...),
-		ProtoVersion: NegotiateWSFrameProtocol(protoVersion),
-		CreatedAt:    now,
-		LastSeenAt:   now,
+		ID:         sessionID,
+		NodeID:     m.cfg.NodeID,
+		Key:        append([]byte(nil), key.Transport...),
+		CreatedAt:  now,
+		LastSeenAt: now,
 	}
 	m.mu.Lock()
 	if previousID := m.clientIDs[clientID]; previousID != "" {
@@ -201,12 +193,11 @@ func cloneSession(sess *Session) *Session {
 		return nil
 	}
 	return &Session{
-		ID:           sess.ID,
-		NodeID:       sess.NodeID,
-		Key:          append([]byte(nil), sess.Key...),
-		ProtoVersion: sess.ProtoVersion,
-		CreatedAt:    sess.CreatedAt,
-		LastSeenAt:   sess.LastSeenAt,
+		ID:         sess.ID,
+		NodeID:     sess.NodeID,
+		Key:        append([]byte(nil), sess.Key...),
+		CreatedAt:  sess.CreatedAt,
+		LastSeenAt: sess.LastSeenAt,
 	}
 }
 

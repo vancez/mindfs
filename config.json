@@ -10,5 +10,6 @@
   "cert": "",
   "key": "",
   "agent-config": "",
-  "remote-agents": false
+  "remote-agents": false,
+  "gzip-static": false
 }

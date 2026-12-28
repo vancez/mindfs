@@ -5,10 +5,13 @@ import {
   decryptBufferedStream,
   decryptResponseToBlob,
   E2EE_STREAM_CHUNK_SIZE,
+  E2EE_STREAM_FLAG_COMPRESSED,
+  E2EE_STREAM_FLAG_FINAL,
   E2EE_STREAM_MAGIC,
   E2EE_STREAM_PURPOSE_DOWNLOAD,
   E2EE_STREAM_PURPOSE_UPLOAD,
   encryptedStreamSize,
+  isCompressibleFile,
   StreamDecryptor,
   StreamEncryptor,
 } from "../src/services/e2eeStream.ts";
@@ -24,6 +27,7 @@ async function encryptStream(plaintext, options = {}) {
     options.purpose || E2EE_STREAM_PURPOSE_UPLOAD,
     options.nonce || nonce,
     (frame) => frames.push(frame.slice()),
+    { compress: options.compress ?? false },
   );
   const chunkSize = options.writeChunkSize || 0;
   if (chunkSize > 0) {
@@ -90,43 +94,55 @@ function frameBytes(ciphertext, frame) {
 }
 
 const sizes = [0, 1, E2EE_STREAM_CHUNK_SIZE - 1, E2EE_STREAM_CHUNK_SIZE, E2EE_STREAM_CHUNK_SIZE + 1, 2 * E2EE_STREAM_CHUNK_SIZE + 7];
-for (const size of sizes) {
-  const plaintext = new Uint8Array(size);
-  for (let i = 0; i < size; i += 1) {
-    plaintext[i] = (i * 31 + 7) & 0xff;
+for (const compress of [false, true]) {
+  for (const size of sizes) {
+    const plaintext = new Uint8Array(size);
+    for (let i = 0; i < size; i += 1) {
+      plaintext[i] = (i * 31 + 7) & 0xff;
+    }
+    const ciphertext = await encryptStream(plaintext, { writeChunkSize: 100003, compress });
+    if (!compress) {
+      assert.equal(ciphertext.length, encryptedStreamSize(size), `ciphertext size for ${size}`);
+    } else if (size >= E2EE_STREAM_CHUNK_SIZE) {
+      assert.ok(ciphertext.length < size / 4, `compressed stream should shrink significantly for ${size}`);
+    }
+    const decrypted = await decryptStream(ciphertext);
+    assert.equal(decrypted.length, plaintext.length, `decrypted length for ${size}`);
+    assert.deepEqual(decrypted, plaintext, `round trip for ${size} (compress=${compress})`);
   }
-  const ciphertext = await encryptStream(plaintext, { writeChunkSize: 100003 });
-  assert.equal(ciphertext.length, encryptedStreamSize(size), `ciphertext size for ${size}`);
-  const decrypted = await decryptStream(ciphertext);
-  assert.equal(decrypted.length, plaintext.length, `decrypted length for ${size}`);
-  assert.deepEqual(decrypted, plaintext, `round trip for ${size}`);
 }
 
-const exact = await encryptStream(new Uint8Array(E2EE_STREAM_CHUNK_SIZE));
+const exact = await encryptStream(new Uint8Array(E2EE_STREAM_CHUNK_SIZE), { compress: false });
 const exactFrames = splitFrames(exact);
 assert.equal(exactFrames.length, 2, "exact chunk emits a trailing empty final frame");
 assert.equal(exactFrames[0].flags, 0);
 assert.equal(exactFrames[0].length, E2EE_STREAM_CHUNK_SIZE + 16);
-assert.equal(exactFrames[1].flags, 1);
+assert.equal(exactFrames[1].flags, E2EE_STREAM_FLAG_FINAL);
 assert.equal(exactFrames[1].length, 16);
 
-const empty = await encryptStream(new Uint8Array(0));
+const compressedExact = await encryptStream(new Uint8Array(E2EE_STREAM_CHUNK_SIZE), { compress: true });
+const compressedFrames = splitFrames(compressedExact);
+assert.equal(compressedFrames.length, 2);
+assert.equal(compressedFrames[0].flags, E2EE_STREAM_FLAG_COMPRESSED);
+assert.ok(compressedFrames[0].length < E2EE_STREAM_CHUNK_SIZE / 20);
+
+const empty = await encryptStream(new Uint8Array(0), { compress: true });
 const emptyFrames = splitFrames(empty);
 assert.equal(emptyFrames.length, 1);
-assert.equal(emptyFrames[0].flags, 1);
+assert.equal(emptyFrames[0].flags, E2EE_STREAM_FLAG_FINAL);
 assert.equal(emptyFrames[0].length, 16);
 
 assert.equal(
-  new TextDecoder().decode(buildStreamAAD(E2EE_STREAM_PURPOSE_DOWNLOAD, nonce, 0, false)),
-  `mindfs-stream-v1\x1f${E2EE_STREAM_PURPOSE_DOWNLOAD}\x1f${nonce}\x1f0\x1f0`,
+  new TextDecoder().decode(buildStreamAAD(E2EE_STREAM_PURPOSE_DOWNLOAD, nonce, 0, 0)),
+  `mindfs-stream-v2\x1f${E2EE_STREAM_PURPOSE_DOWNLOAD}\x1f${nonce}\x1f0\x1f0`,
 );
 assert.equal(
-  new TextDecoder().decode(buildStreamAAD(E2EE_STREAM_PURPOSE_DOWNLOAD, nonce, 2, true)),
-  `mindfs-stream-v1\x1f${E2EE_STREAM_PURPOSE_DOWNLOAD}\x1f${nonce}\x1f2\x1f1`,
+  new TextDecoder().decode(buildStreamAAD(E2EE_STREAM_PURPOSE_DOWNLOAD, nonce, 2, E2EE_STREAM_FLAG_FINAL | E2EE_STREAM_FLAG_COMPRESSED)),
+  `mindfs-stream-v2\x1f${E2EE_STREAM_PURPOSE_DOWNLOAD}\x1f${nonce}\x1f2\x1f3`,
 );
 
 const plaintext = new TextEncoder().encode("stream integrity payload ".repeat(90000));
-const ciphertext = await encryptStream(plaintext);
+const ciphertext = await encryptStream(plaintext, { compress: true });
 const frames = splitFrames(ciphertext);
 
 async function assertRejects(name, data, options = {}) {
@@ -142,8 +158,12 @@ magicTampered[0] ^= 0xff;
 await assertRejects("magic tamper", magicTampered);
 
 const flagsTampered = ciphertext.slice();
-flagsTampered[frames[0].start + 4] ^= 1;
-await assertRejects("flags tamper", flagsTampered);
+flagsTampered[frames[0].start + 4] ^= E2EE_STREAM_FLAG_FINAL;
+await assertRejects("final flag tamper", flagsTampered);
+
+const compFlagTampered = ciphertext.slice();
+compFlagTampered[frames[0].start + 4] ^= E2EE_STREAM_FLAG_COMPRESSED;
+await assertRejects("compressed flag tamper", compFlagTampered);
 
 const cipherTampered = ciphertext.slice();
 cipherTampered[frames[0].start + 17] ^= 0xff;
@@ -186,16 +206,15 @@ await assertRejects("wrong key", ciphertext, { key: wrongKey });
 const buffered = await decryptBufferedStream(ciphertext, key, E2EE_STREAM_PURPOSE_UPLOAD, nonce);
 assert.deepEqual(buffered, plaintext);
 
-const goFixture = new Uint8Array(Buffer.from(
-  "TUZTQzEAAAAtAeNNNW5oWw2pH9QhsNieH/9EKohOLIMoP+5uBTp/C3fr+gqflkgyplWh7+EYwErxIyFr0J7xT/3yvA==",
-  "base64",
-));
-const goPlaintext = await decryptStream(goFixture);
-assert.equal(new TextDecoder().decode(goPlaintext), "cross-language stream fixture");
-
 const response = new Response(ciphertext, { headers: { "Content-Type": "application/octet-stream" } });
-const blob = await decryptResponseToBlob(response, key, E2EE_STREAM_PURPOSE_UPLOAD, nonce, "image/png");
-assert.equal(blob.type, "image/png");
+const blob = await decryptResponseToBlob(response, key, E2EE_STREAM_PURPOSE_UPLOAD, nonce, "text/plain");
+assert.equal(blob.type, "text/plain");
 assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), plaintext);
+
+assert.equal(isCompressibleFile("text/plain", "notes.txt"), true);
+assert.equal(isCompressibleFile("application/json", "data.json"), true);
+assert.equal(isCompressibleFile("image/png", "photo.png"), false);
+assert.equal(isCompressibleFile("video/mp4", "clip.mp4"), false);
+assert.equal(isCompressibleFile("application/zip", "archive.zip"), false);
 
 console.log("e2ee stream tests passed");

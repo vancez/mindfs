@@ -44,6 +44,7 @@ type StartOptions struct {
 	WebPushEnabled  bool
 	NotifyScript    string
 	UITitle         string
+	GzipStatic      bool
 	UseTLS          bool
 	CertFile        string
 	KeyFile         string
@@ -176,6 +177,7 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 	httpHandler := &api.HTTPHandler{
 		AppContext: services,
 		StaticDir:  resolveStaticDir(),
+		GzipStatic: opts.GzipStatic,
 		Version:    opts.Version,
 		UITitle:    opts.UITitle,
 	}

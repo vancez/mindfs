@@ -46,6 +46,8 @@ import (
 type HTTPHandler struct {
 	AppContext     *AppContext
 	StaticDir      string
+	GzipStatic     bool
+	staticGzip     staticGzipCache
 	Version        string
 	LocalCLIToken  string
 	pairingLimiter pairingLimiter
@@ -83,8 +85,9 @@ const (
 	e2eeProofHeaderName   = "X-MindFS-Proof"
 	e2eeTSHeaderName      = "X-MindFS-TS"
 	e2eeNonceHeaderName   = "X-MindFS-Nonce"
-	e2eeStreamHeaderName  = "X-MindFS-E2EE-Stream"
-	e2eeMetaHeaderName    = "X-MindFS-E2EE-Meta"
+	e2eeStreamHeaderName      = "X-MindFS-E2EE-Stream"
+	e2eeMetaHeaderName        = "X-MindFS-E2EE-Meta"
+	e2eeContentTypeHeaderName = "X-MindFS-E2EE-Content-Type"
 	e2eeStreamUpload      = "upload"
 	e2eeStreamDownload    = "download"
 	localCLIHeaderName    = "X-MindFS-Local-CLI-Token"
@@ -182,15 +185,26 @@ func requestProofPath(r *http.Request) string {
 	return path + "?" + proofQuery
 }
 
-func writeProtectedJSON(w http.ResponseWriter, status int, key, aad []byte, value any) error {
-	envelope, err := e2ee.EncryptJSONWithAAD(key, aad, value)
+func writeProtectedBytes(w http.ResponseWriter, status int, key, aad, plaintext []byte) error {
+	packet, err := e2ee.SealBytes(key, aad, plaintext)
 	if err != nil {
 		return err
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set(e2eeHeaderName, "1")
+	w.Header().Set("Content-Length", strconv.Itoa(len(packet)))
 	w.WriteHeader(status)
-	return json.NewEncoder(w).Encode(envelope)
+	_, err = w.Write(packet)
+	return err
+}
+
+func writeProtectedJSON(w http.ResponseWriter, status int, key, aad []byte, value any) error {
+	plaintext, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return writeProtectedBytes(w, status, key, aad, plaintext)
 }
 
 func (w *protectedResponseWriter) Header() http.Header {
@@ -230,12 +244,12 @@ func (h *HTTPHandler) protectedEndpoint(next http.HandlerFunc) http.HandlerFunc 
 		}
 		proofPath := requestProofPath(r)
 		if r.Body != nil && r.ContentLength != 0 && r.Method != http.MethodGet && r.Method != http.MethodHead {
-			var envelope e2ee.CipherEnvelope
-			if err := json.NewDecoder(io.LimitReader(r.Body, maxJSONRequestBytes)).Decode(&envelope); err != nil {
+			packet, err := io.ReadAll(io.LimitReader(r.Body, maxJSONRequestBytes+1))
+			if err != nil || len(packet) > maxJSONRequestBytes {
 				respondError(w, http.StatusBadRequest, errInvalidRequest("invalid protected payload"))
 				return
 			}
-			plaintext, err := e2ee.DecryptBytesWithAAD(sess.Key, e2ee.RequestEnvelopeAAD(r.Method, proofPath, requestNonce), &envelope)
+			plaintext, err := e2ee.OpenBytes(sess.Key, e2ee.RequestEnvelopeAAD(r.Method, proofPath, requestNonce), packet, maxJSONRequestBytes)
 			if err != nil {
 				respondError(w, http.StatusBadRequest, errInvalidRequest("e2ee_proof_invalid"))
 				return
@@ -252,12 +266,12 @@ func (h *HTTPHandler) protectedEndpoint(next http.HandlerFunc) http.HandlerFunc 
 			w.WriteHeader(recorder.status)
 			return
 		}
-		var payload any
-		if err := json.Unmarshal(recorder.body.Bytes(), &payload); err != nil {
-			respondError(w, http.StatusServiceUnavailable, err)
+		rawBody := recorder.body.Bytes()
+		if !json.Valid(rawBody) {
+			respondError(w, http.StatusServiceUnavailable, errors.New("invalid protected json response"))
 			return
 		}
-		if err := writeProtectedJSON(w, recorder.status, sess.Key, e2ee.ResponseEnvelopeAAD(r.Method, proofPath, requestNonce), payload); err != nil {
+		if err := writeProtectedBytes(w, recorder.status, sess.Key, e2ee.ResponseEnvelopeAAD(r.Method, proofPath, requestNonce), rawBody); err != nil {
 			respondError(w, http.StatusServiceUnavailable, err)
 			return
 		}
@@ -1966,10 +1980,10 @@ func (h *HTTPHandler) serveStaticAsset(w http.ResponseWriter, r *http.Request) b
 			return true
 		}
 		if h.shouldRewriteRelayedAssets(r) && shouldRewriteRelayedStaticAsset(cleanPath) {
-			serveRewrittenStaticAsset(w, r, assetPath)
+			h.serveRewrittenStaticAsset(w, r, assetPath)
 			return true
 		}
-		http.ServeFile(w, r, assetPath)
+		h.serveStaticFile(w, r, cleanPath, assetPath, info)
 		return true
 	}
 
@@ -1991,23 +2005,19 @@ func (h *HTTPHandler) serveStaticAsset(w http.ResponseWriter, r *http.Request) b
 func (h *HTTPHandler) serveFrontendIndex(w http.ResponseWriter, r *http.Request, staticDir, indexPath string) {
 	content, err := os.ReadFile(indexPath)
 	if err != nil {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(h.applyUITitle([]byte(renderFallbackFrontend(indexHTML, frontendAssetMissingNotice(r.URL.Path)))))
+		h.writeStaticBytes(w, r, "text/html; charset=utf-8", h.applyUITitle([]byte(renderFallbackFrontend(indexHTML, frontendAssetMissingNotice(r.URL.Path)))))
 		return
 	}
 	if missing := missingFrontendIndexResource(staticDir, content); missing != "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(h.applyUITitle([]byte(renderFallbackFrontend(indexHTML, frontendAssetMissingNotice(missing)))))
+		h.writeStaticBytes(w, r, "text/html; charset=utf-8", h.applyUITitle([]byte(renderFallbackFrontend(indexHTML, frontendAssetMissingNotice(missing)))))
 		return
 	}
 	content = h.applyUITitle(content)
 	if h.shouldRewriteRelayedAssets(r) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write([]byte(rewriteRelayedFrontendContent(string(content))))
+		h.writeStaticBytes(w, r, "text/html; charset=utf-8", []byte(rewriteRelayedFrontendContent(string(content))))
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(content)
+	h.writeStaticBytes(w, r, "text/html; charset=utf-8", content)
 }
 
 // applyUITitle swaps the page <title> for the -title flag (e.g. MindFS-TX) so
@@ -2138,19 +2148,20 @@ func rewriteRelayedFrontendContent(content string) string {
 	return strings.ReplaceAll(content, "./assets/", "/mindfs-assets/")
 }
 
-func serveRewrittenStaticAsset(w http.ResponseWriter, r *http.Request, assetPath string) {
+func (h *HTTPHandler) serveRewrittenStaticAsset(w http.ResponseWriter, r *http.Request, assetPath string) {
 	content, err := os.ReadFile(assetPath)
 	if err != nil {
 		http.ServeFile(w, r, assetPath)
 		return
 	}
+	contentType := ""
 	switch filepath.Base(assetPath) {
 	case "index.html":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		contentType = "text/html; charset=utf-8"
 	case "service-worker.js":
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		contentType = "text/javascript; charset=utf-8"
 	}
-	w.Write([]byte(rewriteRelayedFrontendContent(string(content))))
+	h.writeStaticBytes(w, r, contentType, []byte(rewriteRelayedFrontendContent(string(content))))
 }
 
 func pathForStaticAsset(requestPath string) string {
@@ -2240,17 +2251,18 @@ func (h *HTTPHandler) handleFile(w http.ResponseWriter, r *http.Request) {
 			mimeType = "application/octet-stream"
 		}
 		if proofSession != nil {
-			stream, err := e2ee.NewStreamWriter(w, proofSession.Key, e2ee.StreamPurposeDownload, requestNonce)
+			compress := rawOut.Info.Size() >= e2ee.PacketCompressMinBytes && e2ee.IsCompressibleFile(mimeType, rawOut.RelPath)
+			stream, err := e2ee.NewStreamWriter(w, proofSession.Key, e2ee.StreamPurposeDownload, requestNonce, compress)
 			if err != nil {
 				respondError(w, http.StatusServiceUnavailable, err)
 				return
 			}
-			contentLength := strconv.FormatInt(e2ee.EncryptedStreamLength(rawOut.Info.Size()), 10)
 			contentDisposition := ""
 			if r.URL.Query().Get("download") == "1" {
 				contentDisposition = fmt.Sprintf("attachment; filename=%q", filepath.Base(rawOut.RelPath))
 			}
-			w.Header().Set("Content-Type", mimeType)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set(e2eeContentTypeHeaderName, mimeType)
 			w.Header().Set(e2eeStreamHeaderName, e2eeStreamDownload)
 			w.Header().Set(e2eeMetaHeaderName, e2ee.BuildStreamMetadataProof(
 				proofSession.Key,
@@ -2258,12 +2270,13 @@ func (h *HTTPHandler) handleFile(w http.ResponseWriter, r *http.Request) {
 				requestProofPath(r),
 				requestNonce,
 				mimeType,
-				contentLength,
 				contentDisposition,
 				e2eeStreamDownload,
 			))
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Length", contentLength)
+			w.Header().Set("Cache-Control", "no-store, no-transform")
+			if !compress {
+				w.Header().Set("Content-Length", strconv.FormatInt(e2ee.EncryptedStreamLength(rawOut.Info.Size()), 10))
+			}
 			if contentDisposition != "" {
 				w.Header().Set("Content-Disposition", contentDisposition)
 			}
@@ -3151,17 +3164,11 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, errInvalidRequest("e2ee_proof_invalid"))
 		return
 	}
-	requestedProto := req.ProtoVersion
-	if requestedProto < 0 {
-		requestedProto = 0
+	if req.ProtoVersion != e2ee.ProtocolVersion {
+		respondError(w, http.StatusBadRequest, errInvalidRequest("e2ee_proto_version_unsupported"))
+		return
 	}
-	negotiatedProto := e2ee.NegotiateWSFrameProtocol(requestedProto)
-	var expectedProof string
-	if requestedProto >= e2ee.WSFrameProtocolVersionV2 {
-		expectedProof = e2ee.BuildOpenProofV2(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce, requestedProto)
-	} else {
-		expectedProof = e2ee.BuildOpenProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce)
-	}
+	expectedProof := e2ee.BuildOpenProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce, req.ProtoVersion)
 	if !e2ee.VerifyProof(expectedProof, req.Proof) {
 		respondError(w, http.StatusForbidden, errInvalidRequest("e2ee_proof_invalid"))
 		return
@@ -3187,22 +3194,17 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if _, err := manager.OpenSessionForClientWithProtocol(req.ClientID, derived, negotiatedProto); err != nil {
+	if _, err := manager.OpenSessionForClient(req.ClientID, derived); err != nil {
 		respondError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	var serverProof string
-	if negotiatedProto >= e2ee.WSFrameProtocolVersionV2 {
-		serverProof = e2ee.BuildAcceptProofV2(manager.PairingSecret(), req.NodeID, req.ClientEphPK, nodeEphPK, req.ClientNonce, serverNonce, negotiatedProto)
-	} else {
-		serverProof = e2ee.BuildAcceptProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, nodeEphPK, req.ClientNonce, serverNonce)
-	}
+	serverProof := e2ee.BuildAcceptProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, nodeEphPK, req.ClientNonce, serverNonce, e2ee.ProtocolVersion)
 	respondJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"node_eph_pk":   nodeEphPK,
 		"server_nonce":  serverNonce,
 		"server_proof":  serverProof,
-		"proto_version": negotiatedProto,
+		"proto_version": e2ee.ProtocolVersion,
 	})
 }
 

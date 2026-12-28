@@ -113,6 +113,7 @@ func main() {
 	tlsFlag := flag.Bool("tls", false, "enable HTTPS (auto-generates self-signed cert if -cert/-key not provided)")
 	certFlag := flag.String("cert", "", "TLS certificate file (PEM); auto-generated if empty with -tls")
 	keyFlag := flag.String("key", "", "TLS private key file (PEM); auto-generated if empty with -tls")
+	gzipStaticFlag := flag.Bool("gzip-static", false, "enable built-in gzip compression for static web assets (useful without a reverse proxy)")
 	_ = flag.CommandLine.Parse(normalizeTaskRootFirstArgs(os.Args[1:]))
 	if *orchestrationHelp {
 		fmt.Print(taskCLIHelp)
@@ -124,7 +125,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
-	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, e2eeFlag, webPushFlag, noBrowserFlag, foreground, bindRelay, tlsFlag, certFlag, keyFlag, agentConfigFlag, remoteAgentsFlag, notifyScriptFlag)
+	applyStartupConfig(startupCfg, explicitFlags, addr, noRelayer, e2eeFlag, webPushFlag, noBrowserFlag, foreground, bindRelay, tlsFlag, certFlag, keyFlag, agentConfigFlag, remoteAgentsFlag, notifyScriptFlag, gzipStaticFlag)
 	internalAutoStart := autoStartBoot || *internalAutoStartFlag
 	if internalAutoStart {
 		*foreground = true
@@ -297,6 +298,7 @@ func main() {
 				*agentConfigFlag,
 				*remoteAgentsFlag,
 				*notifyScriptFlag,
+				*gzipStaticFlag,
 			)
 			if _, err := configureAutoStart(logPath, autoArgs); err != nil {
 				fmt.Fprintf(os.Stderr, "mindfs autostart warning: %v\n", err)
@@ -418,6 +420,7 @@ func main() {
 			WebPushEnabled:  *webPushFlag,
 			NotifyScript:    *notifyScriptFlag,
 			UITitle:         *uiTitle,
+			GzipStatic:      *gzipStaticFlag,
 			UseTLS:          *tlsFlag,
 			CertFile:        resolvedCert,
 			KeyFile:         resolvedKey,
@@ -546,6 +549,8 @@ type startupConfig struct {
 	RemoteAgents     *bool   `json:"remoteAgents"`
 	RemoteAgentsFlag *bool   `json:"remote-agents"`
 	NotifyScript     *string `json:"notify-script"`
+	GzipStatic       *bool   `json:"gzipStatic"`
+	GzipStaticFlag   *bool   `json:"gzip-static"`
 }
 
 func loadStartupConfig(path string) (startupConfig, error) {
@@ -588,6 +593,7 @@ func applyStartupConfig(
 	agentConfig *string,
 	remoteAgents *bool,
 	notifyScript *string,
+	gzipStatic *bool,
 ) {
 	if cfg.Addr != nil && !explicit["addr"] {
 		*addr = strings.TrimSpace(*cfg.Addr)
@@ -627,6 +633,9 @@ func applyStartupConfig(
 	}
 	if cfg.NotifyScript != nil && !explicit["notify-script"] {
 		*notifyScript = strings.TrimSpace(*cfg.NotifyScript)
+	}
+	if value := firstBool(cfg.GzipStatic, cfg.GzipStaticFlag); value != nil && !explicit["gzip-static"] {
+		*gzipStatic = *value
 	}
 }
 

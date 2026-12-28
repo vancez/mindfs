@@ -1,27 +1,88 @@
+import {
+  compressZlib,
+  decompressZlib,
+  E2EE_PACKET_COMPRESS_MIN_BYTES,
+} from "./e2eePacket.ts";
+
 const textEncoder = new TextEncoder();
 
-export const E2EE_STREAM_MAGIC = textEncoder.encode("MFSC1");
+export const E2EE_STREAM_MAGIC = textEncoder.encode("MFSC2");
 export const E2EE_STREAM_CHUNK_SIZE = 1 << 20;
 export const E2EE_STREAM_MARKER_HEADER = "X-MindFS-E2EE-Stream";
 export const E2EE_STREAM_MARKER_UPLOAD = "upload";
 export const E2EE_STREAM_MARKER_DOWNLOAD = "download";
 export const E2EE_STREAM_META_HEADER = "X-MindFS-E2EE-Meta";
+export const E2EE_STREAM_CONTENT_TYPE_HEADER = "X-MindFS-E2EE-Content-Type";
 export const E2EE_STREAM_PURPOSE_UPLOAD = "upload";
 export const E2EE_STREAM_PURPOSE_DOWNLOAD = "download";
 
 const FRAME_HEADER_SIZE = 4 + 1 + 12;
 const TAG_SIZE = 16;
 const MAX_CIPHERTEXT_SIZE = E2EE_STREAM_CHUNK_SIZE + TAG_SIZE;
-const FINAL_FLAG = 1;
+export const E2EE_STREAM_FLAG_FINAL = 1 << 0;
+export const E2EE_STREAM_FLAG_COMPRESSED = 1 << 1;
+const KNOWN_FLAGS = E2EE_STREAM_FLAG_FINAL | E2EE_STREAM_FLAG_COMPRESSED;
+
+const PRECOMPRESSED_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".heic", ".heif", ".ico",
+  ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".flv", ".ts",
+  ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma",
+  ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".br", ".lz4",
+  ".pdf", ".woff", ".woff2", ".eot",
+  ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".apk", ".jar", ".dmg",
+]);
+
+export function isCompressibleFile(mimeType: string, fileName: string): boolean {
+  const dot = fileName.lastIndexOf(".");
+  if (dot >= 0) {
+    const ext = fileName.slice(dot).toLowerCase();
+    if (PRECOMPRESSED_EXTENSIONS.has(ext)) {
+      return false;
+    }
+  }
+  const baseMIME = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  if (!baseMIME || baseMIME.startsWith("text/")) {
+    return true;
+  }
+  if (
+    baseMIME === "image/svg+xml" ||
+    baseMIME === "application/json" ||
+    baseMIME === "application/javascript" ||
+    baseMIME === "application/ecmascript" ||
+    baseMIME === "application/xml" ||
+    baseMIME === "application/xhtml+xml" ||
+    baseMIME === "application/x-javascript" ||
+    baseMIME === "application/x-sh" ||
+    baseMIME === "application/x-yaml" ||
+    baseMIME === "application/yaml" ||
+    baseMIME === "application/toml" ||
+    baseMIME === "application/sql" ||
+    baseMIME === "application/graphql" ||
+    baseMIME === "application/wasm" ||
+    baseMIME.endsWith("+xml") ||
+    baseMIME.endsWith("+json")
+  ) {
+    return true;
+  }
+  if (
+    baseMIME.startsWith("image/") ||
+    baseMIME.startsWith("video/") ||
+    baseMIME.startsWith("audio/") ||
+    baseMIME.startsWith("font/")
+  ) {
+    return false;
+  }
+  return baseMIME === "application/octet-stream";
+}
 
 export function buildStreamAAD(
   purpose: string,
   requestNonce: string,
   index: number,
-  final: boolean,
+  flags: number,
 ): Uint8Array {
   return textEncoder.encode(
-    `mindfs-stream-v1\x1f${purpose}\x1f${requestNonce}\x1f${index}\x1f${final ? "1" : "0"}`,
+    `mindfs-stream-v2\x1f${purpose}\x1f${requestNonce}\x1f${index}\x1f${flags}`,
   );
 }
 
@@ -47,6 +108,7 @@ export class StreamEncryptor {
   private readonly purpose: string;
   private readonly requestNonce: string;
   private readonly emit: (frame: Uint8Array) => void;
+  private readonly compress: boolean;
   private readonly buffer = new Uint8Array(E2EE_STREAM_CHUNK_SIZE);
   private buffered = 0;
   private index = 0;
@@ -58,11 +120,13 @@ export class StreamEncryptor {
     purpose: string,
     requestNonce: string,
     emit: (frame: Uint8Array) => void,
+    options: { compress?: boolean } = {},
   ) {
     this.key = key;
     this.purpose = purpose;
     this.requestNonce = requestNonce;
     this.emit = emit;
+    this.compress = options.compress !== false;
   }
 
   async write(data: Uint8Array, signal?: AbortSignal): Promise<void> {
@@ -104,8 +168,20 @@ export class StreamEncryptor {
 
   private async flush(final: boolean): Promise<void> {
     const plaintext = this.buffer.slice(0, this.buffered);
+    let flags = final ? E2EE_STREAM_FLAG_FINAL : 0;
+    let payload: Uint8Array = plaintext;
+    if (this.compress && plaintext.byteLength >= E2EE_PACKET_COMPRESS_MIN_BYTES) {
+      const compressed = await compressZlib(plaintext);
+      if (4 + compressed.byteLength < plaintext.byteLength) {
+        flags |= E2EE_STREAM_FLAG_COMPRESSED;
+        const framed = new Uint8Array(4 + compressed.byteLength);
+        new DataView(framed.buffer).setUint32(0, plaintext.byteLength, false);
+        framed.set(compressed, 4);
+        payload = framed;
+      }
+    }
     const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const aad = buildStreamAAD(this.purpose, this.requestNonce, this.index, final);
+    const aad = buildStreamAAD(this.purpose, this.requestNonce, this.index, flags);
     const encrypted = await crypto.subtle.encrypt(
       {
         name: "AES-GCM",
@@ -114,12 +190,12 @@ export class StreamEncryptor {
         tagLength: 128,
       },
       this.key,
-      toArrayBuffer(plaintext),
+      toArrayBuffer(payload),
     );
     const ciphertext = new Uint8Array(encrypted);
     const frame = new Uint8Array(FRAME_HEADER_SIZE + ciphertext.length);
     new DataView(frame.buffer).setUint32(0, ciphertext.length, false);
-    frame[4] = final ? FINAL_FLAG : 0;
+    frame[4] = flags;
     frame.set(nonce, 5);
     frame.set(ciphertext, FRAME_HEADER_SIZE);
     this.emit(frame);
@@ -238,10 +314,11 @@ export class StreamDecryptor {
       const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
       const ciphertextLength = view.getUint32(0, false);
       const flags = header[4];
-      if ((flags & ~FINAL_FLAG) !== 0) {
+      if ((flags & ~KNOWN_FLAGS) !== 0) {
         throw new Error("e2ee_stream_flags");
       }
-      const final = (flags & FINAL_FLAG) !== 0;
+      const final = (flags & E2EE_STREAM_FLAG_FINAL) !== 0;
+      const compressed = (flags & E2EE_STREAM_FLAG_COMPRESSED) !== 0;
       if (ciphertextLength < TAG_SIZE || ciphertextLength > MAX_CIPHERTEXT_SIZE) {
         throw new Error("e2ee_stream_length");
       }
@@ -256,10 +333,10 @@ export class StreamDecryptor {
       if (!ciphertext) {
         throw new Error("e2ee_stream_truncated");
       }
-      const aad = buildStreamAAD(this.purpose, this.requestNonce, this.index, final);
-      let plaintext: Uint8Array;
+      const aad = buildStreamAAD(this.purpose, this.requestNonce, this.index, flags);
+      let payload: Uint8Array;
       try {
-        plaintext = new Uint8Array(await crypto.subtle.decrypt(
+        payload = new Uint8Array(await crypto.subtle.decrypt(
           {
             name: "AES-GCM",
             iv: toArrayBuffer(header.subarray(5, FRAME_HEADER_SIZE)),
@@ -271,6 +348,21 @@ export class StreamDecryptor {
         ));
       } catch {
         throw new Error("e2ee_stream_auth");
+      }
+      let plaintext = payload;
+      if (compressed) {
+        if (payload.byteLength < 4) {
+          throw new Error("e2ee_stream_length");
+        }
+        const expectedLen = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, false);
+        if (expectedLen <= 0 || expectedLen > E2EE_STREAM_CHUNK_SIZE) {
+          throw new Error("e2ee_stream_length");
+        }
+        try {
+          plaintext = await decompressZlib(payload.subarray(4), expectedLen, E2EE_STREAM_CHUNK_SIZE);
+        } catch {
+          throw new Error("e2ee_stream_decompress");
+        }
       }
       this.index += 1;
       out.push(plaintext);

@@ -52,7 +52,8 @@ assert.match(service, /private wsOutboundSeq = 0;/, "outbound frame sequence mus
 assert.match(service, /private wsConnectionNonce = "";/, "connection nonce must reset per socket");
 assert.match(service, /proofParams\.get\("e2ee_nonce"\)/, "frames must bind to the authenticated handshake nonce");
 assert.match(service, /this\.wsConnectionNonce = connectionNonce;/, "each socket must use its own handshake nonce");
-assert.match(service, /decodeWSMessage<any>\(raw, sequence, connectionNonce\)/, "inbound frames must use the expected sequence and connection nonce");
+assert.match(service, /ws\.binaryType = "arraybuffer";/, "WebSocket must request binary arraybuffer frames for E2EE");
+assert.match(service, /decodeWSMessage<any>\(bytes, sequence, connectionNonce\)/, "inbound frames must use the expected sequence and connection nonce");
 assert.match(service, /encodeWSMessage\(message, sequence, connectionNonce\)/, "outbound frames must use the next sequence and connection nonce");
 
 // Request ids sent concurrently must be unique; timestamp-only ids collide in

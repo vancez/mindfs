@@ -1,6 +1,7 @@
 import {
   E2EE_STREAM_CHUNK_SIZE,
   E2EE_STREAM_PURPOSE_UPLOAD,
+  isCompressibleFile,
   StreamEncryptor,
   throwIfAborted,
   toArrayBuffer,
@@ -40,6 +41,7 @@ export async function buildEncryptedUploadBody(input: {
 }): Promise<EncryptedUploadBody> {
   const boundary = createMultipartBoundary();
   const parts: BlobPart[] = [];
+  const shouldCompress = input.files.some((file) => isCompressibleFile(file.type, file.name));
   const encryptor = new StreamEncryptor(
     input.key,
     E2EE_STREAM_PURPOSE_UPLOAD,
@@ -47,6 +49,7 @@ export async function buildEncryptedUploadBody(input: {
     (frame) => {
       parts.push(new Blob([toArrayBuffer(frame)]));
     },
+    { compress: shouldCompress },
   );
   const writeText = async (text: string) => {
     throwIfAborted(input.signal);

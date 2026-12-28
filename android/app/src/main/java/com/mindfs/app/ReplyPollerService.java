@@ -19,9 +19,9 @@ import android.os.VibratorManager;
 import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
-import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -30,6 +30,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
@@ -45,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.InflaterInputStream;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
@@ -325,21 +327,21 @@ public class ReplyPollerService extends Service {
         }
         int status = conn.getResponseCode();
         InputStream stream = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
-        String body = readAll(stream);
+        byte[] rawBody = readAllBytes(stream);
         boolean protectedResponse = "1".equals(safe(conn.getHeaderField(E2EE_HEADER)));
         conn.disconnect();
         if (status < 200 || status >= 300) {
             if (status == 401 && e2eeRequired) {
                 clearE2EESession();
             }
-            throw new IllegalStateException("HTTP " + status + ": " + body);
+            throw new IllegalStateException("HTTP " + status + ": " + new String(rawBody, StandardCharsets.UTF_8));
         }
         if (e2eeRequired && !protectedResponse) {
             throw new IllegalStateException("e2ee_response_unprotected");
         }
-        if (protectedResponse) {
-            body = decryptProtectedBody(body, "GET", proofPath, requestNonce);
-        }
+        String body = protectedResponse
+            ? decryptProtectedBody(rawBody, "GET", proofPath, requestNonce)
+            : new String(rawBody, StandardCharsets.UTF_8);
 
         JSONObject root = new JSONObject(body);
         JSONArray sessions = root.optJSONArray("sessions");
@@ -383,23 +385,72 @@ public class ReplyPollerService extends Service {
             .apply();
     }
 
-    private String decryptProtectedBody(String body, String method, String proofPath, String requestNonce) throws Exception {
+    private static final int E2EE_PACKET_VERSION = 0x01;
+    private static final int E2EE_ENCODING_RAW = 0x00;
+    private static final int E2EE_ENCODING_ZLIB = 0x01;
+    private static final int E2EE_MAX_PLAINTEXT_BYTES = 16 * 1024 * 1024;
+
+    private String decryptProtectedBody(byte[] packet, String method, String proofPath, String requestNonce) throws Exception {
         if (!hasE2EESession()) {
             throw new IllegalStateException("e2ee session missing");
         }
-        JSONObject envelope = new JSONObject(body);
+        if (packet == null || packet.length < 1 + 12 + 16 || (packet[0] & 0xff) != E2EE_PACKET_VERSION) {
+            throw new IllegalStateException("e2ee packet invalid");
+        }
         byte[] key = Base64.decode(e2eeTransportKey, Base64.DEFAULT);
-        byte[] nonce = Base64.decode(envelope.optString("nonce", ""), Base64.DEFAULT);
-        byte[] ciphertext = Base64.decode(envelope.optString("ciphertext", ""), Base64.DEFAULT);
+        byte[] nonce = Arrays.copyOfRange(packet, 1, 13);
+        byte[] ciphertext = Arrays.copyOfRange(packet, 13, packet.length);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
         cipher.updateAAD(envelopeAAD("response", method, proofPath, requestNonce));
-        byte[] plaintext = cipher.doFinal(ciphertext);
+        byte[] inner = cipher.doFinal(ciphertext);
+        byte[] plaintext = decodeInnerPayload(inner);
         return new String(plaintext, StandardCharsets.UTF_8);
     }
 
+    private static byte[] decodeInnerPayload(byte[] inner) throws Exception {
+        if (inner == null || inner.length < 1) {
+            throw new IllegalStateException("e2ee packet invalid");
+        }
+        int encoding = inner[0] & 0xff;
+        if (encoding == E2EE_ENCODING_RAW) {
+            if (inner.length - 1 > E2EE_MAX_PLAINTEXT_BYTES) {
+                throw new IllegalStateException("e2ee plaintext too large");
+            }
+            return Arrays.copyOfRange(inner, 1, inner.length);
+        }
+        if (encoding == E2EE_ENCODING_ZLIB) {
+            if (inner.length < 5) {
+                throw new IllegalStateException("e2ee packet invalid");
+            }
+            long expectedLen = ((long) (inner[1] & 0xff) << 24)
+                | ((long) (inner[2] & 0xff) << 16)
+                | ((long) (inner[3] & 0xff) << 8)
+                | ((long) (inner[4] & 0xff));
+            if (expectedLen < 0 || expectedLen > E2EE_MAX_PLAINTEXT_BYTES) {
+                throw new IllegalStateException("e2ee plaintext too large");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream((int) expectedLen);
+            byte[] buf = new byte[4096];
+            try (InflaterInputStream inflater = new InflaterInputStream(new ByteArrayInputStream(inner, 5, inner.length - 5))) {
+                int read;
+                while ((read = inflater.read(buf)) != -1) {
+                    if (out.size() + read > expectedLen) {
+                        throw new IllegalStateException("e2ee plaintext too large");
+                    }
+                    out.write(buf, 0, read);
+                }
+            }
+            if (out.size() != expectedLen) {
+                throw new IllegalStateException("e2ee packet invalid");
+            }
+            return out.toByteArray();
+        }
+        throw new IllegalStateException("e2ee packet invalid");
+    }
+
     private static byte[] envelopeAAD(String direction, String method, String path, String nonce) {
-        String joined = "mindfs-envelope-v1" + SEP + direction + SEP + method + SEP + path + SEP + nonce;
+        String joined = "mindfs-envelope-v2" + SEP + direction + SEP + method + SEP + path + SEP + nonce;
         return joined.getBytes(StandardCharsets.UTF_8);
     }
 
@@ -965,18 +1016,19 @@ public class ReplyPollerService extends Service {
         return (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
     }
 
-    private static String readAll(InputStream stream) throws Exception {
+    private static byte[] readAllBytes(InputStream stream) throws Exception {
         if (stream == null) {
-            return "";
+            return new byte[0];
         }
-        StringBuilder builder = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                builder.append(line);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        try (InputStream in = stream) {
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                out.write(buf, 0, read);
             }
         }
-        return builder.toString();
+        return out.toByteArray();
     }
 
     private static String safe(String value) {

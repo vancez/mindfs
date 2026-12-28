@@ -52,7 +52,18 @@ assert.equal(
     + `docs\r\n`
     + `--${result.boundary}--\r\n`,
 );
-assert.equal(encrypted.length, encryptedStreamSize(encoder.encode(plaintext).length));
+assert.ok(encrypted.length <= encryptedStreamSize(encoder.encode(plaintext).length));
+
+const bigText = new File([encoder.encode("compressible log line\n".repeat(4000))], "app.log", { type: "text/plain" });
+const bigResult = await buildEncryptedUploadBody({
+  files: [bigText],
+  dir: "logs",
+  key,
+  requestNonce,
+});
+const bigDecrypted = await decryptUpload(bigResult);
+assert.ok(bigDecrypted.encrypted.length < bigText.size / 4, "compressible upload should shrink before encryption");
+assert.ok(bigDecrypted.plaintext.includes("compressible log line\n".repeat(100)));
 
 const empty = new File([], "empty.bin", { type: "" });
 const emptyResult = await buildEncryptedUploadBody({

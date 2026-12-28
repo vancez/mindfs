@@ -3,6 +3,7 @@ import { e2eeService } from "./e2ee";
 import { buildStreamMetadataProof } from "./e2eeProof";
 import {
   decryptResponseToBlob,
+  E2EE_STREAM_CONTENT_TYPE_HEADER,
   E2EE_STREAM_MARKER_DOWNLOAD,
   E2EE_STREAM_MARKER_HEADER,
   E2EE_STREAM_META_HEADER,
@@ -703,8 +704,7 @@ export async function fetchProofProtectedBlob(params: {
     if (response.headers.get(E2EE_STREAM_MARKER_HEADER) !== E2EE_STREAM_MARKER_DOWNLOAD) {
       throw new Error("e2ee_stream_missing");
     }
-    const contentType = response.headers.get("Content-Type") || "";
-    const contentLength = response.headers.get("Content-Length") || "";
+    const contentType = response.headers.get(E2EE_STREAM_CONTENT_TYPE_HEADER) || "";
     const contentDisposition = response.headers.get("Content-Disposition") || "";
     const metadata = response.headers.get(E2EE_STREAM_META_HEADER) || "";
     if (!metadata) {
@@ -716,7 +716,6 @@ export async function fetchProofProtectedBlob(params: {
       proof.context.path,
       proof.context.nonce,
       contentType,
-      contentLength,
       contentDisposition,
       E2EE_STREAM_MARKER_DOWNLOAD,
     );

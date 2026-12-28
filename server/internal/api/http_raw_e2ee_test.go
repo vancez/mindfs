@@ -75,8 +75,11 @@ func TestRawDownloadEncryptedWithE2EE(t *testing.T) {
 	if got := resp.Header().Get(e2eeStreamHeaderName); got != e2eeStreamDownload {
 		t.Fatalf("stream marker = %q", got)
 	}
-	if got := resp.Header().Get("Content-Type"); got != "image/png" {
-		t.Fatalf("content type = %q", got)
+	if got := resp.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("wire content type = %q, want application/octet-stream", got)
+	}
+	if got := resp.Header().Get(e2eeContentTypeHeaderName); got != "image/png" {
+		t.Fatalf("e2ee content type = %q, want image/png", got)
 	}
 	if want := e2ee.EncryptedStreamLength(int64(len(payload))); resp.Header().Get("Content-Length") != fmt.Sprint(want) {
 		t.Fatalf("content length = %q, want %d", resp.Header().Get("Content-Length"), want)
@@ -86,8 +89,7 @@ func TestRawDownloadEncryptedWithE2EE(t *testing.T) {
 		http.MethodGet,
 		target,
 		nonce,
-		resp.Header().Get("Content-Type"),
-		resp.Header().Get("Content-Length"),
+		resp.Header().Get(e2eeContentTypeHeaderName),
 		resp.Header().Get("Content-Disposition"),
 		e2eeStreamDownload,
 	)
@@ -151,5 +153,44 @@ func TestRawDownloadEncryptsEmptyFile(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("decrypted empty file = %d bytes", len(got))
+	}
+}
+
+func TestRawDownloadCompressesTextFilesWithE2EE(t *testing.T) {
+	app, rootID, dir, key := newE2EETestApp(t)
+	payload := bytes.Repeat([]byte("func handler() { return nil }\n"), 4000)
+	if err := os.WriteFile(filepath.Join(dir, "main.txt"), payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := "/api/file?" + url.Values{"root": {rootID}, "path": {"main.txt"}, "raw": {"1"}}.Encode()
+	nonce := testE2EENonce(1)
+	req := newE2EEProofRequest(t, http.MethodGet, target, nil, key, nonce)
+	resp := httptest.NewRecorder()
+	(&HTTPHandler{AppContext: app}).Routes().ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.Code, resp.Body.String())
+	}
+	if got := resp.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("wire content type = %q", got)
+	}
+	if got := resp.Header().Get(e2eeContentTypeHeaderName); !strings.HasPrefix(got, "text/plain") {
+		t.Fatalf("e2ee content type = %q", got)
+	}
+	if resp.Body.Len() >= len(payload)/4 {
+		t.Fatalf("expected compressed stream: wire=%d plain=%d", resp.Body.Len(), len(payload))
+	}
+	reader, err := e2ee.NewStreamReader(bytes.NewReader(resp.Body.Bytes()), key, e2ee.StreamPurposeDownload, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("decrypted text mismatch: got %d bytes, want %d", len(got), len(payload))
 	}
 }

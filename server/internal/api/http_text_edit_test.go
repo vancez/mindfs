@@ -58,17 +58,21 @@ func TestFileEditingHTTPAndEncryption(t *testing.T) {
 				if payload != nil {
 					if encrypted && authorized {
 						nonce = fmt.Sprintf("testnonce%010d", nonceSeq.Add(1))
-						envelope, err := e2ee.EncryptJSONWithAAD(key, e2ee.RequestEnvelopeAAD(method, target, nonce), payload)
+						packet, err := e2ee.SealJSON(key, e2ee.RequestEnvelopeAAD(method, target, nonce), payload)
 						if err != nil {
 							t.Fatal(err)
 						}
-						body, _ = json.Marshal(envelope)
+						body = packet
 					} else {
 						body, _ = json.Marshal(payload)
 					}
 				}
 				req := httptest.NewRequest(method, target, bytes.NewReader(body))
-				req.Header.Set("Content-Type", "application/json")
+				if encrypted && authorized && payload != nil {
+					req.Header.Set("Content-Type", "application/octet-stream")
+				} else {
+					req.Header.Set("Content-Type", "application/json")
+				}
 				if encrypted && authorized {
 					ts := time.Now().UTC().Format(time.RFC3339)
 					if nonce == "" {
@@ -84,11 +88,7 @@ func TestFileEditingHTTPAndEncryption(t *testing.T) {
 				handler.ServeHTTP(response, req)
 				var result map[string]json.RawMessage
 				if response.Header().Get(e2eeHeaderName) == "1" {
-					var envelope e2ee.CipherEnvelope
-					if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
-						t.Fatal(err)
-					}
-					if err := e2ee.DecryptJSONWithAAD(key, e2ee.ResponseEnvelopeAAD(method, target, nonce), &envelope, &result); err != nil {
+					if err := e2ee.OpenJSON(key, e2ee.ResponseEnvelopeAAD(method, target, nonce), response.Body.Bytes(), maxJSONRequestBytes, &result); err != nil {
 						t.Fatal(err)
 					}
 				} else if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {

@@ -618,6 +618,7 @@ class SessionService {
     this.wsReceiveChain = Promise.resolve();
     this.wsSendChain = Promise.resolve();
     const ws = new WebSocket(target);
+    ws.binaryType = "arraybuffer";
     this.openingSocket = false;
     this.openingStartedAt = 0;
     this.socketOpenedAt = 0;
@@ -1105,14 +1106,30 @@ class SessionService {
   }
 
   private async parseWSMessage(raw: unknown, sequence: number, connectionNonce: string): Promise<any | null> {
-    if (typeof raw !== "string") {
-      return null;
+    if (!e2eeService.isRequired()) {
+      if (typeof raw !== "string") {
+        return null;
+      }
+      return JSON.parse(raw);
     }
-    const parsed = JSON.parse(raw);
-    if (!e2eeService.isRequired() || parsed?.type === "e2ee.error") {
-      return parsed;
+    if (typeof raw === "string") {
+      const parsed = JSON.parse(raw);
+      if (parsed?.type === "e2ee.error") {
+        return parsed;
+      }
+      throw new Error("e2ee_frame_invalid");
     }
-    const message = await e2eeService.decodeWSMessage<any>(raw, sequence, connectionNonce);
+    let bytes: Uint8Array;
+    if (raw instanceof ArrayBuffer) {
+      bytes = new Uint8Array(raw);
+    } else if (raw instanceof Uint8Array) {
+      bytes = raw;
+    } else if (typeof Blob !== "undefined" && raw instanceof Blob) {
+      bytes = new Uint8Array(await raw.arrayBuffer());
+    } else {
+      throw new Error("e2ee_frame_invalid");
+    }
+    const message = await e2eeService.decodeWSMessage<any>(bytes, sequence, connectionNonce);
     this.wsInboundSeq += 1;
     return message;
   }

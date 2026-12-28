@@ -224,6 +224,96 @@ mindfs -tls -addr :9000 /path/to/your/project
 mindfs -tls -cert /path/to/cert.pem -key /path/to/key.pem
 ```
 
+#### 反向代理（Nginx / Caddy）
+
+如果通过 Nginx 或 Caddy 提供 HTTPS 入口，MindFS 只需监听本机（默认 `-addr 127.0.0.1:7331`，无需再开 `-tls`）。如果不使用反向代理（例如局域网直连或配合 `-tls` 暴露），可启动时加上 `-gzip-static`（或在 `config.json` 中设置 `"gzip-static": true`），由 MindFS 内置对前端静态资源做 gzip 压缩与内存缓存。
+
+开启 `-e2ee` 后，MindFS 会在应用层**先压缩再加密**，并以 `application/octet-stream`（HTTP）和二进制帧（WebSocket）传输；因此反向代理上的 `gzip`/`zstd` 只对前端静态资源和未加密接口生效，会自动跳过已加密的二进制流量，不会白耗 CPU。
+
+**Caddy（推荐，自动申请 HTTPS 证书，原生支持 WebSocket 与 zstd/gzip）**
+
+```caddyfile
+mindfs.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:7331 {
+        flush_interval -1
+    }
+}
+```
+
+**Nginx**
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name mindfs.example.com;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    # 允许大文件上传，由 MindFS 自行控制限制
+    client_max_body_size 0;
+
+    # 仅压缩前端静态资源和未开启 E2EE 的明文接口；
+    # E2EE 响应与文件流均为 application/octet-stream，不会重复压缩
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types
+        text/plain
+        text/css
+        text/xml
+        application/json
+        application/javascript
+        application/xml
+        image/svg+xml;
+
+    # WebSocket 长连接
+    location /ws {
+        proxy_pass http://127.0.0.1:7331;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # 流式文件下载与上传：关闭缓冲，避免大文件落盘和首字节延迟
+    location ~ ^/api/(file|upload)$ {
+        proxy_pass http://127.0.0.1:7331;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:7331;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+}
+```
+
 MindFS 会自动探测已安装 Agent 的可用性，通常需要大约一分钟。
 
 ### 通过 relayer远程访问
@@ -312,6 +402,7 @@ mindfs -agent-config /path/to/agents.json
 | `-tls` | `false` | 启用 HTTPS。如未指定 `-cert` 和 `-key`，MindFS 会生成并复用本地自签名证书。 |
 | `-cert string` | 空 | TLS 证书文件，PEM 格式。需配合 `-tls` 使用；为空时自动生成。 |
 | `-key string` | 空 | TLS 私钥文件，PEM 格式。需配合 `-tls` 使用；为空时自动生成。 |
+| `-gzip-static` | `false` | 启用内置静态资源 gzip 压缩（带内存缓存），适合不经过 Nginx/Caddy 反向代理直接访问的场景。 |
 
 ---
 

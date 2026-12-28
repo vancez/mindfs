@@ -844,38 +844,11 @@ func TestRequireWSProofAcceptsValidProof(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verifyWSProof() error = %v", err)
 	}
-	if ctx.ProtoVersion != e2ee.WSFrameProtocolVersionV2 || ctx.ConnectionNonce != nonce {
-		t.Fatalf("connection context = %#v, want v2 bound to nonce %q", ctx, nonce)
+	if ctx.ConnectionNonce != nonce {
+		t.Fatalf("connection context = %#v, want nonce %q", ctx, nonce)
 	}
 	if err := handler.requireWSProof(req, clientID); err == nil {
 		t.Fatal("expected replayed nonce to be rejected")
-	}
-}
-
-func TestVerifyWSProofKeepsLegacyProtocolContext(t *testing.T) {
-	clientID := "web-legacy"
-	key := []byte("0123456789abcdef0123456789abcdef")
-	manager := e2ee.NewManager(e2ee.Config{
-		Enabled:       true,
-		NodeID:        "node",
-		PairingSecret: "secret",
-	})
-	if _, err := manager.OpenSessionForClientWithProtocol(clientID, e2ee.DerivedKey{Transport: key}, e2ee.WSFrameProtocolVersionV1); err != nil {
-		t.Fatalf("OpenSessionForClientWithProtocol: %v", err)
-	}
-	handler := &WSHandler{AppContext: &AppContext{E2EE: manager}}
-	ts := time.Now().UTC().Format(time.RFC3339)
-	nonce := "MDEyMzQ1Njc4OWFiY2RlZg"
-	proofPath := "/ws?client_id=" + url.QueryEscape(clientID)
-	proof := e2ee.BuildRequestProof(key, http.MethodGet, proofPath, ts, nonce, clientID)
-	req := httptest.NewRequest(http.MethodGet, proofPath+"&"+wsTSQuery+"="+url.QueryEscape(ts)+"&"+wsNonceQuery+"="+url.QueryEscape(nonce)+"&"+wsProofQuery+"="+url.QueryEscape(proof), nil)
-
-	ctx, err := handler.verifyWSProof(req, clientID)
-	if err != nil {
-		t.Fatalf("verifyWSProof() error = %v", err)
-	}
-	if ctx.ProtoVersion != e2ee.WSFrameProtocolVersionV1 || ctx.ConnectionNonce != "" {
-		t.Fatalf("legacy connection context = %#v, want v1 without a connection nonce", ctx)
 	}
 }
 
@@ -1023,15 +996,14 @@ func TestStreamHubDecryptWSMessageEnforcesSequence(t *testing.T) {
 	conn := &websocket.Conn{}
 	const connectionNonce = "conn-nonce-a"
 	hub.RegisterClient("client-1", conn, e2ee.WSConnectionContext{
-		ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
 		ConnectionNonce: connectionNonce,
 	})
 	payload := []byte(`{"type":"client.focus","payload":{"focused":true}}`)
 	aad := func(sequence uint64) []byte {
-		return e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, connectionNonce, sequence)
+		return e2ee.WSAAD(e2ee.WSFrameClientToServer, connectionNonce, sequence)
 	}
 
-	first, err := e2ee.EncryptBytesWithAAD(key, aad(0), payload)
+	first, err := e2ee.SealBytes(key, aad(0), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1046,7 +1018,7 @@ func TestStreamHubDecryptWSMessageEnforcesSequence(t *testing.T) {
 		t.Fatal("expected the replayed frame to be rejected")
 	}
 
-	second, err := e2ee.EncryptBytesWithAAD(key, aad(1), payload)
+	second, err := e2ee.SealBytes(key, aad(1), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1054,33 +1026,12 @@ func TestStreamHubDecryptWSMessageEnforcesSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outOfOrder, err := e2ee.EncryptBytesWithAAD(key, aad(3), payload)
+	outOfOrder, err := e2ee.SealBytes(key, aad(3), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := hub.DecryptWSMessage(conn, key, outOfOrder); err == nil {
 		t.Fatal("expected an out-of-order frame to be rejected")
-	}
-}
-
-func TestStreamHubDecryptWSMessageKeepsLegacyProtocolCompatibility(t *testing.T) {
-	key := []byte("0123456789abcdef0123456789abcdef")
-	hub := NewStreamHub(nil)
-	conn := &websocket.Conn{}
-	hub.RegisterClient("client-legacy", conn, e2ee.WSConnectionContext{
-		ProtoVersion: e2ee.WSFrameProtocolVersionV1,
-	})
-	payload := []byte(`{"type":"client.focus","payload":{"focused":true}}`)
-	frame, err := e2ee.EncryptBytesWithAAD(key, e2ee.WSAAD(e2ee.WSFrameClientToServer, 0), payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := hub.DecryptWSMessage(conn, key, frame)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(payload) {
-		t.Fatalf("payload = %q", got)
 	}
 }
 
@@ -1090,17 +1041,15 @@ func TestStreamHubDecryptWSMessageRejectsFramesFromOtherConnection(t *testing.T)
 	connA := &websocket.Conn{}
 	connB := &websocket.Conn{}
 	hub.RegisterClient("client-a", connA, e2ee.WSConnectionContext{
-		ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
 		ConnectionNonce: "conn-nonce-a",
 	})
 	hub.RegisterClient("client-b", connB, e2ee.WSConnectionContext{
-		ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
 		ConnectionNonce: "conn-nonce-b",
 	})
 	payload := []byte(`{"type":"client.focus","payload":{"focused":true}}`)
-	frame, err := e2ee.EncryptBytesWithAAD(
+	frame, err := e2ee.SealBytes(
 		key,
-		e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, "conn-nonce-a", 0),
+		e2ee.WSAAD(e2ee.WSFrameClientToServer, "conn-nonce-a", 0),
 		payload,
 	)
 	if err != nil {
@@ -1132,7 +1081,6 @@ func TestStreamHubWriteJSONSequencesFrames(t *testing.T) {
 			return
 		}
 		hub.RegisterClient("client-1", conn, e2ee.WSConnectionContext{
-			ProtoVersion:    e2ee.WSFrameProtocolVersionV2,
 			ConnectionNonce: connectionNonce,
 		})
 		serverConnCh <- conn
@@ -1151,18 +1099,21 @@ func TestStreamHubWriteJSONSequencesFrames(t *testing.T) {
 	serverConn := <-serverConnCh
 
 	first := WSResponse{Type: "test.first", Payload: map[string]any{"n": 1}}
-	second := WSResponse{Type: "test.second", Payload: map[string]any{"n": 2}}
+	second := WSResponse{Type: "test.second", Payload: map[string]any{"n": 2, "text": strings.Repeat("compressible ", 100)}}
 	if err := hub.WriteJSON("client-1", serverConn, first); err != nil {
 		t.Fatal(err)
 	}
-	var firstEnvelope e2ee.CipherEnvelope
-	if err := clientConn.ReadJSON(&firstEnvelope); err != nil {
+	msgType, firstPacket, err := clientConn.ReadMessage()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, "conn-nonce-other", 0), &firstEnvelope); err == nil {
+	if msgType != websocket.BinaryMessage {
+		t.Fatalf("first frame type = %d, want BinaryMessage", msgType)
+	}
+	if _, err := e2ee.OpenBytes(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, "conn-nonce-other", 0), firstPacket, maxJSONRequestBytes); err == nil {
 		t.Fatal("expected a frame bound to another connection nonce to be rejected")
 	}
-	firstPlaintext, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, connectionNonce, 0), &firstEnvelope)
+	firstPlaintext, err := e2ee.OpenBytes(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, connectionNonce, 0), firstPacket, maxJSONRequestBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1172,24 +1123,30 @@ func TestStreamHubWriteJSONSequencesFrames(t *testing.T) {
 	if err := hub.WriteJSON("client-1", serverConn, second); err != nil {
 		t.Fatal(err)
 	}
-	var secondEnvelope e2ee.CipherEnvelope
-	if err := clientConn.ReadJSON(&secondEnvelope); err != nil {
-		t.Fatal(err)
-	}
-	secondPlaintext, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, connectionNonce, 1), &secondEnvelope)
+	msgType, secondPacket, err := clientConn.ReadMessage()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if msgType != websocket.BinaryMessage {
+		t.Fatalf("second frame type = %d, want BinaryMessage", msgType)
+	}
+	secondPlaintext, err := e2ee.OpenBytes(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, connectionNonce, 1), secondPacket, maxJSONRequestBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secondPacket) >= len(secondPlaintext)/3 {
+		t.Fatalf("expected compressed WS frame: wire=%d plain=%d", len(secondPacket), len(secondPlaintext))
 	}
 	if !strings.Contains(string(secondPlaintext), `"test.second"`) {
 		t.Fatalf("second frame = %s", secondPlaintext)
 	}
-	if _, err := e2ee.DecryptBytesWithAAD(key, e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, connectionNonce, 0), &secondEnvelope); err == nil {
+	if _, err := e2ee.OpenBytes(key, e2ee.WSAAD(e2ee.WSFrameServerToClient, connectionNonce, 0), secondPacket, maxJSONRequestBytes); err == nil {
 		t.Fatal("expected a replayed sequence to be rejected")
 	}
 	close(release)
 }
 
-func TestE2EEOpenNegotiatesWSFrameProtocol(t *testing.T) {
+func TestE2EEOpenRequiresCurrentProtocolVersion(t *testing.T) {
 	const secret = "test-secret"
 	const nodeID = "node"
 	_, clientPub, err := e2ee.GenerateECDHKeypair()
@@ -1232,43 +1189,31 @@ func TestE2EEOpenNegotiatesWSFrameProtocol(t *testing.T) {
 		return resp.NodeEphPK, resp.ServerNonce, resp.ServerProof, resp.ProtoVersion
 	}
 
-	rec, manager := open(t, "client-v2", e2ee.WSFrameProtocolVersionV2, e2ee.BuildOpenProofV2(secret, nodeID, clientPub, clientNonce, e2ee.WSFrameProtocolVersionV2))
+	rec, manager := open(t, "client-v3", e2ee.ProtocolVersion, e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce, e2ee.ProtocolVersion))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("v2 open status = %d, body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("v3 open status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	nodeEphPK, serverNonce, serverProof, protoVersion := decode(t, rec)
-	if protoVersion != e2ee.WSFrameProtocolVersionV2 {
-		t.Fatalf("v2 negotiated protocol = %d, want %d", protoVersion, e2ee.WSFrameProtocolVersionV2)
+	if protoVersion != e2ee.ProtocolVersion {
+		t.Fatalf("protocol = %d, want %d", protoVersion, e2ee.ProtocolVersion)
 	}
-	if want := e2ee.BuildAcceptProofV2(secret, nodeID, clientPub, nodeEphPK, clientNonce, serverNonce, e2ee.WSFrameProtocolVersionV2); serverProof != want {
-		t.Fatalf("v2 server proof = %q, want %q", serverProof, want)
+	if want := e2ee.BuildAcceptProof(secret, nodeID, clientPub, nodeEphPK, clientNonce, serverNonce, e2ee.ProtocolVersion); serverProof != want {
+		t.Fatalf("server proof = %q, want %q", serverProof, want)
 	}
-	if sess, sessErr := manager.SessionForClient("client-v2"); sessErr != nil || sess.ProtoVersion != e2ee.WSFrameProtocolVersionV2 {
-		t.Fatalf("v2 session = %#v, %v", sess, sessErr)
-	}
-
-	rec, manager = open(t, "client-v1", e2ee.WSFrameProtocolVersionV1, e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("v1 open status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	nodeEphPK, serverNonce, serverProof, protoVersion = decode(t, rec)
-	if protoVersion != e2ee.WSFrameProtocolVersionV1 {
-		t.Fatalf("legacy negotiated protocol = %d, want %d", protoVersion, e2ee.WSFrameProtocolVersionV1)
-	}
-	if want := e2ee.BuildAcceptProof(secret, nodeID, clientPub, nodeEphPK, clientNonce, serverNonce); serverProof != want {
-		t.Fatalf("legacy server proof = %q, want %q", serverProof, want)
-	}
-	if sess, sessErr := manager.SessionForClient("client-v1"); sessErr != nil || sess.ProtoVersion != e2ee.WSFrameProtocolVersionV1 {
-		t.Fatalf("legacy session = %#v, %v", sess, sessErr)
+	if sess, sessErr := manager.SessionForClient("client-v3"); sessErr != nil || sess == nil {
+		t.Fatalf("v3 session = %#v, %v", sess, sessErr)
 	}
 
-	rec, _ = open(t, "client-mismatch-v2", e2ee.WSFrameProtocolVersionV2, e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce))
-	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "e2ee_proof_invalid") {
-		t.Fatalf("v2 request with legacy proof = %d %s", rec.Code, rec.Body.String())
+	for _, staleVersion := range []int{0, 1, 2, e2ee.ProtocolVersion + 1} {
+		rec, _ = open(t, "client-stale", staleVersion, e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce, staleVersion))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "e2ee_proto_version_unsupported") {
+			t.Fatalf("stale version %d = %d %s", staleVersion, rec.Code, rec.Body.String())
+		}
 	}
-	rec, _ = open(t, "client-mismatch-v1", e2ee.WSFrameProtocolVersionV1, e2ee.BuildOpenProofV2(secret, nodeID, clientPub, clientNonce, e2ee.WSFrameProtocolVersionV2))
+
+	rec, _ = open(t, "client-bad-proof", e2ee.ProtocolVersion, "invalid-proof")
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "e2ee_proof_invalid") {
-		t.Fatalf("legacy request with v2 proof = %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("bad proof = %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -1276,7 +1221,7 @@ func TestWSServeHTTPRejectsFrameReplayedAcrossConnections(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	manager := e2ee.NewManager(e2ee.Config{Enabled: true, NodeID: "node", PairingSecret: "secret"})
 	clientID := "web-replay"
-	if _, err := manager.OpenSessionForClientWithProtocol(clientID, e2ee.DerivedKey{Transport: key}, e2ee.WSFrameProtocolVersionV2); err != nil {
+	if _, err := manager.OpenSessionForClient(clientID, e2ee.DerivedKey{Transport: key}); err != nil {
 		t.Fatal(err)
 	}
 	app := &AppContext{E2EE: manager}
@@ -1306,15 +1251,15 @@ func TestWSServeHTTPRejectsFrameReplayedAcrossConnections(t *testing.T) {
 	const nonce1 = "AAAAAAAAAAAAAAAAAAAAAA"
 	const nonce2 = "BBBBBBBBBBBBBBBBBBBBBB"
 	conn1 := dial(t, nonce1)
-	captured, err := e2ee.EncryptBytesWithAAD(
+	captured, err := e2ee.SealBytes(
 		key,
-		e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, nonce1, 0),
+		e2ee.WSAAD(e2ee.WSFrameClientToServer, nonce1, 0),
 		[]byte(`{"type":"client.focus","payload":{"focused":true}}`),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := conn1.WriteJSON(captured); err != nil {
+	if err := conn1.WriteMessage(websocket.BinaryMessage, captured); err != nil {
 		t.Fatal(err)
 	}
 	hub := app.GetSessionStreamHub()
@@ -1332,7 +1277,7 @@ func TestWSServeHTTPRejectsFrameReplayedAcrossConnections(t *testing.T) {
 	if err := conn2.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if err := conn2.WriteJSON(captured); err != nil {
+	if err := conn2.WriteMessage(websocket.BinaryMessage, captured); err != nil {
 		t.Fatal(err)
 	}
 	var resp WSResponse
@@ -1349,25 +1294,29 @@ func TestWSServeHTTPRejectsFrameReplayedAcrossConnections(t *testing.T) {
 	if err := conn3.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	ping, err := e2ee.EncryptBytesWithAAD(
+	ping, err := e2ee.SealBytes(
 		key,
-		e2ee.WSAADForConnection(e2ee.WSFrameClientToServer, nonce3, 0),
+		e2ee.WSAAD(e2ee.WSFrameClientToServer, nonce3, 0),
 		[]byte(`{"type":"ping","id":"ping-1"}`),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := conn3.WriteJSON(ping); err != nil {
+	if err := conn3.WriteMessage(websocket.BinaryMessage, ping); err != nil {
 		t.Fatal(err)
 	}
-	var pongEnvelope e2ee.CipherEnvelope
-	if err := conn3.ReadJSON(&pongEnvelope); err != nil {
-		t.Fatalf("read pong envelope: %v", err)
+	msgType, pongPacket, err := conn3.ReadMessage()
+	if err != nil {
+		t.Fatalf("read pong frame: %v", err)
 	}
-	pongPlaintext, err := e2ee.DecryptBytesWithAAD(
+	if msgType != websocket.BinaryMessage {
+		t.Fatalf("pong message type = %d, want BinaryMessage", msgType)
+	}
+	pongPlaintext, err := e2ee.OpenBytes(
 		key,
-		e2ee.WSAADForConnection(e2ee.WSFrameServerToClient, nonce3, 0),
-		&pongEnvelope,
+		e2ee.WSAAD(e2ee.WSFrameServerToClient, nonce3, 0),
+		pongPacket,
+		maxJSONRequestBytes,
 	)
 	if err != nil {
 		t.Fatalf("decrypt pong: %v", err)

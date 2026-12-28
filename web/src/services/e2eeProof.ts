@@ -21,9 +21,7 @@ export function encodeBase64Url(bytes: Uint8Array): string {
 export type EnvelopeDirection = "request" | "response";
 export type WSFrameDirection = "c2s" | "s2c";
 
-export const WS_FRAME_PROTOCOL_V1 = 1;
-export const WS_FRAME_PROTOCOL_V2 = 2;
-export const WS_FRAME_PROTOCOL_VERSION = WS_FRAME_PROTOCOL_V2;
+export const E2EE_PROTOCOL_VERSION = 3;
 
 export function buildEnvelopeAAD(
   direction: EnvelopeDirection,
@@ -31,14 +29,10 @@ export function buildEnvelopeAAD(
   path: string,
   nonce: string,
 ): Uint8Array {
-  return textEncoder.encode(["mindfs-envelope-v1", direction, method, path, nonce].join("\x1f"));
+  return textEncoder.encode(["mindfs-envelope-v2", direction, method, path, nonce].join("\x1f"));
 }
 
-export function buildWSAAD(direction: WSFrameDirection, sequence: number): Uint8Array {
-  return textEncoder.encode(["mindfs-ws-frame-v1", direction, String(sequence)].join("\x1f"));
-}
-
-export function buildWSAADForConnection(
+export function buildWSAAD(
   direction: WSFrameDirection,
   connectionNonce: string,
   sequence: number,
@@ -47,20 +41,8 @@ export function buildWSAADForConnection(
     throw new Error("e2ee_ws_nonce_missing");
   }
   return textEncoder.encode(
-    ["mindfs-ws-frame-v2", direction, connectionNonce, String(sequence)].join("\x1f"),
+    ["mindfs-ws-frame-v3", direction, connectionNonce, String(sequence)].join("\x1f"),
   );
-}
-
-export function buildWSAADForProtocol(
-  protoVersion: number,
-  direction: WSFrameDirection,
-  connectionNonce: string,
-  sequence: number,
-): Uint8Array {
-  if (protoVersion >= WS_FRAME_PROTOCOL_V2) {
-    return buildWSAADForConnection(direction, connectionNonce, sequence);
-  }
-  return buildWSAAD(direction, sequence);
 }
 
 export async function buildRequestProof(
@@ -80,16 +62,14 @@ export async function buildStreamMetadataProof(
   path: string,
   nonce: string,
   contentType: string,
-  contentLength: string,
   contentDisposition: string,
   streamMarker: string,
 ): Promise<string> {
-  return buildTransportProof(key, "mindfs-stream-meta-v1", [
+  return buildTransportProof(key, "mindfs-stream-meta-v2", [
     method,
     path,
     nonce,
     contentType,
-    contentLength,
     contentDisposition,
     streamMarker,
   ]);
@@ -113,8 +93,9 @@ async function buildTransportProof(key: Uint8Array, label: string, parts: string
 
 export function encodeBase64(bytes: Uint8Array): string {
   let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
 }

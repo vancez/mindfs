@@ -247,7 +247,7 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
-		_, message, err := conn.ReadMessage()
+		messageType, message, err := conn.ReadMessage()
 		if err != nil {
 			if closeErr, ok := err.(*websocket.CloseError); ok {
 				log.Printf("[ws] read.closed client=%s remote=%s path=%s code=%d text=%q", clientID, r.RemoteAddr, r.URL.Path, closeErr.Code, closeErr.Text)
@@ -262,12 +262,11 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				h.sendE2EEError(conn, "", err.Error())
 				return
 			}
-			var envelope e2ee.CipherEnvelope
-			if err := json.Unmarshal(message, &envelope); err != nil {
-				h.sendE2EEError(conn, "", "e2ee_session_missing")
+			if messageType != websocket.BinaryMessage {
+				h.sendE2EEError(conn, "", "e2ee_proof_invalid")
 				return
 			}
-			message, err = h.AppContext.GetSessionStreamHub().DecryptWSMessage(conn, sess.Key, &envelope)
+			message, err = h.AppContext.GetSessionStreamHub().DecryptWSMessage(conn, sess.Key, message)
 			if err != nil {
 				h.sendE2EEError(conn, "", "e2ee_proof_invalid")
 				return
@@ -326,11 +325,7 @@ func (h *WSHandler) verifyWSProof(r *http.Request, clientID string) (e2ee.WSConn
 	if !manager.ConsumeRequestNonce(sess.ID, nonce) {
 		return e2ee.WSConnectionContext{}, errInvalidRequest("e2ee_proof_replayed")
 	}
-	ctx := e2ee.WSConnectionContext{ProtoVersion: sess.ProtoVersion}
-	if ctx.ProtoVersion >= e2ee.WSFrameProtocolVersionV2 {
-		ctx.ConnectionNonce = nonce
-	}
-	return ctx, nil
+	return e2ee.WSConnectionContext{ConnectionNonce: nonce}, nil
 }
 
 func wsProofPath(r *http.Request) string {

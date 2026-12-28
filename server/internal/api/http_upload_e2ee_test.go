@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -77,7 +76,7 @@ func buildPaddedUpload(t *testing.T, size int) ([]byte, string) {
 func encryptUploadBody(t *testing.T, plaintext, key []byte, nonce string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	writer, err := e2ee.NewStreamWriter(&buf, key, e2ee.StreamPurposeUpload, nonce)
+	writer, err := e2ee.NewStreamWriter(&buf, key, e2ee.StreamPurposeUpload, nonce, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,14 +116,10 @@ func TestUploadEncryptedWithE2EE(t *testing.T) {
 	if resp.Header().Get(e2eeHeaderName) != "1" {
 		t.Fatalf("upload response is not E2EE protected")
 	}
-	var envelope e2ee.CipherEnvelope
-	if err := json.Unmarshal(resp.Body.Bytes(), &envelope); err != nil {
-		t.Fatal(err)
-	}
 	var result struct {
 		Files []usecase.UploadedFile `json:"files"`
 	}
-	if err := e2ee.DecryptJSONWithAAD(key, e2ee.ResponseEnvelopeAAD(http.MethodPost, target, nonce), &envelope, &result); err != nil {
+	if err := e2ee.OpenJSON(key, e2ee.ResponseEnvelopeAAD(http.MethodPost, target, nonce), resp.Body.Bytes(), maxJSONRequestBytes, &result); err != nil {
 		t.Fatal(err)
 	}
 	if len(result.Files) != 1 || result.Files[0].Path != "docs/note.txt" {

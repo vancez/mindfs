@@ -114,24 +114,32 @@ func TestApplyStartupConfigRemoteAgents(t *testing.T) {
 		agentConfig  = ""
 		remoteAgents = false
 		notifyScript = ""
+		gzipStatic   = false
 	)
 
 	applyStartupConfig(
-		startupConfig{RemoteAgentsFlag: &trueVal},
+		startupConfig{RemoteAgentsFlag: &trueVal, GzipStaticFlag: &trueVal},
 		map[string]bool{},
-		&addr, &noRelayer, &e2ee, &webPush, &noBrowser, &foreground, &bindRelay, &tlsFlag, &cert, &key, &agentConfig, &remoteAgents, &notifyScript,
+		&addr, &noRelayer, &e2ee, &webPush, &noBrowser, &foreground, &bindRelay, &tlsFlag, &cert, &key, &agentConfig, &remoteAgents, &notifyScript, &gzipStatic,
 	)
 	if !remoteAgents {
 		t.Fatal("expected remote-agents from startup config to be applied")
 	}
+	if !gzipStatic {
+		t.Fatal("expected gzip-static from startup config to be applied")
+	}
 
 	remoteAgents = false
+	gzipStatic = false
 	applyStartupConfig(
-		startupConfig{RemoteAgentsFlag: &trueVal},
-		map[string]bool{"remote-agents": true},
-		&addr, &noRelayer, &e2ee, &webPush, &noBrowser, &foreground, &bindRelay, &tlsFlag, &cert, &key, &agentConfig, &remoteAgents, &notifyScript,
+		startupConfig{RemoteAgentsFlag: &trueVal, GzipStaticFlag: &trueVal},
+		map[string]bool{"remote-agents": true, "gzip-static": true},
+		&addr, &noRelayer, &e2ee, &webPush, &noBrowser, &foreground, &bindRelay, &tlsFlag, &cert, &key, &agentConfig, &remoteAgents, &notifyScript, &gzipStatic,
 	)
 	if remoteAgents {
 		t.Fatal("explicit remote-agents flag should override startup config")
+	}
+	if gzipStatic {
+		t.Fatal("explicit gzip-static flag should override startup config")
 	}
 }

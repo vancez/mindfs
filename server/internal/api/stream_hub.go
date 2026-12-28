@@ -23,7 +23,6 @@ type wsFrameState struct {
 	mu              sync.Mutex
 	inbound         uint64
 	outbound        uint64
-	protoVersion    int
 	connectionNonce string
 }
 
@@ -304,13 +303,9 @@ func (h *StreamHub) RegisterClient(clientID string, conn *websocket.Conn, contex
 	if blank(clientID) || conn == nil {
 		return nil
 	}
-	frameCtx := e2ee.WSConnectionContext{ProtoVersion: e2ee.WSFrameProtocolVersionV1}
+	var frameCtx e2ee.WSConnectionContext
 	if len(contexts) > 0 {
-		frameCtx = contexts[0]
-		if frameCtx.ProtoVersion <= 0 {
-			frameCtx.ProtoVersion = e2ee.WSFrameProtocolVersionV1
-		}
-		frameCtx.ConnectionNonce = strings.TrimSpace(frameCtx.ConnectionNonce)
+		frameCtx.ConnectionNonce = strings.TrimSpace(contexts[0].ConnectionNonce)
 	}
 	h.mu.Lock()
 	previous := h.clients[clientID]
@@ -320,7 +315,6 @@ func (h *StreamHub) RegisterClient(clientID string, conn *websocket.Conn, contex
 	}
 	if _, ok := h.frameStates[conn]; !ok {
 		h.frameStates[conn] = &wsFrameState{
-			protoVersion:    frameCtx.ProtoVersion,
 			connectionNonce: frameCtx.ConnectionNonce,
 		}
 	}
@@ -1409,15 +1403,14 @@ func (h *StreamHub) WriteJSON(clientID string, conn *websocket.Conn, value any) 
 		state := h.frameState(conn)
 		state.mu.Lock()
 		sequence := state.outbound
-		protoVersion := state.protoVersion
 		connectionNonce := state.connectionNonce
 		state.mu.Unlock()
-		if protoVersion >= e2ee.WSFrameProtocolVersionV2 && connectionNonce == "" {
+		if connectionNonce == "" {
 			return e2ee.ErrStreamInvalid
 		}
-		envelope, err := e2ee.EncryptBytesWithAAD(
+		packet, err := e2ee.SealBytes(
 			sess.Key,
-			e2ee.WSAADForProtocol(protoVersion, e2ee.WSFrameServerToClient, connectionNonce, sequence),
+			e2ee.WSAAD(e2ee.WSFrameServerToClient, connectionNonce, sequence),
 			payload,
 		)
 		if err != nil {
@@ -1428,7 +1421,7 @@ func (h *StreamHub) WriteJSON(clientID string, conn *websocket.Conn, value any) 
 			state.outbound++
 		}
 		state.mu.Unlock()
-		return conn.WriteJSON(envelope)
+		return conn.WriteMessage(websocket.BinaryMessage, packet)
 	}
 	return conn.WriteJSON(value)
 }
@@ -1441,33 +1434,30 @@ func (h *StreamHub) frameState(conn *websocket.Conn) *wsFrameState {
 	}
 	state := h.frameStates[conn]
 	if state == nil {
-		// Unregistered connections default to the current frame protocol with
-		// no connection nonce and therefore fail closed in WriteJSON and
-		// DecryptWSMessage rather than downgrading to legacy framing.
-		state = &wsFrameState{protoVersion: e2ee.WSFrameProtocolVersion}
+		// Unregistered connections have no connection nonce and therefore fail
+		// closed in WriteJSON and DecryptWSMessage.
+		state = &wsFrameState{}
 		h.frameStates[conn] = state
 	}
 	return state
 }
 
-// DecryptWSMessage enforces the per-connection, per-direction frame sequence.
-// For protocol v2 the frame AAD is also bound to the connection's random
-// handshake nonce, so frames from an earlier connection fail authentication
-// even after the sequence restarts at zero.
-func (h *StreamHub) DecryptWSMessage(conn *websocket.Conn, key []byte, envelope *e2ee.CipherEnvelope) ([]byte, error) {
+// DecryptWSMessage enforces the per-connection, per-direction frame sequence
+// and binds every frame AAD to the connection's random handshake nonce.
+func (h *StreamHub) DecryptWSMessage(conn *websocket.Conn, key, packet []byte) ([]byte, error) {
 	state := h.frameState(conn)
 	state.mu.Lock()
 	sequence := state.inbound
-	protoVersion := state.protoVersion
 	connectionNonce := state.connectionNonce
 	state.mu.Unlock()
-	if protoVersion >= e2ee.WSFrameProtocolVersionV2 && connectionNonce == "" {
+	if connectionNonce == "" {
 		return nil, e2ee.ErrStreamInvalid
 	}
-	plaintext, err := e2ee.DecryptBytesWithAAD(
+	plaintext, err := e2ee.OpenBytes(
 		key,
-		e2ee.WSAADForProtocol(protoVersion, e2ee.WSFrameClientToServer, connectionNonce, sequence),
-		envelope,
+		e2ee.WSAAD(e2ee.WSFrameClientToServer, connectionNonce, sequence),
+		packet,
+		maxJSONRequestBytes,
 	)
 	if err != nil {
 		return nil, err

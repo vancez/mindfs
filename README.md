@@ -223,6 +223,96 @@ Use custom certificate and key files:
 mindfs -tls -cert /path/to/cert.pem -key /path/to/key.pem
 ```
 
+#### Reverse Proxy (Nginx / Caddy)
+
+When terminating HTTPS in Nginx or Caddy, MindFS only needs to listen on localhost (the default `-addr 127.0.0.1:7331`, without `-tls`). If you do not run a reverse proxy (for example, direct LAN/Tailscale access with `-tls`), pass `-gzip-static` (or set `"gzip-static": true` in `config.json`) to enable built-in gzip compression with in-memory caching for static web assets.
+
+With `-e2ee` enabled, MindFS **compresses payloads before encrypting** and transfers them as `application/octet-stream` (HTTP) and binary frames (WebSocket). Proxy-level `gzip`/`zstd` therefore compresses static frontend assets and plaintext endpoints while automatically skipping already-encrypted binary payloads without wasting CPU.
+
+**Caddy (recommended — automatic HTTPS, built-in WebSocket & zstd/gzip)**
+
+```caddyfile
+mindfs.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:7331 {
+        flush_interval -1
+    }
+}
+```
+
+**Nginx**
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name mindfs.example.com;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    # Allow large uploads; MindFS enforces its own limits
+    client_max_body_size 0;
+
+    # Compress static frontend assets and non-E2EE plaintext APIs only;
+    # E2EE responses and file streams use application/octet-stream and are skipped
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types
+        text/plain
+        text/css
+        text/xml
+        application/json
+        application/javascript
+        application/xml
+        image/svg+xml;
+
+    # Long-lived WebSocket connection
+    location /ws {
+        proxy_pass http://127.0.0.1:7331;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Streaming file download & upload: disable buffering for low latency and large files
+    location ~ ^/api/(file|upload)$ {
+        proxy_pass http://127.0.0.1:7331;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:7331;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+}
+```
+
 MindFS automatically detects the availability of installed agents. This usually takes about one minute.
 
 ### Enable Remote Access (Optional)
@@ -312,6 +402,7 @@ mindfs -agent-config /path/to/agents.json
 | `-tls` | `false` | Enable HTTPS. If `-cert` and `-key` are not provided, MindFS generates and reuses a local self-signed certificate. |
 | `-cert string` | empty | TLS certificate file in PEM format. Used with `-tls`; auto-generated when empty. |
 | `-key string` | empty | TLS private key file in PEM format. Used with `-tls`; auto-generated when empty. |
+| `-gzip-static` | `false` | Enable built-in gzip compression (with in-memory caching) for static web assets when serving without a reverse proxy. |
 
 ---
 

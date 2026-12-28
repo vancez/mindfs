@@ -30,7 +30,7 @@ func TestCORSAllowsE2EEHeaders(t *testing.T) {
 		}
 	}
 	expose := resp.Header().Get("Access-Control-Expose-Headers")
-	for _, header := range []string{"X-MindFS-E2EE", "X-MindFS-E2EE-Stream", "X-MindFS-E2EE-Meta"} {
+	for _, header := range []string{"X-MindFS-E2EE", "X-MindFS-E2EE-Stream", "X-MindFS-E2EE-Meta", "X-MindFS-E2EE-Content-Type"} {
 		if !strings.Contains(expose, header) {
 			t.Fatalf("Access-Control-Expose-Headers missing %s: %q", header, expose)
 		}

@@ -12,6 +12,7 @@ import pasteboard from '@ohos.pasteboard';
 import util from '@ohos.util';
 import vibrator from '@ohos.vibrator';
 import wantAgent from '@ohos.wantAgent';
+import zlib from '@ohos.zlib';
 import type { WantAgent } from '@ohos.wantAgent';
 
 interface LauncherNode {
@@ -84,11 +85,6 @@ interface ReplyState {
 
 interface ReplyingSessionsResponse {
   sessions?: Array<ReplyState>;
-}
-
-interface CipherEnvelope {
-  nonce?: string;
-  ciphertext?: string;
 }
 
 interface PendingReplySession {
@@ -733,7 +729,7 @@ export class MindFSNativeBridge {
       const requestOptions: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: headers,
-        expectDataType: http.HttpDataType.STRING,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 5000,
         readTimeout: 8000
       };
@@ -768,14 +764,16 @@ export class MindFSNativeBridge {
         }
         throw new Error(`HTTP ${response.responseCode}`);
       }
-      let body = `${response.result ?? ''}`;
+      const rawBytes = response.result instanceof ArrayBuffer
+        ? new Uint8Array(response.result)
+        : utf8Bytes(`${response.result ?? ''}`);
       const protectedResponse = isProtectedE2EEResponse(response.header);
       if (config.e2eeRequired && !protectedResponse) {
         throw new Error('e2ee_response_unprotected');
       }
-      if (protectedResponse) {
-        body = await decryptProtectedBody(config, body, 'GET', proofPath, requestNonce);
-      }
+      const body = protectedResponse
+        ? await decryptProtectedBody(config, rawBytes, 'GET', proofPath, requestNonce)
+        : util.TextDecoder.create('utf-8').decode(rawBytes);
       const parsed = JSON.parse(body) as ReplyingSessionsResponse;
       hilog.info(DOMAIN, 'MindFS', 'reply poll ok url=%{public}s bodyLength=%{public}d', requestUrl, body.length);
       return (parsed.sessions ?? []).map((item: ReplyState): ReplyState => {
@@ -1038,9 +1036,14 @@ function generateRequestNonce(): string {
   return encodeBase64(data.data).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
+const E2EE_PACKET_VERSION = 0x01;
+const E2EE_ENCODING_RAW = 0x00;
+const E2EE_ENCODING_ZLIB = 0x01;
+const E2EE_MAX_PLAINTEXT_BYTES = 16 * 1024 * 1024;
+
 async function decryptProtectedBody(
   config: ReplyPollerConfig,
-  body: string,
+  packet: Uint8Array,
   method: string,
   proofPath: string,
   requestNonce: string
@@ -1048,17 +1051,15 @@ async function decryptProtectedBody(
   if (!hasReplyPollerE2EESession(config)) {
     throw new Error('e2ee session missing');
   }
-  const envelope = JSON.parse(body) as CipherEnvelope;
-  const keyBytes = decodeBase64(`${config.e2eeTransportKey ?? ''}`.trim());
-  const nonce = decodeBase64(`${envelope.nonce ?? ''}`.trim());
-  const ciphertextWithTag = decodeBase64(`${envelope.ciphertext ?? ''}`.trim());
-  if (ciphertextWithTag.length < 16) {
-    throw new Error('e2ee ciphertext invalid');
+  if (packet.byteLength < 1 + 12 + 16 || packet[0] !== E2EE_PACKET_VERSION) {
+    throw new Error('e2ee packet invalid');
   }
-  const ciphertext = ciphertextWithTag.slice(0, ciphertextWithTag.length - 16);
-  const authTag = ciphertextWithTag.slice(ciphertextWithTag.length - 16);
+  const keyBytes = decodeBase64(`${config.e2eeTransportKey ?? ''}`.trim());
+  const nonce = packet.slice(1, 13);
+  const ciphertext = packet.slice(13, packet.byteLength - 16);
+  const authTag = packet.slice(packet.byteLength - 16);
   const separator = String.fromCharCode(0x1f);
-  const aad = utf8Bytes(['mindfs-envelope-v1', 'response', method, proofPath, requestNonce].join(separator));
+  const aad = utf8Bytes(['mindfs-envelope-v2', 'response', method, proofPath, requestNonce].join(separator));
   const key = cryptoFramework.createSymKeyGenerator('AES256').convertKeySync({ data: keyBytes });
   const cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
   const params: cryptoFramework.GcmParamsSpec = {
@@ -1069,7 +1070,44 @@ async function decryptProtectedBody(
   };
   await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, params);
   const output = await cipher.doFinal({ data: ciphertext });
-  return util.TextDecoder.create('utf-8').decode(output.data);
+  const plaintext = await decodeInnerPayload(output.data);
+  return util.TextDecoder.create('utf-8').decode(plaintext);
+}
+
+async function decodeInnerPayload(inner: Uint8Array): Promise<Uint8Array> {
+  if (inner.byteLength < 1) {
+    throw new Error('e2ee packet invalid');
+  }
+  const encoding = inner[0];
+  if (encoding === E2EE_ENCODING_RAW) {
+    if (inner.byteLength - 1 > E2EE_MAX_PLAINTEXT_BYTES) {
+      throw new Error('e2ee plaintext too large');
+    }
+    return inner.slice(1);
+  }
+  if (encoding === E2EE_ENCODING_ZLIB) {
+    if (inner.byteLength < 5) {
+      throw new Error('e2ee packet invalid');
+    }
+    const view = new DataView(inner.buffer, inner.byteOffset, inner.byteLength);
+    const expectedLen = view.getUint32(1, false);
+    if (expectedLen > E2EE_MAX_PLAINTEXT_BYTES) {
+      throw new Error('e2ee plaintext too large');
+    }
+    if (expectedLen === 0) {
+      return new Uint8Array(0);
+    }
+    const compressed = inner.slice(5);
+    const sourceBuffer = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
+    const destBuffer = new ArrayBuffer(expectedLen);
+    const zip = zlib.createZipSync();
+    const result = await zip.uncompress(destBuffer, sourceBuffer, sourceBuffer.byteLength);
+    if (result.destLen !== expectedLen) {
+      throw new Error('e2ee packet invalid');
+    }
+    return new Uint8Array(destBuffer, 0, result.destLen);
+  }
+  throw new Error('e2ee packet invalid');
 }
 
 async function buildRequestProof(
