@@ -236,6 +236,7 @@ export const zhCN = {
   "fileTree.boundSessionReplying": "已绑定会话，正在回复",
   "fileTree.projectTabs": "项目展开内容",
   "fileTree.files": "文件",
+  "fileTree.git": "Git",
   "fileTree.svn": "SVN",
   "fileTree.worktrees": "工作树",
   "fileTree.relatedFiles": "关联文件",

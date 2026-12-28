@@ -27,6 +27,10 @@ import {
   Spread,
   TextNode,
 } from "lexical";
+import {
+  isSelectionAtVisualLineEdge,
+  moveSelectionToLineEdgeOrBoxEdge,
+} from "./tokenEditorNavigation";
 
 type TokenType = "file" | "skill";
 type CandidateType = TokenType | "slash_command" | "prompt" | "command";
@@ -44,6 +48,8 @@ export type TokenEditorHandle = {
   clear: () => void;
   setText: (value: string) => void;
   insertCandidate: (type: CandidateType, value: string) => void;
+  isSelectionOnFirstLine: () => boolean;
+  isSelectionOnLastLine: () => boolean;
 };
 
 type TokenEditorProps = {
@@ -796,6 +802,7 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
 ) {
   const editorRef = useRef<LexicalEditor | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const composingRef = useRef(false);
   const [isEmpty, setIsEmpty] = useState(true);
   const [isFocused, setIsFocused] = useState(false);
   const isSingleLine = bottomInset <= 12;
@@ -899,6 +906,12 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
       });
       rootRef.current?.focus({ preventScroll: true });
     },
+    isSelectionOnFirstLine() {
+      return isSelectionAtVisualLineEdge(rootRef.current, "first");
+    },
+    isSelectionOnLastLine() {
+      return isSelectionAtVisualLineEdge(rootRef.current, "last");
+    },
   }));
 
   useEffect(() => {
@@ -982,6 +995,39 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
     return handled;
   };
 
+  const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    onKeyDown?.(event);
+    if (
+      event.defaultPrevented ||
+      (event.key !== "Home" && event.key !== "End") ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      composingRef.current ||
+      event.nativeEvent.isComposing ||
+      event.nativeEvent.keyCode === 229
+    ) {
+      return;
+    }
+    const edge = event.key === "Home" ? "start" : "end";
+    const handled = moveSelectionToLineEdgeOrBoxEdge(rootRef.current, edge, () => {
+      editorRef.current?.update(
+        () => {
+          if (edge === "start") {
+            $getRoot().selectStart();
+          } else {
+            $getRoot().selectEnd();
+          }
+        },
+        { discrete: true },
+      );
+    });
+    if (handled) {
+      event.preventDefault();
+    }
+  };
+
   return (
     <div
       onMouseDown={onPointerDown}
@@ -1013,11 +1059,17 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
                 setIsFocused(false);
                 onFocusChange?.(false);
               }}
-              onKeyDown={onKeyDown}
+              onKeyDown={handleEditorKeyDown}
               onPaste={onPaste}
               enterKeyHint={enterKeyHint}
-              onCompositionStart={onCompositionStart}
-              onCompositionEnd={onCompositionEnd}
+              onCompositionStart={() => {
+                composingRef.current = true;
+                onCompositionStart?.();
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+                onCompositionEnd?.();
+              }}
               style={{
                 width: "100%",
                 minHeight: fillHeight ? "100%" : isSingleLine ? "44px" : "20px",

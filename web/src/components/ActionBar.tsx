@@ -1142,8 +1142,10 @@ export function ActionBar({
     displayText: string;
     activeToken: { type: "file" | "slash" | "prompt" | "command"; query: string } | null;
   }) => {
+    const previousSerialized = serializedInputRef.current;
+    serializedInputRef.current = payload.serializedText;
     setSerializedInput(payload.serializedText);
-    if (!applyingInputHistoryRef.current && inputHistoryIndex !== null) {
+    if (!applyingInputHistoryRef.current && inputHistoryIndex !== null && payload.serializedText !== previousSerialized) {
       setInputHistoryIndex(null);
       inputHistoryDraftRef.current = payload.serializedText;
     }
@@ -1681,17 +1683,27 @@ export function ActionBar({
       }
     }
     if (!activeToken && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-      if (e.key === "ArrowUp" && navigateInputHistory("previous")) {
+      if (
+        e.key === "ArrowUp" &&
+        inputHistory.length > 0 &&
+        editorRef.current?.isSelectionOnFirstLine() &&
+        navigateInputHistory("previous")
+      ) {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
-      if (e.key === "ArrowDown" && navigateInputHistory("next")) {
+      if (
+        e.key === "ArrowDown" &&
+        inputHistoryIndex !== null &&
+        editorRef.current?.isSelectionOnLastLine() &&
+        navigateInputHistory("next")
+      ) {
         e.preventDefault();
         e.stopPropagation();
       }
     }
-  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, handleActionBarEscape, isCompositionActive, activeToken, navigateInputHistory, sendShortcut]);
+  }, [candidates, activeCandidateIndex, applyCandidate, handleSend, handleActionBarEscape, isCompositionActive, activeToken, inputHistory.length, inputHistoryIndex, navigateInputHistory, sendShortcut]);
 
   const isSelectedAgentUnavailable = agents.length > 0 ? agents.find((a) => a.name === agent)?.available === false : false;
   const hasDraft = !!serializedInput.trim() || pendingAttachments.length > 0;

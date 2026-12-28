@@ -3271,7 +3271,7 @@ export function FileTree({
                 value === "files"
                   ? t("fileTree.files")
                   : value === "git"
-                    ? "git"
+                    ? t("fileTree.git")
                     : value === "svn"
                       ? t("fileTree.svn")
                       : value === "worktrees"

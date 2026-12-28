@@ -238,6 +238,7 @@ export const enUS = {
   "fileTree.boundSessionReplying": "Bound session, replying",
   "fileTree.projectTabs": "Project expanded content",
   "fileTree.files": "Files",
+  "fileTree.git": "Git",
   "fileTree.svn": "SVN",
   "fileTree.worktrees": "Worktrees",
   "fileTree.relatedFiles": "Related files",
