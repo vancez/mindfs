@@ -66,7 +66,7 @@ func (s *Service) PrepareEditedSession(ctx context.Context, in EditSessionMessag
 	if err != nil {
 		return nil, session.Exchange{}, err
 	}
-	current, err := m.EditSnapshot(in.Key)
+	current, auxBySeq, err := m.GetSnapshotWithAux(ctx, in.Key, 0)
 	if err != nil {
 		return nil, session.Exchange{}, err
 	}
@@ -91,7 +91,9 @@ func (s *Service) PrepareEditedSession(ctx context.Context, in EditSessionMessag
 	}
 	var nextBinding *session.AgentBinding
 	runtimeRoot := root.RootPath
-	if current.RelatedWorktree != nil && current.RelatedWorktree.Path != "" {
+	if btwRoot := BTWRuntimeRootPath(current.Source); btwRoot != "" {
+		runtimeRoot = btwRoot
+	} else if current.RelatedWorktree != nil && current.RelatedWorktree.Path != "" {
 		runtimeRoot = current.RelatedWorktree.Path
 	}
 	// Native agents retain the preceding completed turn. With no preceding
@@ -99,20 +101,20 @@ func (s *Service) PrepareEditedSession(ctx context.Context, in EditSessionMessag
 	if !isACPAgent(pool, agentName) {
 		previousSeq := 0
 		for _, e := range current.Exchanges {
-			if e.Seq < target.Seq && isAgentExchangeRole(e.Role) && (e.Agent == agentName || e.Agent == "") {
+			if e.Seq >= target.Seq {
+				break
+			}
+			exAgent := strings.TrimSpace(e.Agent)
+			if isAgentExchangeRole(e.Role) && (exAgent == agentName || exAgent == "") && isSubstantiveAgentExchange(e, auxBySeq) {
 				previousSeq = e.Seq
 			}
 		}
 		if previousSeq > 0 {
-			_, turnIndex, err := resolveForkTarget(current, previousSeq)
-			if err != nil {
-				return nil, target, err
-			}
 			binding, err := m.FindAgentBinding(ctx, in.Key, agentName)
 			if err != nil {
 				return nil, target, err
 			}
-			if binding == nil {
+			if binding == nil || strings.TrimSpace(binding.AgentSessionID) == "" {
 				return nil, target, errors.New("agent session binding missing")
 			}
 			importer, err := s.resolveExternalSessionImporter(agentName)
@@ -123,7 +125,17 @@ func (s *Service) PrepareEditedSession(ctx context.Context, in EditSessionMessag
 			if !ok {
 				return nil, target, errors.New("agent does not support fork points")
 			}
-			point, err := resolver.ResolveForkPointByAgentTurnIndex(ctx, agenttypes.ResolveForkPointInput{RootPath: runtimeRoot, AgentSessionID: binding.AgentSessionID, AgentTurnIndex: turnIndex})
+			_, _, point, err := resolveAlignedForkPoint(
+				ctx,
+				current,
+				auxBySeq,
+				agentName,
+				previousSeq,
+				runtimeRoot,
+				binding.AgentSessionID,
+				importer,
+				resolver,
+			)
 			if err != nil {
 				return nil, target, err
 			}

@@ -486,7 +486,7 @@ func (s *Service) ForkSession(ctx context.Context, in ForkSessionInput) (ForkSes
 	if err != nil {
 		return ForkSessionOutput{}, err
 	}
-	current, err := manager.Get(ctx, in.Key, 0)
+	current, auxBySeq, err := manager.GetSnapshotWithAux(ctx, in.Key, 0)
 	if err != nil {
 		return ForkSessionOutput{}, err
 	}
@@ -523,14 +523,23 @@ func (s *Service) ForkSession(ctx context.Context, in ForkSessionInput) (ForkSes
 		if !ok {
 			return ForkSessionOutput{}, errors.New("agent does not support fork point resolution")
 		}
-		forkPoint, err = resolver.ResolveForkPointByAgentTurnIndex(ctx, agenttypes.ResolveForkPointInput{
-			RootPath:       root.RootPath,
-			AgentSessionID: binding.AgentSessionID,
-			AgentTurnIndex: agentTurnIndex,
-		})
+		runtimeRoot := resolveParentRuntimeRootPath(root.RootPath, current)
+		_, resolvedTurnIndex, resolvedForkPoint, err := resolveAlignedForkPoint(
+			ctx,
+			current,
+			auxBySeq,
+			agentName,
+			target.Seq,
+			runtimeRoot,
+			binding.AgentSessionID,
+			importer,
+			resolver,
+		)
 		if err != nil {
 			return ForkSessionOutput{}, err
 		}
+		agentTurnIndex = resolvedTurnIndex
+		forkPoint = resolvedForkPoint
 	}
 	sourceJSON, err := json.Marshal(map[string]any{
 		"type":             "fork",

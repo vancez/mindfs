@@ -2644,4 +2644,31 @@ func TestResolveStepIndexForTurnOutOfRangeAndInProgress(t *testing.T) {
 	if stepIdx != 3 {
 		t.Fatalf("completed turn 2 stepIdx = %d, want 3", stepIdx)
 	}
+
+	// Consecutive USER_INPUT steps with no intervening agent response (or only
+	// SYSTEM_MESSAGE / empty cancelled PLANNER_RESPONSE) coalesce into a single
+	// completed turn so turn indices match imported native turns.
+	var coalescedSteps []TrajectoryStep
+	if err := json.Unmarshal([]byte(`[
+		{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"},
+		{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_CANCELED","plannerResponse":{"thinking":"aborted"}},
+		{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE"},
+		{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"},
+		{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"turn 1 answer"}},
+		{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE"},
+		{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"turn 1 wakeup answer"}},
+		{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}
+	]`), &coalescedSteps); err != nil {
+		t.Fatalf("unmarshal coalescedSteps: %v", err)
+	}
+	stepIdx, err = resolveStepIndexForTurn(coalescedSteps, 1)
+	if err != nil {
+		t.Fatalf("coalesced turn 1 err: %v", err)
+	}
+	if stepIdx != 6 {
+		t.Fatalf("coalesced turn 1 stepIdx = %d, want 6", stepIdx)
+	}
+	if _, err := resolveStepIndexForTurn(coalescedSteps, 2); !errors.Is(err, types.ErrForkPointTurnUnavailable) {
+		t.Fatalf("expected ErrForkPointTurnUnavailable for trailing unanswered USER_INPUT turn 2, got %v", err)
+	}
 }

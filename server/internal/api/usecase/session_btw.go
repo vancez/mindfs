@@ -861,6 +861,63 @@ func resolveBTWAnchorAndForkPoint(
 	importer agenttypes.ExternalSessionImporter,
 	resolver agenttypes.ForkPointResolver,
 ) (session.Exchange, int, agenttypes.ResolveForkPointOutput, error) {
+	return resolveAlignedForkPointWithSentinel(
+		ctx,
+		parent,
+		auxBySeq,
+		agentName,
+		anchorSeq,
+		runtimeRoot,
+		agentSessionID,
+		importer,
+		resolver,
+		ErrBTWNoCompletedTurn,
+		"btw",
+	)
+}
+
+func resolveAlignedForkPoint(
+	ctx context.Context,
+	parent *session.Session,
+	auxBySeq map[int][]session.ExchangeAux,
+	agentName string,
+	anchorSeq int,
+	runtimeRoot string,
+	agentSessionID string,
+	importer agenttypes.ExternalSessionImporter,
+	resolver agenttypes.ForkPointResolver,
+) (session.Exchange, int, agenttypes.ResolveForkPointOutput, error) {
+	return resolveAlignedForkPointWithSentinel(
+		ctx,
+		parent,
+		auxBySeq,
+		agentName,
+		anchorSeq,
+		runtimeRoot,
+		agentSessionID,
+		importer,
+		resolver,
+		agenttypes.ErrForkPointTurnUnavailable,
+		"fork",
+	)
+}
+
+func resolveAlignedForkPointWithSentinel(
+	ctx context.Context,
+	parent *session.Session,
+	auxBySeq map[int][]session.ExchangeAux,
+	agentName string,
+	anchorSeq int,
+	runtimeRoot string,
+	agentSessionID string,
+	importer agenttypes.ExternalSessionImporter,
+	resolver agenttypes.ForkPointResolver,
+	unavailableSentinel error,
+	logScope string,
+) (session.Exchange, int, agenttypes.ResolveForkPointOutput, error) {
+	if unavailableSentinel == nil {
+		unavailableSentinel = agenttypes.ErrForkPointTurnUnavailable
+	}
 	candidates := buildBTWAnchorCandidates(parent, auxBySeq, agentName)
 	lastSubstantiveSeq := 0
 	if len(candidates) > 0 {
@@ -868,7 +925,7 @@ func resolveBTWAnchorAndForkPoint(
 	}
 	tailEmpty := findTrailingEmptyAgentTurn(parent, auxBySeq, agentName, lastSubstantiveSeq)
 	if len(candidates) == 0 && tailEmpty == nil {
-		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, unavailableSentinel
 	}
 
 	hasNativeAlignment := false
@@ -879,13 +936,13 @@ func resolveBTWAnchorAndForkPoint(
 			AgentSessionID: agentSessionID,
 		})
 		if err != nil {
-			log.Printf("[session/btw] import_external.failed parent=%s agent=%s agent_session=%s err=%v", parent.Key, agentName, agentSessionID, err)
-			return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("import external session for btw anchor: %w", err)
+			log.Printf("[session/%s] import_external.failed session=%s agent=%s agent_session=%s err=%v", logScope, parent.Key, agentName, agentSessionID, err)
+			return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("import external session for %s anchor: %w", logScope, err)
 		}
 		if len(imported.Exchanges) > 0 {
 			nativeTurns := extractNativeCompletedTurns(imported.Exchanges)
 			if len(nativeTurns) == 0 {
-				return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
+				return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, unavailableSentinel
 			}
 			alignBTWCandidatesWithNativeTurns(candidates, nativeTurns)
 			hasNativeAlignment = true
@@ -915,7 +972,7 @@ func resolveBTWAnchorAndForkPoint(
 		}
 	}
 	if len(candidates) == 0 {
-		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, unavailableSentinel
 	}
 
 	if anchorSeq > 0 {
@@ -929,7 +986,7 @@ func resolveBTWAnchorAndForkPoint(
 					turnIdx = cand.NativeTurnIndex
 				}
 				if turnIdx <= 0 {
-					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d has no completed native turn: %w", anchorSeq, ErrBTWNoCompletedTurn)
+					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d has no completed native turn: %w", anchorSeq, unavailableSentinel)
 				}
 				fp, err := resolver.ResolveForkPointByAgentTurnIndex(ctx, agenttypes.ResolveForkPointInput{
 					RootPath:       runtimeRoot,
@@ -938,14 +995,14 @@ func resolveBTWAnchorAndForkPoint(
 				})
 				if err != nil {
 					if isForkPointTurnUnavailableError(err) {
-						return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %v: %w", anchorSeq, turnIdx, err, ErrBTWNoCompletedTurn)
+						return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %v: %w", anchorSeq, turnIdx, err, unavailableSentinel)
 					}
 					return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("resolve fork point for anchor seq %d (turn %d): %w", anchorSeq, turnIdx, err)
 				}
 				return ex, turnIdx, fp, nil
 			}
 		}
-		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d is not a completed agent turn: %w", anchorSeq, ErrBTWNoCompletedTurn)
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("anchor seq %d is not a completed agent turn: %w", anchorSeq, unavailableSentinel)
 	}
 
 	var lastUnavailableErr error
@@ -972,9 +1029,9 @@ func resolveBTWAnchorAndForkPoint(
 		lastUnavailableErr = err
 	}
 	if lastUnavailableErr != nil {
-		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("no valid completed turn for fork: %v: %w", lastUnavailableErr, ErrBTWNoCompletedTurn)
+		return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, fmt.Errorf("no valid completed turn for fork: %v: %w", lastUnavailableErr, unavailableSentinel)
 	}
-	return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, ErrBTWNoCompletedTurn
+	return session.Exchange{}, 0, agenttypes.ResolveForkPointOutput{}, unavailableSentinel
 }
 
 func resolveParentRuntimeRootPath(defaultRootPath string, parent *session.Session) string {

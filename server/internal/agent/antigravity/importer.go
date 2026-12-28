@@ -317,8 +317,10 @@ func (i *Importer) ResolveForkPointByAgentTurnIndex(ctx context.Context, in type
 }
 
 // resolveStepIndexForTurn returns the inclusive end step index of the Nth (1-based)
-// completed user/agent turn in steps. Out-of-range or still-running turns return an error
-// rather than clamping to the trajectory tail.
+// completed user/agent turn in steps. Consecutive USER_INPUT steps without an
+// intervening agent response or tool step are coalesced into a single turn so
+// turn numbering matches imported native turns. Out-of-range or still-running
+// turns return an error rather than clamping to the trajectory tail.
 func resolveStepIndexForTurn(steps []TrajectoryStep, turnIndex int) (int, error) {
 	if turnIndex <= 0 {
 		return 0, fmt.Errorf("invalid turn index %d: %w", turnIndex, types.ErrForkPointTurnUnavailable)
@@ -326,39 +328,66 @@ func resolveStepIndexForTurn(steps []TrajectoryStep, turnIndex int) (int, error)
 	if len(steps) == 0 {
 		return 0, fmt.Errorf("trajectory has no steps: %w", types.ErrForkPointTurnUnavailable)
 	}
-	var userStepIndices []int
+	type turnSpan struct {
+		startIdx int
+		endIdx   int
+		hasAgent bool
+	}
+	var turns []turnSpan
 	for idx, step := range steps {
 		if step.Type == "CORTEX_STEP_TYPE_USER_INPUT" {
-			userStepIndices = append(userStepIndices, idx)
+			if len(turns) == 0 || turns[len(turns)-1].hasAgent {
+				if len(turns) > 0 {
+					turns[len(turns)-1].endIdx = idx - 1
+				}
+				turns = append(turns, turnSpan{startIdx: idx})
+			}
+			continue
+		}
+		if len(turns) > 0 && isAntigravityAgentResponseStep(step, idx) {
+			turns[len(turns)-1].hasAgent = true
 		}
 	}
-	if len(userStepIndices) == 0 {
+	if len(turns) == 0 {
 		return 0, fmt.Errorf("agent turn index %d out of range: trajectory has no user turns: %w", turnIndex, types.ErrForkPointTurnUnavailable)
 	}
-	if turnIndex > len(userStepIndices) {
-		return 0, fmt.Errorf("agent turn index %d out of range (have %d): %w", turnIndex, len(userStepIndices), types.ErrForkPointTurnUnavailable)
+	turns[len(turns)-1].endIdx = len(steps) - 1
+	if turnIndex > len(turns) {
+		return 0, fmt.Errorf("agent turn index %d out of range (have %d): %w", turnIndex, len(turns), types.ErrForkPointTurnUnavailable)
 	}
-	startIdx := userStepIndices[turnIndex-1]
-	endIdx := len(steps) - 1
-	if turnIndex < len(userStepIndices) {
-		endIdx = userStepIndices[turnIndex] - 1
-		if endIdx < startIdx {
-			return 0, fmt.Errorf("agent turn %d has no completed steps: %w", turnIndex, types.ErrForkPointTurnUnavailable)
-		}
-		return endIdx, nil
-	}
-	// Final turn in the trajectory: verify it has at least one non-user step
-	// and is not actively running. Steps in WAITING (e.g. ask_question /
-	// auto-approve) remain forkable.
-	if endIdx <= startIdx {
+	span := turns[turnIndex-1]
+	if !span.hasAgent || span.endIdx <= span.startIdx {
 		return 0, fmt.Errorf("agent turn %d has no completed response steps: %w", turnIndex, types.ErrForkPointTurnUnavailable)
 	}
-	for idx := startIdx; idx <= endIdx; idx++ {
-		if isActiveInProgressStepStatus(steps[idx].Status) {
-			return 0, fmt.Errorf("agent turn %d is still in progress (step %d status %s): %w", turnIndex, idx, strings.TrimSpace(steps[idx].Status), types.ErrForkPointTurnUnavailable)
+	if turnIndex == len(turns) {
+		// Final turn in the trajectory: verify it is not actively running.
+		// Steps in WAITING (e.g. ask_question / auto-approve) remain forkable.
+		for idx := span.startIdx; idx <= span.endIdx; idx++ {
+			if isActiveInProgressStepStatus(steps[idx].Status) {
+				return 0, fmt.Errorf("agent turn %d is still in progress (step %d status %s): %w", turnIndex, idx, strings.TrimSpace(steps[idx].Status), types.ErrForkPointTurnUnavailable)
+			}
 		}
 	}
-	return endIdx, nil
+	return span.endIdx, nil
+}
+
+func isAntigravityAgentResponseStep(step TrajectoryStep, idx int) bool {
+	switch step.Type {
+	case "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+		if step.PlannerResponse == nil || isActiveInProgressStepStatus(step.Status) {
+			return true
+		}
+		return strings.TrimSpace(firstNonEmpty(step.PlannerResponse.ModifiedResponse, step.PlannerResponse.Response)) != ""
+	case "CORTEX_STEP_TYPE_NOTIFY_USER":
+		return step.NotifyUser == nil || strings.TrimSpace(step.NotifyUser.NotificationContent) != ""
+	case "CORTEX_STEP_TYPE_INVOKE_SUBAGENT":
+		return step.InvokeSubagent == nil || len(step.InvokeSubagent.Results) > 0
+	case "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_USER_INPUT":
+		return false
+	default:
+		_, ok := buildToolCallFromStep(step, idx)
+		return ok
+	}
 }
 
 func isActiveInProgressStepStatus(status string) bool {
