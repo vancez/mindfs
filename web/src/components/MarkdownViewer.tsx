@@ -542,6 +542,9 @@ const markdownSanitizeSchema = {
 
 const MarkdownLinkContext = createContext(false);
 
+export type FileLinkSchemeOpener = (resolvedPath: string, rootId?: string) => boolean;
+export const FileLinkSchemeContext = createContext<FileLinkSchemeOpener | null>(null);
+
 function MarkdownImage({
   src = "",
   alt = "",
@@ -727,6 +730,8 @@ function MarkdownViewerInner({
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onFileClickRef = useRef(onFileClick);
+  const openFileLinkWithScheme = useContext(FileLinkSchemeContext);
+  const openFileLinkWithSchemeRef = useRef(openFileLinkWithScheme);
   const lastScrolledKeyRef = useRef("");
   const lastScrolledTargetAvailableRef = useRef(false);
   const sourceLineSelector = useMemo(() => {
@@ -763,6 +768,10 @@ function MarkdownViewerInner({
   useEffect(() => {
     onFileClickRef.current = onFileClick;
   }, [onFileClick]);
+
+  useEffect(() => {
+    openFileLinkWithSchemeRef.current = openFileLinkWithScheme;
+  }, [openFileLinkWithScheme]);
 
   useEffect(() => {
     if (compactOutline) setIsOutlineCollapsed(true);
@@ -991,6 +1000,9 @@ function MarkdownViewerInner({
                 onClick={(e) => {
                   e.preventDefault();
                   if (resolvedPath) {
+                    if (openFileLinkWithSchemeRef.current?.(resolvedPath, root)) {
+                      return;
+                    }
                     onFileClickRef.current?.(resolvedPath);
                   }
                 }}

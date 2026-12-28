@@ -96,6 +96,14 @@ import {
   type SendShortcut,
 } from "./services/sendShortcut";
 import {
+  buildFileLinkSchemeURL,
+  loadFileLinkSchemePreference,
+  persistFileLinkSchemePreference,
+  type FileLinkSchemePreference,
+} from "./services/fileLinkScheme";
+import { openCustomSchemeURL } from "./services/platformNavigation";
+import { FileLinkSchemeContext } from "./components/MarkdownViewer";
+import {
   loadBlueRingGestureConfig,
   nextFontCycleScale,
   persistBlueRingGestureConfig,
@@ -1939,6 +1947,9 @@ export function App({ onGoHome }: AppProps) {
   const { isMobile, isTablet } = useResponsive();
   const [mobileEnterKeySends, setMobileEnterKeySends] = useState(loadMobileEnterKeySends);
   const [sendShortcut, setSendShortcut] = useState<SendShortcut | null>(loadSendShortcut);
+  const [fileLinkScheme, setFileLinkScheme] = useState<FileLinkSchemePreference>(loadFileLinkSchemePreference);
+  const fileLinkSchemeRef = useRef<FileLinkSchemePreference>(fileLinkScheme);
+  fileLinkSchemeRef.current = fileLinkScheme;
   const [blueRingGestures, setBlueRingGestures] = useState<BlueRingGestureConfig>(loadBlueRingGestureConfig);
   const [sidebarsSwapped, setSidebarsSwapped] = useState(loadSidebarsSwapped);
   const [fontSizePreferences, setFontSizePreferences] = useState<FontSizePreferences>(loadFontSizePreferences);
@@ -2718,6 +2729,36 @@ export function App({ onGoHome }: AppProps) {
   useEffect(() => {
     persistSendShortcut(sendShortcut);
   }, [sendShortcut]);
+
+  useEffect(() => {
+    persistFileLinkSchemePreference(fileLinkScheme);
+  }, [fileLinkScheme]);
+
+  const tryOpenFileLinkWithScheme = useCallback(
+    (resolvedPath: string, rootId?: string): boolean => {
+      const preference = fileLinkSchemeRef.current;
+      if (preference.mode !== "scheme") {
+        return false;
+      }
+      const root =
+        rootId ||
+        (selectedSessionRef.current?.root_id as string | undefined) ||
+        currentRootIdRef.current ||
+        "";
+      const rootPath = root
+        ? managedRootByIdRef.current[root]?.root_path || ""
+        : "";
+      const targetURL = buildFileLinkSchemeURL(preference.template, {
+        targetPath: resolvedPath,
+        rootPath,
+      });
+      if (!targetURL) {
+        return false;
+      }
+      return openCustomSchemeURL(targetURL);
+    },
+    [],
+  );
 
   useEffect(() => {
     persistBlueRingGestureConfig(blueRingGestures);
@@ -18064,7 +18105,7 @@ export function App({ onGoHome }: AppProps) {
   );
 
   return (
-    <>
+    <FileLinkSchemeContext.Provider value={tryOpenFileLinkWithScheme}>
       <AppShell
         leftOpen={isLeftOpen}
         rightOpen={isRightOpen}
@@ -18166,6 +18207,9 @@ export function App({ onGoHome }: AppProps) {
             showSendShortcutOption={!isMobile}
             sendShortcut={sendShortcut}
             onSendShortcutChange={setSendShortcut}
+            fileLinkScheme={fileLinkScheme}
+            onFileLinkSchemeChange={setFileLinkScheme}
+            currentRootPath={managedRootByIdRef.current[currentRootId || ""]?.root_path || ""}
             sidebarsSwapped={sidebarsSwapped}
             onSidebarsSwappedChange={setSidebarsSwapped}
             blueRingGestures={blueRingGestures}
@@ -19255,7 +19299,7 @@ export function App({ onGoHome }: AppProps) {
         onSaved={handleTaskTemplateSaved}
       />
       <ToastContainer />
-    </>
+    </FileLinkSchemeContext.Provider>
   );
 }
 

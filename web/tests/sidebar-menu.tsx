@@ -6,6 +6,7 @@ import { bootstrapService } from "../src/services/bootstrap";
 import { e2eeService } from "../src/services/e2ee";
 import type { DirectorySortMode } from "../src/services/directorySort";
 import { DEFAULT_FONT_SIZE_PREFERENCES } from "../src/services/fontSize";
+import { DEFAULT_FILE_LINK_SCHEME_PREFERENCE } from "../src/services/fileLinkScheme";
 import "../src/index.css";
 import { useProjectSessionView } from "../src/hooks/useProjectSessionView";
 
@@ -20,6 +21,7 @@ function Fixture() {
   const [view, setView] = useProjectSessionView();
   const [swapped, setSwapped] = React.useState(false);
   const [diff, setDiff] = React.useState(false);
+  const [fileLinkScheme, setFileLinkScheme] = React.useState(DEFAULT_FILE_LINK_SCHEME_PREFERENCE);
   const [enter, setEnter] = React.useState(false);
   const [fonts, setFonts] = React.useState(DEFAULT_FONT_SIZE_PREFERENCES);
   const [action, setAction] = React.useState("");
@@ -31,6 +33,8 @@ function Fixture() {
         projectSessionView={view} onProjectSessionViewChange={setView}
         sidebarsSwapped={swapped} onSidebarsSwappedChange={setSwapped}
         gitDiffSideBySide={diff} onGitDiffSideBySideChange={setDiff}
+        fileLinkScheme={fileLinkScheme} onFileLinkSchemeChange={setFileLinkScheme}
+        currentRootPath="D:/mindfs"
         showEnterKeySendOption enterKeySends={enter} onEnterKeySendsChange={setEnter}
         showSendShortcutOption fontSizePreferences={fonts} onFontSizePreferencesChange={setFonts}
         onOpenProjectAdd={() => setAction("add-project")} onStartOnboarding={() => setAction("guide")} />

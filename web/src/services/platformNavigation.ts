@@ -41,6 +41,36 @@ export function openExternalURL(url: string): void {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
+export function openCustomSchemeURL(url: string): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  const trimmed = String(url || "").trim();
+  if (
+    !trimmed ||
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+    /^(javascript|vbscript|data|blob|about):/i.test(trimmed)
+  ) {
+    return false;
+  }
+  if (isNativeShellRuntime() || /^https?:/i.test(trimmed)) {
+    openExternalURL(trimmed);
+    return true;
+  }
+  if (typeof document === "undefined" || !document.body) {
+    window.location.assign(trimmed);
+    return true;
+  }
+  const link = document.createElement("a");
+  link.href = trimmed;
+  link.rel = "noopener noreferrer";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  return true;
+}
+
 export function replaceLocation(url: string): void {
   if (typeof window === "undefined") {
     return;

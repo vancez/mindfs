@@ -47,7 +47,7 @@ for (const mobile of [false, true]) test(`sidebar categories preserve settings a
     assert.equal(await menu().getByRole("button", { expanded: true }).count(), 0);
 
     await openCategory("项目与文件");
-    assert.deepEqual(await firstLabels(group("项目与文件")), ["全局排序", "显示隐藏文件", "隐藏侧栏底部", "双栏 diff 视图", "新项目数据位置"]);
+    assert.deepEqual(await firstLabels(group("项目与文件")), ["全局排序", "显示隐藏文件", "隐藏侧栏底部", "双栏 diff 视图", "文件链接", "新项目数据位置"]);
     const hidden = group("项目与文件").getByRole("button", { name: "显示隐藏文件" });
     await hidden.click();
     assert.equal(await hidden.getAttribute("aria-pressed"), "true");
@@ -55,6 +55,15 @@ for (const mobile of [false, true]) test(`sidebar categories preserve settings a
     assert.equal(await group("项目与文件").getByRole("button", { name: "双栏 diff 视图" }).getAttribute("aria-pressed"), "true");
     await group("项目与文件").getByRole("button", { name: /^全局排序/ }).click();
     assert.equal(await group("项目与文件").locator('button[data-menu-order="10"]').count(), 7);
+    await group("项目与文件").getByRole("button", { name: /^文件链接/ }).click();
+    await page.getByRole("button", { name: "自定义 Scheme", exact: true }).click();
+    await page.getByLabel("URL 模板", { exact: true }).fill("vscode://file/");
+    await page.getByRole("button", { name: "路径:行:列", exact: true }).click();
+    await page.getByText("vscode://file/D:/mindfs/src/index.ts:1:1", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await openMenu();
+    await openCategory("项目与文件");
+    assert.equal(await group("项目与文件").getByRole("button", { name: /^文件链接/ }).textContent(), "文件链接Scheme");
 
     await openCategory("Agent 管理");
     assert.equal(await group("项目与文件").count(), 0, "opening another category collapses the previous category");

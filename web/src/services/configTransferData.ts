@@ -38,7 +38,7 @@ export function categoryDescription(id: ConfigCategory): MessageKey { return `co
 // prefixes: they also contain pairing secrets, access tokens and plugin grants.
 export const CONFIG_BROWSER_KEYS: Partial<Record<ConfigCategory, readonly string[]>> = {
   appearance: ["mindfs-locale", "mindfs-appearance-mode", "mindfs-font-size-preferences", "mindfs-sidebars-swapped", "mindfs-default-main-content-view", "mindfs-tree-sort-mode", "mindfs-git-diff-side-by-side", "mindfs-markdown-outline-enabled", "mindfs-project-tree-tab", "mindfs-sidebar-footer-hidden"],
-  interaction: ["mindfs-send-shortcut", "mindfs-mobile-enter-key-sends", "mindfs-float-ball-gestures", "mindfs-multi-project-session-list", "mindfs-mobile-reply-info"],
+  interaction: ["mindfs-send-shortcut", "mindfs-mobile-enter-key-sends", "mindfs-float-ball-gestures", "mindfs-multi-project-session-list", "mindfs-mobile-reply-info", "mindfs-file-link-scheme"],
   prompts: ["mindfs-handoff-template"],
   nodes: ["mindfs_launcher_nodes"],
   projects: ["mindfs-pinned-session-projects", "mindfs-directory-sort-overrides", "mindfs-main-content-view", "mindfs-task-template-selection", "mindfs-task-create-worktree-pref"],
@@ -93,6 +93,13 @@ export function validateBrowserValue(key: string, raw: unknown): asserts raw is 
     }
   }
   if (key === "mindfs-send-shortcut" && (typeof value.key !== "string" || !["alt", "ctrl", "meta", "shift"].every(k => typeof value[k] === "boolean") || !(value.alt || value.ctrl || value.meta))) throw new Error("Invalid send shortcut");
+  if (key === "mindfs-file-link-scheme") {
+    if ((value.mode !== "in-page" && value.mode !== "scheme") || typeof value.template !== "string") throw new Error("Invalid file link scheme");
+    const template = value.template.trim();
+    if (value.mode === "scheme" && (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(template) || /^(javascript|vbscript|data|blob|about):/i.test(template))) {
+      throw new Error("Invalid file link scheme");
+    }
+  }
 }
 
 export function parseConfigArchive(text: string): ConfigArchive {

@@ -77,6 +77,15 @@ import {
   type SendShortcut,
 } from "../services/sendShortcut";
 import {
+  buildFileLinkSchemeURL,
+  DEFAULT_FILE_LINK_SCHEME_PREFERENCE,
+  FILE_LINK_SCHEME_VARIABLES,
+  validateFileLinkSchemeTemplate,
+  type FileLinkOpenMode,
+  type FileLinkSchemePreference,
+  type FileLinkSchemeVariable,
+} from "../services/fileLinkScheme";
+import {
   BLUE_RING_ACTION_LABEL_KEYS,
   BLUE_RING_ACTION_OPTIONS,
   BLUE_RING_GESTURES,
@@ -228,6 +237,9 @@ type FileTreeProps = {
   showSendShortcutOption?: boolean;
   sendShortcut?: SendShortcut | null;
   onSendShortcutChange?: (shortcut: SendShortcut | null) => void;
+  fileLinkScheme?: FileLinkSchemePreference;
+  onFileLinkSchemeChange?: (preference: FileLinkSchemePreference) => void;
+  currentRootPath?: string;
   sidebarsSwapped?: boolean;
   onSidebarsSwappedChange?: (enabled: boolean) => void;
   blueRingGestures?: BlueRingGestureConfig;
@@ -1495,6 +1507,9 @@ export function FileTree({
   showSendShortcutOption = false,
   sendShortcut = null,
   onSendShortcutChange,
+  fileLinkScheme = DEFAULT_FILE_LINK_SCHEME_PREFERENCE,
+  onFileLinkSchemeChange,
+  currentRootPath = "",
   sidebarsSwapped = false,
   onSidebarsSwappedChange,
   blueRingGestures,
@@ -1726,6 +1741,12 @@ export function FileTree({
   const [sendShortcutOpen, setSendShortcutOpen] = React.useState(false);
   const [sendShortcutDraft, setSendShortcutDraft] = React.useState<SendShortcut | null>(sendShortcut);
   const [sendShortcutError, setSendShortcutError] = React.useState("");
+  const [fileLinkSchemeOpen, setFileLinkSchemeOpen] = React.useState(false);
+  const [fileLinkSchemeModeDraft, setFileLinkSchemeModeDraft] = React.useState<FileLinkOpenMode>(fileLinkScheme.mode);
+  const [fileLinkSchemeTemplateDraft, setFileLinkSchemeTemplateDraft] = React.useState(fileLinkScheme.template);
+  const [fileLinkSchemeError, setFileLinkSchemeError] = React.useState("");
+  const fileLinkSchemePopoverRef = React.useRef<HTMLDivElement | null>(null);
+  const fileLinkSchemeInputRef = React.useRef<HTMLInputElement | null>(null);
   const [blueRingMenuOpen, setBlueRingMenuOpen] = React.useState(false);
   const blueRingPopoverRef = React.useRef<HTMLDivElement | null>(null);
   const [blueRingAgents, setBlueRingAgents] = React.useState<AgentStatus[]>([]);
@@ -2261,6 +2282,17 @@ export function FileTree({
   }, [sendShortcutOpen]);
 
   React.useEffect(() => {
+    if (!fileLinkSchemeOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!fileLinkSchemePopoverRef.current?.contains(event.target as Node)) {
+        setFileLinkSchemeOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [fileLinkSchemeOpen]);
+
+  React.useEffect(() => {
     if (!blueRingMenuOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
       if (!blueRingPopoverRef.current?.contains(event.target as Node)) {
@@ -2307,6 +2339,7 @@ export function FileTree({
 
   const openAgentConfigFlow = React.useCallback((flow: AgentConfigFlow) => {
 	setIdleReleaseOpen(false);
+    setFileLinkSchemeOpen(false);
     setAgentLifecycleOpen(false);
     agentConfigFlowVersion.current += 1;
     setAgentConfigNotice("");
@@ -2344,6 +2377,7 @@ export function FileTree({
 
   const openSessionNaming = React.useCallback(() => {
 	setIdleReleaseOpen(false);
+    setFileLinkSchemeOpen(false);
     agentConfigFlowVersion.current += 1;
     setAgentConfigNotice("");
     setAgentConfigFlow(null);
@@ -2414,6 +2448,8 @@ export function FileTree({
     setRelayServicesOpen(false);
     setSessionNamingOpen(false);
     setIdleReleaseOpen(false);
+    setFileLinkSchemeOpen(false);
+    setBlueRingMenuOpen(false);
     setIsMenuOpen(false);
     setSendShortcutDraft(sendShortcut);
     setSendShortcutError("");
@@ -2425,6 +2461,65 @@ export function FileTree({
     setSendShortcutOpen(false);
   }, [onSendShortcutChange, sendShortcutDraft]);
 
+  const openFileLinkScheme = React.useCallback(() => {
+    agentConfigFlowVersion.current += 1;
+    setAgentConfigNotice("");
+    setAgentConfigFlow(null);
+    setAgentLifecycleOpen(false);
+    setRelayServicesOpen(false);
+    setSessionNamingOpen(false);
+    setIdleReleaseOpen(false);
+    setSendShortcutOpen(false);
+    setBlueRingMenuOpen(false);
+    setIsMenuOpen(false);
+    setFileLinkSchemeModeDraft(fileLinkScheme.mode);
+    setFileLinkSchemeTemplateDraft(fileLinkScheme.template);
+    setFileLinkSchemeError("");
+    setFileLinkSchemeOpen(true);
+  }, [fileLinkScheme]);
+
+  const insertFileLinkSchemeVariable = React.useCallback((variable: FileLinkSchemeVariable) => {
+    const token = `{${variable}}`;
+    const input = fileLinkSchemeInputRef.current;
+    if (input && typeof input.selectionStart === "number" && typeof input.selectionEnd === "number") {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      setFileLinkSchemeTemplateDraft((prev) => `${prev.slice(0, start)}${token}${prev.slice(end)}`);
+      setFileLinkSchemeError("");
+      window.requestAnimationFrame(() => {
+        input.focus();
+        const nextCursor = start + token.length;
+        input.setSelectionRange(nextCursor, nextCursor);
+      });
+      return;
+    }
+    setFileLinkSchemeTemplateDraft((prev) => `${prev}${token}`);
+    setFileLinkSchemeError("");
+  }, []);
+
+  const saveFileLinkScheme = React.useCallback(() => {
+    const trimmedTemplate = fileLinkSchemeTemplateDraft.trim();
+    if (fileLinkSchemeModeDraft === "scheme") {
+      const errorCode = validateFileLinkSchemeTemplate(trimmedTemplate);
+      if (errorCode) {
+        const errorKey: MessageKey =
+          errorCode === "empty"
+            ? "fileLinkScheme.error.empty"
+            : errorCode === "disallowedScheme"
+              ? "fileLinkScheme.error.disallowedScheme"
+              : "fileLinkScheme.error.invalidScheme";
+        setFileLinkSchemeError(t(errorKey));
+        return;
+      }
+    }
+    onFileLinkSchemeChange?.({
+      mode: fileLinkSchemeModeDraft,
+      template: trimmedTemplate,
+    });
+    setFileLinkSchemeError("");
+    setFileLinkSchemeOpen(false);
+  }, [fileLinkSchemeModeDraft, fileLinkSchemeTemplateDraft, onFileLinkSchemeChange, t]);
+
   const gestureConfig = normalizeBlueRingGestureConfig(blueRingGestures);
 
   const openBlueRingSettings = React.useCallback(() => {
@@ -2433,6 +2528,7 @@ export function FileTree({
     setSessionNamingOpen(false);
     setIdleReleaseOpen(false);
     setSendShortcutOpen(false);
+    setFileLinkSchemeOpen(false);
     setIsMenuOpen(false);
     setBlueRingMenuOpen(true);
   }, []);
@@ -3421,6 +3517,7 @@ export function FileTree({
                   setIsLocaleMenuOpen(false);
                   setIsSortMenuOpen(false);
                   setSendShortcutOpen(false);
+                  setFileLinkSchemeOpen(false);
                 }
                 return nextOpen;
               });
@@ -4129,6 +4226,20 @@ export function FileTree({
               </button>
               <button
                 type="button"
+                data-menu-category="files"
+                data-menu-order={35}
+                onClick={openFileLinkScheme}
+                style={fileTreeMenuButtonStyle}
+              >
+                <span style={{ flex: 1 }}>{t("fileTree.fileLinkScheme")}</span>
+                <span style={{ color: "var(--text-secondary)", fontSize: "11px" }}>
+                  {fileLinkScheme.mode === "scheme"
+                    ? t("fileLinkScheme.mode.schemeShort")
+                    : t("fileLinkScheme.mode.inPageShort")}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={openBlueRingSettings}
                 data-menu-category="sessions"
                 style={fileTreeMenuButtonStyle}
@@ -4687,6 +4798,195 @@ export function FileTree({
             </div>
           </div>
         ) : null}
+        {fileLinkSchemeOpen ? (() => {
+          const previewRootPath = currentRootPath || "/path/to/project";
+          const previewURL = fileLinkSchemeModeDraft === "scheme"
+            ? buildFileLinkSchemeURL(fileLinkSchemeTemplateDraft, {
+                targetPath: "src/index.ts",
+                rootPath: previewRootPath,
+              })
+            : null;
+          const variableLabelKeys: Record<FileLinkSchemeVariable, MessageKey> = {
+            projectPath: "fileLinkScheme.var.projectPath",
+            filePath: "fileLinkScheme.var.filePath",
+            filePathWithLine: "fileLinkScheme.var.filePathWithLine",
+            filePathWithLineCol: "fileLinkScheme.var.filePathWithLineCol",
+          };
+          return (
+            <div
+              ref={fileLinkSchemePopoverRef}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.stopPropagation();
+                  setFileLinkSchemeOpen(false);
+                }
+              }}
+              style={{
+                position: "absolute",
+                top: "calc(100% + 6px)",
+                left: "8px",
+                right: "3px",
+                zIndex: 40,
+                padding: "12px",
+                borderRadius: "12px",
+                border: "1px solid var(--border-color)",
+                background: "var(--menu-bg)",
+                boxShadow: "0 16px 36px rgba(15, 23, 42, 0.18)",
+                boxSizing: "border-box",
+                maxHeight: "calc(100dvh - 80px)",
+                overflowY: "auto",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "8px" }}>
+                <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--text-primary)" }}>
+                  {t("fileLinkScheme.title")}
+                </div>
+                <div style={{ fontSize: "11px", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                  {t("fileLinkScheme.description")}
+                </div>
+              </div>
+              <div style={{ marginTop: "10px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+                {(["in-page", "scheme"] as const).map((modeOption) => {
+                  const active = fileLinkSchemeModeDraft === modeOption;
+                  return (
+                    <button
+                      key={modeOption}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        setFileLinkSchemeModeDraft(modeOption);
+                        setFileLinkSchemeError("");
+                      }}
+                      style={{
+                        border: `1px solid ${active ? "var(--accent-color)" : "var(--border-color)"}`,
+                        borderRadius: "8px",
+                        padding: "6px 8px",
+                        background: active ? "var(--selection-bg)" : "var(--content-bg)",
+                        color: active ? "var(--accent-color)" : "var(--text-primary)",
+                        fontSize: "12px",
+                        fontWeight: active ? 600 : 500,
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {t(modeOption === "in-page" ? "fileLinkScheme.mode.inPage" : "fileLinkScheme.mode.scheme")}
+                    </button>
+                  );
+                })}
+              </div>
+              {fileLinkSchemeModeDraft === "scheme" ? (
+                <>
+                  <label style={{ display: "block", marginTop: "10px" }}>
+                    <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
+                      {t("fileLinkScheme.templateLabel")}
+                    </span>
+                    <input
+                      ref={fileLinkSchemeInputRef}
+                      type="text"
+                      value={fileLinkSchemeTemplateDraft}
+                      placeholder={t("fileLinkScheme.templatePlaceholder")}
+                      onChange={(event) => {
+                        setFileLinkSchemeTemplateDraft(event.target.value);
+                        if (fileLinkSchemeError) setFileLinkSchemeError("");
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          saveFileLinkScheme();
+                        }
+                      }}
+                      style={{
+                        width: "100%",
+                        boxSizing: "border-box",
+                        marginTop: "5px",
+                        padding: "7px 9px",
+                        borderRadius: "8px",
+                        border: "1px solid var(--border-color)",
+                        background: "var(--content-bg)",
+                        color: "var(--text-primary)",
+                        fontSize: "12px",
+                        fontFamily: "monospace",
+                        outline: "none",
+                      }}
+                    />
+                  </label>
+                  <div style={{ marginTop: "9px", display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "6px" }}>
+                    <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
+                      {t("fileLinkScheme.variables")}
+                    </span>
+                  </div>
+                  <div style={{ marginTop: "5px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: "5px" }}>
+                    {FILE_LINK_SCHEME_VARIABLES.map((variable) => (
+                      <button
+                        key={variable}
+                        type="button"
+                        onClick={() => insertFileLinkSchemeVariable(variable)}
+                        title={`{${variable}}`}
+                        style={{
+                          border: "1px solid var(--border-color)",
+                          borderRadius: "7px",
+                          padding: "5px 8px",
+                          background: "var(--content-bg)",
+                          color: "var(--text-primary)",
+                          fontSize: "11px",
+                          cursor: "pointer",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          textAlign: "center",
+                        }}
+                      >
+                        {t(variableLabelKeys[variable])}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ marginTop: "6px", fontSize: "11px", lineHeight: 1.4, color: "var(--text-secondary)" }}>
+                    {t("fileLinkScheme.fallbackHint")}
+                  </div>
+                  {previewURL ? (
+                    <div
+                      style={{
+                        marginTop: "7px",
+                        padding: "6px 8px",
+                        borderRadius: "8px",
+                        background: "var(--content-bg)",
+                        border: "1px solid var(--border-color)",
+                        fontSize: "11px",
+                        lineHeight: 1.4,
+                        color: "var(--text-secondary)",
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      <span style={{ fontWeight: 600, marginRight: "4px" }}>{t("fileLinkScheme.preview")}:</span>
+                      <code style={{ color: "var(--text-primary)" }}>{previewURL}</code>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+              {fileLinkSchemeError ? (
+                <div style={{ marginTop: "7px", color: "#dc2626", fontSize: "11px", lineHeight: 1.4 }}>
+                  {fileLinkSchemeError}
+                </div>
+              ) : null}
+              <div style={{ ...agentConfigActionRowStyle, marginTop: "10px" }}>
+                <button
+                  type="button"
+                  onClick={() => setFileLinkSchemeOpen(false)}
+                  style={agentConfigSecondaryButtonStyle(false)}
+                >
+                  {t("common.cancel")}
+                </button>
+                <button
+                  type="button"
+                  onClick={saveFileLinkScheme}
+                  style={agentConfigPrimaryButtonStyle(false)}
+                >
+                  {t("common.save")}
+                </button>
+              </div>
+            </div>
+          );
+        })() : null}
         {relayServicesOpen ? (
           <div
             ref={relayServicesPopoverRef}
