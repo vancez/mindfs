@@ -24,3 +24,50 @@ export function computeViewportOffsetTop(
   }
   return offsetTop;
 }
+
+type ResumeSyncDocument = Pick<
+  Document,
+  "visibilityState" | "addEventListener" | "removeEventListener"
+>;
+
+type ResumeSyncWindow = Pick<Window, "addEventListener" | "removeEventListener">;
+
+/**
+ * Re-syncs viewport metrics when iOS WebKit/PWA returns from the background.
+ * Avoids calling blur() on visibilitychange/pagehide: blurring while iOS is
+ * suspending the PWA can leave the next keyboard focus bouncing or detached
+ * from visualViewport resizing.
+ */
+export function installIOSResumeViewportSync(options: {
+  isIOS: boolean;
+  doc?: ResumeSyncDocument | null;
+  win?: ResumeSyncWindow | null;
+  onResume: () => void;
+}): () => void {
+  const {
+    isIOS,
+    doc = typeof document !== "undefined" ? document : null,
+    win = typeof window !== "undefined" ? window : null,
+    onResume,
+  } = options;
+  if (!isIOS || !doc || !win) {
+    return () => {};
+  }
+
+  const onVisibilityChange = () => {
+    if (doc.visibilityState === "visible") {
+      onResume();
+    }
+  };
+  const onPageShow = () => {
+    onResume();
+  };
+
+  doc.addEventListener("visibilitychange", onVisibilityChange);
+  win.addEventListener("pageshow", onPageShow);
+
+  return () => {
+    doc.removeEventListener("visibilitychange", onVisibilityChange);
+    win.removeEventListener("pageshow", onPageShow);
+  };
+}

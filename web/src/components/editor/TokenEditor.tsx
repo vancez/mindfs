@@ -1056,6 +1056,7 @@ const TokenEditor = forwardRef<TokenEditorHandle, TokenEditorProps>(function Tok
                 onFocusChange?.(true);
               }}
               onBlur={() => {
+                composingRef.current = false;
                 setIsFocused(false);
                 onFocusChange?.(false);
               }}

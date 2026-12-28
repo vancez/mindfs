@@ -8,7 +8,11 @@ import { isHarmonyRuntime, isNativeShellRuntime } from "./services/runtime";
 import { Login } from "./components/Login";
 import { NodesPage } from "./components/NodesPage";
 import { isNodePage, rememberNodePage, returnNodePageURL } from "./services/nodePage";
-import { computeViewportOffsetTop, MOBILE_LAYOUT_QUERY } from "./services/viewport";
+import {
+  computeViewportOffsetTop,
+  installIOSResumeViewportSync,
+  MOBILE_LAYOUT_QUERY,
+} from "./services/viewport";
 import { I18nProvider, translateNow } from "./i18n";
 
 applyAppearanceMode();
@@ -284,6 +288,8 @@ function isIOSWebKit(): boolean {
 let largestNativeViewportHeight = 0;
 let rotationSettleTimers: number[] = [];
 let rotationSettleFrame: number | null = null;
+let resumeSettleTimer: number | null = null;
+let resumeSettleFrame: number | null = null;
 
 function readRootPixelVar(name: string): number {
   if (typeof document === "undefined") {
@@ -352,6 +358,36 @@ function clearRotationSettle(): void {
     window.cancelAnimationFrame(rotationSettleFrame);
     rotationSettleFrame = null;
   }
+}
+
+function clearResumeSettle(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  if (resumeSettleTimer !== null) {
+    window.clearTimeout(resumeSettleTimer);
+    resumeSettleTimer = null;
+  }
+  if (resumeSettleFrame !== null) {
+    window.cancelAnimationFrame(resumeSettleFrame);
+    resumeSettleFrame = null;
+  }
+}
+
+function syncViewportHeightAfterResume(): void {
+  clearResumeSettle();
+  syncViewportHeight();
+  if (typeof window === "undefined") {
+    return;
+  }
+  resumeSettleFrame = window.requestAnimationFrame(() => {
+    resumeSettleFrame = null;
+    syncViewportHeight();
+  });
+  resumeSettleTimer = window.setTimeout(() => {
+    resumeSettleTimer = null;
+    syncViewportHeight();
+  }, 150);
 }
 
 function syncViewportHeightAfterRotation(): void {
@@ -465,6 +501,10 @@ function AppRoot() {
     window.visualViewport?.addEventListener("resize", syncViewportHeight);
     window.visualViewport?.addEventListener("scroll", syncViewportHeight);
     const uninstallIOSKeyboardPanLock = installIOSKeyboardPanLock();
+    const uninstallIOSResumeViewportSync = installIOSResumeViewportSync({
+      isIOS: isIOSWebKit(),
+      onResume: syncViewportHeightAfterResume,
+    });
 
     if (!isNativeShellRuntime()) {
       return () => {
@@ -476,7 +516,9 @@ function AppRoot() {
         window.visualViewport?.removeEventListener("resize", syncViewportHeight);
         window.visualViewport?.removeEventListener("scroll", syncViewportHeight);
         clearRotationSettle();
+        clearResumeSettle();
         uninstallIOSKeyboardPanLock();
+        uninstallIOSResumeViewportSync();
       };
     }
 
@@ -651,10 +693,12 @@ function AppRoot() {
       window.visualViewport?.removeEventListener("resize", syncViewportHeight);
       window.visualViewport?.removeEventListener("scroll", syncViewportHeight);
       clearRotationSettle();
+      clearResumeSettle();
       cleanupThemeSync?.();
       document.removeEventListener("focusin", onFocusIn);
       window.visualViewport?.removeEventListener("resize", onViewportResize);
       uninstallIOSKeyboardPanLock();
+      uninstallIOSResumeViewportSync();
       removeListener?.();
     };
   }, []);

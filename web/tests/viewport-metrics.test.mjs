@@ -27,3 +27,88 @@ test("viewport offset is only applied by the mobile fixed layout", async (t) => 
   assert.equal(computeViewportOffsetTop(false, true, Number.NaN), 0);
   assert.equal(computeViewportOffsetTop(false, true, -12), 0);
 });
+
+function createMockEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(handler);
+    },
+    removeEventListener(type, handler) {
+      listeners.get(type)?.delete(handler);
+    },
+    emit(type) {
+      for (const handler of listeners.get(type) || []) {
+        handler();
+      }
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size || 0;
+    },
+  };
+}
+
+test("iOS resume viewport sync triggers on visible/pageshow without blurring inputs", async (t) => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "error",
+  });
+  t.after(() => server.close());
+
+  const { installIOSResumeViewportSync } =
+    await server.ssrLoadModule("/src/services/viewport.ts");
+
+  const docTarget = createMockEventTarget();
+  const winTarget = createMockEventTarget();
+  let resumeCount = 0;
+
+  const doc = {
+    visibilityState: "visible",
+    addEventListener: docTarget.addEventListener,
+    removeEventListener: docTarget.removeEventListener,
+  };
+  const win = {
+    addEventListener: winTarget.addEventListener,
+    removeEventListener: winTarget.removeEventListener,
+  };
+
+  // Non-iOS platforms must not attach listeners.
+  const noopCleanup = installIOSResumeViewportSync({
+    isIOS: false,
+    doc,
+    win,
+    onResume: () => {
+      resumeCount += 1;
+    },
+  });
+  assert.equal(docTarget.listenerCount("visibilitychange"), 0);
+  assert.equal(winTarget.listenerCount("pageshow"), 0);
+  noopCleanup();
+
+  // iOS syncs on visible and pageshow, and does nothing on hidden.
+  const cleanup = installIOSResumeViewportSync({
+    isIOS: true,
+    doc,
+    win,
+    onResume: () => {
+      resumeCount += 1;
+    },
+  });
+
+  doc.visibilityState = "hidden";
+  docTarget.emit("visibilitychange");
+  assert.equal(resumeCount, 0);
+  assert.equal(winTarget.listenerCount("pagehide"), 0);
+
+  doc.visibilityState = "visible";
+  docTarget.emit("visibilitychange");
+  winTarget.emit("pageshow");
+  assert.equal(resumeCount, 2);
+
+  cleanup();
+  assert.equal(docTarget.listenerCount("visibilitychange"), 0);
+  assert.equal(winTarget.listenerCount("pageshow"), 0);
+});

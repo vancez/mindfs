@@ -2368,8 +2368,11 @@ export function ActionBar({
               onChange={handleEditorChange}
               onFocusChange={(focused) => {
                 setIsFocused(focused);
-                if (!focused && mode === "chat") {
-                  setPlaceholderVariant((previous) => (previous + 1) % 3);
+                if (!focused) {
+                  isComposingRef.current = false;
+                  if (mode === "chat") {
+                    setPlaceholderVariant((previous) => (previous + 1) % 3);
+                  }
                 }
                 if (focused) {
                   if (mode === "command" && serializedInput.trim()) {
