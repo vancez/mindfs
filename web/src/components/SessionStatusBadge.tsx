@@ -19,14 +19,14 @@ function contextTone(percent: number) {
     return {
       color: "#dc2626",
       background: "linear-gradient(rgba(220, 38, 38, 0.10), rgba(220, 38, 38, 0.10)), var(--mobile-overlay-bg)",
-      border: "1px solid rgba(220, 38, 38, 0.28)",
+      border: "1px solid rgba(220, 38, 38, 0.24)",
     };
   }
   if (percent >= 75) {
     return {
       color: "#ea580c",
       background: "linear-gradient(rgba(234, 88, 12, 0.10), rgba(234, 88, 12, 0.10)), var(--mobile-overlay-bg)",
-      border: "1px solid rgba(234, 88, 12, 0.26)",
+      border: "1px solid rgba(234, 88, 12, 0.24)",
     };
   }
   return {
@@ -119,19 +119,22 @@ export function SessionStatusBadge({ metrics, compact = false }: SessionStatusBa
     },
   );
   const title = modelLabel ? `${contextLabel} · ${modelLabel}` : contextLabel;
-  const pillStyle: React.CSSProperties = {
+  const pillBaseStyle: React.CSSProperties = {
     display: "inline-flex",
     alignItems: "center",
     gap: "5px",
     height: "20px",
     padding: "0 8px",
     borderRadius: "999px",
-    ...tone,
     fontSize: "11px",
     fontWeight: 700,
     lineHeight: 1,
     whiteSpace: "nowrap",
     fontVariantNumeric: "tabular-nums",
+  };
+  const pillStyle: React.CSSProperties = {
+    ...pillBaseStyle,
+    ...tone,
   };
   const pillContent = (
     <>
@@ -196,7 +199,8 @@ export function SessionStatusBadge({ metrics, compact = false }: SessionStatusBa
             title={title}
             onClick={() => setBreakdownOpen(true)}
             style={{
-              ...pillStyle,
+              ...({ "--pill-color": tone.color } as React.CSSProperties),
+              ...pillBaseStyle,
               cursor: "pointer",
             }}
           >
@@ -305,9 +309,6 @@ function ContextUsedBadge({
     height: "20px",
     padding: "0 8px",
     borderRadius: "999px",
-    border: "1px solid var(--border-color)",
-    background: "linear-gradient(rgba(100, 116, 139, 0.08), rgba(100, 116, 139, 0.08)), var(--mobile-overlay-bg)",
-    color: "var(--text-secondary)",
     fontSize: "11px",
     fontWeight: 650,
     lineHeight: 1,
@@ -319,6 +320,7 @@ function ContextUsedBadge({
       <button
         type="button"
         className="mindfs-overlay-pill-btn"
+        data-pill-tone="neutral"
         data-mindfs-context-used="1"
         data-mindfs-context-breakdown-trigger="1"
         aria-haspopup="dialog"
@@ -340,7 +342,12 @@ function ContextUsedBadge({
       role="status"
       aria-label={title}
       title={title}
-      style={baseStyle}
+      style={{
+        ...baseStyle,
+        border: "1px solid var(--border-color)",
+        background: "linear-gradient(rgba(100, 116, 139, 0.08), rgba(100, 116, 139, 0.08)), var(--mobile-overlay-bg)",
+        color: "var(--text-secondary)",
+      }}
     >
       {text}
     </span>

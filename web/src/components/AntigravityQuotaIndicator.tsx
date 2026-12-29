@@ -150,30 +150,26 @@ function formatResetCountdown(unixSeconds: number | undefined, nowMs: number): s
 
 function toneForPercent(percent: number | null): {
   color: string;
-  border: string;
-  background: string;
+  tint: string;
   bar: string;
 } {
   if (percent !== null && percent <= 5) {
     return {
       color: "#dc2626",
-      border: "1px solid rgba(220, 38, 38, 0.28)",
-      background: "linear-gradient(rgba(220, 38, 38, 0.10), rgba(220, 38, 38, 0.10)), var(--mobile-overlay-bg)",
+      tint: "#dc2626",
       bar: "#dc2626",
     };
   }
   if (percent !== null && percent <= 20) {
     return {
       color: "#b45309",
-      border: "1px solid rgba(180, 83, 9, 0.26)",
-      background: "linear-gradient(rgba(245, 158, 11, 0.10), rgba(245, 158, 11, 0.10)), var(--mobile-overlay-bg)",
+      tint: "#f59e0b",
       bar: "#d97706",
     };
   }
   return {
     color: "#2563eb",
-    border: "1px solid rgba(37, 99, 235, 0.22)",
-    background: "linear-gradient(rgba(37, 99, 235, 0.10), rgba(37, 99, 235, 0.10)), var(--mobile-overlay-bg)",
+    tint: "#2563eb",
     bar: "#2563eb",
   };
 }
@@ -644,6 +640,10 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
         title={tooltipLines.join("\n")}
         aria-label={tooltipLines.join(" ")}
         style={{
+          ...({
+            "--pill-color": tone.color,
+            "--pill-tint": tone.tint,
+          } as React.CSSProperties),
           display: "inline-flex",
           flex: "0 0 auto",
           alignItems: "center",
@@ -651,11 +651,6 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
           height: "20px",
           padding: compact ? "0 7px" : "0 8px",
           borderRadius: "999px",
-          border: status?.available ? tone.border : "1px solid var(--border-color)",
-          background: status?.available
-            ? tone.background
-            : "linear-gradient(rgba(100, 116, 139, 0.08), rgba(100, 116, 139, 0.08)), var(--mobile-overlay-bg)",
-          color: status?.available ? tone.color : "var(--text-secondary)",
           fontSize: "11px",
           fontWeight: 700,
           lineHeight: 1,

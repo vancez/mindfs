@@ -132,7 +132,7 @@ test("mode, agent, and shell popups follow anchor across keyboard dismiss and sh
     await page.goto(`${server.resolvedUrls.local[0]}tests/actionbar-popups.html`);
     await page.waitForSelector('[data-onboarding="mode-selector"] button');
     await page.waitForFunction(() =>
-      document.querySelector(".mindfs-agent-memory-badge")?.textContent?.includes("1.2 GB"),
+      document.querySelector('[data-mindfs-agent-memory="1"]')?.textContent?.includes("1.2 GB"),
     );
 
     // 1. Open keyboard (shrink viewport to 460px), open ModeSelector, then dismiss keyboard.

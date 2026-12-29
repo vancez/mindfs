@@ -14,6 +14,7 @@ let btwMod;
 let streamMod;
 let turnsMod;
 let searchMod;
+let overlayLayoutMod;
 
 before(async () => {
   server = await createServer({
@@ -27,6 +28,7 @@ before(async () => {
   streamMod = await server.ssrLoadModule("/src/hooks/useSessionStream.ts");
   turnsMod = await server.ssrLoadModule("/src/components/sessionTurns.ts");
   searchMod = await server.ssrLoadModule("/src/components/sessionSearch.ts");
+  overlayLayoutMod = await server.ssrLoadModule("/src/services/overlayLayout.ts");
 });
 
 after(async () => {
@@ -725,10 +727,11 @@ test("UI regression checks: standalone stop button, double-Esc queue restore, ov
   assert.match(actionBarSrc, /resolveEscapeAction\(/);
   assert.match(actionBarSrc, /prependQueuedMessagesToDraft\(/);
   assert.match(actionBarSrc, /emptyEnterAction === "steer_queue_head" \|\| emptyEnterAction === "send_queue_head"/);
+  assert.match(actionBarSrc, /resolveOverlayQuotaFirst\(/);
   assert.match(actionBarSrc, /data-actionbar-overlay="1"[\s\S]{0,400}justifyContent: "flex-end"[\s\S]{0,120}flexWrap: "wrap-reverse"/);
   assert.match(actionBarSrc, /data-actionbar-overlay-left="1"[\s\S]{0,250}marginRight: "auto"/);
-  assert.match(actionBarSrc, /data-actionbar-overlay-status="1"[\s\S]{0,120}order: isMobile \? 2 : 1/);
-  assert.match(actionBarSrc, /data-actionbar-overlay-quota="1"[\s\S]{0,120}order: isMobile \? 1 : 2/);
+  assert.match(actionBarSrc, /data-actionbar-overlay-status="1"[\s\S]{0,120}order: overlayQuotaFirst \? 2 : 1/);
+  assert.match(actionBarSrc, /data-actionbar-overlay-quota="1"[\s\S]{0,120}order: overlayQuotaFirst \? 1 : 2/);
   assert.match(actionBarSrc, /action\.queueSteerNow/);
   assert.match(actionBarSrc, /data-queue-action=\{queueActionMode\}/);
   assert.match(actionBarSrc, /data-btw-mode-pill="1"/);
@@ -795,4 +798,108 @@ test("UI regression checks: standalone stop button, double-Esc queue restore, ov
   // SessionList renders BTW badge and disables detach while BTW is pending
   assert.match(sessionListSrc, /data-session-btw-badge="1"/);
   assert.match(sessionListSrc, /disabled=\{isBTWSess && !!session\.pending\}/);
+});
+
+test("resolveOverlayQuotaFirst keeps status before quota on single line and places quota on bottom row when wrapping on mobile", () => {
+  const { resolveOverlayQuotaFirst } = overlayLayoutMod;
+
+  // Desktop always keeps status before quota
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: false,
+      containerWidth: 359,
+      leftWidth: 0,
+      statusWidth: 250,
+      quotaWidth: 185,
+    }),
+    false,
+  );
+
+  // Mobile single-line (e.g. reply in progress with only context pill, no token pill):
+  // status stays left of quota -> [16% 83K/512K] [572 MB] [5h 23% · 周 80%]
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 359,
+      leftWidth: 0,
+      statusWidth: 98,
+      quotaWidth: 185,
+    }),
+    false,
+  );
+
+  // Mobile single-line with left pill (e.g. Claude with Plan + context + memory):
+  // stays [Plan] ... [16% 83K/512K] [572 MB]
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 359,
+      leftWidth: 56,
+      statusWidth: 98,
+      quotaWidth: 58,
+    }),
+    false,
+  );
+
+  // Mobile multi-line without left pill (reply finished with context + token pill):
+  // quota stays on bottom row, status wraps to upper row
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 359,
+      leftWidth: 0,
+      statusWidth: 250,
+      quotaWidth: 185,
+    }),
+    true,
+  );
+
+  // Mobile multi-line with task group / BTW on left:
+  // left and quota share bottom row (no empty right row), status wraps above
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 359,
+      leftWidth: 90,
+      statusWidth: 98,
+      quotaWidth: 185,
+    }),
+    true,
+  );
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 359,
+      leftWidth: 90,
+      statusWidth: 250,
+      quotaWidth: 185,
+    }),
+    true,
+  );
+
+  // Mobile when left alone is wide and status + quota can sit together on the upper row:
+  // keep status before quota so upper row reads [status] [quota]
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 359,
+      leftWidth: 280,
+      statusWidth: 98,
+      quotaWidth: 185,
+    }),
+    false,
+  );
+
+  // Internally wrapped status or quota still triggers quota-first on mobile
+  assert.equal(
+    resolveOverlayQuotaFirst({
+      isMobile: true,
+      containerWidth: 300,
+      leftWidth: 0,
+      statusWidth: 240,
+      quotaWidth: 50,
+      statusWrapped: true,
+    }),
+    true,
+  );
 });

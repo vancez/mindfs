@@ -81,7 +81,7 @@ for (const scenario of [
     const measure = () =>
       page.evaluate(() => {
         const overlay = document.querySelector('[data-testid="overlay-bar"]').getBoundingClientRect();
-        const mem = document.querySelector(".mindfs-agent-memory-badge").getBoundingClientRect();
+        const mem = document.querySelector('[data-mindfs-agent-memory="1"]').getBoundingClientRect();
         const quota = document.querySelector('[data-mindfs-antigravity-quota="1"]').getBoundingClientRect();
         return {
           overlayHeight: Math.ceil(overlay.height),
@@ -101,7 +101,7 @@ for (const scenario of [
 
       const bothLoading = await measure();
       releaseMemory();
-      await page.waitForFunction(() => document.querySelector(".mindfs-agent-memory-badge")?.textContent?.includes("1.1 GB"));
+      await page.waitForFunction(() => document.querySelector('[data-mindfs-agent-memory="1"]')?.textContent?.includes("1.1 GB"));
       const quotaLoading = await measure();
 
       releaseQuota();

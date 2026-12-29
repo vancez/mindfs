@@ -49,6 +49,10 @@ import {
   resolveSupportsSteer,
 } from "../services/steer";
 import {
+  OVERLAY_WRAPPED_HEIGHT_THRESHOLD,
+  resolveOverlayQuotaFirst,
+} from "../services/overlayLayout";
+import {
   buildBTWCandidate,
   isBTWAgentSupported,
   isBTWSession,
@@ -507,7 +511,11 @@ export function ActionBar({
   const [modelSelectorSignal, setModelSelectorSignal] = useState(0);
   const actionBarRootRef = useRef<HTMLDivElement | null>(null);
   const overlayBarRef = useRef<HTMLDivElement | null>(null);
+  const overlayLeftRef = useRef<HTMLDivElement | null>(null);
+  const overlayStatusRef = useRef<HTMLDivElement | null>(null);
+  const overlayQuotaRef = useRef<HTMLDivElement | null>(null);
   const lastOverlayHeightRef = useRef(-1);
+  const [overlayQuotaFirst, setOverlayQuotaFirst] = useState(false);
 
   useLayoutEffect(() => {
     if (!onOverlayHeightChange) return;
@@ -584,6 +592,44 @@ export function ActionBar({
   const inputHistoryDraftRef = useRef("");
   const applyingInputHistoryRef = useRef(false);
   const { isMobile } = useResponsive();
+  useLayoutEffect(() => {
+    if (!isMobile) {
+      setOverlayQuotaFirst(false);
+      return;
+    }
+    const container = overlayBarRef.current;
+    if (!container) {
+      return;
+    }
+    const syncOverlayOrder = () => {
+      const containerWidth = container.getBoundingClientRect().width;
+      const leftRect = overlayLeftRef.current?.getBoundingClientRect();
+      const statusRect = overlayStatusRef.current?.getBoundingClientRect();
+      const quotaRect = overlayQuotaRef.current?.getBoundingClientRect();
+      const next = resolveOverlayQuotaFirst({
+        isMobile: true,
+        containerWidth,
+        leftWidth: leftRect?.width || 0,
+        statusWidth: statusRect?.width || 0,
+        quotaWidth: quotaRect?.width || 0,
+        leftWrapped: (leftRect?.height || 0) > OVERLAY_WRAPPED_HEIGHT_THRESHOLD,
+        statusWrapped: (statusRect?.height || 0) > OVERLAY_WRAPPED_HEIGHT_THRESHOLD,
+        quotaWrapped: (quotaRect?.height || 0) > OVERLAY_WRAPPED_HEIGHT_THRESHOLD,
+        gap: 6,
+      });
+      setOverlayQuotaFirst((previous) => (previous === next ? previous : next));
+    };
+    syncOverlayOrder();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(syncOverlayOrder);
+    observer.observe(container);
+    if (overlayLeftRef.current) observer.observe(overlayLeftRef.current);
+    if (overlayStatusRef.current) observer.observe(overlayStatusRef.current);
+    if (overlayQuotaRef.current) observer.observe(overlayQuotaRef.current);
+    return () => observer.disconnect();
+  }, [isMobile]);
   const inputControlsRef = useRef<HTMLDivElement | null>(null);
   const previousInputControlsWidthRef = useRef(0);
   const [inputControlsWidth, setInputControlsWidth] = useState(0);
@@ -1966,6 +2012,7 @@ export function ActionBar({
             }}
           >
             <div
+              ref={overlayLeftRef}
               data-actionbar-overlay-left="1"
               style={{
                 display: "flex",
@@ -1981,7 +2028,7 @@ export function ActionBar({
             >
               {taskGroupBadge}
               {planModeActive ? (
-                <div style={{ display: "inline-flex", alignItems: "center", gap: "5px", height: "20px", padding: "0 5px 0 8px", borderRadius: "999px", border: "1px solid rgba(37, 99, 235, 0.22)", background: "linear-gradient(rgba(37, 99, 235, 0.10), rgba(37, 99, 235, 0.10)), var(--mobile-overlay-bg)", color: "#2563eb", fontSize: "11px", fontWeight: 700, lineHeight: 1, flexShrink: 0 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "5px", height: "20px", padding: "0 5px 0 8px", borderRadius: "999px", border: "1px solid rgba(37, 99, 235, 0.24)", background: "linear-gradient(rgba(37, 99, 235, 0.10), rgba(37, 99, 235, 0.10)), var(--mobile-overlay-bg)", color: "#2563eb", fontSize: "11px", fontWeight: 700, lineHeight: 1, flexShrink: 0 }}>
                   <span>Plan</span>
                   <button type="button" aria-label={t("action.closePlanMode")} title={t("action.closePlanMode")} onMouseDown={(event) => event.preventDefault()} onClick={() => void onSetPlanMode?.(false, planSessionKey, planRootId)} style={{ width: "14px", height: "14px", border: "none", borderRadius: "999px", background: "transparent", color: "currentColor", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontSize: "14px", lineHeight: 1, padding: 0 }}>
                     <svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true"><path d="M0 0h24v24H0z" fill="none" /><path fill="currentColor" fillRule="evenodd" d="M21 12a9 9 0 1 1-18 0a9 9 0 0 1 18 0M7.293 16.707a1 1 0 0 1 0-1.414L10.586 12L7.293 8.707a1 1 0 0 1 1.414-1.414L12 10.586l3.293-3.293a1 1 0 1 1 1.414 1.414L13.414 12l3.293 3.293a1 1 0 0 1-1.414 1.414L12 13.414l-3.293 3.293a1 1 0 0 1-1.414 0" clipRule="evenodd" /></svg>
@@ -1998,7 +2045,7 @@ export function ActionBar({
                     height: "22px",
                     padding: "0 6px 0 8px",
                     borderRadius: "999px",
-                    border: "1px solid rgba(124, 58, 237, 0.30)",
+                    border: "1px solid rgba(124, 58, 237, 0.24)",
                     background: "linear-gradient(rgba(124, 58, 237, 0.12), rgba(124, 58, 237, 0.12)), var(--mobile-overlay-bg)",
                     color: isDark ? "#c4b5fd" : "#6d28d9",
                     fontSize: "11px",
@@ -2045,7 +2092,7 @@ export function ActionBar({
               ) : null}
               {mode !== "command" && !currentSession && currentRootIsGitRepo ? (
                 <>
-                  <button type="button" className="mindfs-overlay-pill-btn" onClick={() => setCreateWorktree((value) => !value)} disabled={sending} aria-label={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} title={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} style={{ height: "24px", borderRadius: "6px", border: createWorktree ? "1px solid rgba(22, 163, 74, 0.28)" : "1px solid var(--border-color)", background: createWorktree ? "linear-gradient(rgba(22, 163, 74, 0.08), rgba(22, 163, 74, 0.08)), var(--mobile-overlay-bg)" : "linear-gradient(rgba(100, 116, 139, 0.10), rgba(100, 116, 139, 0.10)), var(--mobile-overlay-bg)", color: createWorktree ? "#15803d" : "var(--text-secondary)", padding: createWorktree ? "0 8px" : "0 8px 0 5px", fontSize: "11px", fontWeight: 800, cursor: sending ? "not-allowed" : "pointer", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "3px" }}>
+                  <button type="button" className="mindfs-overlay-pill-btn" data-pill-tone={createWorktree ? undefined : "neutral"} onClick={() => setCreateWorktree((value) => !value)} disabled={sending} aria-label={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} title={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} style={{ ...(createWorktree ? ({ "--pill-color": "#15803d", "--pill-tint": "#16a34a" } as React.CSSProperties) : undefined), height: "24px", borderRadius: "6px", padding: createWorktree ? "0 8px" : "0 8px 0 5px", fontSize: "11px", fontWeight: 800, cursor: sending ? "not-allowed" : "pointer", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "3px" }}>
                     {createWorktree ? "worktree" : <><NoWorktreeIcon size={12} />worktree</>}
                   </button>
                   {createWorktree ? <><WorktreeBranchSelector branchMode={worktreeBranchMode} branch={worktreeBranch} branches={worktreeBranches.branches} disabled={sending} maxWidth={isMobile ? 150 : 240} menuAlign={isMobile ? "left" : "right"} menuPlacement="top" onChange={(nextMode, nextBranch) => { setWorktreeBranchMode(nextMode); setWorktreeBranch(nextBranch); }} />{worktreeBranchesLoading ? <span style={{ fontSize: "11px", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>{t("common.loading")}</span> : worktreeBranchError ? <span title={worktreeBranchError} style={{ fontSize: "11px", color: "#b45309", whiteSpace: "nowrap" }}>{t("common.loadingFailed")}</span> : null}</> : null}
@@ -2053,10 +2100,11 @@ export function ActionBar({
               ) : null}
             </div>
             <div
+              ref={overlayStatusRef}
               data-actionbar-overlay-status="1"
               style={{
                 pointerEvents: "auto",
-                order: isMobile ? 2 : 1,
+                order: overlayQuotaFirst ? 2 : 1,
                 display: "inline-flex",
                 alignItems: "flex-end",
                 flexWrap: "wrap",
@@ -2069,10 +2117,11 @@ export function ActionBar({
               {sessionStatusBadge}
             </div>
             <div
+              ref={overlayQuotaRef}
               data-actionbar-overlay-quota="1"
               style={{
                 pointerEvents: "auto",
-                order: isMobile ? 1 : 2,
+                order: overlayQuotaFirst ? 1 : 2,
                 display: "inline-flex",
                 alignItems: "center",
                 flexWrap: "wrap",

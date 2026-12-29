@@ -193,7 +193,8 @@ export function AgentMemoryIndicator({ refreshToken = 0, compact = false }: Prop
   return (
     <>
       <button
-        className="mindfs-agent-memory-badge"
+        className="mindfs-overlay-pill-btn"
+        data-mindfs-agent-memory="1"
         type="button"
         onClick={handleOpen}
         title={error || t("agentMemory.badgeTitle")}

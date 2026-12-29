@@ -145,7 +145,7 @@ export function TaskGroupPanel({ rootId, sessionKey, renderTask }: {
   };
   if (!groups.length && !selected) return null;
   return <>
-    <button type="button" className="mindfs-agent-memory-badge" aria-haspopup="dialog"
+    <button type="button" className="mindfs-overlay-pill-btn" aria-haspopup="dialog"
       onClick={() => groups[0] && open(groups[0].id)}
       style={{height:20,padding:"0 8px",borderRadius:999,fontSize:11,fontWeight:700,lineHeight:1,whiteSpace:"nowrap",cursor:"pointer"}}>
       {t("taskGroup.title")}

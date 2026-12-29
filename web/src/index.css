@@ -157,62 +157,68 @@
   overflow: visible;
 }
 
-.mindfs-agent-memory-badge {
-  border: 1px solid color-mix(in srgb, var(--accent-color) 34%, var(--border-color));
-  background:
-    linear-gradient(
-      color-mix(in srgb, var(--accent-color) 11%, transparent),
-      color-mix(in srgb, var(--accent-color) 7%, transparent)
-    ),
-    var(--mobile-overlay-bg);
-  color: var(--accent-color);
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent-color) 12%, transparent);
-  transition: transform 120ms ease, border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
-}
-
-.mindfs-agent-memory-badge:hover {
-  border-color: color-mix(in srgb, var(--accent-color) 62%, var(--border-color));
-  background:
-    linear-gradient(
-      color-mix(in srgb, var(--accent-color) 17%, transparent),
-      color-mix(in srgb, var(--accent-color) 11%, transparent)
-    ),
-    var(--mobile-overlay-bg);
-  box-shadow: 0 3px 9px color-mix(in srgb, var(--accent-color) 18%, transparent);
-  transform: translateY(-1px);
-}
-
-.mindfs-agent-memory-badge:active {
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent-color) 12%, transparent);
-  transform: translateY(0) scale(0.98);
-}
-
-.mindfs-agent-memory-badge:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent-color) 52%, transparent);
-  outline-offset: 2px;
-}
-
 .mindfs-overlay-pill-btn {
+  --pill-color: var(--accent-color);
+  --pill-tint: var(--pill-color);
+  border: 1px solid color-mix(in srgb, var(--pill-color) 24%, transparent);
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--pill-tint) 10%, transparent),
+      color-mix(in srgb, var(--pill-tint) 10%, transparent)
+    ),
+    var(--mobile-overlay-bg);
+  color: var(--pill-color);
   transition: transform 120ms ease, border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
 
 .mindfs-overlay-pill-btn:not(:disabled) {
-  box-shadow: 0 1px 3px color-mix(in srgb, currentColor 12%, transparent);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--pill-color) 12%, transparent);
 }
 
 .mindfs-overlay-pill-btn:not(:disabled):hover {
-  box-shadow: 0 3px 9px color-mix(in srgb, currentColor 18%, transparent);
+  border-color: color-mix(in srgb, var(--pill-color) 48%, transparent);
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--pill-tint) 15%, transparent),
+      color-mix(in srgb, var(--pill-tint) 15%, transparent)
+    ),
+    var(--mobile-overlay-bg);
+  box-shadow: 0 3px 9px color-mix(in srgb, var(--pill-color) 18%, transparent);
   transform: translateY(-1px);
 }
 
 .mindfs-overlay-pill-btn:not(:disabled):active {
-  box-shadow: 0 1px 3px color-mix(in srgb, currentColor 12%, transparent);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--pill-color) 12%, transparent);
   transform: translateY(0) scale(0.98);
 }
 
 .mindfs-overlay-pill-btn:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent-color) 52%, transparent);
   outline-offset: 2px;
+}
+
+.mindfs-overlay-pill-btn:disabled {
+  border-color: var(--border-color);
+  background:
+    linear-gradient(rgba(100, 116, 139, 0.08), rgba(100, 116, 139, 0.08)),
+    var(--mobile-overlay-bg);
+  color: var(--text-secondary);
+}
+
+.mindfs-overlay-pill-btn[data-pill-tone="neutral"]:not(:disabled) {
+  --pill-color: var(--text-secondary);
+  --pill-tint: #64748b;
+  border-color: var(--border-color);
+  background:
+    linear-gradient(rgba(100, 116, 139, 0.08), rgba(100, 116, 139, 0.08)),
+    var(--mobile-overlay-bg);
+}
+
+.mindfs-overlay-pill-btn[data-pill-tone="neutral"]:not(:disabled):hover {
+  border-color: color-mix(in srgb, var(--text-secondary) 36%, var(--border-color));
+  background:
+    linear-gradient(rgba(100, 116, 139, 0.14), rgba(100, 116, 139, 0.14)),
+    var(--mobile-overlay-bg);
 }
 
 .mindfs-context-cat-btn {
