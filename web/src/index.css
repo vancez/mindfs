@@ -820,6 +820,7 @@ body {
     right: 0;
     top: var(--mindfs-viewport-offset-top, 0px);
     height: var(--mindfs-viewport-height, 100dvh);
+    max-height: calc(100% - var(--mindfs-viewport-offset-top, 0px));
     min-height: 0;
     overflow: hidden;
   }

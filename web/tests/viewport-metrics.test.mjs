@@ -28,6 +28,32 @@ test("viewport offset is only applied by the mobile fixed layout", async (t) => 
   assert.equal(computeViewportOffsetTop(false, true, -12), 0);
 });
 
+test("web viewport height clamps oversized or invalid visualViewport readings", async (t) => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "error",
+  });
+  t.after(() => server.close());
+
+  const { computeWebViewportHeight } =
+    await server.ssrLoadModule("/src/services/viewport.ts");
+
+  // Keyboard open shrinks visualViewport below innerHeight.
+  assert.equal(computeWebViewportHeight(874, 490), 490);
+  // Normal state matches innerHeight.
+  assert.equal(computeWebViewportHeight(874, 874), 874);
+  // Oversized visualViewport (iOS standalone/mid-rotation glitch) must not
+  // exceed innerHeight and push the footer off-screen.
+  assert.equal(computeWebViewportHeight(874, 960), 874);
+  assert.equal(computeWebViewportHeight(402, 874), 402);
+  // Transient zero/NaN visualViewport falls back to innerHeight.
+  assert.equal(computeWebViewportHeight(874, 0), 874);
+  assert.equal(computeWebViewportHeight(874, Number.NaN), 874);
+  assert.equal(computeWebViewportHeight(874, undefined), 874);
+});
+
 function createMockEventTarget() {
   const listeners = new Map();
   return {

@@ -81,3 +81,49 @@ test("desktop drawer retains its 75vh height", async () => {
     assert.ok(Math.abs(state.panel.height - 844 * 0.75) < 1, JSON.stringify(state));
   } finally { await page.close(); }
 });
+
+test("landscape phone (>= 768px) shrinks AppShell, footer, and drawer with --mindfs-viewport-height", async () => {
+  const page = await browser.newPage({ viewport: { width: 844, height: 390 }, isMobile: true });
+  try {
+    await page.goto(`${server.resolvedUrls.local[0]}tests/session-edit.html?drawer`);
+    await page.getByRole("button", { name: "编辑消息", exact: true }).click();
+    await page.waitForTimeout(400);
+    const measure = () => page.evaluate(() => {
+      const shell = document.querySelector('[data-onboarding="shell"]');
+      const footer = document.querySelector("footer");
+      const main = document.querySelector("main");
+      const editor = document.querySelector("textarea");
+      const panel = editor.closest('[style*="z-index: 1001"]');
+      const rect = (node) => {
+        const { top, bottom, height } = node.getBoundingClientRect();
+        return { top, bottom, height };
+      };
+      return {
+        shell: rect(shell),
+        footer: rect(footer),
+        main: rect(main),
+        panel: rect(panel),
+      };
+    });
+
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty("--mindfs-viewport-height", "240px");
+      window.dispatchEvent(new Event("mindfs:safe-area-updated"));
+    });
+    await page.waitForTimeout(400);
+    const shrunk = await measure();
+    assert.ok(Math.abs(shrunk.shell.height - 240) < 1, JSON.stringify(shrunk));
+    assert.ok(shrunk.footer.bottom <= 241, JSON.stringify(shrunk));
+    assert.ok(shrunk.panel.top >= shrunk.main.top && shrunk.panel.bottom <= shrunk.main.bottom + 1, JSON.stringify(shrunk));
+
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty("--mindfs-viewport-height", "390px");
+      window.dispatchEvent(new Event("mindfs:safe-area-updated"));
+    });
+    await page.waitForTimeout(400);
+    const restored = await measure();
+    assert.ok(Math.abs(restored.shell.height - 390) < 1, JSON.stringify(restored));
+    assert.ok(Math.abs(restored.footer.bottom - 390) < 1, JSON.stringify(restored));
+    assert.ok(Math.abs(restored.panel.height - 390 * 0.75) < 1, JSON.stringify(restored));
+  } finally { await page.close(); }
+});

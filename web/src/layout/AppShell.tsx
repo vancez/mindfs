@@ -320,7 +320,7 @@ export function AppShell({
     : 0;
   const physicalLeftWidthPx = `${physicalLeftWidth}px`;
   const physicalRightWidthPx = `${physicalRightWidth}px`;
-  const mobileHeight = "var(--mindfs-viewport-height, 100dvh)";
+  const viewportHeight = "var(--mindfs-viewport-height, 100dvh)";
   const physicalLeftContent = sidebarsSwapped ? rightSidebar : sidebar;
   const physicalRightContent = sidebarsSwapped ? sidebar : rightSidebar;
   const physicalLeftClose = sidebarsSwapped ? onCloseRight : onCloseLeft;
@@ -503,8 +503,9 @@ export function AppShell({
     gridTemplateColumns: isMobile ? undefined : `${physicalLeftOpen ? physicalLeftWidthPx : "0px"} 1fr ${physicalRightOpen ? physicalRightWidthPx : "0px"}`,
     gridTemplateRows: isMobile ? undefined : "1fr auto",
     gridTemplateAreas: isMobile ? undefined : `"sidebar main right" "sidebar footer right"`,
-    minHeight: isMobile ? mobileHeight : "100vh",
-    height: isMobile ? mobileHeight : "100dvh",
+    minHeight: 0,
+    height: viewportHeight,
+    maxHeight: "100%",
     background: isMobile
       ? "var(--mindfs-topbar-bg, var(--mindfs-system-bar-bg, var(--mobile-overlay-bg, var(--content-bg))))"
       : "var(--bg-gradient-composite, var(--bg-gradient-start, #f3f4f6))",

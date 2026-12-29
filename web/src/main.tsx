@@ -10,6 +10,7 @@ import { NodesPage } from "./components/NodesPage";
 import { isNodePage, rememberNodePage, returnNodePageURL } from "./services/nodePage";
 import {
   computeViewportOffsetTop,
+  computeWebViewportHeight,
   installIOSResumeViewportSync,
   MOBILE_LAYOUT_QUERY,
 } from "./services/viewport";
@@ -286,9 +287,11 @@ function isIOSWebKit(): boolean {
 }
 
 let largestNativeViewportHeight = 0;
+let keyboardSettleTimers: number[] = [];
+let keyboardSettleFrame: number | null = null;
 let rotationSettleTimers: number[] = [];
 let rotationSettleFrame: number | null = null;
-let resumeSettleTimer: number | null = null;
+let resumeSettleTimers: number[] = [];
 let resumeSettleFrame: number | null = null;
 
 function readRootPixelVar(name: string): number {
@@ -313,9 +316,9 @@ function syncViewportHeight(): void {
 
   const visualViewport = window.visualViewport;
   const isNativeShell = isNativeShellRuntime();
-  const rawViewportHeight = isNativeShell || !visualViewport
+  const rawViewportHeight = isNativeShell
     ? window.innerHeight
-    : visualViewport.height;
+    : computeWebViewportHeight(window.innerHeight, visualViewport?.height);
   let viewportHeight = rawViewportHeight;
   if (isNativeShell) {
     const imeBottom = readRootPixelVar("--mindfs-ime-bottom");
@@ -335,15 +338,41 @@ function syncViewportHeight(): void {
   document.documentElement.style.setProperty("--mindfs-viewport-offset-top", `${viewportOffsetTop}px`);
 }
 
+function clearKeyboardSettle(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  for (const timer of keyboardSettleTimers) {
+    window.clearTimeout(timer);
+  }
+  keyboardSettleTimers = [];
+  if (keyboardSettleFrame !== null) {
+    window.cancelAnimationFrame(keyboardSettleFrame);
+    keyboardSettleFrame = null;
+  }
+}
+
 function syncViewportHeightAfterKeyboardChange(): void {
-  syncViewportHeight();
-  window.scrollTo(0, 0);
-  window.requestAnimationFrame(syncViewportHeight);
-  window.requestAnimationFrame(() => window.scrollTo(0, 0));
-  window.setTimeout(syncViewportHeight, 120);
-  window.setTimeout(() => window.scrollTo(0, 0), 120);
-  window.setTimeout(syncViewportHeight, 320);
-  window.setTimeout(() => window.scrollTo(0, 0), 320);
+  clearKeyboardSettle();
+  const settle = () => {
+    syncViewportHeight();
+    window.scrollTo(0, 0);
+  };
+  settle();
+  if (typeof window === "undefined") {
+    return;
+  }
+  keyboardSettleFrame = window.requestAnimationFrame(() => {
+    keyboardSettleFrame = null;
+    settle();
+  });
+  keyboardSettleTimers = [
+    window.setTimeout(settle, 120),
+    window.setTimeout(settle, 320),
+    // Final measurement only: catches slower iOS keyboard animations or a
+    // dropped trailing visualViewport resize without fighting user scroll.
+    window.setTimeout(syncViewportHeight, 550),
+  ];
 }
 
 function clearRotationSettle(): void {
@@ -364,10 +393,10 @@ function clearResumeSettle(): void {
   if (typeof window === "undefined") {
     return;
   }
-  if (resumeSettleTimer !== null) {
-    window.clearTimeout(resumeSettleTimer);
-    resumeSettleTimer = null;
+  for (const timer of resumeSettleTimers) {
+    window.clearTimeout(timer);
   }
+  resumeSettleTimers = [];
   if (resumeSettleFrame !== null) {
     window.cancelAnimationFrame(resumeSettleFrame);
     resumeSettleFrame = null;
@@ -376,18 +405,24 @@ function clearResumeSettle(): void {
 
 function syncViewportHeightAfterResume(): void {
   clearResumeSettle();
-  syncViewportHeight();
+  const settle = () => {
+    if (!isTextEditableTarget(document.activeElement)) {
+      window.scrollTo(0, 0);
+    }
+    syncViewportHeight();
+  };
+  settle();
   if (typeof window === "undefined") {
     return;
   }
   resumeSettleFrame = window.requestAnimationFrame(() => {
     resumeSettleFrame = null;
-    syncViewportHeight();
+    settle();
   });
-  resumeSettleTimer = window.setTimeout(() => {
-    resumeSettleTimer = null;
-    syncViewportHeight();
-  }, 150);
+  resumeSettleTimers = [
+    window.setTimeout(settle, 150),
+    window.setTimeout(syncViewportHeight, 350),
+  ];
 }
 
 function syncViewportHeightAfterRotation(): void {
@@ -495,6 +530,7 @@ function AppRoot() {
     syncViewportHeight();
     window.addEventListener("resize", syncViewportHeight);
     window.addEventListener("orientationchange", syncViewportHeightAfterRotation);
+    window.screen?.orientation?.addEventListener?.("change", syncViewportHeightAfterRotation);
     window.addEventListener("focusin", syncViewportHeightAfterKeyboardChange);
     window.addEventListener("focusout", syncViewportHeightAfterKeyboardChange);
     window.addEventListener("mindfs:safe-area-updated", syncViewportHeight as EventListener);
@@ -510,11 +546,13 @@ function AppRoot() {
       return () => {
         window.removeEventListener("resize", syncViewportHeight);
         window.removeEventListener("orientationchange", syncViewportHeightAfterRotation);
+        window.screen?.orientation?.removeEventListener?.("change", syncViewportHeightAfterRotation);
         window.removeEventListener("focusin", syncViewportHeightAfterKeyboardChange);
         window.removeEventListener("focusout", syncViewportHeightAfterKeyboardChange);
         window.removeEventListener("mindfs:safe-area-updated", syncViewportHeight as EventListener);
         window.visualViewport?.removeEventListener("resize", syncViewportHeight);
         window.visualViewport?.removeEventListener("scroll", syncViewportHeight);
+        clearKeyboardSettle();
         clearRotationSettle();
         clearResumeSettle();
         uninstallIOSKeyboardPanLock();
@@ -687,11 +725,13 @@ function AppRoot() {
     return () => {
       window.removeEventListener("resize", syncViewportHeight);
       window.removeEventListener("orientationchange", syncViewportHeightAfterRotation);
+      window.screen?.orientation?.removeEventListener?.("change", syncViewportHeightAfterRotation);
       window.removeEventListener("focusin", syncViewportHeightAfterKeyboardChange);
       window.removeEventListener("focusout", syncViewportHeightAfterKeyboardChange);
       window.removeEventListener("mindfs:safe-area-updated", syncViewportHeight as EventListener);
       window.visualViewport?.removeEventListener("resize", syncViewportHeight);
       window.visualViewport?.removeEventListener("scroll", syncViewportHeight);
+      clearKeyboardSettle();
       clearRotationSettle();
       clearResumeSettle();
       cleanupThemeSync?.();

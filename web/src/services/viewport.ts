@@ -25,6 +25,26 @@ export function computeViewportOffsetTop(
   return offsetTop;
 }
 
+/**
+ * Computes the web/PWA viewport height from window.innerHeight and
+ * visualViewport.height. Clamps visualViewport.height against innerHeight so
+ * an oversized iOS standalone reading or mid-rotation value cannot push the
+ * bottom composer off-screen.
+ */
+export function computeWebViewportHeight(
+  innerHeight: number | null | undefined,
+  visualViewportHeight: number | null | undefined,
+): number {
+  const layout = Number(innerHeight);
+  const visual = Number(visualViewportHeight);
+  const validLayout = Number.isFinite(layout) && layout > 0 ? layout : 0;
+  const validVisual = Number.isFinite(visual) && visual > 0 ? visual : 0;
+  if (validLayout > 0 && validVisual > 0) {
+    return Math.min(validLayout, validVisual);
+  }
+  return validVisual || validLayout;
+}
+
 type ResumeSyncDocument = Pick<
   Document,
   "visibilityState" | "addEventListener" | "removeEventListener"
