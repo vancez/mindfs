@@ -506,6 +506,90 @@ func TestSendCommandMessagePersistsFinalToolCallAndSuggestion(t *testing.T) {
 	}
 }
 
+func TestSendCommandMessageServesToolCallDuringRunAndPersistsBeforeFinal(t *testing.T) {
+	rootDir := t.TempDir()
+	root := rootfs.NewRootInfo("mindfs", "mindfs", rootDir)
+	manager := session.NewManager(root)
+	registry := &commandTestRegistry{root: root, manager: manager}
+	service := Service{Registry: registry}
+
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type: session.TypeCommand,
+		Name: "Command",
+	})
+	if err != nil {
+		t.Fatalf("create command session: %v", err)
+	}
+
+	var sawStart, sawFinal bool
+	var callID string
+	err = service.SendMessage(context.Background(), SendMessageInput{
+		RootID:  root.ID,
+		Key:     created.Key,
+		Content: "printf first-chunk; sleep 0.25; printf second-chunk",
+		OnUpdate: func(event agenttypes.Event) {
+			toolCall, ok := event.Data.(agenttypes.ToolCall)
+			if !ok || toolCall.Meta["source"] != "userShell" {
+				return
+			}
+			callID = toolCall.CallID
+			switch toolCall.Meta["phase"] {
+			case "start":
+				sawStart = true
+				live, getErr := manager.GetFullToolCall(context.Background(), created.Key, toolCall.CallID)
+				if getErr != nil {
+					t.Errorf("GetFullToolCall on start returned error: %v", getErr)
+					return
+				}
+				if live.Status != "running" {
+					t.Errorf("GetFullToolCall on start status = %q, want running", live.Status)
+				}
+			case "stream":
+				live, getErr := manager.GetFullToolCall(context.Background(), created.Key, toolCall.CallID)
+				if getErr != nil {
+					t.Errorf("GetFullToolCall on stream returned error: %v", getErr)
+					return
+				}
+				if len(live.Content) == 0 || !strings.Contains(live.Content[0].Text, "first-chunk") {
+					t.Errorf("GetFullToolCall on stream content = %#v, want accumulated output", live.Content)
+				}
+			case "final":
+				sawFinal = true
+				live, getErr := manager.GetFullToolCall(context.Background(), created.Key, toolCall.CallID)
+				if getErr != nil {
+					t.Errorf("GetFullToolCall on final returned error: %v", getErr)
+					return
+				}
+				if live.Status != "success" {
+					t.Errorf("GetFullToolCall on final status = %q, want success", live.Status)
+				}
+				aux, auxErr := manager.GetExchangeAux(context.Background(), created.Key, 0)
+				if auxErr != nil {
+					t.Errorf("GetExchangeAux on final returned error: %v", auxErr)
+					return
+				}
+				if len(aux[2]) != 1 || aux[2][0].ToolCall == nil || aux[2][0].ToolCall.CallID != toolCall.CallID {
+					t.Errorf("aux[2] on final = %#v, want persisted toolcall before final event", aux[2])
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendMessage command returned error: %v", err)
+	}
+	if !sawStart || !sawFinal || callID == "" {
+		t.Fatalf("sawStart=%v sawFinal=%v callID=%q", sawStart, sawFinal, callID)
+	}
+
+	persisted, err := manager.GetFullToolCall(context.Background(), created.Key, callID)
+	if err != nil {
+		t.Fatalf("GetFullToolCall after turn returned error: %v", err)
+	}
+	if len(persisted.Content) == 0 || !strings.Contains(persisted.Content[0].Text, "first-chunk") || !strings.Contains(persisted.Content[0].Text, "second-chunk") {
+		t.Fatalf("persisted content = %#v, want full output", persisted.Content)
+	}
+}
+
 func TestSearchSessionsMultiRootIncludesRootIDs(t *testing.T) {
 	ctx := context.Background()
 	rootA := rootfs.NewRootInfo("root-a", "Root A", t.TempDir())

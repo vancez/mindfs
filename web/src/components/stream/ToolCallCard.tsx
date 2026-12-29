@@ -843,6 +843,7 @@ export const ToolCallCard = memo(function ToolCallCard({
   const [apiReady, setApiReady] = useState(() => bootstrapService.canUseProtectedAPI());
   const [loadedToolCall, setLoadedToolCall] = useState<ToolCall | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const [awaitingApiReady, setAwaitingApiReady] = useState(false);
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
   const layoutAdjustRef = useRef(onLayoutAdjust);
   layoutAdjustRef.current = onLayoutAdjust;
@@ -958,8 +959,18 @@ export const ToolCallCard = memo(function ToolCallCard({
   // and is only computed while expanded, which is when remote details matter.
   const sourceFallback = sourceFallbackResult || "";
   const sourceMetaOutput = typeof meta?.output === "string" ? meta.output : "";
+  const sourceIsRunning = isRunningStatus(status);
+  const sourceIsEmptyFinalUserShell =
+    isUserShell &&
+    !sourceIsRunning &&
+    meta?.phase === "final" &&
+    typeof meta?.outputBytes === "number" &&
+    meta.outputBytes === 0;
   const sourceHasDetails = isUserShell
-    ? sourceText.trim().length > 0 || sourceMetaOutput.trim().length > 0 || sourceFallback.trim().length > 0
+    ? sourceIsEmptyFinalUserShell ||
+      sourceText.trim().length > 0 ||
+      sourceMetaOutput.trim().length > 0 ||
+      sourceFallback.trim().length > 0
     : isExecute
     ? sourceText.trim().length > 0 ||
       sourceMetaOutput.trim().length > 0 ||
@@ -967,7 +978,7 @@ export const ToolCallCard = memo(function ToolCallCard({
         sourceFallback !== stringMeta(meta, "input") &&
         sourceFallback !== extractExecuteCommand(meta, labelTitle))
     : !!(content && content.length > 0);
-  const needsRemoteDetails = canLoadDetails && !sourceHasDetails;
+  const needsRemoteDetails = canLoadDetails && !sourceHasDetails && !(isUserShell && sourceIsRunning);
   const hasDetails =
     (isUserShell
       ? hasUserShellOutput || hasContent
@@ -1041,6 +1052,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     ? displayTitle
     : displayTitle || "tool";
   const isRunning = normalizedStatus === "running" || normalizedStatus === "in_progress";
+  const isActive = isRunningStatus(effectiveStatus);
   const isComplete = normalizedStatus === "complete" || normalizedStatus === "success";
   const isFailed = normalizedStatus === "failed" || normalizedStatus === "error";
   const progressText = toolProgressText(effectiveMeta);
@@ -1084,6 +1096,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     setLoadedToolCall(valid ? cached.tool : null);
     hasLoadedPayloadRef.current = valid;
     setDetailLoadFailed(false);
+    setAwaitingApiReady(false);
     setLoadingDetails(false);
     loadingDetailKeyRef.current = "";
     inFlightSourceRef.current = null;
@@ -1111,6 +1124,7 @@ export const ToolCallCard = memo(function ToolCallCard({
         inFlightSourceRef.current = null;
         setLoadingDetails(false);
       }
+      setAwaitingApiReady(false);
       return;
     }
     const detailKey = `${rootId || ""}::${sessionKey || ""}::${_callId}`;
@@ -1148,6 +1162,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     if (!loaded || !hasLoadedPayloadRef.current) {
       setLoadingDetails(true);
     }
+    setAwaitingApiReady(false);
     setDetailLoadFailed(false);
     sessionService
       .getToolCall(
@@ -1185,12 +1200,23 @@ export const ToolCallCard = memo(function ToolCallCard({
           setDetailLoadFailed(true);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (
-          generation === detailGenerationRef.current &&
-          loadingDetailKeyRef.current === detailKey &&
-          (!loaded || !hasLoadedPayloadRef.current)
+          generation !== detailGenerationRef.current ||
+          loadingDetailKeyRef.current !== detailKey
         ) {
+          return;
+        }
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        if (err instanceof Error && err.message === "api_not_ready") {
+          if (!loaded || !hasLoadedPayloadRef.current) {
+            setAwaitingApiReady(true);
+          }
+          return;
+        }
+        if (!loaded || !hasLoadedPayloadRef.current) {
           setDetailLoadFailed(true);
         }
       })
@@ -1241,6 +1267,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     hasDetails,
     loadedToolCall,
     loadingDetails,
+    awaitingApiReady,
     detailLoadFailed,
     effectiveContent,
     effectiveLocations,
@@ -1317,6 +1344,7 @@ export const ToolCallCard = memo(function ToolCallCard({
                 if (next && (detailLoadFailed || !hasRemoteToolDetails(loadedToolCall))) {
                   loadedDetailKeyRef.current = "";
                   loadedSourceRef.current = null;
+                  setAwaitingApiReady(false);
                   setDetailLoadFailed(false);
                 }
                 setExpanded(next);
@@ -1436,11 +1464,7 @@ export const ToolCallCard = memo(function ToolCallCard({
                 highlightActive={highlightActive && outputFieldActive}
                 highlightActiveOccurrence={outputActiveOccurrence}
               />
-            ) : loadingDetails ? (
-              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
-            ) : detailLoadFailed ? (
-              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
-            ) : isRunning ? (
+            ) : isActive ? (
               <AnsiOutput
                 text={userShellText}
                 onRendered={scrollUserShellDetailsToBottom}
@@ -1449,6 +1473,10 @@ export const ToolCallCard = memo(function ToolCallCard({
                 highlightActive={highlightActive && outputFieldActive}
                 highlightActiveOccurrence={outputActiveOccurrence}
               />
+            ) : loadingDetails || awaitingApiReady ? (
+              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
+            ) : detailLoadFailed ? (
+              <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
             ) : (
               <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.noOutput")}</div>
             )
@@ -1465,15 +1493,15 @@ export const ToolCallCard = memo(function ToolCallCard({
                 outputActive={outputFieldActive}
                 outputActiveOccurrence={outputActiveOccurrence}
               />
-              {!hasExecuteOutput && loadingDetails ? (
+              {!hasExecuteOutput && (loadingDetails || awaitingApiReady) ? (
                 <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
-              ) : !hasExecuteOutput && detailLoadFailed ? (
+              ) : !hasExecuteOutput && detailLoadFailed && !isActive ? (
                 <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
               ) : null}
             </>
-          ) : loadingDetails ? (
+          ) : loadingDetails || awaitingApiReady ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loading")}</div>
-          ) : detailLoadFailed && !hasContent && !hasLocations && !hasResult && !hasCollabDetails ? (
+          ) : detailLoadFailed && !isActive && !hasContent && !hasLocations && !hasResult && !hasCollabDetails ? (
             <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.loadingFailed")}</div>
           ) : isCollabTool ? (
             <CollabToolDetails
@@ -1623,9 +1651,11 @@ export const ToolCallCard = memo(function ToolCallCard({
               {effectiveLocations!.length > 3 && <div>{t("common.moreLocations", { count: effectiveLocations!.length - 3 })}</div>}
             </div>
           ) : !hasResultText ? (
-            <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>{t("common.noOutput")}</div>
+            <div style={{ marginTop: "10px", fontSize: "12px", color: "var(--text-secondary)" }}>
+              {isActive ? t("common.loading") : t("common.noOutput")}
+            </div>
           ) : null}
-          {!isUserShell && !isExecute && !loadingDetails && !isCollabTool && !hasStructuredDetails && hasResultText && (
+          {!isUserShell && !isExecute && !(loadingDetails || awaitingApiReady) && !isCollabTool && !hasStructuredDetails && hasResultText && (
             <div style={{ marginTop: "10px" }}>
               <MarkdownViewer
                 content={displayFallbackResult}

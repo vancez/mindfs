@@ -9,6 +9,8 @@ let server;
 let SessionViewer;
 let ToolCallCard;
 let I18nProvider;
+let sessionService;
+let bootstrapService;
 
 before(async () => {
   server = await createServer({
@@ -20,6 +22,8 @@ before(async () => {
   ({ SessionViewer } = await server.ssrLoadModule("/src/components/SessionViewer.tsx"));
   ({ ToolCallCard } = await server.ssrLoadModule("/src/components/stream/ToolCallCard.tsx"));
   ({ I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx"));
+  ({ sessionService } = await server.ssrLoadModule("/src/services/session.ts"));
+  ({ bootstrapService } = await server.ssrLoadModule("/src/services/bootstrap.ts"));
 });
 
 after(async () => {
@@ -127,4 +131,47 @@ test("ToolCallCard renders empty state cleanly for completed userShell without o
 
   assert.doesNotMatch(html, /mindfs-ansi-output/);
   assert.doesNotMatch(html, /<style>/i);
+});
+
+test("ToolCallCard renders running userShell with empty output as AnsiOutput instead of load failure", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ToolCallCard, {
+        kind: "execute",
+        title: "sleep 1",
+        callId: "cmd-running",
+        status: "running",
+        rootId: "mindfs",
+        sessionKey: "cmd-session",
+        meta: { source: "userShell", phase: "start", command: "sleep 1" },
+        defaultExpanded: true,
+      }),
+    ),
+  );
+
+  assert.match(html, /mindfs-ansi-output/);
+  assert.doesNotMatch(html, /加载失败|Load failed|加载中|Loading/i);
+});
+
+test("sessionService.getToolCall rethrows api_not_ready instead of collapsing it to null", async () => {
+  const originalReady = bootstrapService.canUseProtectedAPI;
+  const originalSnapshot = bootstrapService.snapshot;
+  bootstrapService.canUseProtectedAPI = () => false;
+  bootstrapService.snapshot = () => ({
+    phase: "idle",
+    relayStatus: null,
+    e2ee: { required: false, unlocked: false, secretPresent: false, nodeId: "" },
+    error: "",
+  });
+  try {
+    await assert.rejects(
+      () => sessionService.getToolCall("mindfs", "sess-1", "call-1"),
+      (err) => err instanceof Error && err.message === "api_not_ready",
+    );
+  } finally {
+    bootstrapService.canUseProtectedAPI = originalReady;
+    bootstrapService.snapshot = originalSnapshot;
+  }
 });

@@ -363,6 +363,8 @@ registerSessionViewerChecks([
     verify: (result) => {
       assert.ok(result.firstAborted, "stale in-flight running fetch should be aborted on completion");
       assert.equal(result.callCount2, 3, "re-expanding after 504 should retry fetching details");
+      assert.equal(result.userShellFetchCount, 0, "running userShell card should not fetch remote details");
+      assert.ok(result.apiReadyAttempts >= 2, `expected api_not_ready retry after apiReady, got ${result.apiReadyAttempts}`);
     },
   },
   // A call interrupted while running and completed in the next turn is

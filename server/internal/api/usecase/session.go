@@ -3250,8 +3250,15 @@ func (s *Service) RunTransientSlashCommand(ctx context.Context, in RunTransientS
 	}
 	setActiveTurnSession(in.RootID, current.Key, sess)
 
+	defer manager.ClearPendingExchangeAux(context.Background(), current.Key)
 	sess.OnUpdate(func(update agenttypes.Event) {
 		update = normalizeAgentUpdatePaths(root, update)
+		if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
+			if toolCall, ok := update.Data.(agenttypes.ToolCall); ok && shouldPersistToolCallAux(toolCall) {
+				toolCallCopy := toolCall
+				_ = manager.UpsertPendingExchangeAux(context.Background(), current.Key, session.ExchangeAux{ToolCall: &toolCallCopy})
+			}
+		}
 		clientUpdate := compactAgentUpdate(update)
 		if in.OnUpdate != nil {
 			in.OnUpdate(clientUpdate)
@@ -4687,6 +4694,7 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 	}
 	callID := "cmd-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	plannedAssistantSeq := session.MaxExchangeSeq(current.Exchanges) + 2
+	defer manager.ClearPendingExchangeAux(context.Background(), current.Key)
 	startTool := agenttypes.ToolCall{
 		CallID:  callID,
 		Title:   in.Content,
@@ -4701,6 +4709,7 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 			"terminalCols": in.TerminalCols,
 		},
 	}
+	upsertPendingCommandToolCall(manager, current.Key, startTool)
 	if in.OnUpdate != nil {
 		in.OnUpdate(agenttypes.Event{Type: agenttypes.EventTypeToolCall, Data: startTool})
 	}
@@ -4723,11 +4732,13 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 		final.Meta["exitCode"] = -1
 		final.Meta["error"] = err.Error()
 		final.Content = []agenttypes.ToolCallContentItem{{Type: "text", Text: err.Error()}}
+		upsertPendingCommandToolCall(manager, current.Key, final)
+		persistErr := persistCommandTurn(ctx, manager, current, in.Content, final, plannedAssistantSeq, userTimestamp)
 		if in.OnUpdate != nil {
 			in.OnUpdate(agenttypes.Event{Type: agenttypes.EventTypeToolUpdate, Data: final})
 			in.OnUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
 		}
-		if persistErr := persistCommandTurn(ctx, manager, current, in.Content, final, plannedAssistantSeq, userTimestamp); persistErr != nil {
+		if persistErr != nil {
 			return persistErr
 		}
 		return err
@@ -4754,7 +4765,7 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 			}
 			limiter.Write(chunk)
 		case <-ticker.C:
-			flushCommandOutput(in.OnUpdate, startTool, limiter)
+			flushCommandOutput(in.OnUpdate, manager, current.Key, startTool, limiter)
 			ticker.Reset(limiter.FlushEvery())
 		case result = <-done:
 			haveResult = true
@@ -4766,7 +4777,7 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 		}
 	}
 	drainCommandOutput(proc.Output(), limiter, 250*time.Millisecond)
-	flushCommandOutput(in.OnUpdate, startTool, limiter)
+	flushCommandOutput(in.OnUpdate, manager, current.Key, startTool, limiter)
 
 	final := startTool
 	final.Status = "success"
@@ -4805,13 +4816,15 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 		final.Meta["cancelled"] = true
 	}
 	final.Content = []agenttypes.ToolCallContentItem{{Type: "text", Text: text}}
+	upsertPendingCommandToolCall(manager, current.Key, final)
+	persistErr := persistCommandTurn(context.Background(), manager, current, in.Content, final, plannedAssistantSeq, userTimestamp)
 	if in.OnUpdate != nil {
 		in.OnUpdate(agenttypes.Event{Type: agenttypes.EventTypeToolUpdate, Data: final})
 		in.OnUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
 	}
-	if err := persistCommandTurn(context.Background(), manager, current, in.Content, final, plannedAssistantSeq, userTimestamp); err != nil {
-		log.Printf("[command] persist.error root=%s session=%s call=%s err=%v", in.RootID, current.Key, callID, err)
-		return err
+	if persistErr != nil {
+		log.Printf("[command] persist.error root=%s session=%s call=%s err=%v", in.RootID, current.Key, callID, persistErr)
+		return persistErr
 	}
 	if final.Status == "success" || final.Status == "cancelled" {
 		if err := UpsertCommandSuggestion(manager, CommandSuggestion{
@@ -4829,12 +4842,31 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 	return nil
 }
 
-func flushCommandOutput(onUpdate func(agenttypes.Event), base agenttypes.ToolCall, limiter *commandexec.OutputLimiter) {
-	if onUpdate == nil || limiter == nil {
+func upsertPendingCommandToolCall(manager *session.Manager, sessionKey string, toolCall agenttypes.ToolCall) {
+	if manager == nil || strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(toolCall.CallID) == "" {
+		return
+	}
+	toolCallCopy := toolCall
+	_ = manager.UpsertPendingExchangeAux(context.Background(), sessionKey, session.ExchangeAux{ToolCall: &toolCallCopy})
+}
+
+func flushCommandOutput(onUpdate func(agenttypes.Event), manager *session.Manager, sessionKey string, base agenttypes.ToolCall, limiter *commandexec.OutputLimiter) {
+	if limiter == nil {
 		return
 	}
 	chunk, ok := limiter.Flush()
 	if !ok {
+		return
+	}
+	if manager != nil && strings.TrimSpace(sessionKey) != "" {
+		pending := base
+		pending.Status = "running"
+		pending.Meta = cloneMeta(base.Meta)
+		pending.Meta["phase"] = "stream"
+		pending.Content = []agenttypes.ToolCallContentItem{{Type: "text", Text: string(limiter.Tail())}}
+		upsertPendingCommandToolCall(manager, sessionKey, pending)
+	}
+	if onUpdate == nil {
 		return
 	}
 	update := base

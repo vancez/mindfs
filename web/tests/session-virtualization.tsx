@@ -2,6 +2,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SessionViewer } from '../src/components/SessionViewer';
 import { I18nProvider } from '../src/i18n';
+import { bootstrapService } from '../src/services/bootstrap';
 import { sessionService } from '../src/services/session';
 import { installFocusRegionTracking, setLastFocusRegion } from '../src/services/focusRegion';
 // SessionViewer uses a flex-direction: column-reverse scroller (bottom = 0,
@@ -1272,7 +1273,105 @@ Object.assign(window, { runRunningExecuteCompletionChecks: async () => {
     assert(callCount2 === 3, `expected re-expand retry after 504, got ${callCount2}`);
     assert(card2?.innerText.includes('RECOVERED AFTER 504'), `re-expand did not recover output: ${card2?.innerText}`);
 
-    return { passed: true, phase1Calls, firstAborted, callCount2 };
+    // 3. Running userShell card (default-expanded, empty content on start) must
+    // NOT fetch remote details or flash load-failed before streaming output arrives.
+    let userShellFetchCount = 0;
+    sessionService.getToolCall = async () => {
+      userShellFetchCount += 1;
+      return null;
+    };
+    api.replaceSession({
+      key: 'cmd-live-no-flash',
+      type: 'command',
+      pending: true,
+      exchanges: [
+        { seq: 1, role: 'user', content: 'echo live', timestamp: stamp },
+        {
+          role: 'tool',
+          content: '',
+          timestamp: stamp,
+          toolCall: {
+            callId: 'cmd-live-1',
+            kind: 'execute',
+            status: 'running',
+            title: 'echo live',
+            meta: { source: 'userShell', phase: 'start', command: 'echo live' },
+          },
+        },
+      ],
+      exchange_aux: {},
+    });
+    await settle(250);
+    const shellCard = buttonByText('echo live')?.parentElement as HTMLElement;
+    assert(!!shellCard, 'missing running userShell card');
+    assert(userShellFetchCount === 0, `running userShell should not fetch remote details, got ${userShellFetchCount}`);
+    assert(
+      !/加载失败|Load failed/i.test(shellCard.innerText),
+      `running userShell flashed load failure: ${shellCard.innerText}`,
+    );
+
+    // 4. Expanding a tool card while protected API is not ready yet must show
+    // loading (never load-failed), then recover automatically once apiReady flips true.
+    let apiReadyAttempts = 0;
+    let fakeApiReady = false;
+    const origCanUse = bootstrapService.canUseProtectedAPI;
+    const origSubscribe = bootstrapService.subscribe;
+    const readyListeners = new Set<any>();
+    (bootstrapService as any).canUseProtectedAPI = () => fakeApiReady;
+    (bootstrapService as any).subscribe = (listener: any) => {
+      readyListeners.add(listener);
+      listener(bootstrapService.snapshot());
+      return () => { readyListeners.delete(listener); };
+    };
+    try {
+      sessionService.getToolCall = async (_root, _session, callId) => {
+        apiReadyAttempts += 1;
+        if (!fakeApiReady) {
+          throw new Error('api_not_ready');
+        }
+        return {
+          callId,
+          kind: 'read',
+          title: 'Read delayed file',
+          status: 'complete',
+          content: [{ type: 'text', text: 'LOADED AFTER API READY' }],
+        };
+      };
+      api.replaceSession({
+        key: 'api-not-ready-recovery',
+        pending: false,
+        exchanges: [
+          { seq: 1, role: 'user', content: 'Read file', timestamp: stamp },
+          { seq: 2, role: 'agent', content: 'Done.', timestamp: stamp },
+        ],
+        exchange_aux: {
+          2: [{ seq: 2, line: 0, toolcall: { callId: 'read-delayed', kind: 'read', status: 'complete', title: 'Read delayed file' } }],
+        },
+      });
+      await settle(200);
+      const readBtn = buttonByText('Read delayed file');
+      assert(!!readBtn, 'missing delayed read card');
+      readBtn!.click();
+      await settle(200);
+      const readCardBefore = buttonByText('Read delayed file')?.parentElement as HTMLElement;
+      assert(
+        !/加载失败|Load failed/i.test(readCardBefore.innerText),
+        `card flashed load failure while awaiting apiReady: ${readCardBefore.innerText}`,
+      );
+      fakeApiReady = true;
+      for (const listener of readyListeners) listener(bootstrapService.snapshot());
+      await settle(250);
+      const readCardAfter = buttonByText('Read delayed file')?.parentElement as HTMLElement;
+      assert(
+        readCardAfter.innerText.includes('LOADED AFTER API READY'),
+        `card did not recover after apiReady: ${readCardAfter.innerText}`,
+      );
+    } finally {
+      (bootstrapService as any).canUseProtectedAPI = origCanUse;
+      (bootstrapService as any).subscribe = origSubscribe;
+    }
+
+    return { passed: true, phase1Calls, firstAborted, callCount2, userShellFetchCount, apiReadyAttempts };
   } finally {
     sessionService.getToolCall = originalGetToolCall;
   }

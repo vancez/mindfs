@@ -1939,7 +1939,10 @@ class SessionService {
       const direct = data as ToolCall;
       return direct?.callId ? direct : null;
     } catch (err) {
-      if (err instanceof Error && (err.name === "AbortError" || err.message === "api_not_ready")) {
+      if (err instanceof Error && err.message === "api_not_ready") {
+        throw err;
+      }
+      if (err instanceof Error && err.name === "AbortError") {
         return null;
       }
       console.error("[Session] Failed to get toolcall:", err);
