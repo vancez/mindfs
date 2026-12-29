@@ -90,7 +90,7 @@ func (m *Manager) ReplaceHistoryBefore(ctx context.Context, key string, target E
 	}
 	defer tx.Rollback()
 	updatedAt := m.now().UTC()
-	if _, err = tx.ExecContext(ctx, "UPDATE sessions SET history_revision = history_revision + 1, last_context_window_total_tokens = 0, last_context_window_model_context_window = 0, updated_at = ? WHERE key = ?", updatedAt.Format(time.RFC3339Nano), key); err != nil {
+	if _, err = tx.ExecContext(ctx, "UPDATE sessions SET history_revision = history_revision + 1, last_context_window_total_tokens = 0, last_context_window_model_context_window = 0, last_context_breakdown_json = '', updated_at = ? WHERE key = ?", updatedAt.Format(time.RFC3339Nano), key); err != nil {
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM session_agent_bindings WHERE session_key = ?", key); err != nil {

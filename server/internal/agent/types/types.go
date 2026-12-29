@@ -147,9 +147,165 @@ type SessionForker interface {
 	ForkSession(ctx context.Context, in ForkSessionInput) (ForkSessionOutput, error)
 }
 
+type ContextBreakdownItem struct {
+	Name   string                 `json:"name"`
+	Tokens int                    `json:"tokens"`
+	Detail string                 `json:"detail,omitempty"`
+	Items  []ContextBreakdownItem `json:"items,omitempty"`
+}
+
+func (item ContextBreakdownItem) Clone() ContextBreakdownItem {
+	out := ContextBreakdownItem{
+		Name:   item.Name,
+		Tokens: item.Tokens,
+		Detail: item.Detail,
+	}
+	if len(item.Items) > 0 {
+		out.Items = make([]ContextBreakdownItem, len(item.Items))
+		for i, child := range item.Items {
+			out.Items[i] = child.Clone()
+		}
+	}
+	return out
+}
+
+func (item ContextBreakdownItem) Equal(other ContextBreakdownItem) bool {
+	if item.Name != other.Name || item.Tokens != other.Tokens || item.Detail != other.Detail || len(item.Items) != len(other.Items) {
+		return false
+	}
+	for i := range item.Items {
+		if !item.Items[i].Equal(other.Items[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+type ContextBreakdownCategory struct {
+	Key    string                 `json:"key"`
+	Tokens int                    `json:"tokens"`
+	Items  []ContextBreakdownItem `json:"items,omitempty"`
+}
+
+func (cat ContextBreakdownCategory) Clone() ContextBreakdownCategory {
+	out := ContextBreakdownCategory{
+		Key:    cat.Key,
+		Tokens: cat.Tokens,
+	}
+	if len(cat.Items) > 0 {
+		out.Items = make([]ContextBreakdownItem, len(cat.Items))
+		for i, item := range cat.Items {
+			out.Items[i] = item.Clone()
+		}
+	}
+	return out
+}
+
+func (cat ContextBreakdownCategory) Equal(other ContextBreakdownCategory) bool {
+	if cat.Key != other.Key || cat.Tokens != other.Tokens || len(cat.Items) != len(other.Items) {
+		return false
+	}
+	for i := range cat.Items {
+		if !cat.Items[i].Equal(other.Items[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ContextBreakdown holds native per-category context window usage reported by
+// agents that expose a structured breakdown protocol (e.g. Claude
+// get_context_usage and Antigravity ContextWindowMetadata.tokenBreakdown).
+type ContextBreakdown struct {
+	TotalTokens          int                        `json:"totalTokens"`
+	ModelContextWindow   int                        `json:"modelContextWindow"`
+	AutoCompactThreshold int                        `json:"autoCompactThreshold,omitempty"`
+	Categories           []ContextBreakdownCategory `json:"categories,omitempty"`
+}
+
+func (b *ContextBreakdown) Clone() *ContextBreakdown {
+	if b == nil {
+		return nil
+	}
+	out := &ContextBreakdown{
+		TotalTokens:          b.TotalTokens,
+		ModelContextWindow:   b.ModelContextWindow,
+		AutoCompactThreshold: b.AutoCompactThreshold,
+	}
+	if len(b.Categories) > 0 {
+		out.Categories = make([]ContextBreakdownCategory, len(b.Categories))
+		for i, cat := range b.Categories {
+			out.Categories[i] = cat.Clone()
+		}
+	}
+	return out
+}
+
+func (b *ContextBreakdown) Equal(other *ContextBreakdown) bool {
+	if b == nil && other == nil {
+		return true
+	}
+	if b == nil || other == nil {
+		return false
+	}
+	if b.TotalTokens != other.TotalTokens ||
+		b.ModelContextWindow != other.ModelContextWindow ||
+		b.AutoCompactThreshold != other.AutoCompactThreshold ||
+		len(b.Categories) != len(other.Categories) {
+		return false
+	}
+	for i := range b.Categories {
+		if !b.Categories[i].Equal(other.Categories[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 type ContextWindow struct {
-	TotalTokens        int `json:"totalTokens"`
-	ModelContextWindow int `json:"modelContextWindow"`
+	TotalTokens        int               `json:"totalTokens"`
+	ModelContextWindow int               `json:"modelContextWindow"`
+	Breakdown          *ContextBreakdown `json:"breakdown,omitempty"`
+}
+
+func (c ContextWindow) Clone() ContextWindow {
+	return ContextWindow{
+		TotalTokens:        c.TotalTokens,
+		ModelContextWindow: c.ModelContextWindow,
+		Breakdown:          c.Breakdown.Clone(),
+	}
+}
+
+func (c ContextWindow) Equal(other ContextWindow) bool {
+	return c.TotalTokens == other.TotalTokens &&
+		c.ModelContextWindow == other.ModelContextWindow &&
+		c.Breakdown.Equal(other.Breakdown)
+}
+
+// PreserveBreakdownFrom carries over prev.Breakdown when c does not include a
+// fresh breakdown and represents the same or monotonically growing context
+// window (for example, post-reply token count updates that omit per-category
+// breakdowns). A token decrease (compaction) or context-window resize drops
+// the stale breakdown.
+func (c ContextWindow) PreserveBreakdownFrom(prev ContextWindow) ContextWindow {
+	out := c.Clone()
+	if out.ModelContextWindow <= 0 && prev.ModelContextWindow > 0 {
+		out.ModelContextWindow = prev.ModelContextWindow
+	}
+	if out.Breakdown != nil || prev.Breakdown == nil {
+		return out
+	}
+	if out.ModelContextWindow > 0 && prev.ModelContextWindow > 0 && out.ModelContextWindow != prev.ModelContextWindow {
+		return out
+	}
+	// Only drop a prior breakdown when the context shrinks substantially
+	// (>20%, i.e. compaction), not on minor estimator jitter or ephemeral
+	// message fluctuations between turn metadata and live usage streams.
+	if out.TotalTokens > 0 && prev.TotalTokens > 0 && out.TotalTokens*10 < prev.TotalTokens*8 {
+		return out
+	}
+	out.Breakdown = prev.Breakdown.Clone()
+	return out
 }
 
 // TokenUsage is the normalized usage for one agent turn. InputTokens is the

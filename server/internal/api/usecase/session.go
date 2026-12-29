@@ -917,6 +917,10 @@ func (s *Service) GetSessionContextWindow(ctx context.Context, in GetSessionCont
 	if contextWindow.TotalTokens <= 0 || contextWindow.ModelContextWindow <= 0 {
 		return current.LastContextWindow, nil
 	}
+	contextWindow = contextWindow.PreserveBreakdownFrom(current.LastContextWindow)
+	if contextWindow.Breakdown != nil && current.LastContextWindow.Breakdown == nil {
+		_ = manager.UpdateLastContextWindow(ctx, current, contextWindow)
+	}
 	return contextWindow, nil
 }
 
@@ -2993,12 +2997,12 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 				// message_done; keep the latest value so an aborted turn still
 				// persists the post-compact size instead of the stale one.
 				if contextUpdate, ok := update.Data.(agenttypes.ContextUpdate); ok && contextUpdate.ContextWindow.TotalTokens > 0 {
-					lastContextWindow = contextUpdate.ContextWindow
+					lastContextWindow = contextUpdate.ContextWindow.PreserveBreakdownFrom(lastContextWindow)
 				}
 			} else if update.Type == agenttypes.EventTypeMessageDone {
 				if done, ok := update.Data.(agenttypes.MessageDone); ok {
 					if done.ContextWindow.TotalTokens > 0 {
-						lastContextWindow = done.ContextWindow
+						lastContextWindow = done.ContextWindow.PreserveBreakdownFrom(lastContextWindow)
 					}
 					turnTokenUsage = done.TokenUsage
 				}

@@ -3,6 +3,7 @@ import { protectedAPIReady, protectedFetch, protectedJSON } from "./api";
 import { bootstrapService } from "./bootstrap";
 import { e2eeService } from "./e2ee";
 import type { SteerUserAux, SteerUserEvent } from "./steer";
+import type { ContextBreakdown } from "./sessionMetrics";
 import type {
   BTWCreateResponse,
   BTWQAResponse,
@@ -132,6 +133,7 @@ export type Session = {
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
+    breakdown?: ContextBreakdown;
   };
   related_files?: RelatedFile[];
   related_worktree?: RelatedWorktree | null;
@@ -152,6 +154,7 @@ export type Session = {
     context_window?: {
       totalTokens: number;
       modelContextWindow: number;
+      breakdown?: ContextBreakdown;
     };
     token_usage?: TokenUsage;
     timestamp?: string;
@@ -314,6 +317,7 @@ export type StreamEvent = { event_cursor?: string } & (
         contextWindow?: {
           totalTokens: number;
           modelContextWindow: number;
+          breakdown?: ContextBreakdown;
         };
         tokenUsage?: TokenUsage;
         parentToolUseId?: string;
@@ -328,6 +332,7 @@ export type StreamEvent = { event_cursor?: string } & (
         contextWindow?: {
           totalTokens: number;
           modelContextWindow: number;
+          breakdown?: ContextBreakdown;
         };
         tokenUsage?: TokenUsage;
       };

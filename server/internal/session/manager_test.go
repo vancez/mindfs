@@ -539,6 +539,115 @@ func TestManagerPersistsUsedOnlyLastContextWindow(t *testing.T) {
 	}
 }
 
+func TestManagerPersistsLastContextBreakdown(t *testing.T) {
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := NewManager(root)
+
+	created, err := manager.Create(context.Background(), CreateInput{
+		Type:  TypeChat,
+		Agent: "claude",
+		Name:  "breakdown",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	want := agenttypes.ContextWindow{
+		TotalTokens:        195200,
+		ModelContextWindow: 512000,
+		Breakdown: &agenttypes.ContextBreakdown{
+			TotalTokens:          195200,
+			ModelContextWindow:   512000,
+			AutoCompactThreshold: 460000,
+			Categories: []agenttypes.ContextBreakdownCategory{
+				{
+					Key:    "system_prompt",
+					Tokens: 3142,
+					Items: []agenttypes.ContextBreakdownItem{
+						{Name: "artifacts", Tokens: 1177},
+					},
+				},
+				{
+					Key:    "tool_results",
+					Tokens: 130800,
+				},
+			},
+		},
+	}
+	if err := manager.UpdateLastContextWindow(context.Background(), created, want); err != nil {
+		t.Fatalf("update context window with breakdown: %v", err)
+	}
+	// Redundant totals-only update must preserve the persisted breakdown.
+	if err := manager.UpdateLastContextWindow(context.Background(), created, agenttypes.ContextWindow{
+		TotalTokens:        195200,
+		ModelContextWindow: 512000,
+	}); err != nil {
+		t.Fatalf("update matching context window without breakdown: %v", err)
+	}
+	manager.sessions = map[string]*Session{}
+
+	loaded, err := manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if !loaded.LastContextWindow.Equal(want) {
+		t.Fatalf("LastContextWindow = %#v, want %#v", loaded.LastContextWindow, want)
+	}
+
+	// Post-reply totals-only increment (e.g. Antigravity StreamAgentStateUpdates
+	// adding final output tokens) must preserve the persisted breakdown.
+	if err := manager.UpdateLastContextWindow(context.Background(), created, agenttypes.ContextWindow{
+		TotalTokens:        196800,
+		ModelContextWindow: 512000,
+	}); err != nil {
+		t.Fatalf("update growing context window without breakdown: %v", err)
+	}
+	manager.sessions = map[string]*Session{}
+	loaded, err = manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("get session after increment: %v", err)
+	}
+	if loaded.LastContextWindow.TotalTokens != 196800 {
+		t.Fatalf("TotalTokens = %d, want 196800", loaded.LastContextWindow.TotalTokens)
+	}
+	if !loaded.LastContextWindow.Breakdown.Equal(want.Breakdown) {
+		t.Fatalf("Breakdown after increment = %#v, want preserved %#v", loaded.LastContextWindow.Breakdown, want.Breakdown)
+	}
+
+	// Minor estimator dip (<20%, e.g. StreamAgentStateUpdates slightly below
+	// chatStartMetadata or ephemeral notice removed) must also preserve breakdown.
+	if err := manager.UpdateLastContextWindow(context.Background(), created, agenttypes.ContextWindow{
+		TotalTokens:        195900,
+		ModelContextWindow: 512000,
+	}); err != nil {
+		t.Fatalf("update slightly lower context window without breakdown: %v", err)
+	}
+	manager.sessions = map[string]*Session{}
+	loaded, err = manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("get session after minor dip: %v", err)
+	}
+	if loaded.LastContextWindow.TotalTokens != 195900 || !loaded.LastContextWindow.Breakdown.Equal(want.Breakdown) {
+		t.Fatalf("expected breakdown preserved on minor dip, got %#v", loaded.LastContextWindow)
+	}
+
+	// Compaction drop (TotalTokens decreases >20% without breakdown) must clear stale breakdown.
+	if err := manager.UpdateLastContextWindow(context.Background(), created, agenttypes.ContextWindow{
+		TotalTokens:        42000,
+		ModelContextWindow: 512000,
+	}); err != nil {
+		t.Fatalf("update compacted context window without breakdown: %v", err)
+	}
+	manager.sessions = map[string]*Session{}
+	loaded, err = manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("get session after compaction: %v", err)
+	}
+	if loaded.LastContextWindow.TotalTokens != 42000 || loaded.LastContextWindow.Breakdown != nil {
+		t.Fatalf("expected stale breakdown cleared after compaction, got %#v", loaded.LastContextWindow)
+	}
+}
+
 func TestManagerStoresFullToolCallAndReturnsCompactedAux(t *testing.T) {
 	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
 	manager := NewManager(root)

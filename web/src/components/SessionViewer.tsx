@@ -35,6 +35,8 @@ import { savePrompt } from "../services/prompts";
 import { reportError } from "../services/error";
 import { copyText } from "../services/clipboard";
 import type { AgentStatus } from "../services/agents";
+import { ContextBreakdownModal } from "./ContextBreakdownModal";
+import type { ContextBreakdown } from "../services/sessionMetrics";
 import { useI18n, type Locale } from "../i18n";
 import { formatSessionDuration } from "../services/sessionDuration";
 import { DEFAULT_REPLY_INFO_PREFERENCES, useReplyInfoPreferences } from "../services/replyInfoPreferences";
@@ -73,6 +75,7 @@ type SessionItem = {
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
+    breakdown?: ContextBreakdown;
   };
   search_seq?: number;
   scope?: string;
@@ -91,6 +94,7 @@ type SessionItem = {
     context_window?: {
       totalTokens: number;
       modelContextWindow: number;
+      breakdown?: ContextBreakdown;
     };
     token_usage?: TokenUsage;
   }>;
@@ -363,11 +367,22 @@ function formatAssistantExchangeMeta(
 
 function ContextWindowBadge({
   contextWindow,
+  modelLabel,
 }: {
-  contextWindow?: { totalTokens: number; modelContextWindow: number };
+  contextWindow?: {
+    totalTokens: number;
+    modelContextWindow: number;
+    breakdown?: ContextBreakdown;
+  };
+  modelLabel?: string;
 }) {
+  const [open, setOpen] = useState(false);
   const metrics = formatContextWindowPercent(contextWindow);
   const usedTokens = Math.max(0, Number(contextWindow?.totalTokens || 0));
+  const breakdown =
+    contextWindow?.breakdown && contextWindow.breakdown.categories.length > 0
+      ? contextWindow.breakdown
+      : undefined;
   if (!metrics && !usedTokens) {
     return null;
   }
@@ -378,41 +393,71 @@ function ContextWindowBadge({
       : metrics.percent >= 75
         ? "#ea580c"
         : "#0f766e";
+  const label = metrics
+    ? `Context Window ${metrics.percent}% used (${metrics.usedTokens}/${contextWindow?.modelContextWindow} used)`
+    : `Context used ${formatCompactTokenCount(usedTokens)} (model window not reported yet)`;
+  const content = metrics ? (
+    <>
+      <span>{metrics.percent}%</span>
+      <span>&middot;used</span>
+      <span>
+        {`(${formatCompactTokenCount(metrics.usedTokens)}/${formatCompactTokenCount(
+          contextWindow?.modelContextWindow || 0,
+        )})`}
+      </span>
+    </>
+  ) : (
+    <span>{formatCompactTokenCount(usedTokens)}</span>
+  );
+  const baseStyle: React.CSSProperties = {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    flexWrap: "wrap",
+    minWidth: 0,
+    color: hue,
+    lineHeight: 1.1,
+    fontSize: "10px",
+    fontWeight: 700,
+    letterSpacing: "0.01em",
+    fontVariantNumeric: "tabular-nums",
+    overflowWrap: "anywhere",
+  };
+  if (breakdown) {
+    return (
+      <>
+        <button
+          type="button"
+          title={label}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => setOpen(true)}
+          style={{
+            ...baseStyle,
+            border: "none",
+            background: "transparent",
+            padding: 0,
+            cursor: "pointer",
+            textDecoration: "underline dotted",
+            textUnderlineOffset: "2px",
+          }}
+        >
+          {content}
+        </button>
+        <ContextBreakdownModal
+          open={open}
+          onClose={() => setOpen(false)}
+          breakdown={breakdown}
+          totalTokens={contextWindow?.totalTokens}
+          modelContextWindow={contextWindow?.modelContextWindow}
+          modelLabel={modelLabel}
+        />
+      </>
+    );
+  }
   return (
-    <span
-      title={
-        metrics
-          ? `Context Window ${metrics.percent}% used (${metrics.usedTokens}/${contextWindow?.modelContextWindow} used)`
-          : `Context used ${formatCompactTokenCount(usedTokens)} (model window not reported yet)`
-      }
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexWrap: "wrap",
-        minWidth: 0,
-        color: hue,
-        lineHeight: 1.1,
-        fontSize: "10px",
-        fontWeight: 700,
-        letterSpacing: "0.01em",
-        fontVariantNumeric: "tabular-nums",
-        overflowWrap: "anywhere",
-      }}
-    >
-      {metrics ? (
-        <>
-          <span>{metrics.percent}%</span>
-          <span>&middot;used</span>
-          <span>
-            {`(${formatCompactTokenCount(metrics.usedTokens)}/${formatCompactTokenCount(
-              contextWindow?.modelContextWindow || 0,
-            )})`}
-          </span>
-        </>
-      ) : (
-        <span>{formatCompactTokenCount(usedTokens)}</span>
-      )}
+    <span title={label} style={baseStyle}>
+      {content}
     </span>
   );
 }

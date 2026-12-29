@@ -90,6 +90,7 @@ export function WorktreeBranchSelector({
     <div ref={containerRef} style={{ position: "relative", minWidth: 0, maxWidth: "100%" }}>
       <button
         type="button"
+        className="mindfs-overlay-pill-btn"
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}

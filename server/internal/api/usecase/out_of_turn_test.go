@@ -282,6 +282,76 @@ func TestOutOfTurnObserverPersistsPostCompactContextWindow(t *testing.T) {
 	}
 }
 
+func TestOutOfTurnObserverAppliesSilentContextUpdateWithoutStartingRun(t *testing.T) {
+	root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(context.Background(), session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "claude",
+		Model: "sonnet",
+		Name:  "Breakdown session",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	runtimeSess := &fakeUsecaseAgentSession{id: "claude-breakdown-1"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	started := 0
+	var forwarded []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "claude",
+		Model:          "sonnet",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			started++
+		},
+		OnUpdate: func(ev agenttypes.Event) {
+			forwarded = append(forwarded, ev)
+		},
+	})
+	defer deactivateOutOfTurnObserver(context.Background(), created.Key)
+	obs.Start()
+
+	wantCW := agenttypes.ContextWindow{
+		TotalTokens:        42000,
+		ModelContextWindow: 200000,
+		Breakdown: &agenttypes.ContextBreakdown{
+			TotalTokens:          42000,
+			ModelContextWindow:   200000,
+			AutoCompactThreshold: 170000,
+			Categories: []agenttypes.ContextBreakdownCategory{
+				{Key: "system_prompt", Tokens: 2000},
+				{Key: "tool_results", Tokens: 40000},
+			},
+		},
+	}
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type:   agenttypes.EventTypeContextUpdate,
+		Silent: true,
+		Data:   agenttypes.ContextUpdate{ContextWindow: wantCW},
+	})
+
+	if started != 0 {
+		t.Fatalf("started = %d, want 0 (silent context update must not open a turn)", started)
+	}
+	if len(forwarded) != 1 || forwarded[0].Type != agenttypes.EventTypeContextUpdate || !forwarded[0].Silent {
+		t.Fatalf("forwarded = %#v, want 1 silent context_update", forwarded)
+	}
+	loaded, err := manager.Get(context.Background(), created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if !loaded.LastContextWindow.Equal(wantCW) {
+		t.Fatalf("LastContextWindow = %#v, want %#v", loaded.LastContextWindow, wantCW)
+	}
+}
+
 type fakeBackgroundTrackedSession struct {
 	fakeUsecaseAgentSession
 }
@@ -1176,5 +1246,77 @@ func TestOutOfTurnObserverDeactivateWaitsForActiveRunAndDropsTrailingEvents(t *t
 	}
 	if len(loaded.Exchanges) != 3 || loaded.Exchanges[2].Content != "partial" {
 		t.Fatalf("unexpected exchanges after trailing event: %#v", loaded.Exchanges)
+	}
+}
+
+func TestOutOfTurnSilentContextUpdatePreservesBreakdownOnPostReplyIncrement(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-silent-cw-preserve", "root-silent-cw-preserve", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Agent: "antigravity", Name: "agy"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	initial := agenttypes.ContextWindow{
+		TotalTokens:        497026,
+		ModelContextWindow: 512000,
+		Breakdown: &agenttypes.ContextBreakdown{
+			TotalTokens:        497026,
+			ModelContextWindow: 512000,
+			Categories: []agenttypes.ContextBreakdownCategory{
+				{Key: "system_prompt", Tokens: 12000},
+				{Key: "tool_results", Tokens: 485026},
+			},
+		},
+	}
+	if err := manager.UpdateLastContextWindow(ctx, created, initial); err != nil {
+		t.Fatalf("seed breakdown: %v", err)
+	}
+
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-preserve-1"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	var forwarded []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnUpdate: func(ev agenttypes.Event) {
+			forwarded = append(forwarded, ev)
+		},
+	})
+	defer deactivateOutOfTurnObserver(ctx, created.Key)
+	obs.Start()
+
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeContextUpdate,
+		Data: agenttypes.ContextUpdate{
+			ContextWindow: agenttypes.ContextWindow{
+				TotalTokens:        498207,
+				ModelContextWindow: 512000,
+			},
+		},
+	})
+
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if loaded.LastContextWindow.TotalTokens != 498207 {
+		t.Fatalf("TotalTokens = %d, want 498207", loaded.LastContextWindow.TotalTokens)
+	}
+	if !loaded.LastContextWindow.Breakdown.Equal(initial.Breakdown) {
+		t.Fatalf("persisted Breakdown wiped: got %#v, want %#v", loaded.LastContextWindow.Breakdown, initial.Breakdown)
+	}
+	if len(forwarded) != 1 {
+		t.Fatalf("forwarded len = %d, want 1", len(forwarded))
+	}
+	gotCW := forwarded[0].Data.(agenttypes.ContextUpdate).ContextWindow
+	if !gotCW.Breakdown.Equal(initial.Breakdown) {
+		t.Fatalf("forwarded silent ContextUpdate lost Breakdown: %#v", gotCW)
 	}
 }

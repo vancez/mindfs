@@ -497,7 +497,7 @@ func (s *session) OnUpdate(onUpdate func(types.Event)) {
 func (s *session) ContextWindow(_ context.Context) (types.ContextWindow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.contextWindow, nil
+	return s.contextWindow.Clone(), nil
 }
 
 func (s *session) HasBackgroundTasks() bool {
@@ -1314,8 +1314,9 @@ func (s *session) consumeStateStreamOnce() int {
 			}
 			if cw.TotalTokens > 0 || cw.ModelContextWindow > 0 {
 				s.mu.Lock()
-				changed := cw != s.contextWindow
-				s.contextWindow = cw
+				cw = cw.PreserveBreakdownFrom(s.contextWindow)
+				changed := !cw.Equal(s.contextWindow)
+				s.contextWindow = cw.Clone()
 				s.mu.Unlock()
 				if changed {
 					s.emit(types.Event{
@@ -1700,6 +1701,9 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		doneCW := mergeContextWindow(completionCW, metaCW)
 		s.syncMu.Lock()
 		s.mu.Lock()
+		if doneCW.TotalTokens > 0 || doneCW.ModelContextWindow > 0 {
+			s.contextWindow = doneCW.Clone()
+		}
 		stillValid := s.activeTurn == completionWaiter && !completionWaiter.canceled &&
 			s.cancelGen == completionCancelGen &&
 			(completionWaiter.turnGen == 0 || s.turnGen == completionTurnGen)
@@ -1729,6 +1733,11 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 			tokenUsage, metaCW = s.consumeTurnTokenUsage(fetchCtx)
 		}
 		doneCW := mergeContextWindow(completionCW, metaCW)
+		if doneCW.TotalTokens > 0 || doneCW.ModelContextWindow > 0 {
+			s.mu.Lock()
+			s.contextWindow = doneCW.Clone()
+			s.mu.Unlock()
+		}
 		s.emit(types.Event{
 			Type:      types.EventTypeMessageDone,
 			SessionID: s.cascadeID,
@@ -1960,12 +1969,27 @@ func askToolEventCallID(ev types.Event) (string, bool) {
 }
 
 func mergeContextWindow(primary, fallback types.ContextWindow) types.ContextWindow {
-	out := primary
+	out := primary.Clone()
 	if out.TotalTokens <= 0 && fallback.TotalTokens > 0 {
 		out.TotalTokens = fallback.TotalTokens
 	}
 	if out.ModelContextWindow <= 0 && fallback.ModelContextWindow > 0 {
 		out.ModelContextWindow = fallback.ModelContextWindow
+	}
+	if fallback.Breakdown != nil {
+		out.Breakdown = fallback.Breakdown.Clone()
+		if fallback.TotalTokens > 0 {
+			out.TotalTokens = fallback.TotalTokens
+		}
+		if fallback.ModelContextWindow > 0 {
+			out.ModelContextWindow = fallback.ModelContextWindow
+		}
+		if out.Breakdown.ModelContextWindow <= 0 && out.ModelContextWindow > 0 {
+			out.Breakdown.ModelContextWindow = out.ModelContextWindow
+		}
+		if out.Breakdown.TotalTokens <= 0 && out.TotalTokens > 0 {
+			out.Breakdown.TotalTokens = out.TotalTokens
+		}
 	}
 	return out
 }
@@ -1993,9 +2017,16 @@ func (s *session) seedGeneratorMetadataOffset(ctx context.Context) {
 		return
 	}
 	s.mu.Lock()
+	steps := append([]TrajectoryStep(nil), s.stepsCache...)
+	s.mu.Unlock()
+	_, metaCW := aggregateGeneratorMetadataUsage(entries, steps)
+	s.mu.Lock()
 	if !s.genMetaInit {
 		s.genMetaOffset = len(entries)
 		s.genMetaInit = true
+	}
+	if metaCW.TotalTokens > 0 || metaCW.ModelContextWindow > 0 || metaCW.Breakdown != nil {
+		s.contextWindow = mergeContextWindow(s.contextWindow, metaCW)
 	}
 	s.mu.Unlock()
 }
@@ -2028,8 +2059,9 @@ func (s *session) consumeTurnTokenUsage(ctx context.Context) (*types.TokenUsage,
 	s.mu.Lock()
 	s.genMetaOffset = offset + len(entries)
 	s.genMetaInit = true
+	steps := append([]TrajectoryStep(nil), s.stepsCache...)
 	s.mu.Unlock()
-	return aggregateGeneratorMetadataUsage(entries)
+	return aggregateGeneratorMetadataUsage(entries, steps)
 }
 
 func (s *session) consumeSubagentTokenUsage(ctx context.Context, childCascadeID string) (*types.TokenUsage, types.ContextWindow) {
@@ -2058,8 +2090,9 @@ func (s *session) consumeSubagentTokenUsage(ctx context.Context, childCascadeID 
 	}
 	s.mu.Lock()
 	s.subagentGenOffsets[childCascadeID] = offset + len(entries)
+	steps := append([]TrajectoryStep(nil), s.subagentSteps[childCascadeID]...)
 	s.mu.Unlock()
-	return aggregateGeneratorMetadataUsage(entries)
+	return aggregateGeneratorMetadataUsage(entries, steps)
 }
 
 func (s *session) hasNonDaemonBackgroundTasksLocked() bool {
@@ -2766,9 +2799,10 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 						ModelContextWindow: int(cwu.MaxContextTokens),
 					}
 					cwMu.Lock()
-					changed := nextCW != cw && (nextCW.TotalTokens > 0 || nextCW.ModelContextWindow > 0)
+					nextCW = nextCW.PreserveBreakdownFrom(cw)
+					changed := !nextCW.Equal(cw) && (nextCW.TotalTokens > 0 || nextCW.ModelContextWindow > 0)
 					if changed {
-						cw = nextCW
+						cw = nextCW.Clone()
 					}
 					cwMu.Unlock()
 					if changed {

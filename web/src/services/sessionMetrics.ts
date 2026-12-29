@@ -1,6 +1,27 @@
+export type ContextBreakdownItem = {
+  name: string;
+  tokens: number;
+  detail?: string;
+  items?: ContextBreakdownItem[];
+};
+
+export type ContextBreakdownCategory = {
+  key: string;
+  tokens: number;
+  items?: ContextBreakdownItem[];
+};
+
+export type ContextBreakdown = {
+  totalTokens: number;
+  modelContextWindow: number;
+  autoCompactThreshold?: number;
+  categories: ContextBreakdownCategory[];
+};
+
 export type ContextWindowMetrics = {
   totalTokens: number;
   modelContextWindow: number;
+  breakdown?: ContextBreakdown;
 };
 
 export type SessionTokenUsage = {
@@ -37,6 +58,70 @@ function positiveNumber(value: unknown): number {
   return Number.isFinite(number) && number > 0 ? number : 0;
 }
 
+function normalizeBreakdownItems(
+  raw: unknown,
+): ContextBreakdownItem[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return undefined;
+  }
+  const items: ContextBreakdownItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const tokens = positiveNumber(record.tokens);
+    if (!tokens) continue;
+    const name = `${record.name || ""}`.trim();
+    if (!name) continue;
+    const detail = `${record.detail || ""}`.trim();
+    const children = normalizeBreakdownItems(record.items);
+    items.push({
+      name,
+      tokens,
+      ...(detail ? { detail } : {}),
+      ...(children ? { items: children } : {}),
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+export function normalizeContextBreakdown(
+  value: unknown,
+): ContextBreakdown | undefined {
+  if (!value || typeof value !== "object") {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const rawCategories = Array.isArray(record.categories) ? record.categories : [];
+  const categories: ContextBreakdownCategory[] = [];
+  let sumTokens = 0;
+  for (const entry of rawCategories) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const key = `${item.key || ""}`.trim();
+    const tokens = positiveNumber(item.tokens);
+    if (!key || !tokens) continue;
+    sumTokens += tokens;
+    const children = normalizeBreakdownItems(item.items);
+    categories.push({
+      key,
+      tokens,
+      ...(children ? { items: children } : {}),
+    });
+  }
+  if (categories.length === 0) {
+    return undefined;
+  }
+  const totalTokens = positiveNumber(record.totalTokens) || sumTokens;
+  const modelContextWindow = positiveNumber(record.modelContextWindow);
+  const autoCompactThreshold = positiveNumber(record.autoCompactThreshold);
+  return {
+    totalTokens,
+    modelContextWindow,
+    ...(autoCompactThreshold ? { autoCompactThreshold } : {}),
+    categories,
+  };
+}
+
 function normalizeContextWindow(
   value: ContextWindowMetrics | undefined,
 ): ContextWindowMetrics | undefined {
@@ -47,9 +132,11 @@ function normalizeContextWindow(
   if (!totalTokens) {
     return undefined;
   }
+  const breakdown = normalizeContextBreakdown(value?.breakdown);
   return {
     totalTokens,
     modelContextWindow: positiveNumber(value?.modelContextWindow),
+    ...(breakdown ? { breakdown } : {}),
   };
 }
 

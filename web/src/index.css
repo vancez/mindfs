@@ -192,6 +192,37 @@
   outline-offset: 2px;
 }
 
+.mindfs-overlay-pill-btn {
+  transition: transform 120ms ease, border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+
+.mindfs-overlay-pill-btn:not(:disabled) {
+  box-shadow: 0 1px 3px color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.mindfs-overlay-pill-btn:not(:disabled):hover {
+  box-shadow: 0 3px 9px color-mix(in srgb, currentColor 18%, transparent);
+  transform: translateY(-1px);
+}
+
+.mindfs-overlay-pill-btn:not(:disabled):active {
+  box-shadow: 0 1px 3px color-mix(in srgb, currentColor 12%, transparent);
+  transform: translateY(0) scale(0.98);
+}
+
+.mindfs-overlay-pill-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 52%, transparent);
+  outline-offset: 2px;
+}
+
+.mindfs-context-cat-btn {
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.mindfs-context-cat-btn:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent-color) 7%, transparent);
+}
+
 .mindfs-git-branch-wrap {
   width: min(180px, 100%);
 }

@@ -1207,7 +1207,7 @@ func (s *session) handleRawEvent(event *codexsdk.RawEvent) bool {
 			return false
 		}
 		s.mu.Lock()
-		changed := s.contextWindow != usage
+		changed := !s.contextWindow.Equal(usage)
 		s.contextWindow = usage
 		s.mu.Unlock()
 		if changed && usage.TotalTokens > 0 && usage.ModelContextWindow > 0 {

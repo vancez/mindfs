@@ -32,7 +32,7 @@ const (
 	exchangeFileTpl  = "sessions/%s.jsonl"
 	auxFileTpl       = "sessions/%s.aux.jsonl"
 	selectSessionSQL = `
-	SELECT key, type, parent_session_key, parent_tool_call_id, source, task_id, model, shell, plan_mode, name, related_files_json, related_worktree_json, last_context_window_total_tokens, last_context_window_model_context_window, pinned_at, created_at, updated_at, closed_at, history_revision
+	SELECT key, type, parent_session_key, parent_tool_call_id, source, task_id, model, shell, plan_mode, name, related_files_json, related_worktree_json, last_context_window_total_tokens, last_context_window_model_context_window, last_context_breakdown_json, pinned_at, created_at, updated_at, closed_at, history_revision
 	FROM sessions`
 	deleteSessionSQL = `
 DELETE FROM sessions
@@ -42,8 +42,8 @@ DELETE FROM session_agent_bindings
 WHERE session_key = ?`
 	upsertSessionMetaSQL = `
 INSERT INTO sessions (
-		key, type, parent_session_key, parent_tool_call_id, source, task_id, model, shell, plan_mode, name, related_files_json, related_worktree_json, last_context_window_total_tokens, last_context_window_model_context_window, pinned_at, created_at, updated_at, closed_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		key, type, parent_session_key, parent_tool_call_id, source, task_id, model, shell, plan_mode, name, related_files_json, related_worktree_json, last_context_window_total_tokens, last_context_window_model_context_window, last_context_breakdown_json, pinned_at, created_at, updated_at, closed_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET
 	type = excluded.type,
 	parent_session_key = excluded.parent_session_key,
@@ -58,6 +58,7 @@ ON CONFLICT(key) DO UPDATE SET
 	related_worktree_json = excluded.related_worktree_json,
 	last_context_window_total_tokens = excluded.last_context_window_total_tokens,
 	last_context_window_model_context_window = excluded.last_context_window_model_context_window,
+	last_context_breakdown_json = excluded.last_context_breakdown_json,
 	pinned_at = excluded.pinned_at,
 	created_at = excluded.created_at,
 	updated_at = excluded.updated_at,
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	related_worktree_json TEXT NOT NULL DEFAULT '',
 	last_context_window_total_tokens INTEGER NOT NULL DEFAULT 0,
 	last_context_window_model_context_window INTEGER NOT NULL DEFAULT 0,
+	last_context_breakdown_json TEXT NOT NULL DEFAULT '',
 	pinned_at TEXT,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
@@ -1518,12 +1520,13 @@ func (m *Manager) UpdateLastContextWindow(_ context.Context, session *Session, c
 	if err != nil {
 		return err
 	}
-	if current.LastContextWindow == contextWindow {
-		session.LastContextWindow = contextWindow
+	next := contextWindow.PreserveBreakdownFrom(current.LastContextWindow)
+	if current.LastContextWindow.Equal(next) {
+		session.LastContextWindow = next
 		return nil
 	}
-	current.LastContextWindow = contextWindow
-	session.LastContextWindow = contextWindow
+	current.LastContextWindow = next
+	session.LastContextWindow = next
 	return m.upsertSessionMetaUnsafe(current)
 }
 
@@ -2342,6 +2345,7 @@ func openSessionMetaDB(dbFile string) (db *sql.DB, err error) {
 		`ALTER TABLE sessions ADD COLUMN related_worktree_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE sessions ADD COLUMN last_context_window_total_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE sessions ADD COLUMN last_context_window_model_context_window INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions ADD COLUMN last_context_breakdown_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE sessions ADD COLUMN pinned_at TEXT`,
 		`ALTER TABLE session_agent_bindings ADD COLUMN external_source_path TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE session_agent_bindings ADD COLUMN external_source_offset INTEGER NOT NULL DEFAULT 0`,
@@ -2414,6 +2418,14 @@ func sessionMetaUpsertArgs(session *Session) ([]any, error) {
 		}
 		relatedWorktreeJSON = string(payload)
 	}
+	contextBreakdownJSON := ""
+	if session.LastContextWindow.Breakdown != nil && len(session.LastContextWindow.Breakdown.Categories) > 0 {
+		payload, err := json.Marshal(session.LastContextWindow.Breakdown)
+		if err != nil {
+			return nil, err
+		}
+		contextBreakdownJSON = string(payload)
+	}
 	var closedAt any
 	if session.ClosedAt != nil {
 		closedAt = session.ClosedAt.UTC().Format(time.RFC3339Nano)
@@ -2437,6 +2449,7 @@ func sessionMetaUpsertArgs(session *Session) ([]any, error) {
 		relatedWorktreeJSON,
 		session.LastContextWindow.TotalTokens,
 		session.LastContextWindow.ModelContextWindow,
+		contextBreakdownJSON,
 		pinnedAt,
 		session.CreatedAt.UTC().Format(time.RFC3339Nano),
 		session.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -2475,13 +2488,14 @@ func scanSessionMetaRow(scanner rowScanner) (*Session, error) {
 		name                string
 		relatedFilesJSON    string
 		relatedWorktreeJSON string
-		contextTotalTokens  int
-		contextModelWindow  int
-		pinnedAtRaw         sql.NullString
-		createdAtRaw        string
-		updatedAtRaw        string
-		closedAtRaw         sql.NullString
-		historyRevision     int
+		contextTotalTokens   int
+		contextModelWindow   int
+		contextBreakdownJSON string
+		pinnedAtRaw          sql.NullString
+		createdAtRaw         string
+		updatedAtRaw         string
+		closedAtRaw          sql.NullString
+		historyRevision      int
 	)
 	if err := scanner.Scan(
 		&key,
@@ -2498,6 +2512,7 @@ func scanSessionMetaRow(scanner rowScanner) (*Session, error) {
 		&relatedWorktreeJSON,
 		&contextTotalTokens,
 		&contextModelWindow,
+		&contextBreakdownJSON,
 		&pinnedAtRaw,
 		&createdAtRaw,
 		&updatedAtRaw,
@@ -2505,6 +2520,13 @@ func scanSessionMetaRow(scanner rowScanner) (*Session, error) {
 		&historyRevision,
 	); err != nil {
 		return nil, err
+	}
+	var contextBreakdown *agenttypes.ContextBreakdown
+	if strings.TrimSpace(contextBreakdownJSON) != "" {
+		var parsed agenttypes.ContextBreakdown
+		if err := json.Unmarshal([]byte(contextBreakdownJSON), &parsed); err == nil && len(parsed.Categories) > 0 {
+			contextBreakdown = &parsed
+		}
 	}
 	session := &Session{
 		HistoryRevision:  historyRevision,
@@ -2523,6 +2545,7 @@ func scanSessionMetaRow(scanner rowScanner) (*Session, error) {
 		LastContextWindow: agenttypes.ContextWindow{
 			TotalTokens:        contextTotalTokens,
 			ModelContextWindow: contextModelWindow,
+			Breakdown:          contextBreakdown,
 		},
 	}
 	if strings.TrimSpace(relatedFilesJSON) != "" {

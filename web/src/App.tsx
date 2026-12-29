@@ -216,7 +216,11 @@ import {
   mergeSessionItems,
   sortSessionItems,
 } from "./services/sessionListMerge";
-import { deriveSessionMetrics } from "./services/sessionMetrics";
+import {
+  deriveSessionMetrics,
+  normalizeContextBreakdown,
+  type ContextBreakdown,
+} from "./services/sessionMetrics";
 // 直接导入标准组件
 import { AppShell } from "./layout/AppShell";
 import { ModeIcon } from "./components/ModeIcon";
@@ -465,6 +469,7 @@ export type SessionItem = {
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
+    breakdown?: ContextBreakdown;
   };
   search_seq?: number;
   search_target_id?: string;
@@ -644,13 +649,19 @@ function toSessionItem(
     context_window:
       session?.context_window &&
       Number(session.context_window.totalTokens) > 0
-        ? {
-            totalTokens: Number(session.context_window.totalTokens),
-            modelContextWindow: Math.max(
-              0,
-              Number(session.context_window.modelContextWindow) || 0,
-            ),
-          }
+        ? (() => {
+            const breakdown = normalizeContextBreakdown(
+              (session.context_window as any)?.breakdown,
+            );
+            return {
+              totalTokens: Number(session.context_window.totalTokens),
+              modelContextWindow: Math.max(
+                0,
+                Number(session.context_window.modelContextWindow) || 0,
+              ),
+              ...(breakdown ? { breakdown } : {}),
+            };
+          })()
         : undefined,
     search_seq:
       typeof session?.search_seq === "number" ? session.search_seq : undefined,
@@ -778,6 +789,7 @@ type Exchange = {
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
+    breakdown?: ContextBreakdown;
   };
   token_usage?: TokenUsage;
   timestamp?: string;
@@ -5304,12 +5316,24 @@ export function App({ onGoHome }: AppProps) {
     (
       rootID: string,
       sessionKey: string,
-      contextWindow?: { totalTokens?: number; modelContextWindow?: number },
+      contextWindow?: {
+        totalTokens?: number;
+        modelContextWindow?: number;
+        breakdown?: ContextBreakdown;
+      },
       tokenUsage?: TokenUsage,
     ) => {
       const totalTokens = Math.max(0, Number(contextWindow?.totalTokens || 0));
       const modelContextWindow = Math.max(0, Number(contextWindow?.modelContextWindow || 0));
+      const breakdown = normalizeContextBreakdown(contextWindow?.breakdown);
       const hasContextWindow = totalTokens > 0 && modelContextWindow > 0;
+      const nextContextWindow = hasContextWindow
+        ? {
+            totalTokens,
+            modelContextWindow,
+            ...(breakdown ? { breakdown } : {}),
+          }
+        : undefined;
       const normalizedTokenUsage = tokenUsage
         ? {
             inputTokens: Math.max(0, Number(tokenUsage.inputTokens || 0)),
@@ -5326,6 +5350,29 @@ export function App({ onGoHome }: AppProps) {
         return;
       }
       const cacheKey = rootSessionKey(rootID, sessionKey);
+      const resolveSessionCW = (prevCW?: { totalTokens?: number; modelContextWindow?: number; breakdown?: ContextBreakdown }) => {
+        if (!nextContextWindow) return undefined;
+        const prevWindow = Math.max(0, Number(prevCW?.modelContextWindow || 0));
+        const nextWindow = nextContextWindow.modelContextWindow || prevWindow;
+        const prevTokens = Math.max(0, Number(prevCW?.totalTokens || 0));
+        const nextTokens = nextContextWindow.totalTokens;
+        const canPreserveBreakdown =
+          !nextContextWindow.breakdown &&
+          Boolean(prevCW?.breakdown) &&
+          !(nextWindow > 0 && prevWindow > 0 && prevWindow !== nextWindow) &&
+          !(nextTokens > 0 && prevTokens > 0 && nextTokens * 10 < prevTokens * 8);
+        if (canPreserveBreakdown && prevCW?.breakdown) {
+          return {
+            ...nextContextWindow,
+            modelContextWindow: nextWindow,
+            breakdown: prevCW.breakdown,
+          };
+        }
+        return {
+          ...nextContextWindow,
+          modelContextWindow: nextWindow,
+        };
+      };
       const stampList = (prevList: Exchange[]) => {
         const list = [...(prevList || [])];
         for (let i = list.length - 1; i >= 0; i -= 1) {
@@ -5334,10 +5381,11 @@ export function App({ onGoHome }: AppProps) {
             (item?.role === "agent" || item?.role === "assistant") &&
             String(item?.content || "").trim()
           ) {
+            const stampedCW = resolveSessionCW(item.context_window as any);
             list[i] = {
               ...item,
-              ...(hasContextWindow
-                ? { context_window: { totalTokens, modelContextWindow } }
+              ...(stampedCW
+                ? { context_window: stampedCW }
                 : {}),
               ...(normalizedTokenUsage
                 ? { token_usage: normalizedTokenUsage }
@@ -5351,12 +5399,11 @@ export function App({ onGoHome }: AppProps) {
       const cached = sessionCacheRef.current[cacheKey];
       if (cached) {
         const exchanges = stampList((((cached as any).exchanges || []) as Exchange[]));
+        const mergedCW = resolveSessionCW((cached as any).context_window);
         sessionCacheRef.current[cacheKey] = {
           ...(cached as any),
           exchanges,
-          ...(hasContextWindow
-            ? { context_window: { totalTokens, modelContextWindow } }
-            : {}),
+          ...(mergedCW ? { context_window: mergedCW } : {}),
           updated_at: new Date().toISOString(),
         } as Session;
       }
@@ -5366,22 +5413,20 @@ export function App({ onGoHome }: AppProps) {
         if (!prev || prevRoot !== rootID || (prev.key || prev.session_key) !== sessionKey) {
           return prev;
         }
+        const mergedCW = resolveSessionCW((prev as any).context_window);
         return {
           ...(prev as any),
           exchanges: stampList((((prev as any).exchanges || []) as Exchange[])),
-          ...(hasContextWindow
-            ? { context_window: { totalTokens, modelContextWindow } }
-            : {}),
+          ...(mergedCW ? { context_window: mergedCW } : {}),
         } as SessionItem;
       });
       const drawer = drawerSessionByRootRef.current[rootID];
       if (drawer && drawer.key === sessionKey) {
+        const mergedCW = resolveSessionCW((drawer as any).context_window);
         setDrawerSessionForRoot(rootID, {
           ...(drawer as any),
           exchanges: stampList((((drawer as any).exchanges || []) as Exchange[])),
-          ...(hasContextWindow
-            ? { context_window: { totalTokens, modelContextWindow } }
-            : {}),
+          ...(mergedCW ? { context_window: mergedCW } : {}),
         } as Session);
       }
       bumpCacheVersion();
@@ -5396,22 +5441,43 @@ export function App({ onGoHome }: AppProps) {
     (
       rootID: string,
       sessionKey: string,
-      contextWindow?: { totalTokens?: number; modelContextWindow?: number },
+      contextWindow?: {
+        totalTokens?: number;
+        modelContextWindow?: number;
+        breakdown?: ContextBreakdown;
+      },
     ) => {
       const totalTokens = Math.max(0, Number(contextWindow?.totalTokens || 0));
       const modelContextWindow = Math.max(0, Number(contextWindow?.modelContextWindow || 0));
+      const breakdown = normalizeContextBreakdown(contextWindow?.breakdown);
       // Before the first turn completes we only know used tokens; keep the
       // update so the status badge can render a count without a percentage.
       if (!totalTokens) {
         return;
       }
-      const nextContextWindow = { totalTokens, modelContextWindow };
+      const mergeCW = (prevCW?: { totalTokens?: number; modelContextWindow?: number; breakdown?: ContextBreakdown }) => {
+        const prevModelWindow = Math.max(0, Number(prevCW?.modelContextWindow || 0));
+        const resolvedModelWindow = modelContextWindow || prevModelWindow;
+        const prevTokens = Math.max(0, Number(prevCW?.totalTokens || 0));
+        const canPreserveBreakdown =
+          !breakdown &&
+          Boolean(prevCW?.breakdown) &&
+          !(resolvedModelWindow > 0 && prevModelWindow > 0 && prevModelWindow !== resolvedModelWindow) &&
+          !(totalTokens > 0 && prevTokens > 0 && totalTokens * 10 < prevTokens * 8);
+        const resolvedBreakdown =
+          breakdown || (canPreserveBreakdown ? prevCW?.breakdown : undefined);
+        return {
+          totalTokens,
+          modelContextWindow: resolvedModelWindow,
+          ...(resolvedBreakdown ? { breakdown: resolvedBreakdown } : {}),
+        };
+      };
       const cacheKey = rootSessionKey(rootID, sessionKey);
       const cached = sessionCacheRef.current[cacheKey];
       if (cached) {
         sessionCacheRef.current[cacheKey] = {
           ...(cached as any),
-          context_window: nextContextWindow,
+          context_window: mergeCW((cached as any).context_window),
         } as Session;
       }
       setSelectedSession((prev) => {
@@ -5422,14 +5488,14 @@ export function App({ onGoHome }: AppProps) {
         }
         return {
           ...(prev as any),
-          context_window: nextContextWindow,
+          context_window: mergeCW((prev as any).context_window),
         } as SessionItem;
       });
       const drawer = drawerSessionByRootRef.current[rootID];
       if (drawer && drawer.key === sessionKey) {
         setDrawerSessionForRoot(rootID, {
           ...(drawer as any),
-          context_window: nextContextWindow,
+          context_window: mergeCW((drawer as any).context_window),
         } as Session);
       }
       bumpCacheVersion();

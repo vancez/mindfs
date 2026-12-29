@@ -11,6 +11,7 @@ import {
   type TokenUsage,
 } from "../services/session";
 import type { SteerUserAux } from "../services/steer";
+import type { ContextBreakdown } from "../services/sessionMetrics";
 import { translateNow } from "../i18n";
 
 export type ExchangeSelectionLike = {
@@ -104,6 +105,7 @@ type UseSessionStreamResult = {
 type ContextWindowLike = {
   totalTokens: number;
   modelContextWindow: number;
+  breakdown?: ContextBreakdown;
 };
 
 function hashText(input: string): string {
@@ -613,6 +615,7 @@ function applySessionContextWindow(
       contextWindow: {
         totalTokens,
         modelContextWindow,
+        ...(contextWindow?.breakdown ? { breakdown: contextWindow.breakdown } : {}),
       },
     };
     return next;

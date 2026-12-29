@@ -119,14 +119,34 @@ type UpstreamBackgroundTask struct {
 	IsDaemon       bool
 }
 
+type UpstreamTokenGroup struct {
+	Name      string               `json:"name"`
+	Children  []UpstreamTokenGroup `json:"children,omitempty"`
+	NumTokens flexInt64            `json:"numTokens"`
+}
+
+type UpstreamTopLevelTokenGroup struct {
+	Name      string               `json:"name"`
+	Type      json.RawMessage      `json:"type"`
+	Source    json.RawMessage      `json:"source"`
+	NumTokens flexInt64            `json:"numTokens"`
+	Children  []UpstreamTokenGroup `json:"children,omitempty"`
+}
+
+type UpstreamTokenBreakdown struct {
+	Groups      []UpstreamTopLevelTokenGroup `json:"groups,omitempty"`
+	TotalTokens flexInt64                    `json:"totalTokens"`
+}
+
 type UpstreamGeneratorMetadata struct {
 	ChatModel struct {
 		Model             string `json:"model"`
 		ModelDisplayName  string `json:"modelDisplayName"`
 		ChatStartMetadata *struct {
 			ContextWindowMetadata *struct {
-				MaxContextTokens    flexInt64 `json:"maxContextTokens"`
-				EstimatedTokensUsed flexInt64 `json:"estimatedTokensUsed"`
+				MaxContextTokens    flexInt64               `json:"maxContextTokens"`
+				EstimatedTokensUsed flexInt64               `json:"estimatedTokensUsed"`
+				TokenBreakdown      *UpstreamTokenBreakdown `json:"tokenBreakdown,omitempty"`
 			} `json:"contextWindowMetadata"`
 		} `json:"chatStartMetadata"`
 		Usage *struct {
@@ -142,8 +162,10 @@ type UpstreamGeneratorMetadata struct {
 
 // aggregateGeneratorMetadataUsage sums per-model-call token telemetry across a
 // slice of newly produced generatorMetadata entries into MindFS's normalized
-// per-turn TokenUsage (logical InputTokens before cache discounts).
-func aggregateGeneratorMetadataUsage(entries []UpstreamGeneratorMetadata) (*types.TokenUsage, types.ContextWindow) {
+// per-turn TokenUsage (logical InputTokens before cache discounts). Optional
+// trajectory steps are used to resolve step-indexed chat token breakdown items
+// (e.g. "12: GENERIC", "14: PLANNER_RESPONSE") into readable tool/message labels.
+func aggregateGeneratorMetadataUsage(entries []UpstreamGeneratorMetadata, steps []TrajectoryStep) (*types.TokenUsage, types.ContextWindow) {
 	var (
 		totalInput      int64
 		totalOutput     int64
@@ -156,11 +178,23 @@ func aggregateGeneratorMetadataUsage(entries []UpstreamGeneratorMetadata) (*type
 		cm := entry.ChatModel
 		if cm.ChatStartMetadata != nil && cm.ChatStartMetadata.ContextWindowMetadata != nil {
 			cwm := cm.ChatStartMetadata.ContextWindowMetadata
-			if cwm.EstimatedTokensUsed > 0 || cwm.MaxContextTokens > 0 {
-				latestCW = types.ContextWindow{
-					TotalTokens:        int(cwm.EstimatedTokensUsed),
-					ModelContextWindow: int(cwm.MaxContextTokens),
+			if cwm.EstimatedTokensUsed > 0 || cwm.MaxContextTokens > 0 || cwm.TokenBreakdown != nil {
+				breakdown := normalizeAntigravityTokenBreakdown(
+					cwm.TokenBreakdown,
+					int(cwm.EstimatedTokensUsed),
+					int(cwm.MaxContextTokens),
+					steps,
+				)
+				used := int(cwm.EstimatedTokensUsed)
+				if used <= 0 && breakdown != nil {
+					used = breakdown.TotalTokens
 				}
+				nextCW := types.ContextWindow{
+					TotalTokens:        used,
+					ModelContextWindow: int(cwm.MaxContextTokens),
+					Breakdown:          breakdown,
+				}
+				latestCW = nextCW.PreserveBreakdownFrom(latestCW)
 			}
 		}
 		u := cm.Usage
@@ -198,6 +232,712 @@ func aggregateGeneratorMetadataUsage(entries []UpstreamGeneratorMetadata) (*type
 		CacheReadTokens:  &cr,
 		CacheWriteTokens: &cw,
 	}, latestCW
+}
+
+const maxBreakdownCategoryItems = 20
+
+func normalizeAntigravityTokenType(raw json.RawMessage, fallbackName string) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" && trimmed != "null" {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			norm := strings.ToUpper(strings.TrimSpace(s))
+			norm = strings.TrimPrefix(norm, "TOKEN_TYPE_")
+			if norm != "" && norm != "UNSPECIFIED" {
+				return norm
+			}
+		}
+		var n int
+		if json.Unmarshal(raw, &n) == nil {
+			switch n {
+			case 1:
+				return "SYSTEM_PROMPT"
+			case 2:
+				return "TOOLS"
+			case 3:
+				return "RULES"
+			case 4:
+				return "MCP_TOOLS"
+			case 5:
+				return "SKILLS"
+			case 6:
+				return "SUBAGENTS"
+			case 7:
+				return "CHAT_MESSAGES"
+			case 8:
+				return "WORKFLOWS"
+			case 9:
+				return "PLUGINS"
+			case 10:
+				return "FLOWS"
+			}
+		}
+	}
+	lower := strings.ToLower(strings.TrimSpace(fallbackName))
+	switch {
+	case strings.Contains(lower, "system prompt"):
+		return "SYSTEM_PROMPT"
+	case strings.Contains(lower, "mcp"):
+		return "MCP_TOOLS"
+	case lower == "tools":
+		return "TOOLS"
+	case strings.Contains(lower, "rule"):
+		return "RULES"
+	case strings.Contains(lower, "skill"):
+		return "SKILLS"
+	case strings.Contains(lower, "subagent"):
+		return "SUBAGENTS"
+	case strings.Contains(lower, "chat message"):
+		return "CHAT_MESSAGES"
+	case strings.Contains(lower, "workflow"):
+		return "WORKFLOWS"
+	case strings.Contains(lower, "plugin"):
+		return "PLUGINS"
+	case strings.Contains(lower, "flow"):
+		return "FLOWS"
+	default:
+		return ""
+	}
+}
+
+func convertUpstreamTokenChildren(children []UpstreamTokenGroup) []types.ContextBreakdownItem {
+	if len(children) == 0 {
+		return nil
+	}
+	out := make([]types.ContextBreakdownItem, 0, len(children))
+	for _, ch := range children {
+		tokens := int(ch.NumTokens)
+		if tokens <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(ch.Name)
+		if name == "" {
+			name = "item"
+		}
+		out = append(out, types.ContextBreakdownItem{
+			Name:   name,
+			Tokens: tokens,
+			Items:  convertUpstreamTokenChildren(ch.Children),
+		})
+	}
+	return out
+}
+
+func parseAntigravityChatStepRef(stepName string) (int, string) {
+	raw := strings.TrimSpace(stepName)
+	stepIdx := -1
+	kind := raw
+	if idx := strings.Index(raw, ":"); idx >= 0 {
+		prefix := strings.TrimSpace(raw[:idx])
+		if n, err := strconv.Atoi(prefix); err == nil && n >= 0 {
+			stepIdx = n
+		}
+		kind = strings.TrimSpace(raw[idx+1:])
+	}
+	kind = strings.TrimPrefix(strings.ToUpper(kind), "CORTEX_STEP_TYPE_")
+	return stepIdx, kind
+}
+
+func classifyAntigravityChatStepCategory(stepName string) string {
+	_, kind := parseAntigravityChatStepRef(stepName)
+	switch kind {
+	case "USER_INPUT":
+		return "user_messages"
+	case "PLANNER_RESPONSE", "NOTIFY_USER":
+		return "assistant_messages"
+	case "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CHECKPOINT", "CONVERSATION_HISTORY":
+		return "injected"
+	default:
+		return "tool_results"
+	}
+}
+
+func truncateBreakdownSnippet(text string, maxRunes int) string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return ""
+	}
+	if start := strings.Index(s, "<USER_REQUEST>"); start >= 0 {
+		s = s[start+len("<USER_REQUEST>"):]
+		if end := strings.Index(s, "</USER_REQUEST>"); end >= 0 {
+			s = s[:end]
+		}
+	}
+	for _, marker := range []string{"\n[REPLY_TIPS]", "[REPLY_TIPS]", "\nMindFS context:", "<ADDITIONAL_METADATA>"} {
+		if idx := strings.Index(s, marker); idx >= 0 {
+			s = s[:idx]
+		}
+	}
+	// Strip leading markdown heading markers and collapse whitespace into single spaces.
+	s = strings.TrimLeft(strings.TrimSpace(s), "#>-* ")
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	collapsed := strings.Join(fields, " ")
+	if maxRunes <= 0 || utf8.RuneCountInString(collapsed) <= maxRunes {
+		return collapsed
+	}
+	runes := []rune(collapsed)
+	return strings.TrimSpace(string(runes[:maxRunes])) + "…"
+}
+
+func argIntValue(args map[string]any, keys ...string) int {
+	for _, k := range keys {
+		raw, ok := args[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case int:
+			if v > 0 {
+				return v
+			}
+		case int64:
+			if v > 0 {
+				return int(v)
+			}
+		case float64:
+			if v > 0 {
+				return int(v)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func formatBreakdownPathTarget(rawPath string, startLine, endLine int) string {
+	p := strings.TrimSpace(FileURIToPath(rawPath))
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimRight(p, "/")
+	base := p
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		base = p[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." {
+		return ""
+	}
+	if startLine > 0 && endLine >= startLine {
+		return fmt.Sprintf("%s:%d-%d", base, startLine, endLine)
+	}
+	if startLine > 0 {
+		return fmt.Sprintf("%s:%d", base, startLine)
+	}
+	return base
+}
+
+func resolveAntigravityToolStep(step *TrajectoryStep, stepIdx int, kind string) (toolName, callLabel, callDetail string) {
+	stepTag := ""
+	if stepIdx >= 0 {
+		stepTag = fmt.Sprintf("#%d", stepIdx)
+	}
+	if step == nil {
+		toolName = strings.ToLower(strings.TrimSpace(kind))
+		if toolName == "" || toolName == "generic" {
+			toolName = "tool"
+		}
+		return toolName, firstNonEmpty(stepTag, toolName), ""
+	}
+
+	toolName = strings.TrimSpace(extractStepToolName(*step))
+	if toolName == "" || strings.EqualFold(toolName, "generic") {
+		toolName = strings.ToLower(strings.TrimSpace(kind))
+		if toolName == "" || toolName == "generic" {
+			toolName = "tool"
+		}
+	}
+
+	var target string
+	args := extractGenericArgsMap(*step)
+	if len(args) > 0 {
+		if rawPath := firstNonEmpty(
+			argStringValue(args, "Path"),
+			argStringValue(args, "path"),
+			argStringValue(args, "file_path"),
+			argStringValue(args, "FilePath"),
+		); rawPath != "" {
+			startLine := argIntValue(args, "StartLine", "startLine", "start_line")
+			endLine := argIntValue(args, "EndLine", "endLine", "end_line")
+			target = formatBreakdownPathTarget(rawPath, startLine, endLine)
+		}
+	}
+	if target == "" && step.ViewFile != nil {
+		rawURI := firstNonEmpty(step.ViewFile.AbsolutePathURI)
+		if rawURI == "" && step.ViewFile.MediaData != nil {
+			rawURI = step.ViewFile.MediaData.SourceURI
+		}
+		if rawURI != "" {
+			startLine := 0
+			if step.ViewFile.StartLine > 0 {
+				startLine = step.ViewFile.StartLine + 1
+			}
+			target = formatBreakdownPathTarget(rawURI, startLine, step.ViewFile.EndLine)
+		}
+	}
+	if target == "" && step.CodeAction != nil {
+		if uri := codeActionURI(*step); uri != "" {
+			target = formatBreakdownPathTarget(uri, 0, 0)
+		}
+	}
+	if target == "" {
+		toolCallSummary := ""
+		if step.ToolCall != nil {
+			toolCallSummary = step.ToolCall.ToolSummary
+		}
+		target = firstNonEmpty(
+			argStringValue(args, "toolSummary"),
+			argStringValue(args, "ToolSummary"),
+			strings.TrimSpace(step.Metadata.ToolSummary),
+			strings.TrimSpace(toolCallSummary),
+		)
+	}
+	if target == "" {
+		if q := firstNonEmpty(
+			argStringValue(args, "query"),
+			argStringValue(args, "Query"),
+			argStringValue(args, "pattern"),
+			argStringValue(args, "Pattern"),
+		); q != "" {
+			target = q
+		} else if step.GrepSearch != nil && step.GrepSearch.Query != "" {
+			target = step.GrepSearch.Query
+		} else if step.CodeSearch != nil && step.CodeSearch.Query != "" {
+			target = step.CodeSearch.Query
+		} else if step.SearchWeb != nil && step.SearchWeb.Query != "" {
+			target = step.SearchWeb.Query
+		} else if step.Find != nil && step.Find.Pattern != "" {
+			target = step.Find.Pattern
+		}
+	}
+	if target == "" {
+		if cmd := firstNonEmpty(
+			argStringValue(args, "CommandLine"),
+			argStringValue(args, "command"),
+			argStringValue(args, "Role"),
+			argStringValue(args, "Description"),
+		); cmd != "" {
+			target = cmd
+		} else if step.RunCommand != nil {
+			target = firstNonEmpty(step.RunCommand.CommandLine, step.RunCommand.ProposedCommandLine)
+		}
+	}
+	if target == "" {
+		if tc, ok := buildToolCallFromStep(*step, stepIdx); ok {
+			title := strings.TrimSpace(tc.Title)
+			if title != "" && !strings.EqualFold(title, toolName) {
+				target = title
+			}
+		}
+	}
+
+	target = truncateBreakdownSnippet(target, 48)
+	if target != "" {
+		return toolName, target, stepTag
+	}
+	return toolName, firstNonEmpty(stepTag, toolName), ""
+}
+
+func summarizePlannerToolCalls(calls []struct {
+	ID            string `json:"id,omitempty"`
+	Name          string `json:"name,omitempty"`
+	ArgumentsJson string `json:"argumentsJson,omitempty"`
+}) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	if len(calls) == 1 {
+		name := strings.TrimSpace(calls[0].Name)
+		if name == "" {
+			name = "tool"
+		}
+		var args map[string]any
+		if raw := strings.TrimSpace(calls[0].ArgumentsJson); raw != "" && json.Unmarshal([]byte(raw), &args) == nil {
+			if rawPath := firstNonEmpty(argStringValue(args, "Path"), argStringValue(args, "path")); rawPath != "" {
+				if base := formatBreakdownPathTarget(rawPath, 0, 0); base != "" {
+					return name + " · " + base
+				}
+			}
+			if summary := firstNonEmpty(
+				argStringValue(args, "toolSummary"),
+				argStringValue(args, "ToolSummary"),
+				argStringValue(args, "query"),
+				argStringValue(args, "Role"),
+			); summary != "" {
+				return name + " · " + truncateBreakdownSnippet(summary, 32)
+			}
+		}
+		return name
+	}
+	var order []string
+	counts := map[string]int{}
+	for _, c := range calls {
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			name = "tool"
+		}
+		if counts[name] == 0 {
+			order = append(order, name)
+		}
+		counts[name]++
+	}
+	parts := make([]string, 0, len(order))
+	for _, name := range order {
+		if counts[name] > 1 {
+			parts = append(parts, fmt.Sprintf("%s ×%d", name, counts[name]))
+		} else {
+			parts = append(parts, name)
+		}
+	}
+	return truncateBreakdownSnippet(strings.Join(parts, ", "), 48)
+}
+
+func resolveAntigravityAssistantStep(step *TrajectoryStep, stepIdx int, kind string) (groupKey, groupLabel, itemName, itemDetail string) {
+	stepTag := ""
+	if stepIdx >= 0 {
+		stepTag = fmt.Sprintf("#%d", stepIdx)
+	}
+	if step != nil {
+		if step.PlannerResponse != nil {
+			replyText := firstNonEmpty(
+				strings.TrimSpace(step.PlannerResponse.ModifiedResponse),
+				strings.TrimSpace(step.PlannerResponse.Response),
+			)
+			if replyText != "" {
+				return "replies", "Assistant text", truncateBreakdownSnippet(replyText, 48), stepTag
+			}
+			if len(step.PlannerResponse.ToolCalls) > 0 {
+				return "tool_calls", "Tool calls", summarizePlannerToolCalls(step.PlannerResponse.ToolCalls), stepTag
+			}
+			if thinking := firstNonEmpty(
+				strings.TrimSpace(step.PlannerResponse.Thinking),
+				strings.TrimSpace(step.PlannerResponse.RawThinking),
+			); thinking != "" {
+				return "thinking", "Thinking", truncateBreakdownSnippet(thinking, 48), stepTag
+			}
+		}
+		if step.NotifyUser != nil && strings.TrimSpace(step.NotifyUser.NotificationContent) != "" {
+			return "replies", "Assistant text", truncateBreakdownSnippet(step.NotifyUser.NotificationContent, 48), stepTag
+		}
+	}
+	if kind == "NOTIFY_USER" {
+		return "replies", "Assistant text", firstNonEmpty(stepTag, "Notify"), ""
+	}
+	return "planner", "Assistant responses", firstNonEmpty(stepTag, "Response"), ""
+}
+
+func injectedStepGroupInfo(kind string) (key, label string) {
+	switch kind {
+	case "CHECKPOINT":
+		return "checkpoint", "Context checkpoints"
+	case "SYSTEM_MESSAGE":
+		return "system_message", "System messages"
+	case "EPHEMERAL_MESSAGE":
+		return "ephemeral_message", "Ephemeral messages"
+	case "CONVERSATION_HISTORY":
+		return "conversation_history", "Conversation history"
+	default:
+		return strings.ToLower(kind), kind
+	}
+}
+
+func sortAndCapBreakdownItems(items []types.ContextBreakdownItem, limit int) []types.ContextBreakdownItem {
+	if len(items) == 0 {
+		return nil
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Tokens != items[j].Tokens {
+			return items[i].Tokens > items[j].Tokens
+		}
+		return items[i].Name < items[j].Name
+	})
+	if limit > 0 && len(items) > limit {
+		restTokens := 0
+		restCount := len(items) - limit
+		for _, item := range items[limit:] {
+			restTokens += item.Tokens
+		}
+		capped := make([]types.ContextBreakdownItem, 0, limit+1)
+		capped = append(capped, items[:limit]...)
+		if restTokens > 0 {
+			capped = append(capped, types.ContextBreakdownItem{
+				Name:   fmt.Sprintf("+%d more", restCount),
+				Tokens: restTokens,
+				Detail: "overflow",
+			})
+		}
+		return capped
+	}
+	return items
+}
+
+const (
+	maxToolGroupSubItems      = 5
+	maxAssistantGroupSubItems = 8
+)
+
+func normalizeAntigravityTokenBreakdown(tb *UpstreamTokenBreakdown, estimatedUsed, maxContextTokens int, steps []TrajectoryStep) *types.ContextBreakdown {
+	if tb == nil || len(tb.Groups) == 0 {
+		return nil
+	}
+	type bucket struct {
+		tokens int
+		items  []types.ContextBreakdownItem
+	}
+	buckets := map[string]*bucket{}
+	add := func(key string, tokens int, items ...types.ContextBreakdownItem) {
+		if tokens <= 0 && len(items) == 0 {
+			return
+		}
+		b := buckets[key]
+		if b == nil {
+			b = &bucket{}
+			buckets[key] = b
+		}
+		b.tokens += tokens
+		b.items = append(b.items, items...)
+	}
+
+	type groupedItems struct {
+		label  string
+		tokens int
+		items  []types.ContextBreakdownItem
+	}
+	toolGroups := map[string]*groupedItems{}
+	assistantGroups := map[string]*groupedItems{}
+	injectedGroups := map[string]*groupedItems{}
+	appendGroup := func(m map[string]*groupedItems, key, label string, item types.ContextBreakdownItem) {
+		g := m[key]
+		if g == nil {
+			g = &groupedItems{label: label}
+			m[key] = g
+		}
+		g.tokens += item.Tokens
+		g.items = append(g.items, item)
+	}
+
+	for _, g := range tb.Groups {
+		gTokens := int(g.NumTokens)
+		if gTokens <= 0 {
+			continue
+		}
+		gName := strings.TrimSpace(g.Name)
+		gType := normalizeAntigravityTokenType(g.Type, gName)
+		children := convertUpstreamTokenChildren(g.Children)
+
+		switch gType {
+		case "SYSTEM_PROMPT":
+			if len(children) > 0 {
+				add("system_prompt", gTokens, children...)
+			} else {
+				add("system_prompt", gTokens, types.ContextBreakdownItem{Name: firstNonEmpty(gName, "System Prompt"), Tokens: gTokens})
+			}
+		case "SUBAGENTS", "PLUGINS", "WORKFLOWS", "FLOWS":
+			item := types.ContextBreakdownItem{
+				Name:   firstNonEmpty(gName, strings.ToLower(gType)),
+				Tokens: gTokens,
+			}
+			if len(children) > 1 || (len(children) == 1 && !strings.EqualFold(children[0].Name, item.Name)) {
+				item.Items = sortAndCapBreakdownItems(children, maxBreakdownCategoryItems)
+			}
+			add("system_prompt", gTokens, item)
+		case "TOOLS":
+			if len(children) > 0 {
+				add("tools", gTokens, children...)
+			} else {
+				add("tools", gTokens, types.ContextBreakdownItem{Name: firstNonEmpty(gName, "Tools"), Tokens: gTokens})
+			}
+		case "MCP_TOOLS":
+			if len(children) > 0 {
+				add("tools", gTokens, children...)
+			} else {
+				add("tools", gTokens, types.ContextBreakdownItem{Name: firstNonEmpty(gName, "MCP Tools"), Tokens: gTokens})
+			}
+		case "RULES":
+			if len(children) > 0 {
+				add("injected", gTokens, children...)
+			} else {
+				add("injected", gTokens, types.ContextBreakdownItem{Name: firstNonEmpty(gName, "Rules"), Tokens: gTokens})
+			}
+		case "SKILLS":
+			if len(children) > 0 {
+				add("skills", gTokens, children...)
+			} else {
+				add("skills", gTokens, types.ContextBreakdownItem{Name: firstNonEmpty(gName, "Skills"), Tokens: gTokens})
+			}
+		case "CHAT_MESSAGES":
+			if len(children) == 0 {
+				add("other", gTokens, types.ContextBreakdownItem{Name: firstNonEmpty(gName, "Chat Messages"), Tokens: gTokens})
+				continue
+			}
+			childSum := 0
+			for _, ch := range children {
+				childSum += ch.Tokens
+				stepIdx, kind := parseAntigravityChatStepRef(ch.Name)
+				var step *TrajectoryStep
+				if stepIdx >= 0 && stepIdx < len(steps) {
+					step = &steps[stepIdx]
+				}
+				catKey := classifyAntigravityChatStepCategory(ch.Name)
+				switch catKey {
+				case "user_messages":
+					label := ""
+					if step != nil {
+						label = truncateBreakdownSnippet(extractUserInputText(*step), 48)
+					}
+					detail := ""
+					if stepIdx >= 0 {
+						detail = fmt.Sprintf("#%d", stepIdx)
+					}
+					if label == "" {
+						label = "User message"
+					}
+					add("user_messages", ch.Tokens, types.ContextBreakdownItem{
+						Name:   label,
+						Tokens: ch.Tokens,
+						Detail: detail,
+					})
+				case "assistant_messages":
+					gKey, gLabel, itemName, itemDetail := resolveAntigravityAssistantStep(step, stepIdx, kind)
+					appendGroup(assistantGroups, gKey, gLabel, types.ContextBreakdownItem{
+						Name:   itemName,
+						Tokens: ch.Tokens,
+						Detail: itemDetail,
+					})
+				case "injected":
+					gKey, gLabel := injectedStepGroupInfo(kind)
+					itemName := gLabel
+					if stepIdx >= 0 {
+						itemName = fmt.Sprintf("#%d", stepIdx)
+					}
+					appendGroup(injectedGroups, gKey, gLabel, types.ContextBreakdownItem{
+						Name:   itemName,
+						Tokens: ch.Tokens,
+					})
+				default:
+					toolName, callLabel, callDetail := resolveAntigravityToolStep(step, stepIdx, kind)
+					appendGroup(toolGroups, toolName, toolName, types.ContextBreakdownItem{
+						Name:   callLabel,
+						Tokens: ch.Tokens,
+						Detail: callDetail,
+					})
+				}
+			}
+			if diff := gTokens - childSum; diff > 0 {
+				add("other", diff, types.ContextBreakdownItem{Name: "Chat Overhead", Tokens: diff})
+			}
+		default:
+			item := types.ContextBreakdownItem{
+				Name:   firstNonEmpty(gName, "Other"),
+				Tokens: gTokens,
+				Items:  sortAndCapBreakdownItems(children, maxBreakdownCategoryItems),
+			}
+			add("other", gTokens, item)
+		}
+	}
+
+	for _, g := range toolGroups {
+		item := types.ContextBreakdownItem{
+			Name:   g.label,
+			Tokens: g.tokens,
+		}
+		if len(g.items) == 1 {
+			single := g.items[0]
+			if single.Name != "" && !strings.EqualFold(single.Name, g.label) {
+				if single.Detail != "" {
+					item.Detail = single.Name + " · " + single.Detail
+				} else {
+					item.Detail = single.Name
+				}
+			} else {
+				item.Detail = single.Detail
+			}
+		} else {
+			item.Detail = fmt.Sprintf("%d calls", len(g.items))
+			item.Items = sortAndCapBreakdownItems(g.items, maxToolGroupSubItems)
+		}
+		add("tool_results", g.tokens, item)
+	}
+
+	for _, g := range assistantGroups {
+		item := types.ContextBreakdownItem{
+			Name:   g.label,
+			Tokens: g.tokens,
+		}
+		if len(g.items) == 1 {
+			single := g.items[0]
+			if single.Name != "" && !strings.EqualFold(single.Name, g.label) {
+				if single.Detail != "" {
+					item.Detail = single.Name + " · " + single.Detail
+				} else {
+					item.Detail = single.Name
+				}
+			} else {
+				item.Detail = single.Detail
+			}
+		} else {
+			item.Detail = fmt.Sprintf("%d steps", len(g.items))
+			item.Items = sortAndCapBreakdownItems(g.items, maxAssistantGroupSubItems)
+		}
+		add("assistant_messages", g.tokens, item)
+	}
+
+	for _, g := range injectedGroups {
+		item := types.ContextBreakdownItem{
+			Name:   g.label,
+			Tokens: g.tokens,
+		}
+		if len(g.items) > 1 {
+			item.Detail = fmt.Sprintf("%d items", len(g.items))
+		} else if len(g.items) == 1 && g.items[0].Name != "" && g.items[0].Name != g.label {
+			item.Detail = g.items[0].Name
+		}
+		add("injected", g.tokens, item)
+	}
+
+	categoryOrder := []string{
+		"system_prompt",
+		"tools",
+		"injected",
+		"skills",
+		"user_messages",
+		"assistant_messages",
+		"tool_results",
+		"other",
+	}
+	categories := make([]types.ContextBreakdownCategory, 0, len(categoryOrder))
+	sumCategories := 0
+	for _, key := range categoryOrder {
+		b := buckets[key]
+		if b == nil || b.tokens <= 0 {
+			continue
+		}
+		sumCategories += b.tokens
+		categories = append(categories, types.ContextBreakdownCategory{
+			Key:    key,
+			Tokens: b.tokens,
+			Items:  sortAndCapBreakdownItems(b.items, maxBreakdownCategoryItems),
+		})
+	}
+	if len(categories) == 0 {
+		return nil
+	}
+	totalTokens := int(tb.TotalTokens)
+	if totalTokens <= 0 {
+		totalTokens = estimatedUsed
+	}
+	if totalTokens <= 0 {
+		totalTokens = sumCategories
+	}
+	return &types.ContextBreakdown{
+		TotalTokens:        totalTokens,
+		ModelContextWindow: maxContextTokens,
+		Categories:         categories,
+	}
 }
 
 func (r UpstreamListBackgroundTasksResp) Normalized() []UpstreamBackgroundTask {

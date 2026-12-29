@@ -637,6 +637,7 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
     <>
       <button
         type="button"
+        className="mindfs-overlay-pill-btn"
         data-mindfs-antigravity-quota="1"
         onClick={() => setOpen(true)}
         disabled={!status?.available}

@@ -240,6 +240,8 @@ type session struct {
 	initVersion string
 
 	sendWithOptions func(ctx context.Context, prompt string, opts claudeagent.StreamSendOptions) error
+	getContextUsage func(ctx context.Context) (*claudeagent.SDKControlGetContextUsageResponse, error)
+	contextBreakdownGen uint64
 
 	sendMu          sync.Mutex
 	turnMu          sync.Mutex
@@ -333,6 +335,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	}
 	turnCtx, turnID := s.turn.Begin(ctx)
 	defer s.turn.End(turnID)
+	s.invalidateContextBreakdown()
 	s.sawMessageText = false
 	s.setOutOfTurnActive(false)
 	log.Printf("[agent/claude] input session=%s content=%q", s.sessionKey, preview(content))
@@ -755,7 +758,7 @@ func (s *session) SessionID() string {
 func (s *session) ContextWindow(_ context.Context) (types.ContextWindow, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.context, nil
+	return s.context.Clone(), nil
 }
 
 func (s *session) CancelCurrentTurn() error {
@@ -808,6 +811,7 @@ func (s *session) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.contextBreakdownGen++
 		s.mu.Unlock()
 		s.cancelPendingQuestions(errors.New("claude session closed"))
 		if s.stream != nil {
@@ -976,8 +980,12 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 		Data:      types.MessageDone{ContextWindow: contextWindow, TokenUsage: tokenUsage},
 	})
 	s.settleAbandonedToolCalls(abandonedToolCallTurnEndedReason)
-	s.completeTurn(resultErr(m))
+	err := resultErr(m)
+	s.completeTurn(err)
 	s.resetTurnOutputState()
+	if err == nil {
+		s.scheduleContextBreakdownRefresh()
+	}
 }
 
 // resetTurnOutputState clears per-turn streaming markers at a result boundary.
@@ -1627,18 +1635,20 @@ func (s *session) refreshContextWindowAfterCompact() {
 		return
 	}
 	s.mu.Lock()
-	if s.context.TotalTokens == postTokens {
+	if s.context.TotalTokens == postTokens && s.context.Breakdown == nil {
 		s.mu.Unlock()
 		return
 	}
 	s.context.TotalTokens = postTokens
-	contextWindow := s.context
+	s.context.Breakdown = nil
+	contextWindow := s.context.Clone()
 	s.mu.Unlock()
 	s.emit(types.Event{
 		Type:      types.EventTypeContextUpdate,
 		SessionID: s.SessionID(),
 		Data:      types.ContextUpdate{ContextWindow: contextWindow},
 	})
+	s.scheduleContextBreakdownRefresh()
 }
 
 func (s *session) handleAuthStatusMessage(msg claudeagent.AuthStatusMessage) {

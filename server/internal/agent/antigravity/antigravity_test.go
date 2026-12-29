@@ -1556,6 +1556,127 @@ func TestConsumeTurnTokenUsageAggregatesNewGeneratorMetadata(t *testing.T) {
 	}
 }
 
+func TestAggregateGeneratorMetadataUsageParsesTokenBreakdown(t *testing.T) {
+	raw := []byte(`[
+		{
+			"chatModel": {
+				"chatStartMetadata": {
+					"contextWindowMetadata": {
+						"estimatedTokensUsed": "195200",
+						"maxContextTokens": "512000",
+						"tokenBreakdown": {
+							"totalTokens": "195200",
+							"groups": [
+								{
+									"name": "System Prompt",
+									"type": "TOKEN_TYPE_SYSTEM_PROMPT",
+									"source": "TOKEN_SOURCE_SYSTEM",
+									"numTokens": "3142",
+									"children": [
+										{"name": "identity", "numTokens": "99"},
+										{"name": "artifacts", "numTokens": "1177"}
+									]
+								},
+								{
+									"name": "Tools",
+									"type": "TOKEN_TYPE_TOOLS",
+									"numTokens": "12118",
+									"children": [
+										{"name": "read_file", "numTokens": "2800"},
+										{"name": "swarm", "numTokens": "1788"}
+									]
+								},
+								{
+									"name": "Mcp Tools",
+									"type": "TOKEN_TYPE_MCP_TOOLS",
+									"numTokens": "666",
+									"children": [
+										{"name": "mcp_servers", "numTokens": "666"}
+									]
+								},
+								{
+									"name": "Rules",
+									"type": "TOKEN_TYPE_RULES",
+									"numTokens": "631",
+									"children": [
+										{"name": "user_rules", "numTokens": "631"}
+									]
+								},
+								{
+									"name": "Skills",
+									"type": "TOKEN_TYPE_SKILLS",
+									"numTokens": "1419",
+									"children": [
+										{"name": "skills", "numTokens": "1419"}
+									]
+								},
+								{
+									"name": "Subagents",
+									"type": "TOKEN_TYPE_SUBAGENTS",
+									"numTokens": "606"
+								},
+								{
+									"name": "Chat Messages",
+									"type": "TOKEN_TYPE_CHAT_MESSAGES",
+									"numTokens": "176618",
+									"children": [
+										{"name": "0: USER_INPUT", "numTokens": "520"},
+										{"name": "1: PLANNER_RESPONSE", "numTokens": "10000"},
+										{"name": "2: GENERIC", "numTokens": "165911"},
+										{"name": "9: SYSTEM_MESSAGE", "numTokens": "187"}
+									]
+								}
+							]
+						}
+					}
+				}
+			}
+		}
+	]`)
+	var entries []UpstreamGeneratorMetadata
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("unmarshal entries: %v", err)
+	}
+	_, cw := aggregateGeneratorMetadataUsage(entries, nil)
+	if cw.TotalTokens != 195200 || cw.ModelContextWindow != 512000 {
+		t.Fatalf("cw = %#v", cw)
+	}
+	if cw.Breakdown == nil {
+		t.Fatal("expected non-nil Breakdown")
+	}
+	if cw.Breakdown.AutoCompactThreshold != 0 {
+		t.Fatalf("unexpected AutoCompactThreshold = %d", cw.Breakdown.AutoCompactThreshold)
+	}
+	byKey := map[string]types.ContextBreakdownCategory{}
+	for _, cat := range cw.Breakdown.Categories {
+		byKey[cat.Key] = cat
+	}
+	if byKey["system_prompt"].Tokens != 3142+606 {
+		t.Fatalf("system_prompt = %#v", byKey["system_prompt"])
+	}
+	if byKey["tools"].Tokens != 12118+666 {
+		t.Fatalf("tools = %#v", byKey["tools"])
+	}
+	if len(byKey["tools"].Items) < 2 || byKey["tools"].Items[0].Name != "read_file" {
+		t.Fatalf("expected tools items sorted desc, got %#v", byKey["tools"].Items)
+	}
+	if byKey["injected"].Tokens != 631+187 {
+		t.Fatalf("injected = %#v", byKey["injected"])
+	}
+	if byKey["skills"].Tokens != 1419 {
+		t.Fatalf("skills = %#v", byKey["skills"])
+	}
+	if byKey["user_messages"].Tokens != 520 {
+		t.Fatalf("user_messages = %#v", byKey["user_messages"])
+	}
+	if byKey["assistant_messages"].Tokens != 10000 {
+		t.Fatalf("assistant_messages = %#v", byKey["assistant_messages"])
+	}
+	if byKey["tool_results"].Tokens != 165911 {
+		t.Fatalf("tool_results = %#v", byKey["tool_results"])
+	}
+}
+
 func TestBackgroundTaskHandoffAvoidsCompletedFlash(t *testing.T) {
 	oldGrace := bgHandoffGrace
 	bgHandoffGrace = 120 * time.Millisecond
@@ -3011,5 +3132,288 @@ func TestScanExternalSessionsSkipsSideQuestionTrajectories(t *testing.T) {
 	}
 	if len(res.Items) != 1 || res.Items[0].AgentSessionID != "normal-1" {
 		t.Fatalf("expected only normal-1 (side questions filtered), got %+v", res.Items)
+	}
+}
+
+func TestAggregateGeneratorMetadataPreservesBreakdownAcrossTrailingTotalsEntry(t *testing.T) {
+	entries := []UpstreamGeneratorMetadata{
+		func() UpstreamGeneratorMetadata {
+			var m UpstreamGeneratorMetadata
+			m.ChatModel.ChatStartMetadata = &struct {
+				ContextWindowMetadata *struct {
+					MaxContextTokens    flexInt64               `json:"maxContextTokens"`
+					EstimatedTokensUsed flexInt64               `json:"estimatedTokensUsed"`
+					TokenBreakdown      *UpstreamTokenBreakdown `json:"tokenBreakdown,omitempty"`
+				} `json:"contextWindowMetadata"`
+			}{
+				ContextWindowMetadata: &struct {
+					MaxContextTokens    flexInt64               `json:"maxContextTokens"`
+					EstimatedTokensUsed flexInt64               `json:"estimatedTokensUsed"`
+					TokenBreakdown      *UpstreamTokenBreakdown `json:"tokenBreakdown,omitempty"`
+				}{
+					MaxContextTokens:    512000,
+					EstimatedTokensUsed: 497026,
+					TokenBreakdown: &UpstreamTokenBreakdown{
+						TotalTokens: 497026,
+						Groups: []UpstreamTopLevelTokenGroup{
+							{Name: "System Prompt", Type: json.RawMessage(`"TOKEN_TYPE_SYSTEM_PROMPT"`), NumTokens: 12000},
+							{Name: "Chat Messages", Type: json.RawMessage(`"TOKEN_TYPE_CHAT_MESSAGES"`), NumTokens: 485026, Children: []UpstreamTokenGroup{
+								{Name: "step:CORTEX_STEP_TYPE_USER_INPUT", NumTokens: 5000},
+								{Name: "step:CORTEX_STEP_TYPE_GENERIC", NumTokens: 480026},
+							}},
+						},
+					},
+				},
+			}
+			return m
+		}(),
+		func() UpstreamGeneratorMetadata {
+			var m UpstreamGeneratorMetadata
+			m.ChatModel.ChatStartMetadata = &struct {
+				ContextWindowMetadata *struct {
+					MaxContextTokens    flexInt64               `json:"maxContextTokens"`
+					EstimatedTokensUsed flexInt64               `json:"estimatedTokensUsed"`
+					TokenBreakdown      *UpstreamTokenBreakdown `json:"tokenBreakdown,omitempty"`
+				} `json:"contextWindowMetadata"`
+			}{
+				ContextWindowMetadata: &struct {
+					MaxContextTokens    flexInt64               `json:"maxContextTokens"`
+					EstimatedTokensUsed flexInt64               `json:"estimatedTokensUsed"`
+					TokenBreakdown      *UpstreamTokenBreakdown `json:"tokenBreakdown,omitempty"`
+				}{
+					MaxContextTokens:    512000,
+					EstimatedTokensUsed: 498207,
+				},
+			}
+			return m
+		}(),
+	}
+
+	_, cw := aggregateGeneratorMetadataUsage(entries, nil)
+	if cw.TotalTokens != 498207 || cw.ModelContextWindow != 512000 {
+		t.Fatalf("unexpected context window totals: %#v", cw)
+	}
+	if cw.Breakdown == nil || len(cw.Breakdown.Categories) == 0 {
+		t.Fatalf("expected Breakdown preserved across trailing totals-only entry, got %#v", cw)
+	}
+
+	// Simulate post-reply StreamAgentStateUpdates frame with slightly larger token count.
+	postReply := (types.ContextWindow{
+		TotalTokens:        499100,
+		ModelContextWindow: 512000,
+	}).PreserveBreakdownFrom(cw)
+	if postReply.Breakdown == nil {
+		t.Fatalf("expected Breakdown preserved on post-reply token increment, got %#v", postReply)
+	}
+
+	// Simulate compaction drop: breakdown must be cleared.
+	compacted := (types.ContextWindow{
+		TotalTokens:        92000,
+		ModelContextWindow: 512000,
+	}).PreserveBreakdownFrom(postReply)
+	if compacted.Breakdown != nil {
+		t.Fatalf("expected Breakdown cleared on compaction drop, got %#v", compacted)
+	}
+}
+
+func TestNormalizeAntigravityTokenBreakdownResolvesStepsAndGroupsTools(t *testing.T) {
+	steps := []TrajectoryStep{
+		{
+			Type: "CORTEX_STEP_TYPE_USER_INPUT",
+			UserInput: &struct {
+				UserResponse string `json:"userResponse,omitempty"`
+				Items        []struct {
+					Text string `json:"text,omitempty"`
+					Item *struct {
+						SlashCommand *struct {
+							Info *struct {
+								Name string `json:"name,omitempty"`
+							} `json:"info,omitempty"`
+						} `json:"slashCommand,omitempty"`
+					} `json:"item,omitempty"`
+				} `json:"items,omitempty"`
+			}{
+				UserResponse: "<USER_REQUEST>\n帮我查下上下文占用\n</USER_REQUEST>",
+			},
+		},
+		{
+			Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			PlannerResponse: &struct {
+				Response         string `json:"response"`
+				ModifiedResponse string `json:"modifiedResponse,omitempty"`
+				Thinking         string `json:"thinking"`
+				RawThinking      string `json:"rawThinking,omitempty"`
+				ToolCalls        []struct {
+					ID            string `json:"id,omitempty"`
+					Name          string `json:"name,omitempty"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCalls,omitempty"`
+			}{
+				ToolCalls: []struct {
+					ID            string `json:"id,omitempty"`
+					Name          string `json:"name,omitempty"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				}{
+					{Name: "read_file", ArgumentsJson: `{"Path":"D:\\mindfs\\server\\session.go"}`},
+					{Name: "read_file", ArgumentsJson: `{"Path":"D:\\mindfs\\web\\App.tsx"}`},
+				},
+			},
+		},
+		{
+			Type: "CORTEX_STEP_TYPE_GENERIC",
+			Metadata: struct {
+				CreatedAt                string `json:"createdAt"`
+				StartedAt                string `json:"startedAt,omitempty"`
+				CompletedAt              string `json:"completedAt,omitempty"`
+				GeneratorModel           string `json:"generatorModel,omitempty"`
+				ToolSummary              string `json:"toolSummary,omitempty"`
+				ToolAction               string `json:"toolAction,omitempty"`
+				SourceTrajectoryStepInfo *struct {
+					StepIndex int `json:"stepIndex"`
+				} `json:"sourceTrajectoryStepInfo,omitempty"`
+				ToolCall *struct {
+					ID            string `json:"id"`
+					Name          string `json:"name"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCall,omitempty"`
+			}{
+				ToolCall: &struct {
+					ID            string `json:"id"`
+					Name          string `json:"name"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				}{
+					Name:          "read_file",
+					ArgumentsJson: `{"Path":"D:\\mindfs\\server\\session.go","StartLine":10,"EndLine":90}`,
+				},
+			},
+		},
+		{
+			Type: "CORTEX_STEP_TYPE_GENERIC",
+			Metadata: struct {
+				CreatedAt                string `json:"createdAt"`
+				StartedAt                string `json:"startedAt,omitempty"`
+				CompletedAt              string `json:"completedAt,omitempty"`
+				GeneratorModel           string `json:"generatorModel,omitempty"`
+				ToolSummary              string `json:"toolSummary,omitempty"`
+				ToolAction               string `json:"toolAction,omitempty"`
+				SourceTrajectoryStepInfo *struct {
+					StepIndex int `json:"stepIndex"`
+				} `json:"sourceTrajectoryStepInfo,omitempty"`
+				ToolCall *struct {
+					ID            string `json:"id"`
+					Name          string `json:"name"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCall,omitempty"`
+			}{
+				ToolCall: &struct {
+					ID            string `json:"id"`
+					Name          string `json:"name"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				}{
+					Name:          "read_file",
+					ArgumentsJson: `{"Path":"D:\\mindfs\\web\\App.tsx"}`,
+				},
+			},
+		},
+		{
+			Type: "CORTEX_STEP_TYPE_GENERIC",
+			Metadata: struct {
+				CreatedAt                string `json:"createdAt"`
+				StartedAt                string `json:"startedAt,omitempty"`
+				CompletedAt              string `json:"completedAt,omitempty"`
+				GeneratorModel           string `json:"generatorModel,omitempty"`
+				ToolSummary              string `json:"toolSummary,omitempty"`
+				ToolAction               string `json:"toolAction,omitempty"`
+				SourceTrajectoryStepInfo *struct {
+					StepIndex int `json:"stepIndex"`
+				} `json:"sourceTrajectoryStepInfo,omitempty"`
+				ToolCall *struct {
+					ID            string `json:"id"`
+					Name          string `json:"name"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCall,omitempty"`
+			}{
+				ToolSummary: "Run Go unit tests",
+				ToolCall: &struct {
+					ID            string `json:"id"`
+					Name          string `json:"name"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				}{
+					Name: "run_command",
+				},
+			},
+		},
+		{
+			Type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			PlannerResponse: &struct {
+				Response         string `json:"response"`
+				ModifiedResponse string `json:"modifiedResponse,omitempty"`
+				Thinking         string `json:"thinking"`
+				RawThinking      string `json:"rawThinking,omitempty"`
+				ToolCalls        []struct {
+					ID            string `json:"id,omitempty"`
+					Name          string `json:"name,omitempty"`
+					ArgumentsJson string `json:"argumentsJson,omitempty"`
+				} `json:"toolCalls,omitempty"`
+			}{
+				Response: "已定位问题并修复完成。",
+			},
+		},
+	}
+
+	tb := &UpstreamTokenBreakdown{
+		TotalTokens: 15000,
+		Groups: []UpstreamTopLevelTokenGroup{
+			{
+				Name:      "Chat Messages",
+				Type:      json.RawMessage(`"TOKEN_TYPE_CHAT_MESSAGES"`),
+				NumTokens: 15000,
+				Children: []UpstreamTokenGroup{
+					{Name: "0: USER_INPUT", NumTokens: 300},
+					{Name: "1: PLANNER_RESPONSE", NumTokens: 1200},
+					{Name: "2: GENERIC", NumTokens: 6000},
+					{Name: "3: GENERIC", NumTokens: 4000},
+					{Name: "4: GENERIC", NumTokens: 2500},
+					{Name: "5: PLANNER_RESPONSE", NumTokens: 1000},
+				},
+			},
+		},
+	}
+
+	bd := normalizeAntigravityTokenBreakdown(tb, 15000, 512000, steps)
+	if bd == nil {
+		t.Fatal("expected non-nil breakdown")
+	}
+	byKey := map[string]types.ContextBreakdownCategory{}
+	for _, cat := range bd.Categories {
+		byKey[cat.Key] = cat
+	}
+
+	if len(byKey["user_messages"].Items) != 1 || byKey["user_messages"].Items[0].Name != "帮我查下上下文占用" {
+		t.Fatalf("unexpected user_messages items: %#v", byKey["user_messages"].Items)
+	}
+
+	// Assistant messages should be split into Tool calls (1200) and Assistant text (1000).
+	asstItems := byKey["assistant_messages"].Items
+	if len(asstItems) != 2 || asstItems[0].Name != "Tool calls" || asstItems[0].Tokens != 1200 || asstItems[1].Name != "Assistant text" || asstItems[1].Tokens != 1000 {
+		t.Fatalf("unexpected assistant_messages items: %#v", asstItems)
+	}
+	if !strings.Contains(asstItems[0].Detail, "read_file ×2") {
+		t.Fatalf("expected tool call summary in detail, got %#v", asstItems[0])
+	}
+	if !strings.Contains(asstItems[1].Detail, "已定位问题并修复完成") {
+		t.Fatalf("expected reply snippet in detail, got %#v", asstItems[1])
+	}
+
+	// Tool results should be grouped into read_file (10000, 2 calls with file sub-items) and run_command (2500).
+	toolItems := byKey["tool_results"].Items
+	if len(toolItems) != 2 || toolItems[0].Name != "read_file" || toolItems[0].Tokens != 10000 || toolItems[1].Name != "run_command" || toolItems[1].Tokens != 2500 {
+		t.Fatalf("unexpected tool_results items: %#v", toolItems)
+	}
+	if toolItems[0].Detail != "2 calls" || len(toolItems[0].Items) != 2 || toolItems[0].Items[0].Name != "session.go:10-90" || toolItems[0].Items[1].Name != "App.tsx" {
+		t.Fatalf("unexpected read_file sub-items: %#v", toolItems[0])
+	}
+	if !strings.Contains(toolItems[1].Detail, "Run Go unit tests") {
+		t.Fatalf("expected run_command summary in detail, got %#v", toolItems[1])
 	}
 }

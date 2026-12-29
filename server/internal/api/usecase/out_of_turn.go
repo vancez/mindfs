@@ -326,6 +326,11 @@ func (o *outOfTurnObserver) processEvent(update agenttypes.Event) {
 		}
 		run = o.run
 	}
+	if run == nil && !o.deactivated && update.Type == agenttypes.EventTypeContextUpdate {
+		o.mu.Unlock()
+		o.applySilentContextUpdate(update)
+		return
+	}
 	if run == nil {
 		if o.deactivated || !isOutOfTurnStartEvent(update) {
 			o.mu.Unlock()
@@ -340,6 +345,33 @@ func (o *outOfTurnObserver) processEvent(update agenttypes.Event) {
 	o.mu.Unlock()
 
 	o.processRunEvent(run, update)
+}
+
+// applySilentContextUpdate persists and forwards a context_update that arrives
+// while the session is idle (for example Claude's post-turn GetContextUsage
+// breakdown snapshot) without opening a phantom out-of-turn run.
+func (o *outOfTurnObserver) applySilentContextUpdate(update agenttypes.Event) {
+	contextUpdate, ok := update.Data.(agenttypes.ContextUpdate)
+	if !ok || contextUpdate.ContextWindow.TotalTokens <= 0 {
+		return
+	}
+	effectiveCW := contextUpdate.ContextWindow.Clone()
+	if o.cfg.Manager != nil {
+		if current, err := o.cfg.Manager.Get(context.Background(), o.cfg.SessionKey, 0); err == nil && current != nil {
+			if err := o.cfg.Manager.UpdateLastContextWindow(context.Background(), current, contextUpdate.ContextWindow); err != nil {
+				log.Printf("[session/out_of_turn] persist.silent_context_window.error root=%s session=%s err=%v", o.cfg.RootID, o.cfg.SessionKey, err)
+			} else if current.LastContextWindow.TotalTokens > 0 {
+				effectiveCW = current.LastContextWindow.Clone()
+			}
+		}
+	}
+	if o.cfg.OnUpdate != nil {
+		contextUpdate.ContextWindow = effectiveCW
+		silent := update
+		silent.Data = contextUpdate
+		silent.Silent = true
+		o.cfg.OnUpdate(silent)
+	}
 }
 
 // applySilentToolUpdate folds a status update for a tool call that an earlier
