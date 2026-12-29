@@ -1224,10 +1224,64 @@ func (s *Service) DetachSession(ctx context.Context, in DetachSessionInput) (*se
 			return nil, ErrBTWBusy
 		}
 		if detachedSource, ok := detachBTWSource(current.Source); ok {
+			s.tryPromoteBTWSessionUpstream(ctx, manager, current)
 			return manager.DetachWithSource(ctx, in.Key, detachedSource)
 		}
 	}
 	return manager.Detach(ctx, in.Key)
+}
+
+func (s *Service) tryPromoteBTWSessionUpstream(ctx context.Context, manager *session.Manager, current *session.Session) {
+	if s == nil || s.Registry == nil || manager == nil || current == nil {
+		return
+	}
+	pool := s.Registry.GetAgentPool()
+	if pool == nil {
+		return
+	}
+	src, ok := ParseBTWSource(current.Source)
+	if !ok {
+		return
+	}
+	agentName := firstNonEmptyString(strings.TrimSpace(src.Agent), strings.TrimSpace(session.InferAgentFromSession(current)))
+	if agentName == "" {
+		return
+	}
+	poolSessionKey := agentPoolSessionKey(current.Key, agentName)
+	rtSess, ok := pool.Get(poolSessionKey)
+	if !ok || rtSess == nil {
+		return
+	}
+	promoter, ok := rtSess.(agenttypes.SideQuestionPromoter)
+	if !ok {
+		return
+	}
+	promoteCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	newAgentSessionID, err := promoter.PromoteSideQuestion(promoteCtx)
+	if err != nil {
+		log.Printf("[session/btw] upstream promote skipped session=%s agent=%s err=%v", current.Key, agentName, err)
+		return
+	}
+	newAgentSessionID = strings.TrimSpace(newAgentSessionID)
+	if newAgentSessionID == "" || newAgentSessionID == strings.TrimSpace(rtSess.SessionID()) {
+		return
+	}
+	latest, err := manager.Get(ctx, current.Key, 0)
+	if err != nil {
+		log.Printf("[session/btw] upstream promote reload failed session=%s agent=%s err=%v", current.Key, agentName, err)
+		return
+	}
+	ctxSeq := 0
+	if latest.AgentCtxSeq != nil {
+		ctxSeq = latest.AgentCtxSeq[agentName]
+	}
+	if err := manager.UpdateAgentState(ctx, latest, agentName, ctxSeq, newAgentSessionID); err != nil {
+		log.Printf("[session/btw] upstream promote rebind failed session=%s agent=%s err=%v", current.Key, agentName, err)
+		return
+	}
+	pool.Close(poolSessionKey)
+	log.Printf("[session/btw] upstream promoted session=%s agent=%s new_agent_session=%s", current.Key, agentName, newAgentSessionID)
 }
 
 type RenameSessionInput struct {

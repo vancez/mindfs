@@ -53,16 +53,18 @@ var (
 	_ types.BackgroundTaskTracker   = (*session)(nil)
 	_ types.Steerer                 = (*session)(nil)
 	_ types.SteerCapabilityReporter = (*session)(nil)
+	_ types.SideQuestionPromoter    = (*session)(nil)
 )
 
 type session struct {
-	runtime    *Runtime
-	inst       *serverInstance
-	agentName  string
-	sessionKey string
-	rootPath   string
-	cascadeID  string
-	probe      bool
+	runtime      *Runtime
+	inst         *serverInstance
+	agentName    string
+	sessionKey   string
+	rootPath     string
+	cascadeID    string
+	probe        bool
+	sideQuestion bool
 
 	mu                sync.Mutex
 	model             string
@@ -228,6 +230,41 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 	)
 
 	switch {
+	case opts.SideQuestion && strings.TrimSpace(opts.ForkSessionID) != "":
+		parentID := strings.TrimSpace(opts.ForkSessionID)
+		_ = inst.client.LoadTrajectory(ctx, parentID)
+		parentTraj, _ := inst.client.GetCascadeTrajectory(ctx, parentID)
+
+		var forkStep *int
+		if opts.ForkAtStepIndex != nil && *opts.ForkAtStepIndex >= 0 {
+			si := *opts.ForkAtStepIndex
+			useForkFrom := true
+			if parentTraj != nil && len(parentTraj.Trajectory.Steps) > 0 {
+				si, useForkFrom = resolveSideQuestionForkStepIndex(parentTraj.Trajectory.Steps, si)
+			}
+			if useForkFrom {
+				v := si
+				forkStep = &v
+			}
+		}
+		cascadeID, err = inst.client.StartSideQuestionCascade(ctx, parentID, forkStep)
+		if err != nil && forkStep != nil && shouldFallbackSideQuestionForkFrom(err) {
+			log.Printf("[antigravity] StartCascade side-question forkFrom(step=%d) failed (%v); retrying with parent cascadeId=%s", *forkStep, err, parentID)
+			cascadeID, err = inst.client.StartSideQuestionCascade(ctx, parentID, nil)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("start antigravity side question: %w", err)
+		}
+		if traj, terr := inst.client.GetCascadeTrajectory(ctx, cascadeID); terr == nil && traj != nil {
+			initialSteps = traj.Trajectory.Steps
+			initialStep = len(initialSteps)
+			trajID = strings.TrimSpace(traj.Trajectory.TrajectoryID)
+			lastCfg = extractLastCascadeConfig(traj)
+		}
+		if len(lastCfg) == 0 && parentTraj != nil {
+			lastCfg = extractLastCascadeConfig(parentTraj)
+		}
+
 	case strings.TrimSpace(opts.ForkSessionID) != "":
 		forkIdx := -1
 		if opts.ForkAtStepIndex != nil {
@@ -290,6 +327,7 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		rootPath:           strings.TrimSpace(opts.RootPath),
 		cascadeID:          cascadeID,
 		probe:              opts.Probe,
+		sideQuestion:       opts.SideQuestion,
 		model:              modelID,
 		effort:             effort,
 		mode:               strings.TrimSpace(opts.Mode),
@@ -757,6 +795,78 @@ func (s *session) SupportsSteer() bool {
 	closed := s.closed
 	s.mu.Unlock()
 	return !closed
+}
+
+// PromoteSideQuestion promotes a native Antigravity side-question cascade into
+// a standalone top-level cascade via ForkConversation(sideID, -1) so upstream
+// emits the promoted <fork_notice> clearing the side-question guardrail.
+func (s *session) PromoteSideQuestion(ctx context.Context) (string, error) {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		return "", errors.New("antigravity client unavailable")
+	}
+	s.mu.Lock()
+	closed := s.closed
+	cid := strings.TrimSpace(s.cascadeID)
+	s.mu.Unlock()
+	if closed {
+		return "", errors.New("antigravity session closed")
+	}
+	if cid == "" {
+		return "", errors.New("antigravity cascade id empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.inst.client.ForkConversation(ctx, cid, -1)
+}
+
+// resolveSideQuestionForkStepIndex snaps a requested step index in the parent
+// cascade to a valid turn boundary for StartCascade(CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION).
+// If requested targets the latest turn (or no valid earlier boundary exists),
+// useForkFrom is false so StartCascade uses baseTrajectoryIdentifier.cascadeId.
+func resolveSideQuestionForkStepIndex(steps []TrajectoryStep, requested int) (int, bool) {
+	n := len(steps)
+	if n == 0 {
+		return requested, requested >= 0
+	}
+	if requested < 0 || requested >= n-1 {
+		return n - 1, false
+	}
+	end := requested
+	for end+1 < n && steps[end+1].Type != "CORTEX_STEP_TYPE_USER_INPUT" {
+		end++
+	}
+	for end >= 0 && steps[end].Type == "CORTEX_STEP_TYPE_USER_INPUT" {
+		end--
+	}
+	if end < 0 || end >= n-1 {
+		return n - 1, false
+	}
+	return end, true
+}
+
+func shouldFallbackSideQuestionForkFrom(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"subagent",
+		"forking is not supported",
+		"turn boundary",
+		"forkfrom",
+		"fork_from",
+		"invalid step",
+		"step index",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // SteerMessage sends a MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION user message

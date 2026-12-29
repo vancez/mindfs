@@ -119,6 +119,9 @@ func (i *Importer) ScanExternalSessions(ctx context.Context, in types.ListExtern
 		if s.TrajectoryMetadata != nil && strings.TrimSpace(s.TrajectoryMetadata.ParentConversationID) != "" {
 			continue
 		}
+		if isSideQuestionSummary(s) {
+			continue
+		}
 		if s.Annotations != nil && s.Annotations.Archived {
 			continue
 		}
@@ -624,6 +627,16 @@ func extractDispatchedSubagents(steps []TrajectoryStep) []dispatchedSubagent {
 		}
 	}
 	return subagents
+}
+
+func isSideQuestionSummary(s CascadeTrajectorySummary) bool {
+	if strings.EqualFold(strings.TrimSpace(s.TrajectoryType), "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION") {
+		return true
+	}
+	if s.TrajectoryMetadata != nil && strings.EqualFold(strings.TrimSpace(s.TrajectoryMetadata.TrajectoryType), "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION") {
+		return true
+	}
+	return false
 }
 
 func extractSummaryWorkspacePath(s CascadeTrajectorySummary) string {

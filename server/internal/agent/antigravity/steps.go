@@ -35,9 +35,10 @@ type UpstreamAgentStateUpdate struct {
 
 type UpstreamTrajectoryResp struct {
 	Trajectory struct {
-		TrajectoryID  string           `json:"trajectoryId"`
-		CascadeID     string           `json:"cascadeId"`
-		WorkspaceUris []string         `json:"workspaceUris"`
+		TrajectoryID   string           `json:"trajectoryId"`
+		CascadeID      string           `json:"cascadeId"`
+		TrajectoryType string           `json:"trajectoryType"`
+		WorkspaceUris  []string         `json:"workspaceUris"`
 		Steps         []TrajectoryStep `json:"steps"`
 		Summary       string           `json:"summary"`
 		Annotations   *struct {
@@ -62,6 +63,7 @@ type UpstreamTrajectoryResp struct {
 
 type CascadeTrajectorySummary struct {
 	Summary          string   `json:"summary"`
+	TrajectoryType   string   `json:"trajectoryType"`
 	StepCount        int      `json:"stepCount"`
 	LastModifiedTime string   `json:"lastModifiedTime"`
 	CreatedTime      string   `json:"createdTime"`
@@ -77,6 +79,7 @@ type CascadeTrajectorySummary struct {
 	TrajectoryMetadata *struct {
 		ParentConversationID string `json:"parentConversationId"`
 		RootConversationID   string `json:"rootConversationId"`
+		TrajectoryType       string `json:"trajectoryType"`
 	} `json:"trajectoryMetadata"`
 }
 

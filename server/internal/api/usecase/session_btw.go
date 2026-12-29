@@ -278,6 +278,7 @@ func (s *Service) CreateBTWSession(ctx context.Context, in CreateBTWSessionInput
 		AgentSessionID: "",
 		AgentCtxSeq:    0,
 		ForkPoint:      forkPoint,
+		SideQuestion:   true,
 	})
 	if err != nil {
 		_ = manager.Delete(ctx, created.Key)

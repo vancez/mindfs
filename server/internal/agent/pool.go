@@ -443,6 +443,7 @@ func (p *Pool) openSession(ctx context.Context, protocol Protocol, def Definitio
 			ResumeSessionID: in.AgentSessionID,
 			ForkSessionID:   in.ForkPoint.AgentSessionID,
 			ForkAtStepIndex: forkStep,
+			SideQuestion:    in.SideQuestion,
 		})
 	case ProtocolACP:
 		fallthrough

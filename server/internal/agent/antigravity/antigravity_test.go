@@ -2672,3 +2672,344 @@ func TestResolveStepIndexForTurnOutOfRangeAndInProgress(t *testing.T) {
 		t.Fatalf("expected ErrForkPointTurnUnavailable for trailing unanswered USER_INPUT turn 2, got %v", err)
 	}
 }
+
+func TestStartSideQuestionCascadePayloads(t *testing.T) {
+	var payloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode StartCascade body: %v", err)
+		}
+		payloads = append(payloads, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"cascadeId":"side-cid-1"}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	if cid, err := client.StartSideQuestionCascade(context.Background(), "parent-1", nil); err != nil || cid != "side-cid-1" {
+		t.Fatalf("StartSideQuestionCascade(tip) = (%q, %v), want (side-cid-1, nil)", cid, err)
+	}
+	step := 5
+	if cid, err := client.StartSideQuestionCascade(context.Background(), "parent-1", &step); err != nil || cid != "side-cid-1" {
+		t.Fatalf("StartSideQuestionCascade(forkFrom) = (%q, %v), want (side-cid-1, nil)", cid, err)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("got %d payloads, want 2", len(payloads))
+	}
+
+	// 1. Tip side question uses baseTrajectoryIdentifier.cascadeId.
+	if payloads[0]["source"] != "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" ||
+		payloads[0]["trajectoryType"] != "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION" {
+		t.Fatalf("unexpected tip payload header: %#v", payloads[0])
+	}
+	base0, _ := payloads[0]["baseTrajectoryIdentifier"].(map[string]any)
+	if base0["cascadeId"] != "parent-1" || base0["forkFrom"] != nil {
+		t.Fatalf("unexpected tip baseTrajectoryIdentifier: %#v", base0)
+	}
+
+	// 2. Historical anchor uses baseTrajectoryIdentifier.forkFrom.
+	if payloads[1]["source"] != "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT" ||
+		payloads[1]["trajectoryType"] != "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION" {
+		t.Fatalf("unexpected forkFrom payload header: %#v", payloads[1])
+	}
+	base1, _ := payloads[1]["baseTrajectoryIdentifier"].(map[string]any)
+	forkFrom, _ := base1["forkFrom"].(map[string]any)
+	if forkFrom["cascadeId"] != "parent-1" ||
+		forkFrom["stepIndex"] != float64(5) ||
+		forkFrom["referenceType"] != "CORTEX_TRAJECTORY_REFERENCE_TYPE_FORK" {
+		t.Fatalf("unexpected forkFrom payload: %#v", base1)
+	}
+}
+
+func TestOpenSessionSideQuestionUsesStartCascadeAndSupportsSubagentsAndFallback(t *testing.T) {
+	t.Run("latest turn with subagent uses tip StartCascade without ForkConversation", func(t *testing.T) {
+		var (
+			mu                sync.Mutex
+			startPayloads     []map[string]any
+			forkCalled        bool
+			promotePayload    map[string]any
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+			w.Header().Set("Content-Type", "application/json")
+			switch method {
+			case "GetStatus", "LoadTrajectory":
+				_, _ = w.Write([]byte(`{}`))
+			case "GetModelConfig", "GetAvailableModels":
+				_, _ = w.Write([]byte(`{"models":{"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)","model":"MODEL_M1","modelProvider":"GOOGLE","recommended":true}}}`))
+			case "ForkConversation":
+				var req map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				if req["sourceCascadeId"] == "parent-subagent" {
+					forkCalled = true
+					mu.Unlock()
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"code":"internal","message":"forking is not supported for conversations that have invoked subagents"}`))
+					return
+				}
+				promotePayload = req
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"newCascadeId":"promoted-standalone-1"}`))
+			case "StartCascade":
+				var req map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				startPayloads = append(startPayloads, req)
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"cascadeId":"side-subagent-1"}`))
+			case "GetCascadeTrajectory":
+				var req struct {
+					CascadeID string `json:"cascadeId"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.CascadeID == "parent-subagent" {
+					_, _ = w.Write([]byte(`{
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectory": {
+							"trajectoryId": "traj-parent",
+							"cascadeId": "parent-subagent",
+							"steps": [
+								{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"},
+								{"type":"CORTEX_STEP_TYPE_INVOKE_SUBAGENT","status":"CORTEX_STEP_STATUS_DONE"},
+								{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"parent answer"}}
+							],
+							"executorMetadatas": [
+								{"cascadeConfig":{"plannerConfig":{"modelName":"gemini-4-neon-high"}}}
+							]
+						}
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"status": "CASCADE_RUN_STATUS_IDLE",
+					"trajectory": {
+						"trajectoryId": "traj-side",
+						"cascadeId": "side-subagent-1",
+						"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+						"steps": [
+							{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"},
+							{"type":"CORTEX_STEP_TYPE_INVOKE_SUBAGENT","status":"CORTEX_STEP_STATUS_DONE"},
+							{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"parent answer"}},
+							{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE"}
+						]
+					}
+				}`))
+			case "GetCascadeTrajectoryGeneratorMetadata":
+				_, _ = w.Write([]byte(`{"generatorMetadata":[{},{}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		rt := NewRuntime(context.Background())
+		defer rt.CloseAll()
+		rt.overrideClientFn = func(string) (*Client, bool) {
+			return NewClient(srv.URL, "test-token"), true
+		}
+
+		latestStep := 2
+		rawSess, err := rt.OpenSession(context.Background(), OpenOptions{
+			AgentName:       "antigravity",
+			SessionKey:      "btw-sess-1",
+			RootPath:        t.TempDir(),
+			ForkSessionID:   "parent-subagent",
+			ForkAtStepIndex: &latestStep,
+			SideQuestion:    true,
+			Probe:           true,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession(SideQuestion) failed: %v", err)
+		}
+		defer rawSess.Close()
+
+		mu.Lock()
+		gotFork := forkCalled
+		gotPayloads := append([]map[string]any(nil), startPayloads...)
+		mu.Unlock()
+		if gotFork {
+			t.Fatal("ForkConversation must not be called when opening a side question")
+		}
+		if len(gotPayloads) != 1 {
+			t.Fatalf("StartCascade calls = %d, want 1", len(gotPayloads))
+		}
+		if gotPayloads[0]["trajectoryType"] != "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION" {
+			t.Fatalf("trajectoryType = %v, want CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION", gotPayloads[0]["trajectoryType"])
+		}
+		baseID, _ := gotPayloads[0]["baseTrajectoryIdentifier"].(map[string]any)
+		if baseID["cascadeId"] != "parent-subagent" || baseID["forkFrom"] != nil {
+			t.Fatalf("latest turn should use baseTrajectoryIdentifier.cascadeId, got %#v", baseID)
+		}
+
+		agSess := rawSess.(*session)
+		if agSess.SessionID() != "side-subagent-1" {
+			t.Fatalf("SessionID = %q, want side-subagent-1", agSess.SessionID())
+		}
+		if agSess.tracker.baseStepIdx != 4 {
+			t.Fatalf("tracker.baseStepIdx = %d, want 4 (skip inherited steps + boundary)", agSess.tracker.baseStepIdx)
+		}
+		if len(agSess.lastCascadeConfig) == 0 || !strings.Contains(string(agSess.lastCascadeConfig), "gemini-4-neon-high") {
+			t.Fatalf("expected inherited parent cascadeConfig, got %s", string(agSess.lastCascadeConfig))
+		}
+
+		// PromoteSideQuestion calls ForkConversation(sideID, -1).
+		promotedID, err := agSess.PromoteSideQuestion(context.Background())
+		if err != nil {
+			t.Fatalf("PromoteSideQuestion err: %v", err)
+		}
+		if promotedID != "promoted-standalone-1" {
+			t.Fatalf("promotedID = %q, want promoted-standalone-1", promotedID)
+		}
+		mu.Lock()
+		gotPromote := promotePayload
+		mu.Unlock()
+		if gotPromote["sourceCascadeId"] != "side-subagent-1" || gotPromote["forkAtStepIndex"] != float64(-1) {
+			t.Fatalf("unexpected promote ForkConversation payload: %#v", gotPromote)
+		}
+	})
+
+	t.Run("earlier turn uses forkFrom and falls back to parent cascadeId on subagent fork rejection", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			startPayloads []map[string]any
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+			w.Header().Set("Content-Type", "application/json")
+			switch method {
+			case "GetStatus", "LoadTrajectory":
+				_, _ = w.Write([]byte(`{}`))
+			case "GetModelConfig", "GetAvailableModels":
+				_, _ = w.Write([]byte(`{"models":{"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)","model":"MODEL_M1","modelProvider":"GOOGLE","recommended":true}}}`))
+			case "StartCascade":
+				var req map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				startPayloads = append(startPayloads, req)
+				mu.Unlock()
+				if base, ok := req["baseTrajectoryIdentifier"].(map[string]any); ok && base["forkFrom"] != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"code":"internal","message":"forking is not supported for conversations that have invoked subagents"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"cascadeId":"side-fallback-1"}`))
+			case "GetCascadeTrajectory":
+				var req struct {
+					CascadeID string `json:"cascadeId"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.CascadeID == "parent-multi" {
+					_, _ = w.Write([]byte(`{
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectory": {
+							"cascadeId": "parent-multi",
+							"steps": [
+								{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"},
+								{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE"},
+								{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"},
+								{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE"}
+							]
+						}
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"status":"CASCADE_RUN_STATUS_IDLE","trajectory":{"cascadeId":"side-fallback-1","steps":[]}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		rt := NewRuntime(context.Background())
+		defer rt.CloseAll()
+		rt.overrideClientFn = func(string) (*Client, bool) {
+			return NewClient(srv.URL, "test-token"), true
+		}
+
+		earlierStep := 1
+		sess, err := rt.OpenSession(context.Background(), OpenOptions{
+			AgentName:       "antigravity",
+			SessionKey:      "btw-sess-fallback",
+			RootPath:        t.TempDir(),
+			ForkSessionID:   "parent-multi",
+			ForkAtStepIndex: &earlierStep,
+			SideQuestion:    true,
+			Probe:           true,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession(SideQuestion fallback) failed: %v", err)
+		}
+		defer sess.Close()
+		if sess.SessionID() != "side-fallback-1" {
+			t.Fatalf("SessionID = %q, want side-fallback-1", sess.SessionID())
+		}
+		mu.Lock()
+		gotPayloads := append([]map[string]any(nil), startPayloads...)
+		mu.Unlock()
+		if len(gotPayloads) != 2 {
+			t.Fatalf("StartCascade attempts = %d, want 2 (forkFrom then tip fallback)", len(gotPayloads))
+		}
+		base0, _ := gotPayloads[0]["baseTrajectoryIdentifier"].(map[string]any)
+		fork0, _ := base0["forkFrom"].(map[string]any)
+		if fork0["cascadeId"] != "parent-multi" || fork0["stepIndex"] != float64(1) {
+			t.Fatalf("first attempt should use forkFrom(step=1), got %#v", base0)
+		}
+		base1, _ := gotPayloads[1]["baseTrajectoryIdentifier"].(map[string]any)
+		if base1["cascadeId"] != "parent-multi" || base1["forkFrom"] != nil {
+			t.Fatalf("fallback attempt should use cascadeId only, got %#v", base1)
+		}
+	})
+}
+
+func TestScanExternalSessionsSkipsSideQuestionTrajectories(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetStatus":
+			_, _ = w.Write([]byte(`{}`))
+		case "GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{
+				"trajectorySummaries": {
+					"normal-1": {
+						"summary": "Main task",
+						"trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+						"lastModifiedTime": "2026-12-29T09:00:00Z"
+					},
+					"side-top-1": {
+						"summary": "Side question top",
+						"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+						"lastModifiedTime": "2026-12-29T09:01:00Z"
+					},
+					"side-meta-1": {
+						"summary": "Side question meta",
+						"trajectoryMetadata": {
+							"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION"
+						},
+						"lastModifiedTime": "2026-12-29T09:02:00Z"
+					}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rt := NewRuntime(context.Background())
+	defer rt.CloseAll()
+	rt.overrideClientFn = func(string) (*Client, bool) {
+		return NewClient(srv.URL, "test-token"), true
+	}
+
+	imp := NewImporter(ImporterOptions{AgentName: "antigravity", Runtime: rt})
+	res, err := imp.ListExternalSessions(context.Background(), types.ListExternalSessionsInput{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListExternalSessions err: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].AgentSessionID != "normal-1" {
+		t.Fatalf("expected only normal-1 (side questions filtered), got %+v", res.Items)
+	}
+}

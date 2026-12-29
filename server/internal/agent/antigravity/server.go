@@ -46,6 +46,7 @@ type OpenOptions struct {
 	ResumeSessionID string
 	ForkSessionID   string
 	ForkAtStepIndex *int
+	SideQuestion    bool
 }
 
 type daemonDiscoveryInfo struct {

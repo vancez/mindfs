@@ -88,6 +88,12 @@ type SteerCapabilityReporter interface {
 	SupportsSteer() bool
 }
 
+// SideQuestionPromoter optionally promotes a native side-question (/btw)
+// runtime session into a standalone upstream conversation when detached.
+type SideQuestionPromoter interface {
+	PromoteSideQuestion(ctx context.Context) (string, error)
+}
+
 type ForkPointKind string
 
 const (
@@ -170,6 +176,10 @@ type OpenSessionInput struct {
 	AgentSessionID        string
 	AgentCtxSeq           int
 	ForkPoint             ResolveForkPointOutput
+	// SideQuestion requests a native side-question (/btw) branch when supported
+	// by the backend (e.g., Antigravity's StartCascade with
+	// CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION) instead of a standalone fork.
+	SideQuestion          bool
 	// InitialTaskList seeds session task-list state after a resume so snapshot
 	// events do not lose tasks created before the agent process restarted.
 	InitialTaskList *TaskListUpdate

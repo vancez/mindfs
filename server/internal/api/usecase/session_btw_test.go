@@ -310,6 +310,9 @@ func TestCreateBTWSessionAllSupportedAgentsAndFirstTurnPrompt(t *testing.T) {
 			if openCalls[0].ForkPoint != tc.forkPoint {
 				t.Fatalf("ForkPoint = %+v, want %+v", openCalls[0].ForkPoint, tc.forkPoint)
 			}
+			if !openCalls[0].SideQuestion {
+				t.Fatalf("expected OpenSessionInput.SideQuestion=true for /btw")
+			}
 			if openCalls[0].AgentCtxSeq != 0 || openCalls[0].Model != tc.model || openCalls[0].Mode != tc.mode || openCalls[0].Effort != tc.effort || openCalls[0].FastService != tc.fastService || openCalls[0].PlanMode != tc.planMode {
 				t.Fatalf("unexpected OpenSessionInput: %+v", openCalls[0])
 			}
@@ -1881,4 +1884,145 @@ func TestSessionTurnActiveCrossRootIsolationAndBTWDetachedSettings(t *testing.T)
 	if mode != "planning" || effort != "high" || fastService != "fast" {
 		t.Fatalf("btwInitialRuntimeSettings on zero-exchange btw_detached = (%q,%q,%q), want (planning,high,fast)", mode, effort, fastService)
 	}
+}
+
+type mockPromotableBTWSession struct {
+	*mockBTWAgentSession
+	promoteFn func(ctx context.Context) (string, error)
+}
+
+func (m *mockPromotableBTWSession) PromoteSideQuestion(ctx context.Context) (string, error) {
+	if m.promoteFn != nil {
+		return m.promoteFn(ctx)
+	}
+	return "", nil
+}
+
+func TestDetachBTWSessionUpstreamPromoteSuccessAndFallback(t *testing.T) {
+	t.Run("rebinds agent session id and closes old handle on promote success", func(t *testing.T) {
+		ctx := context.Background()
+		root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+		m := session.NewManager(root)
+		parent := seedParentTurns(t, ctx, m, "antigravity", "gemini-4-neon-high", "", "high", "", false, 1)
+
+		var childRT *mockPromotableBTWSession
+		pool := agent.NewPool(agent.Config{Agents: []agent.Definition{{
+			Name:     "antigravity",
+			Protocol: agent.ProtocolAntigravityRPC,
+			Command:  "unused",
+		}}})
+		defer pool.CloseAll()
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			childRT = &mockPromotableBTWSession{
+				mockBTWAgentSession: &mockBTWAgentSession{
+					sessionID: "ag-side-1",
+					model:     in.Model,
+				},
+				promoteFn: func(context.Context) (string, error) {
+					return "ag-standalone-promoted-1", nil
+				},
+			}
+			return childRT, nil
+		})
+
+		imp := &mockBTWImporter{
+			agentName: "antigravity",
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:                 agenttypes.ForkPointAntigravityStep,
+					AgentSessionID:       in.AgentSessionID,
+					AntigravityStepIndex: 3,
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"antigravity": imp},
+		}}
+
+		out, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Check detail?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession failed: %v", err)
+		}
+		detached, err := svc.DetachSession(ctx, DetachSessionInput{RootID: root.ID, Key: out.Session.Key})
+		if err != nil {
+			t.Fatalf("DetachSession failed: %v", err)
+		}
+		if detached.ParentSessionKey != "" || ParseSessionSourceType(detached.Source) != SessionSourceTypeBTWDetached {
+			t.Fatalf("unexpected detached session: %+v", detached)
+		}
+		binding, err := m.FindAgentBinding(ctx, out.Session.Key, "antigravity")
+		if err != nil || binding == nil || binding.AgentSessionID != "ag-standalone-promoted-1" {
+			t.Fatalf("expected rebound promoted AgentSessionID, got binding=%+v err=%v", binding, err)
+		}
+		if _, stillCached := pool.Get(agentPoolSessionKey(out.Session.Key, "antigravity")); stillCached {
+			t.Fatal("expected old side-question pool handle to be closed after upstream promotion")
+		}
+	})
+
+	t.Run("falls back to local detach when upstream promote fails", func(t *testing.T) {
+		ctx := context.Background()
+		root := rootfs.NewRootInfo("mindfs", "mindfs", t.TempDir())
+		m := session.NewManager(root)
+		parent := seedParentTurns(t, ctx, m, "antigravity", "gemini-4-neon-high", "", "high", "", false, 1)
+
+		pool := agent.NewPool(agent.Config{Agents: []agent.Definition{{
+			Name:     "antigravity",
+			Protocol: agent.ProtocolAntigravityRPC,
+			Command:  "unused",
+		}}})
+		defer pool.CloseAll()
+		pool.SetOpenSessionOverride(func(_ context.Context, _ agent.Protocol, _ agent.Definition, in agenttypes.OpenSessionInput) (agenttypes.Session, error) {
+			return &mockPromotableBTWSession{
+				mockBTWAgentSession: &mockBTWAgentSession{
+					sessionID: "ag-side-subagent",
+					model:     in.Model,
+				},
+				promoteFn: func(context.Context) (string, error) {
+					return "", errors.New("forking is not supported for conversations that have invoked subagents")
+				},
+			}, nil
+		})
+
+		imp := &mockBTWImporter{
+			agentName: "antigravity",
+			resolveFn: func(_ context.Context, in agenttypes.ResolveForkPointInput) (agenttypes.ResolveForkPointOutput, error) {
+				return agenttypes.ResolveForkPointOutput{
+					Kind:                 agenttypes.ForkPointAntigravityStep,
+					AgentSessionID:       in.AgentSessionID,
+					AntigravityStepIndex: 3,
+				}, nil
+			},
+		}
+		svc := Service{Registry: &btwTestRegistry{
+			commandTestRegistry: &commandTestRegistry{root: root, manager: m},
+			pool:                pool,
+			importers:           map[string]agenttypes.ExternalSessionImporter{"antigravity": imp},
+		}}
+
+		out, err := svc.CreateBTWSession(ctx, CreateBTWSessionInput{
+			RootID:           root.ID,
+			ParentSessionKey: parent.Key,
+			Question:         "Check subagent detail?",
+		})
+		if err != nil {
+			t.Fatalf("CreateBTWSession failed: %v", err)
+		}
+		detached, err := svc.DetachSession(ctx, DetachSessionInput{RootID: root.ID, Key: out.Session.Key})
+		if err != nil {
+			t.Fatalf("DetachSession should succeed despite promote failure, got: %v", err)
+		}
+		if detached.ParentSessionKey != "" || ParseSessionSourceType(detached.Source) != SessionSourceTypeBTWDetached {
+			t.Fatalf("unexpected detached session: %+v", detached)
+		}
+		binding, err := m.FindAgentBinding(ctx, out.Session.Key, "antigravity")
+		if err != nil || binding == nil || binding.AgentSessionID != "ag-side-subagent" {
+			t.Fatalf("expected original AgentSessionID preserved on fallback, got binding=%+v err=%v", binding, err)
+		}
+	})
 }

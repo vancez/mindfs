@@ -360,6 +360,45 @@ func (c *Client) StartCascade(ctx context.Context, workspacePath, requestedModel
 	return cid, nil
 }
 
+// StartSideQuestionCascade creates a native Antigravity /btw side-question cascade
+// via StartCascade with trajectoryType=CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION.
+// When forkAtStepIndex is non-nil (and >= 0), it branches from that historical
+// step boundary via baseTrajectoryIdentifier.forkFrom; otherwise it attaches to
+// the parent conversation's current tip via baseTrajectoryIdentifier.cascadeId.
+func (c *Client) StartSideQuestionCascade(ctx context.Context, parentCascadeID string, forkAtStepIndex *int) (string, error) {
+	parentID := strings.TrimSpace(parentCascadeID)
+	payload := map[string]any{
+		"source":         "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+		"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+	}
+	if parentID != "" {
+		if forkAtStepIndex != nil && *forkAtStepIndex >= 0 {
+			payload["baseTrajectoryIdentifier"] = map[string]any{
+				"forkFrom": map[string]any{
+					"cascadeId":     parentID,
+					"stepIndex":     *forkAtStepIndex,
+					"referenceType": "CORTEX_TRAJECTORY_REFERENCE_TYPE_FORK",
+				},
+			}
+		} else {
+			payload["baseTrajectoryIdentifier"] = map[string]any{
+				"cascadeId": parentID,
+			}
+		}
+	}
+	var resp struct {
+		CascadeID string `json:"cascadeId"`
+	}
+	if err := c.CallUnary(ctx, "StartCascade", payload, &resp); err != nil {
+		return "", err
+	}
+	cid := strings.TrimSpace(resp.CascadeID)
+	if cid == "" {
+		return "", errors.New("StartCascade (side question) returned empty cascadeId")
+	}
+	return cid, nil
+}
+
 func (c *Client) LoadTrajectory(ctx context.Context, cascadeID string) error {
 	return c.CallUnary(ctx, "LoadTrajectory", map[string]any{
 		"cascadeId": strings.TrimSpace(cascadeID),
