@@ -53,10 +53,14 @@ import {
   type SessionSearchOptions,
 } from "./SearchHighlight";
 import {
+  clusterSessionSearchScrollbarTicks,
   computeProseMatchOccurrence,
+  resolveSessionSearchIndexFromAnchor,
   searchSessionTimeline,
   sessionSearchMatchKey,
+  type SessionSearchAnchorPosition,
   type SessionSearchMatch,
+  type SessionSearchScrollbarTick,
 } from "./sessionSearch";
 import { resolveSessionWorktreeBadge, type WorktreeLookupItem } from "../services/sessionWorktree";
 import {
@@ -191,6 +195,315 @@ type AskUserQuestionDraft = {
   selected: string[];
   custom: string;
 };
+
+type SessionSearchClickAnchor = {
+  itemIndex: number;
+  position: "before" | "inside" | "after";
+  rowTextOffset: number | null;
+  rowOffsetX: number;
+  rowOffsetY: number;
+  clickedMarkIndexInRow: number | null;
+  querySignature: string;
+  pendingStep: boolean;
+};
+
+function isScrollableOverflow(value: string): boolean {
+  return value === "auto" || value === "scroll" || value === "overlay";
+}
+
+function getSearchMatchRect(mark: HTMLElement): DOMRect {
+  const rects = mark.getClientRects();
+  if (rects.length > 0 && (rects[0].width > 0 || rects[0].height > 0)) {
+    return rects[0];
+  }
+  return mark.getBoundingClientRect();
+}
+
+function isSearchMatchVisibleInContainer(
+  mark: HTMLElement,
+  container: HTMLElement,
+): boolean {
+  const markRect = getSearchMatchRect(mark);
+  const containerRect = container.getBoundingClientRect();
+  const fitsContainerY =
+    markRect.height <= containerRect.height
+      ? markRect.top >= containerRect.top - 1 &&
+        markRect.bottom <= containerRect.bottom + 1
+      : markRect.top <= containerRect.top + 1 &&
+        markRect.bottom >= containerRect.bottom - 1;
+  if (!fitsContainerY) {
+    return false;
+  }
+  for (
+    let node = mark.parentElement;
+    node && node !== container;
+    node = node.parentElement
+  ) {
+    const canScrollY = node.scrollHeight > node.clientHeight + 1;
+    const canScrollX = node.scrollWidth > node.clientWidth + 1;
+    if (!canScrollY && !canScrollX) continue;
+    const style = window.getComputedStyle(node);
+    const scrollY = canScrollY && isScrollableOverflow(style.overflowY);
+    const scrollX = canScrollX && isScrollableOverflow(style.overflowX);
+    if (!scrollY && !scrollX) continue;
+    const nodeRect = node.getBoundingClientRect();
+    if (scrollY) {
+      const fitsY =
+        markRect.height <= nodeRect.height
+          ? markRect.top >= nodeRect.top - 1 &&
+            markRect.bottom <= nodeRect.bottom + 1
+          : markRect.top <= nodeRect.top + 1 &&
+            markRect.bottom >= nodeRect.bottom - 1;
+      if (!fitsY) {
+        return false;
+      }
+    }
+    if (scrollX) {
+      const fitsX =
+        markRect.width <= nodeRect.width
+          ? markRect.left >= nodeRect.left - 1 &&
+            markRect.right <= nodeRect.right + 1
+          : markRect.left <= nodeRect.left + 1 &&
+            markRect.right >= nodeRect.right - 1;
+      if (!fitsX) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function getCaretPointInRow(
+  clientX: number,
+  clientY: number,
+  row: HTMLElement,
+): { node: Node; offset: number } | null {
+  const doc = document as Document & {
+    caretPositionFromPoint?: (
+      x: number,
+      y: number,
+    ) => { offsetNode: Node; offset: number } | null;
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+  };
+  if (clientX !== 0 || clientY !== 0) {
+    if (typeof doc.caretPositionFromPoint === "function") {
+      const pos = doc.caretPositionFromPoint(clientX, clientY);
+      if (pos?.offsetNode && row.contains(pos.offsetNode)) {
+        return { node: pos.offsetNode, offset: pos.offset };
+      }
+    }
+    if (typeof doc.caretRangeFromPoint === "function") {
+      const range = doc.caretRangeFromPoint(clientX, clientY);
+      if (range?.startContainer && row.contains(range.startContainer)) {
+        return { node: range.startContainer, offset: range.startOffset };
+      }
+    }
+  }
+  const sel = window.getSelection?.();
+  if (sel && sel.rangeCount > 0) {
+    const range = sel.getRangeAt(0);
+    if (range.startContainer && row.contains(range.startContainer)) {
+      return { node: range.startContainer, offset: range.startOffset };
+    }
+  }
+  return null;
+}
+
+function computeTextOffsetInRow(
+  row: HTMLElement,
+  targetNode: Node,
+  targetOffset: number,
+): number | null {
+  if (!row.contains(targetNode)) {
+    return null;
+  }
+  if (targetNode.nodeType === Node.TEXT_NODE) {
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    let offset = 0;
+    let current = walker.nextNode();
+    while (current) {
+      if (current === targetNode) {
+        const textLen = current.nodeValue?.length ?? 0;
+        return offset + Math.max(0, Math.min(textLen, targetOffset));
+      }
+      offset += current.nodeValue?.length ?? 0;
+      current = walker.nextNode();
+    }
+    return null;
+  }
+  try {
+    const range = document.createRange();
+    range.setStart(row, 0);
+    range.setEnd(targetNode, targetOffset);
+    return range.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+function collectRowMarkTextRanges(
+  row: HTMLElement,
+  marks: ReadonlyArray<HTMLElement>,
+): Map<HTMLElement, { start: number; end: number }> {
+  const markSet = new Set(marks);
+  const ranges = new Map<HTMLElement, { start: number; end: number }>();
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  let offset = 0;
+  let current = walker.nextNode();
+  while (current) {
+    const textLen = current.nodeValue?.length ?? 0;
+    const mark = current.parentElement?.closest<HTMLElement>(
+      `mark.${SESSION_SEARCH_HIT_CLASS}`,
+    );
+    if (mark && markSet.has(mark)) {
+      const existing = ranges.get(mark);
+      if (existing) {
+        existing.end = offset + textLen;
+      } else {
+        ranges.set(mark, { start: offset, end: offset + textLen });
+      }
+    }
+    offset += textLen;
+    current = walker.nextNode();
+  }
+  return ranges;
+}
+
+function computeInsideRowSearchSplit(params: {
+  row: HTMLElement | null;
+  item: TimelineItem | undefined;
+  itemMatches: ReadonlyArray<SessionSearchMatch>;
+  anchor: SessionSearchClickAnchor;
+  query: string;
+  querySignature: string;
+  options: SessionSearchOptions;
+  includeContaining: boolean;
+}): { lastBeforeOffset: number; firstAfterOffset: number } | undefined {
+  const {
+    row,
+    item,
+    itemMatches,
+    anchor,
+    query,
+    querySignature,
+    options,
+    includeContaining,
+  } = params;
+  if (!row || itemMatches.length === 0) {
+    return undefined;
+  }
+  const marks = Array.from(
+    row.querySelectorAll<HTMLElement>(`mark.${SESSION_SEARCH_HIT_CLASS}`),
+  );
+  if (marks.length === 0) {
+    return undefined;
+  }
+
+  type MarkRelation = "before" | "containing" | "after";
+  const markRelations: MarkRelation[] = new Array(marks.length);
+  if (
+    anchor.clickedMarkIndexInRow !== null &&
+    anchor.querySignature === querySignature &&
+    anchor.clickedMarkIndexInRow >= 0 &&
+    anchor.clickedMarkIndexInRow < marks.length
+  ) {
+    for (let k = 0; k < marks.length; k += 1) {
+      if (k < anchor.clickedMarkIndexInRow) markRelations[k] = "before";
+      else if (k === anchor.clickedMarkIndexInRow) markRelations[k] = "containing";
+      else markRelations[k] = "after";
+    }
+  } else if (anchor.rowTextOffset !== null) {
+    const ranges = collectRowMarkTextRanges(row, marks);
+    for (let k = 0; k < marks.length; k += 1) {
+      const range = ranges.get(marks[k]);
+      if (!range) {
+        markRelations[k] = "after";
+      } else if (range.end <= anchor.rowTextOffset) {
+        markRelations[k] = "before";
+      } else if (range.start >= anchor.rowTextOffset) {
+        markRelations[k] = "after";
+      } else {
+        markRelations[k] = "containing";
+      }
+    }
+  } else {
+    const rowRect = row.getBoundingClientRect();
+    for (let k = 0; k < marks.length; k += 1) {
+      const markRect = getSearchMatchRect(marks[k]);
+      const relY = markRect.top + markRect.height / 2 - rowRect.top;
+      const relX = markRect.left + markRect.width / 2 - rowRect.left;
+      const lineTol = Math.max(markRect.height * 0.6, 8);
+      if (relY < anchor.rowOffsetY - lineTol) {
+        markRelations[k] = "before";
+      } else if (relY > anchor.rowOffsetY + lineTol) {
+        markRelations[k] = "after";
+      } else if (relX < anchor.rowOffsetX) {
+        markRelations[k] = "before";
+      } else {
+        markRelations[k] = "after";
+      }
+    }
+  }
+
+  let lastBeforeOffset = -1;
+  let firstAfterOffset = itemMatches.length;
+  const isAfterCandidate = (rel: MarkRelation) =>
+    rel === "after" || (includeContaining && rel === "containing");
+
+  if (marks.length === itemMatches.length) {
+    for (let i = 0; i < itemMatches.length; i += 1) {
+      if (markRelations[i] === "before") {
+        lastBeforeOffset = i;
+      } else if (
+        firstAfterOffset === itemMatches.length &&
+        isAfterCandidate(markRelations[i])
+      ) {
+        firstAfterOffset = i;
+      }
+    }
+    return { lastBeforeOffset, firstAfterOffset };
+  }
+
+  if (item && (item.type === "assistant_text" || item.type === "plan")) {
+    const sourceText =
+      item.type === "plan" ? item.planUpdate?.content || "" : item.content || "";
+    for (let i = 0; i < itemMatches.length; i += 1) {
+      const match = itemMatches[i];
+      const occ =
+        match.field === "content"
+          ? computeProseMatchOccurrence(sourceText, query, match.start, options)
+          : -1;
+      if (occ < 0 || occ >= markRelations.length) {
+        continue;
+      }
+      if (markRelations[occ] === "before") {
+        lastBeforeOffset = i;
+      } else if (
+        firstAfterOffset === itemMatches.length &&
+        isAfterCandidate(markRelations[occ])
+      ) {
+        firstAfterOffset = i;
+      }
+    }
+    return { lastBeforeOffset, firstAfterOffset };
+  }
+
+  const limit = Math.min(marks.length, itemMatches.length);
+  for (let i = 0; i < limit; i += 1) {
+    if (markRelations[i] === "before") {
+      lastBeforeOffset = i;
+    } else if (
+      firstAfterOffset === itemMatches.length &&
+      isAfterCandidate(markRelations[i])
+    ) {
+      firstAfterOffset = i;
+    }
+  }
+  if (marks.length < itemMatches.length && firstAfterOffset === itemMatches.length) {
+    firstAfterOffset = marks.length;
+  }
+  return { lastBeforeOffset, firstAfterOffset };
+}
 
 function AttachmentImage({
   rootId,
@@ -2027,9 +2340,16 @@ function SessionViewerInner({
   const [sessionSearchRegex, setSessionSearchRegex] = useState(false);
   const [sessionSearchActive, setSessionSearchActive] = useState(0);
   const [sessionSearchRevealToken, setSessionSearchRevealToken] = useState(0);
+  const [sessionSearchJumpNonce, setSessionSearchJumpNonce] = useState(0);
+  const [sessionSearchScrollbarTicks, setSessionSearchScrollbarTicks] = useState<
+    SessionSearchScrollbarTick[]
+  >([]);
+  const [sessionSearchScrollbarWidth, setSessionSearchScrollbarWidth] = useState(0);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
   const sessionSearchRootRef = useRef<HTMLDivElement | null>(null);
   const lastSessionSearchJumpKeyRef = useRef("");
+  const sessionSearchClickAnchorRef = useRef<SessionSearchClickAnchor | null>(null);
+  const pendingSessionSearchAnchorSyncRef = useRef(false);
   useEffect(() => {
     setBackgroundTasksExpanded(false);
     setLocatedToolCall(null);
@@ -2041,7 +2361,10 @@ function SessionViewerInner({
     setSessionSearchOpen(false);
     setSessionSearchQuery("");
     setSessionSearchActive(0);
+    setSessionSearchScrollbarTicks([]);
     lastSessionSearchJumpKeyRef.current = "";
+    sessionSearchClickAnchorRef.current = null;
+    pendingSessionSearchAnchorSyncRef.current = false;
     return () => {
       reconcileSessionTokenRef.current += 1;
       reconciledCheckRef.current = new Set();
@@ -2346,6 +2669,7 @@ function SessionViewerInner({
   const sessionSearchHighlightQuery = sessionSearchCompiled.empty || sessionSearchCompiled.error
     ? ""
     : sessionSearchCompiled.query;
+  const sessionSearchQuerySignature = `${sessionSearchHighlightQuery}\0${sessionSearchCaseSensitive ? 1 : 0}${sessionSearchWholeWord ? 1 : 0}${sessionSearchRegex ? 1 : 0}`;
   const sessionSearchMatchesByItem = useMemo(() => {
     const byItem = new Map<number, SessionSearchMatch[]>();
     for (const match of sessionSearchMatches) {
@@ -2355,48 +2679,264 @@ function SessionViewerInner({
     }
     return byItem;
   }, [sessionSearchMatches]);
+  const resolveSessionSearchMatchFromClickAnchor = useCallback(
+    (
+      anchor: SessionSearchClickAnchor,
+      direction: 1 | -1,
+      includeContaining: boolean,
+    ): number => {
+      if (sessionSearchMatches.length === 0) {
+        return -1;
+      }
+      let anchorPosition: SessionSearchAnchorPosition = {
+        itemIndex: anchor.itemIndex,
+        position: anchor.position,
+      };
+      if (anchor.position === "inside") {
+        const itemMatches = sessionSearchMatchesByItem.get(anchor.itemIndex);
+        if (itemMatches && itemMatches.length > 0) {
+          const row =
+            scrollRef.current?.querySelector<HTMLElement>(
+              `[data-timeline-index="${anchor.itemIndex}"]`,
+            ) || null;
+          const insideSplit = computeInsideRowSearchSplit({
+            row,
+            item: sessionSearchTimeline[anchor.itemIndex],
+            itemMatches,
+            anchor,
+            query: sessionSearchHighlightQuery,
+            querySignature: sessionSearchQuerySignature,
+            options: sessionSearchOptions,
+            includeContaining,
+          });
+          if (insideSplit) {
+            anchorPosition = {
+              itemIndex: anchor.itemIndex,
+              position: "inside",
+              insideSplit,
+            };
+          }
+        }
+      }
+      return resolveSessionSearchIndexFromAnchor(
+        sessionSearchMatches,
+        anchorPosition,
+        direction,
+      );
+    },
+    [
+      sessionSearchHighlightQuery,
+      sessionSearchMatches,
+      sessionSearchMatchesByItem,
+      sessionSearchOptions,
+      sessionSearchQuerySignature,
+      sessionSearchTimeline,
+    ],
+  );
+  const handleTranscriptClickForSearchAnchor = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      const container = scrollRef.current;
+      if (!container) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest(
+          "[data-mindfs-load-earlier], [data-mindfs-load-newer], input, textarea, select",
+        )
+      ) {
+        return;
+      }
+      const clickedMark = target?.closest<HTMLElement>(
+        `mark.${SESSION_SEARCH_HIT_CLASS}`,
+      );
+      let row = target?.closest<HTMLElement>("[data-timeline-index]") || null;
+      let position: "before" | "inside" | "after" = "inside";
+      let itemIndex = -1;
+      if (row) {
+        itemIndex = Number(row.dataset.timelineIndex ?? -1);
+      } else {
+        const rows = Array.from(
+          container.querySelectorAll<HTMLElement>("[data-timeline-index]"),
+        );
+        if (rows.length === 0) return;
+        const clickY = event.clientY;
+        let matched = false;
+        for (const candidate of rows) {
+          const rect = candidate.getBoundingClientRect();
+          const idx = Number(candidate.dataset.timelineIndex ?? -1);
+          if (!Number.isInteger(idx) || idx < 0) continue;
+          if (clickY < rect.top) {
+            itemIndex = idx;
+            position = "before";
+            matched = true;
+            break;
+          }
+          if (clickY <= rect.bottom) {
+            row = candidate;
+            itemIndex = idx;
+            position = "inside";
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          const last = rows[rows.length - 1];
+          const lastIdx = Number(last.dataset.timelineIndex ?? -1);
+          if (!Number.isInteger(lastIdx) || lastIdx < 0) return;
+          itemIndex = lastIdx;
+          position = "after";
+        }
+      }
+      if (!Number.isInteger(itemIndex) || itemIndex < 0) return;
+
+      let rowTextOffset: number | null = null;
+      let rowOffsetX = 0;
+      let rowOffsetY = 0;
+      let clickedMarkIndexInRow: number | null = null;
+      if (position === "inside" && row) {
+        const rowRect = row.getBoundingClientRect();
+        rowOffsetX =
+          event.clientX !== 0 || event.clientY !== 0
+            ? event.clientX - rowRect.left
+            : 0;
+        rowOffsetY =
+          event.clientX !== 0 || event.clientY !== 0
+            ? event.clientY - rowRect.top
+            : 0;
+        if (clickedMark && row.contains(clickedMark)) {
+          const marks = Array.from(
+            row.querySelectorAll<HTMLElement>(`mark.${SESSION_SEARCH_HIT_CLASS}`),
+          );
+          const idxInRow = marks.indexOf(clickedMark);
+          if (idxInRow >= 0) {
+            clickedMarkIndexInRow = idxInRow;
+          }
+        }
+        const caret = getCaretPointInRow(event.clientX, event.clientY, row);
+        if (caret) {
+          rowTextOffset = computeTextOffsetInRow(row, caret.node, caret.offset);
+        } else if (target && target !== row && row.contains(target)) {
+          rowTextOffset = computeTextOffsetInRow(row, target, 0);
+        }
+      }
+
+      sessionSearchClickAnchorRef.current = {
+        itemIndex,
+        position,
+        rowTextOffset,
+        rowOffsetX,
+        rowOffsetY,
+        clickedMarkIndexInRow,
+        querySignature: sessionSearchQuerySignature,
+        pendingStep: true,
+      };
+    },
+    [sessionSearchQuerySignature],
+  );
   const openSessionSearch = useCallback(() => {
+    if (sessionSearchClickAnchorRef.current && sessionSearchQuery.trim()) {
+      pendingSessionSearchAnchorSyncRef.current = true;
+    }
     setSessionSearchOpen(true);
-  }, []);
+  }, [sessionSearchQuery]);
   const closeSessionSearch = useCallback(() => {
     // Keep the query so reopening the bar (or pressing F3) continues from the
     // previous search; matches/highlights are only computed while open.
     setSessionSearchOpen(false);
     setSessionSearchActive(0);
+    setSessionSearchScrollbarTicks([]);
+    pendingSessionSearchAnchorSyncRef.current = false;
   }, []);
   const toggleSessionSearch = useCallback(() => {
     if (sessionSearchOpen) closeSessionSearch();
     else openSessionSearch();
   }, [closeSessionSearch, openSessionSearch, sessionSearchOpen]);
   const handleSessionSearchQueryChange = useCallback((value: string) => {
+    if (sessionSearchClickAnchorRef.current && value.trim()) {
+      pendingSessionSearchAnchorSyncRef.current = true;
+    } else {
+      pendingSessionSearchAnchorSyncRef.current = false;
+      setSessionSearchActive(0);
+    }
     setSessionSearchQuery(value);
-    setSessionSearchActive(0);
   }, []);
   const toggleSessionSearchCaseSensitive = useCallback(() => {
+    if (sessionSearchClickAnchorRef.current) {
+      pendingSessionSearchAnchorSyncRef.current = true;
+    } else {
+      setSessionSearchActive(0);
+    }
     setSessionSearchCaseSensitive((prev) => !prev);
-    setSessionSearchActive(0);
     lastSessionSearchJumpKeyRef.current = "";
   }, []);
   const toggleSessionSearchWholeWord = useCallback(() => {
+    if (sessionSearchClickAnchorRef.current) {
+      pendingSessionSearchAnchorSyncRef.current = true;
+    } else {
+      setSessionSearchActive(0);
+    }
     setSessionSearchWholeWord((prev) => !prev);
-    setSessionSearchActive(0);
     lastSessionSearchJumpKeyRef.current = "";
   }, []);
   const toggleSessionSearchRegex = useCallback(() => {
+    if (sessionSearchClickAnchorRef.current) {
+      pendingSessionSearchAnchorSyncRef.current = true;
+    } else {
+      setSessionSearchActive(0);
+    }
     setSessionSearchRegex((prev) => !prev);
-    setSessionSearchActive(0);
     lastSessionSearchJumpKeyRef.current = "";
   }, []);
   const stepSessionSearch = useCallback(
     (delta: number) => {
       if (sessionSearchMatchCount === 0) return;
+      const anchor = sessionSearchClickAnchorRef.current;
+      pendingSessionSearchAnchorSyncRef.current = false;
+      lastSessionSearchJumpKeyRef.current = "";
+      setSessionSearchJumpNonce((nonce) => nonce + 1);
+      if (anchor && anchor.pendingStep) {
+        const direction: 1 | -1 = delta < 0 ? -1 : 1;
+        const resolved = resolveSessionSearchMatchFromClickAnchor(
+          anchor,
+          direction,
+          false,
+        );
+        sessionSearchClickAnchorRef.current = null;
+        if (resolved >= 0) {
+          setSessionSearchActive(resolved);
+          return;
+        }
+      } else if (anchor) {
+        sessionSearchClickAnchorRef.current = null;
+      }
       setSessionSearchActive((prev) => {
         const current = Math.min(Math.max(prev, 0), sessionSearchMatchCount - 1);
         return (current + delta + sessionSearchMatchCount) % sessionSearchMatchCount;
       });
     },
-    [sessionSearchMatchCount],
+    [resolveSessionSearchMatchFromClickAnchor, sessionSearchMatchCount],
   );
+  useLayoutEffect(() => {
+    if (!sessionSearchOpen || !pendingSessionSearchAnchorSyncRef.current) {
+      return;
+    }
+    pendingSessionSearchAnchorSyncRef.current = false;
+    const anchor = sessionSearchClickAnchorRef.current;
+    if (!anchor || sessionSearchMatchCount === 0) {
+      setSessionSearchActive(0);
+      return;
+    }
+    const resolved = resolveSessionSearchMatchFromClickAnchor(anchor, 1, true);
+    anchor.pendingStep = false;
+    lastSessionSearchJumpKeyRef.current = "";
+    setSessionSearchJumpNonce((nonce) => nonce + 1);
+    setSessionSearchActive(resolved >= 0 ? resolved : 0);
+  }, [
+    resolveSessionSearchMatchFromClickAnchor,
+    sessionSearchMatchCount,
+    sessionSearchOpen,
+    sessionSearchQuerySignature,
+  ]);
 
   const appliedRestoreNonceRef = useRef<number>(0);
   const appliedRestoreWindowNonceRef = useRef<number>(0);
@@ -3473,10 +4013,10 @@ function SessionViewerInner({
     [endTopBounceAbsorb, scrollNodeToCenter, stopScrollMomentum],
   );
 
-  // Center the active search highlight inside its scrollable ancestors (the
-  // capped thinking body or tool card body) and then inside the column-reverse
-  // transcript. A tall row (long thinking block or Markdown message) centered
-  // as a whole can still hide the matched word, so scroll the <mark> itself.
+  // Center the active search highlight inside its scrollable ancestors (both
+  // vertical capped bodies like thinking/tool cards AND horizontal overflow
+  // blocks like long code lines, ANSI output, and wide tables) and then inside
+  // the column-reverse transcript.
   const scrollSearchMatchIntoView = useCallback(
     (mark: HTMLElement) => {
       const container = scrollRef.current;
@@ -3486,24 +4026,48 @@ function SessionViewerInner({
         node && node !== container;
         node = node.parentElement
       ) {
-        if (node.scrollHeight <= node.clientHeight + 1) continue;
-        const overflowY = window.getComputedStyle(node).overflowY;
-        if (overflowY !== "auto" && overflowY !== "scroll") continue;
+        const canScrollY = node.scrollHeight > node.clientHeight + 1;
+        const canScrollX = node.scrollWidth > node.clientWidth + 1;
+        if (!canScrollY && !canScrollX) continue;
+        const style = window.getComputedStyle(node);
+        const scrollY = canScrollY && isScrollableOverflow(style.overflowY);
+        const scrollX = canScrollX && isScrollableOverflow(style.overflowX);
+        if (!scrollY && !scrollX) continue;
         const nodeRect = node.getBoundingClientRect();
-        const markRect = mark.getBoundingClientRect();
-        const delta =
-          markRect.top +
-          markRect.height / 2 -
-          (nodeRect.top + nodeRect.height / 2);
-        const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
-        const next = Math.max(0, Math.min(maxScroll, node.scrollTop + delta));
-        if (Math.abs(next - node.scrollTop) > 0.5) {
-          node.scrollTop = next;
+        const markRect = getSearchMatchRect(mark);
+        if (scrollY) {
+          const deltaY =
+            markRect.top +
+            Math.min(markRect.height, nodeRect.height) / 2 -
+            (nodeRect.top + nodeRect.height / 2);
+          const maxScrollY = Math.max(0, node.scrollHeight - node.clientHeight);
+          const nextTop = Math.max(
+            0,
+            Math.min(maxScrollY, node.scrollTop + deltaY),
+          );
+          if (Math.abs(nextTop - node.scrollTop) > 0.5) {
+            node.scrollTop = nextTop;
+          }
+        }
+        if (scrollX) {
+          const deltaX =
+            markRect.left +
+            Math.min(markRect.width, nodeRect.width) / 2 -
+            (nodeRect.left + nodeRect.width / 2);
+          const maxScrollX = Math.max(0, node.scrollWidth - node.clientWidth);
+          const nextLeft = Math.max(
+            0,
+            Math.min(maxScrollX, node.scrollLeft + deltaX),
+          );
+          if (Math.abs(nextLeft - node.scrollLeft) > 0.5) {
+            node.scrollLeft = nextLeft;
+          }
         }
       }
       const containerRect = container.getBoundingClientRect();
-      const markRect = mark.getBoundingClientRect();
-      const markCenter = markRect.top + markRect.height / 2;
+      const markRect = getSearchMatchRect(mark);
+      const markCenter =
+        markRect.top + Math.min(markRect.height, container.clientHeight) / 2;
       const containerCenter = containerRect.top + container.clientHeight / 2;
       const desired = clampReverseScrollTop(
         container,
@@ -3521,19 +4085,182 @@ function SessionViewerInner({
     [captureReadingAnchor, writeScrollTop],
   );
 
+  // Measure Chrome-like scrollbar tick positions for all in-session search
+  // matches relative to the transcript scroll content.
+  const measureSessionSearchScrollbarTicks = useCallback(() => {
+    const container = scrollRef.current;
+    const shell = contentShellRef.current;
+    if (
+      !sessionSearchOpen ||
+      sessionSearchMatchCount === 0 ||
+      !container ||
+      !shell
+    ) {
+      setSessionSearchScrollbarTicks((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const shellRect = shell.getBoundingClientRect();
+    const shellHeight = Math.max(container.scrollHeight, shellRect.height, 1);
+    const trackHeight = Math.max(1, container.clientHeight - 4);
+    const nextScrollbarWidth = Math.max(
+      0,
+      container.offsetWidth - container.clientWidth,
+    );
+    setSessionSearchScrollbarWidth((prev) =>
+      prev === nextScrollbarWidth ? prev : nextScrollbarWidth,
+    );
+    const win = effectiveWindowRef.current;
+    const rawTicks: SessionSearchScrollbarTick[] = [];
+    const activeItemIndex = activeSessionSearchMatch?.itemIndex ?? -1;
+
+    for (const [itemIndex] of sessionSearchMatchesByItem) {
+      if (itemIndex < win.start) {
+        rawTicks.push({
+          ratio: 0.004,
+          active: itemIndex === activeItemIndex,
+        });
+        continue;
+      }
+      if (itemIndex >= win.end) {
+        rawTicks.push({
+          ratio: 0.996,
+          active: itemIndex === activeItemIndex,
+        });
+        continue;
+      }
+      const row = container.querySelector<HTMLElement>(
+        `[data-timeline-index="${itemIndex}"]`,
+      );
+      if (!row) {
+        continue;
+      }
+      const rowRect = row.getBoundingClientRect();
+      const marks = Array.from(
+        row.querySelectorAll<HTMLElement>(`mark.${SESSION_SEARCH_HIT_CLASS}`),
+      );
+      if (marks.length > 0) {
+        const stride = marks.length > 120 ? Math.ceil(marks.length / 120) : 1;
+        let sawActiveMark = false;
+        for (let i = 0; i < marks.length; i += 1) {
+          const mark = marks[i];
+          const isActiveMark = mark.classList.contains(
+            SESSION_SEARCH_HIT_ACTIVE_CLASS,
+          );
+          if (isActiveMark) {
+            sawActiveMark = true;
+          } else if (stride > 1 && i % stride !== 0 && i !== marks.length - 1) {
+            continue;
+          }
+          const markRect = getSearchMatchRect(mark);
+          const centerY = Math.max(
+            rowRect.top,
+            Math.min(rowRect.bottom, markRect.top + markRect.height / 2),
+          );
+          const ratio = Math.max(
+            0,
+            Math.min(1, (centerY - shellRect.top) / shellHeight),
+          );
+          rawTicks.push({ ratio, active: isActiveMark });
+        }
+        if (itemIndex === activeItemIndex && !sawActiveMark) {
+          const rowCenterY = rowRect.top + rowRect.height / 2;
+          const ratio = Math.max(
+            0,
+            Math.min(1, (rowCenterY - shellRect.top) / shellHeight),
+          );
+          rawTicks.push({ ratio, active: true });
+        }
+      } else {
+        const rowCenterY = rowRect.top + rowRect.height / 2;
+        const ratio = Math.max(
+          0,
+          Math.min(1, (rowCenterY - shellRect.top) / shellHeight),
+        );
+        rawTicks.push({ ratio, active: itemIndex === activeItemIndex });
+      }
+    }
+
+    const nextTicks = clusterSessionSearchScrollbarTicks(rawTicks, trackHeight);
+    setSessionSearchScrollbarTicks((prev) => {
+      if (
+        prev.length === nextTicks.length &&
+        prev.every(
+          (tick, idx) =>
+            tick.active === nextTicks[idx].active &&
+            Math.abs(tick.ratio - nextTicks[idx].ratio) < 0.0005,
+        )
+      ) {
+        return prev;
+      }
+      return nextTicks;
+    });
+  }, [
+    activeSessionSearchMatch?.itemIndex,
+    sessionSearchMatchCount,
+    sessionSearchMatchesByItem,
+    sessionSearchOpen,
+  ]);
+
+  useEffect(() => {
+    if (!sessionSearchOpen || sessionSearchMatchCount === 0) {
+      setSessionSearchScrollbarTicks((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    let frame: number | null = null;
+    let followUpFrame: number | null = null;
+    const scheduleMeasure = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        measureSessionSearchScrollbarTicks();
+      });
+    };
+    scheduleMeasure();
+    // Re-measure one frame later so card expansions / highlight mounts settle.
+    followUpFrame = window.requestAnimationFrame(() => {
+      followUpFrame = window.requestAnimationFrame(() => {
+        followUpFrame = null;
+        measureSessionSearchScrollbarTicks();
+      });
+    });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scheduleMeasure);
+      if (contentShellRef.current) observer.observe(contentShellRef.current);
+      if (scrollRef.current) observer.observe(scrollRef.current);
+    }
+    return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      if (followUpFrame !== null) window.cancelAnimationFrame(followUpFrame);
+      observer?.disconnect();
+    };
+  }, [
+    activeSessionSearchIndex,
+    effectiveWindow.end,
+    effectiveWindow.start,
+    measureSessionSearchScrollbarTicks,
+    sessionSearchMatchCount,
+    sessionSearchOpen,
+    sessionSearchRevealToken,
+    streamVersion,
+  ]);
+
   // Scroll to the active in-session search match whenever it changes and
   // re-arm card expansion so collapsed matches reveal their detail. After the
   // jump mounts/expands the row, center the highlighted <mark> itself so a
-  // match deep inside a thinking block or tool output is actually visible.
+  // match deep inside a thinking block, tool output, or wide block is visible.
   useEffect(() => {
     if (!sessionSearchOpen) {
       lastSessionSearchJumpKeyRef.current = "";
       return;
     }
+    if (pendingSessionSearchAnchorSyncRef.current) {
+      return;
+    }
     if (!activeSessionSearchMatch) {
       return;
     }
-    const key = sessionSearchMatchKey(activeSessionSearchMatch);
+    const key = `${sessionSearchMatchKey(activeSessionSearchMatch)}#${sessionSearchJumpNonce}`;
     if (lastSessionSearchJumpKeyRef.current === key) {
       return;
     }
@@ -3557,12 +4284,8 @@ function SessionViewerInner({
       if (mark && container) {
         // Deferred momentum-stop restores and expansion layout reconciliation
         // can land a frame or two after the first scroll; keep re-centering
-        // briefly until the mark stays inside the transcript viewport.
-        const markRect = mark.getBoundingClientRect();
-        const containerRect = container.getBoundingClientRect();
-        const fullyVisible =
-          markRect.top >= containerRect.top - 1 &&
-          markRect.bottom <= containerRect.bottom + 1;
+        // briefly until the mark stays inside the transcript and block viewports.
+        const fullyVisible = isSearchMatchVisibleInContainer(mark, container);
         if (revealFrames === 0 || !fullyVisible) {
           scrollSearchMatchIntoView(mark);
         }
@@ -3587,6 +4310,7 @@ function SessionViewerInner({
     activeSessionSearchMatch,
     jumpToTimelineIndex,
     scrollSearchMatchIntoView,
+    sessionSearchJumpNonce,
     sessionSearchOpen,
   ]);
 
@@ -3667,7 +4391,7 @@ function SessionViewerInner({
         return;
       }
       event.preventDefault();
-      setSessionSearchOpen(true);
+      openSessionSearch();
       if (input && document.activeElement === input) {
         if (!event.isComposing) input.select();
       } else {
@@ -3679,6 +4403,7 @@ function SessionViewerInner({
   }, [
     closeSessionSearch,
     interactionMode,
+    openSessionSearch,
     sessionKey,
     sessionSearchMatchCount,
     sessionSearchOpen,
@@ -6730,6 +7455,7 @@ function SessionViewerInner({
       <div style={{ flex: 1, minHeight: 0, minWidth: 0, position: "relative" }}>
         <div
           ref={scrollRef}
+          onClick={handleTranscriptClickForSearchAnchor}
           style={{
             flex: 1,
             minHeight: 0,
@@ -7148,6 +7874,51 @@ function SessionViewerInner({
           </div>
           </div>
         </div>
+        {sessionSearchOpen && sessionSearchScrollbarTicks.length > 0 ? (
+          <div
+            data-mindfs-session-search-scrollbar="1"
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              top: "2px",
+              right: 0,
+              bottom: "2px",
+              width: `${Math.max(8, sessionSearchScrollbarWidth)}px`,
+              pointerEvents: "none",
+              zIndex: 3,
+            }}
+          >
+            {sessionSearchScrollbarTicks.map((tick, idx) => (
+              <div
+                key={idx}
+                data-mindfs-session-search-tick="1"
+                data-active={tick.active ? "1" : undefined}
+                data-ratio={tick.ratio.toFixed(4)}
+                className={
+                  tick.active
+                    ? "mindfs-session-search-scrollbar-tick mindfs-session-search-scrollbar-tick-active"
+                    : "mindfs-session-search-scrollbar-tick"
+                }
+                style={{
+                  position: "absolute",
+                  top: `${(tick.ratio * 100).toFixed(3)}%`,
+                  left: tick.active ? 0 : "1px",
+                  right: tick.active ? 0 : "1px",
+                  height: tick.active ? "3px" : "2px",
+                  borderRadius: "1px",
+                  transform: "translateY(-50%)",
+                  background: tick.active
+                    ? "var(--mindfs-search-tick-active-bg, #f97316)"
+                    : "var(--mindfs-search-tick-bg, rgba(234, 179, 8, 0.92))",
+                  boxShadow: tick.active
+                    ? "0 0 0 0.5px rgba(154, 52, 18, 0.6)"
+                    : undefined,
+                  zIndex: tick.active ? 2 : 1,
+                }}
+              />
+            ))}
+          </div>
+        ) : null}
         {backgroundTasks.length > 0 || userMessageSummaries.length > 0 || showJumpToLatest || taskItems.length > 0 || showStopButton ? (
           <div
             style={{

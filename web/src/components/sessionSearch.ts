@@ -1541,3 +1541,114 @@ export function searchSessionTimeline(
   }
   return matches;
 }
+
+export type SessionSearchScrollbarTick = {
+  ratio: number;
+  active: boolean;
+};
+
+export function clusterSessionSearchScrollbarTicks(
+  rawTicks: ReadonlyArray<SessionSearchScrollbarTick>,
+  trackHeight: number,
+  minSpacingPx = 2.5,
+): SessionSearchScrollbarTick[] {
+  if (!Array.isArray(rawTicks) || rawTicks.length === 0) {
+    return [];
+  }
+  const height = Math.max(1, Number.isFinite(trackHeight) ? trackHeight : 1);
+  const bucketRatio = Math.max(0, minSpacingPx) / height;
+  const sorted = rawTicks
+    .map((tick) => ({
+      ratio: Math.max(0, Math.min(1, Number.isFinite(tick.ratio) ? tick.ratio : 0)),
+      active: Boolean(tick.active),
+    }))
+    .sort((a, b) => a.ratio - b.ratio);
+
+  const clustered: SessionSearchScrollbarTick[] = [];
+  for (const tick of sorted) {
+    const prev = clustered[clustered.length - 1];
+    if (prev && tick.ratio - prev.ratio < bucketRatio) {
+      if (tick.active && !prev.active) {
+        prev.active = true;
+        prev.ratio = tick.ratio;
+      }
+      continue;
+    }
+    clustered.push({ ratio: tick.ratio, active: tick.active });
+  }
+  return clustered;
+}
+
+export type SessionSearchAnchorPosition = {
+  itemIndex: number;
+  position: "before" | "inside" | "after";
+  insideSplit?: {
+    lastBeforeOffset: number;
+    firstAfterOffset: number;
+  };
+};
+
+export function resolveSessionSearchIndexFromAnchor(
+  matches: ReadonlyArray<Pick<SessionSearchMatch, "itemIndex">>,
+  anchor: SessionSearchAnchorPosition,
+  direction: 1 | -1,
+): number {
+  const total = matches.length;
+  if (total === 0) {
+    return -1;
+  }
+  let firstItemIdx = total;
+  let afterItemIdx = total;
+  for (let i = 0; i < total; i += 1) {
+    const itemIndex = matches[i].itemIndex;
+    if (firstItemIdx === total && itemIndex >= anchor.itemIndex) {
+      firstItemIdx = i;
+    }
+    if (itemIndex > anchor.itemIndex) {
+      afterItemIdx = i;
+      break;
+    }
+  }
+
+  if (anchor.position === "before") {
+    if (direction > 0) {
+      return firstItemIdx < total ? firstItemIdx : 0;
+    }
+    return firstItemIdx > 0 ? firstItemIdx - 1 : total - 1;
+  }
+
+  if (anchor.position === "after") {
+    if (direction > 0) {
+      return afterItemIdx < total ? afterItemIdx : 0;
+    }
+    return afterItemIdx > 0 ? afterItemIdx - 1 : total - 1;
+  }
+
+  // anchor.position === "inside"
+  const itemMatchCount = afterItemIdx - firstItemIdx;
+  if (itemMatchCount <= 0) {
+    if (direction > 0) {
+      return afterItemIdx < total ? afterItemIdx : 0;
+    }
+    return firstItemIdx > 0 ? firstItemIdx - 1 : total - 1;
+  }
+
+  if (anchor.insideSplit) {
+    const { lastBeforeOffset, firstAfterOffset } = anchor.insideSplit;
+    if (direction > 0) {
+      if (firstAfterOffset >= 0 && firstAfterOffset < itemMatchCount) {
+        return firstItemIdx + firstAfterOffset;
+      }
+      return afterItemIdx < total ? afterItemIdx : 0;
+    }
+    if (lastBeforeOffset >= 0 && lastBeforeOffset < itemMatchCount) {
+      return firstItemIdx + lastBeforeOffset;
+    }
+    return firstItemIdx > 0 ? firstItemIdx - 1 : total - 1;
+  }
+
+  if (direction > 0) {
+    return firstItemIdx;
+  }
+  return firstItemIdx > 0 ? firstItemIdx - 1 : total - 1;
+}

@@ -1133,3 +1133,188 @@ test("repeated fields in one item get distinct fieldIndex and match keys", () =>
     searchMod.sessionSearchMatchKey(matches[1]),
   );
 });
+
+test("clusterSessionSearchScrollbarTicks clamps, sorts, clusters nearby ticks, and preserves active tick", () => {
+  const clustered = searchMod.clusterSessionSearchScrollbarTicks(
+    [
+      { ratio: 0.8, active: false },
+      { ratio: -0.2, active: false },
+      { ratio: 0.5, active: false },
+      { ratio: 0.502, active: true },
+      { ratio: 1.5, active: false },
+    ],
+    400,
+    2.5,
+  );
+  assert.equal(clustered.length, 4);
+  assert.deepEqual(
+    clustered.map((t) => [Number(t.ratio.toFixed(3)), t.active]),
+    [
+      [0, false],
+      [0.502, true],
+      [0.8, false],
+      [1, false],
+    ],
+  );
+  assert.deepEqual(searchMod.clusterSessionSearchScrollbarTicks([], 400), []);
+});
+
+test("resolveSessionSearchIndexFromAnchor resolves next and previous matches around clicked positions", () => {
+  const matches = [
+    { itemIndex: 1 },
+    { itemIndex: 4 },
+    { itemIndex: 4 },
+    { itemIndex: 4 },
+    { itemIndex: 8 },
+  ];
+
+  // Clicked in gap before item 4 -> next is first match in item 4 (idx 1), prev is item 1 (idx 0)
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 4, position: "before" },
+      1,
+    ),
+    1,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 4, position: "before" },
+      -1,
+    ),
+    0,
+  );
+
+  // Clicked in gap after item 8 -> next wraps to 0, prev lands on item 8 (idx 4)
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 8, position: "after" },
+      1,
+    ),
+    0,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 8, position: "after" },
+      -1,
+    ),
+    4,
+  );
+
+  // Clicked inside non-matching row 6 -> next lands on item 8 (idx 4), prev lands on last match in item 4 (idx 3)
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 6, position: "inside" },
+      1,
+    ),
+    4,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 6, position: "inside" },
+      -1,
+    ),
+    3,
+  );
+
+  // Clicked inside matching row 4 between occurrence 0 and occurrence 1 (containing none)
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      {
+        itemIndex: 4,
+        position: "inside",
+        insideSplit: { lastBeforeOffset: 0, firstAfterOffset: 1 },
+      },
+      1,
+    ),
+    2,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      {
+        itemIndex: 4,
+        position: "inside",
+        insideSplit: { lastBeforeOffset: 0, firstAfterOffset: 1 },
+      },
+      -1,
+    ),
+    1,
+  );
+
+  // Clicked directly on occurrence 1 of row 4 (lastBefore=0, firstAfter=2)
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      {
+        itemIndex: 4,
+        position: "inside",
+        insideSplit: { lastBeforeOffset: 0, firstAfterOffset: 2 },
+      },
+      1,
+    ),
+    3,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      {
+        itemIndex: 4,
+        position: "inside",
+        insideSplit: { lastBeforeOffset: 0, firstAfterOffset: 2 },
+      },
+      -1,
+    ),
+    1,
+  );
+
+  // Clicked after last match in row 4 -> next jumps to item 8 (idx 4), prev stays on last match of row 4 (idx 3)
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      {
+        itemIndex: 4,
+        position: "inside",
+        insideSplit: { lastBeforeOffset: 2, firstAfterOffset: 3 },
+      },
+      1,
+    ),
+    4,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      {
+        itemIndex: 4,
+        position: "inside",
+        insideSplit: { lastBeforeOffset: 2, firstAfterOffset: 3 },
+      },
+      -1,
+    ),
+    3,
+  );
+
+  // Clicked before first match in entire session -> prev wraps to last match
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 0, position: "before" },
+      -1,
+    ),
+    4,
+  );
+  assert.equal(
+    searchMod.resolveSessionSearchIndexFromAnchor(
+      matches,
+      { itemIndex: 0, position: "before" },
+      1,
+    ),
+    0,
+  );
+});

@@ -1560,3 +1560,30 @@ body[data-plugin-theme="1"] [data-slot="drawer-content"] {
 :root[data-theme="dark"] .mindfs-session-search-hit.mindfs-session-search-hit-active {
   background: #f97316;
 }
+
+.mindfs-session-search-scrollbar-tick {
+  --mindfs-search-tick-bg: rgba(234, 179, 8, 0.92);
+}
+
+.mindfs-session-search-scrollbar-tick.mindfs-session-search-scrollbar-tick-active {
+  --mindfs-search-tick-active-bg: #f97316;
+  box-shadow: 0 0 0 0.5px rgba(154, 52, 18, 0.6);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .mindfs-session-search-scrollbar-tick {
+    --mindfs-search-tick-bg: rgba(250, 204, 21, 0.88);
+  }
+
+  :root:not([data-theme]) .mindfs-session-search-scrollbar-tick.mindfs-session-search-scrollbar-tick-active {
+    --mindfs-search-tick-active-bg: #fb923c;
+  }
+}
+
+:root[data-theme="dark"] .mindfs-session-search-scrollbar-tick {
+  --mindfs-search-tick-bg: rgba(250, 204, 21, 0.88);
+}
+
+:root[data-theme="dark"] .mindfs-session-search-scrollbar-tick.mindfs-session-search-scrollbar-tick-active {
+  --mindfs-search-tick-active-bg: #fb923c;
+}

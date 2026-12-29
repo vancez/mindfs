@@ -4342,6 +4342,222 @@ Object.assign(window, { runInSessionSearchChecks: async () => {
     "invalid regex should mark input invalid and disable next button",
   );
   regexBtn.click();
+
+  // Horizontal scroll into view for long-line code blocks and tool ANSI output,
+  // Chrome-like scrollbar tick markers, and click-position anchored stepping.
+  const farLeftNeedle = "HORIZ_NEEDLE";
+  const longCodeLine = `${"const padA = 1; ".repeat(60)}${farLeftNeedle}_ONE${" const padB = 2;".repeat(60)}${farLeftNeedle}_TWO`;
+  const longAnsiLine = `${"prefix_segment_".repeat(55)}${farLeftNeedle}_ANSI`;
+  (window as any).check.replaceSession({
+    key: "search-horizontal-scrollbar-anchor",
+    pending: false,
+    exchanges: [
+      { seq: 1, role: "user", content: "Section one alpha_anchor_token intro", timestamp: "2026-12-24T00:00:00Z" },
+      {
+        seq: 2,
+        role: "agent",
+        content: [
+          "Top intro text with alpha_anchor_token before code.",
+          "```ts",
+          longCodeLine,
+          "```",
+          ...Array.from({ length: 16 }, (_, i) => `Spacer paragraph ${i} between top and middle.`),
+        ].join("\n\n"),
+        timestamp: "2026-12-24T00:00:01Z",
+      },
+      { seq: 3, role: "user", content: "Middle non-matching click row for anchor test", timestamp: "2026-12-24T00:00:02Z" },
+      {
+        seq: 4,
+        role: "agent",
+        content: [
+          "Multi-match row: alpha_anchor_token first_hit",
+          ...Array.from({ length: 6 }, (_, i) => `Midline filler ${i} inside multi-match row.`),
+          "Click target middle sentence without keyword.",
+          ...Array.from({ length: 6 }, (_, i) => `Lower filler ${i} inside multi-match row.`),
+          "Bottom of multi-match row: alpha_anchor_token second_hit",
+        ].join("\n\n"),
+        timestamp: "2026-12-24T00:00:03Z",
+      },
+      { seq: 5, role: "user", content: "Final section alpha_anchor_token outro", timestamp: "2026-12-24T00:00:04Z" },
+    ],
+    exchange_aux: {
+      2: [{
+        seq: 2,
+        line: 0,
+        toolcall: {
+          callId: "wide-ansi-tool",
+          kind: "execute",
+          status: "complete",
+          title: "Run wide command",
+          meta: { command: "echo wide", output: longAnsiLine },
+        },
+      }],
+    },
+  });
+  await settle(350);
+  const horizToggle = document.querySelector<HTMLElement>('[data-mindfs-session-search-toggle="1"]');
+  assert(!!horizToggle, "missing search toggle for horizontal/scrollbar/anchor check");
+  horizToggle!.click();
+  await settle(120);
+  const horizInput = document.querySelector<HTMLInputElement>('[data-mindfs-session-search-input="1"]')!;
+
+  // 1) Long code line & wide ANSI output horizontal scrolling
+  setInputValue(horizInput, farLeftNeedle);
+  await waitFor(() => countText() === "1/3", `expected 1/3 for ${farLeftNeedle}, got "${countText()}"`);
+  const activeMarkHorizontallyVisible = (scrollSelector: string) => {
+    const activeRow = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"]');
+    const mark = activeRow?.querySelector<HTMLElement>("mark.mindfs-session-search-hit-active");
+    const box = mark?.closest<HTMLElement>(scrollSelector);
+    if (!mark || !box) return false;
+    if (box.scrollWidth <= box.clientWidth + 1) return false;
+    const markRect = mark.getBoundingClientRect();
+    const boxRect = box.getBoundingClientRect();
+    return (
+      box.scrollLeft > 0 &&
+      markRect.left >= boxRect.left - 1 &&
+      markRect.right <= boxRect.right + 1
+    );
+  };
+  await waitFor(
+    () => activeMarkHorizontallyVisible(".mindfs-ansi-output"),
+    "wide ANSI tool output did not horizontally scroll active match into view",
+  );
+  pressKey(horizInput, "Enter");
+  await waitFor(() => countText() === "2/3", `Enter did not advance to 2/3 for ${farLeftNeedle}, got "${countText()}"`);
+  await waitFor(
+    () => activeMarkHorizontallyVisible("pre"),
+    "first long code block match was not horizontally scrolled into view",
+  );
+  const preAfterFirst = document.querySelector<HTMLElement>('[data-mindfs-search-active="1"] pre')!;
+  const firstPreScrollLeft = preAfterFirst.scrollLeft;
+  pressKey(horizInput, "Enter");
+  await waitFor(() => countText() === "3/3", `Enter did not advance to 3/3 for ${farLeftNeedle}, got "${countText()}"`);
+  await waitFor(
+    () => activeMarkHorizontallyVisible("pre") && preAfterFirst.scrollLeft > firstPreScrollLeft + 100,
+    "second long code block match on the same line did not advance horizontal scrollLeft",
+  );
+
+  // 2) Chrome-like scrollbar markers appear, track positions, and highlight the active match
+  setInputValue(horizInput, "alpha_anchor_token");
+  await waitFor(() => countText() === "1/5", `expected 1/5 for alpha_anchor_token, got "${countText()}"`);
+  await waitFor(
+    () => {
+      const strip = document.querySelector<HTMLElement>('[data-mindfs-session-search-scrollbar="1"]');
+      const ticks = strip?.querySelectorAll<HTMLElement>('[data-mindfs-session-search-tick="1"]');
+      const activeTicks = strip?.querySelectorAll<HTMLElement>('[data-mindfs-session-search-tick="1"][data-active="1"]');
+      return !!strip && (ticks?.length || 0) >= 4 && (activeTicks?.length || 0) === 1;
+    },
+    "scrollbar search marker strip did not render ticks with a single active tick",
+  );
+  const activeTickRatio = () =>
+    Number(
+      document
+        .querySelector<HTMLElement>('[data-mindfs-session-search-tick="1"][data-active="1"]')
+        ?.getAttribute("data-ratio") || "-1",
+    );
+  const firstTickRatio = activeTickRatio();
+  // Jump to last match via Shift+Enter -> active scrollbar tick should move well below the first tick
+  pressKey(horizInput, "Enter", { shiftKey: true });
+  await waitFor(() => countText() === "5/5", `Shift+Enter did not wrap to 5/5 (got "${countText()}")`);
+  await waitFor(
+    () => activeTickRatio() > firstTickRatio + 0.3,
+    `active scrollbar tick did not move down (first=${firstTickRatio}, last=${activeTickRatio()})`,
+  );
+
+  // 3) Clicking on a page position records an anchor; Next/Previous start from that click!
+  // 3a) Click on middle non-matching row (seq 3, between match 2 and match 3) -> Next goes to 3/5
+  const midRow = document.querySelector<HTMLElement>('[data-session-seq="3"]')!;
+  assert(!!midRow, "missing middle row seq=3");
+  midRow.scrollIntoView({ block: "center" });
+  await settle(80);
+  const midRect = midRow.getBoundingClientRect();
+  midRow.dispatchEvent(
+    new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: midRect.left + midRect.width / 2,
+      clientY: midRect.top + midRect.height / 2,
+    }),
+  );
+  await settle(40);
+  // Active match must NOT jump on click alone
+  assert(countText() === "5/5", `clicking row should not jump immediately (got "${countText()}")`);
+  pressKey(horizInput, "Enter");
+  await waitFor(() => countText() === "3/5", `Next after clicking seq=3 should jump to 3/5 (got "${countText()}")`);
+  // Subsequent Enter advances normally from 3/5 -> 4/5
+  pressKey(horizInput, "Enter");
+  await waitFor(() => countText() === "4/5", `second Next should advance to 4/5 (got "${countText()}")`);
+
+  // 3b) Click on seq=3 again, then press Previous -> jumps to 2/5 (last match before seq=3)
+  midRow.scrollIntoView({ block: "center" });
+  await settle(80);
+  const midRect2 = midRow.getBoundingClientRect();
+  midRow.dispatchEvent(
+    new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: midRect2.left + midRect2.width / 2,
+      clientY: midRect2.top + midRect2.height / 2,
+    }),
+  );
+  await settle(40);
+  pressKey(horizInput, "Enter", { shiftKey: true });
+  await waitFor(() => countText() === "2/5", `Previous after clicking seq=3 should jump to 2/5 (got "${countText()}")`);
+
+  // 3c) Click inside multi-match row (seq=4) on the middle sentence between match 3 (first_hit) and match 4 (second_hit)
+  const multiRow = document.querySelector<HTMLElement>('[data-session-seq="4"]')!;
+  assert(!!multiRow, "missing multi-match row seq=4");
+  const clickPara = [...multiRow.querySelectorAll<HTMLElement>("p")].find((p) =>
+    (p.textContent || "").includes("Click target middle sentence"),
+  )!;
+  assert(!!clickPara, "missing middle sentence paragraph in seq=4");
+  clickPara.scrollIntoView({ block: "center" });
+  await settle(80);
+  const paraRect = clickPara.getBoundingClientRect();
+  clickPara.dispatchEvent(
+    new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: paraRect.left + 20,
+      clientY: paraRect.top + paraRect.height / 2,
+    }),
+  );
+  await settle(40);
+  pressKey(horizInput, "Enter");
+  await waitFor(
+    () => countText() === "4/5",
+    `Next after clicking middle of seq=4 should jump to 4/5 (got "${countText()}")`,
+  );
+
+  // Click middle of seq=4 again and press Previous -> jumps to 3/5 (first_hit inside seq=4)
+  clickPara.scrollIntoView({ block: "center" });
+  await settle(80);
+  const paraRect2 = clickPara.getBoundingClientRect();
+  clickPara.dispatchEvent(
+    new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: paraRect2.left + 20,
+      clientY: paraRect2.top + paraRect2.height / 2,
+    }),
+  );
+  await settle(40);
+  pressKey(horizInput, "Enter", { shiftKey: true });
+  await waitFor(
+    () => countText() === "3/5",
+    `Previous after clicking middle of seq=4 should jump to 3/5 (got "${countText()}")`,
+  );
+
+  // Closing search hides the scrollbar marker strip
+  pressKey(horizInput, "Escape");
+  await waitFor(
+    () => !document.querySelector('[data-mindfs-session-search-scrollbar="1"]'),
+    "scrollbar marker strip should hide when search closes",
+  );
   return { passed: true };
 }});
 
