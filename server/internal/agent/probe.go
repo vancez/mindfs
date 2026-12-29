@@ -55,7 +55,7 @@ type Status struct {
 const (
 	probeSessionTimeout     = 45 * time.Second
 	probeInteractionTimeout = 3 * time.Minute
-	probeModelListTimeout   = 30 * time.Second
+	probeModelListTimeout   = 45 * time.Second
 	probeCommandListTimeout = 30 * time.Second
 	probeCommandWaitTimeout = 500 * time.Millisecond
 	probeRotateAfterCount   = 100

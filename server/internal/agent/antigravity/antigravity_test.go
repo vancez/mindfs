@@ -1282,6 +1282,60 @@ func TestModelCatalogRefreshReportsAuthNotReady(t *testing.T) {
 	}
 }
 
+func TestModelCatalogRefreshBackoffCoversStartupFailureWindow(t *testing.T) {
+	var total time.Duration
+	for _, d := range modelRefreshBackoff {
+		total += d
+	}
+	if total < 12*time.Second {
+		t.Fatalf("modelRefreshBackoff total = %v, want >= 12s to outlast upstream failure cache", total)
+	}
+
+	oldBackoff := modelRefreshBackoff
+	modelRefreshBackoff = []time.Duration{0, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { modelRefreshBackoff = oldBackoff }()
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetAuthStatus":
+			_, _ = w.Write([]byte(`{"authResult":{"hasValidAuth":true}}`))
+		case "GetAvailableModels":
+			if calls.Add(1) < 6 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"code":"internal","message":"failed to get load code assist response"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"response": {
+					"defaultAgentModelId": "gemini-4-neon-high",
+					"agentModelSorts": [{"groups": [{"modelIds": ["gemini-4-neon-high"]}]}],
+					"models": {
+						"gemini-4-neon-high": {"displayName":"Gemini 4 Neon (High)","model":"MODEL_PLACEHOLDER_M532","modelProvider":"GOOGLE","recommended":true}
+					}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cat := newModelCatalog()
+	if err := cat.ensureFresh(context.Background(), NewClient(srv.URL, "tok")); err != nil {
+		t.Fatalf("ensureFresh failed on late recovery: %v", err)
+	}
+	if got := calls.Load(); got != 6 {
+		t.Fatalf("GetAvailableModels calls = %d, want 6", got)
+	}
+	list := cat.toModelList("")
+	if len(list.Models) != 1 || list.Models[0].ID != "gemini-4-neon-high" {
+		t.Fatalf("unexpected model list after retry recovery: %#v", list.Models)
+	}
+}
+
 func TestClientGetAuthStatusUnauthenticatedCode(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

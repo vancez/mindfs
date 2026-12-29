@@ -25,9 +25,21 @@ const (
 // modelAuthWaitBudget bounds how long a model refresh waits for a freshly
 // spawned `agy acp` host to finish OAuth. Cold starts typically take 1.5-5s,
 // occasionally up to ~17s when the OAuth token also needs a network refresh.
+// modelRefreshBackoff spans ~16s so retries outlast agy's ~10s negative cache
+// on transient startup network failures (e.g. proxy not yet ready).
 var (
 	modelAuthPollInterval = 200 * time.Millisecond
 	modelAuthWaitBudget   = 20 * time.Second
+	modelRefreshBackoff   = []time.Duration{
+		0,
+		300 * time.Millisecond,
+		600 * time.Millisecond,
+		1200 * time.Millisecond,
+		2000 * time.Millisecond,
+		3000 * time.Millisecond,
+		4000 * time.Millisecond,
+		5000 * time.Millisecond,
+	}
 )
 
 // flexInt64 unmarshals JSON numbers that may arrive either as numbers or strings (proto3 int64).
@@ -261,9 +273,13 @@ func (c *modelCatalog) refresh(ctx context.Context, client *Client) error {
 		return err
 	}
 	var lastErr error
-	// Auth is valid here; these retries only cover the short gap until the
-	// server starts serving the model list.
-	backoff := []time.Duration{0, 300 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 2000 * time.Millisecond}
+	// Auth is valid here; these retries cover both the short gap until the
+	// server starts serving the model list and agy's ~10s failure cache window
+	// after a transient startup network error.
+	backoff := modelRefreshBackoff
+	if len(backoff) == 0 {
+		backoff = []time.Duration{0}
+	}
 	for attempt, delay := range backoff {
 		if delay > 0 {
 			timer := time.NewTimer(delay)
