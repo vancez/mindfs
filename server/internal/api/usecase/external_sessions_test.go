@@ -726,3 +726,74 @@ func TestSyncImportedSubagentSessionsSkipsLiveChildMidTurnImports(t *testing.T) 
 		t.Fatalf("final live child exchanges = %#v", latest.Exchanges)
 	}
 }
+
+func TestImportExternalSessionPersistsImportedThoughtsOnSubagents(t *testing.T) {
+	ctx := context.Background()
+	root := fs.NewRootInfo("root", "Root", t.TempDir())
+	manager := session.NewManager(root)
+	importer := &syncDeltaTestImporter{
+		exchanges: []agenttypes.ImportedExchange{
+			{Role: "user", Content: "delegate"},
+			{Role: "agent", Content: "finished"},
+		},
+		subagents: []agenttypes.ImportedSubagentSession{{
+			AgentSessionID:   "claude-subagent:child-1",
+			ParentToolCallID: "tool-agent-1",
+			Title:            "Explore",
+			Exchanges: []agenttypes.ImportedExchange{
+				{Role: "user", Content: "inspect"},
+				{
+					Role:    "agent",
+					Content: "found it",
+					Aux: []agenttypes.ImportedExchangeAux{
+						{Line: 0, Thought: "Check the importer first."},
+						{
+							Line: 0,
+							ToolCall: &agenttypes.ToolCall{
+								CallID: "exec-1",
+								Title:  "ls",
+								Status: "complete",
+								Kind:   agenttypes.ToolKindExecute,
+							},
+						},
+					},
+				},
+			},
+		}},
+	}
+	svc := &Service{Registry: &syncDeltaTestRegistry{
+		root:     root,
+		manager:  manager,
+		importer: importer,
+	}}
+	out, err := svc.ImportExternalSession(ctx, ImportExternalSessionInput{
+		RootID:         root.ID,
+		Agent:          "claude",
+		AgentSessionID: "parent-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	children, err := manager.List(ctx, session.ListOptions{ParentSessionKey: out.SessionKey})
+	if err != nil || len(children) != 1 {
+		t.Fatalf("children = %#v err=%v, want 1", children, err)
+	}
+	loaded, err := manager.Get(ctx, children[0].Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, children[0].Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auxItems := auxBySeq[loaded.Exchanges[1].Seq]
+	if len(auxItems) != 2 {
+		t.Fatalf("aux items = %#v, want 2", auxItems)
+	}
+	if auxItems[0].Thought != "Check the importer first." || auxItems[0].ThoughtID == "" || auxItems[0].Line != 0 {
+		t.Fatalf("aux[0] = %#v, want imported thought", auxItems[0])
+	}
+	if auxItems[1].ToolCall == nil || auxItems[1].ToolCall.CallID != "exec-1" {
+		t.Fatalf("aux[1] = %#v, want execute tool call", auxItems[1])
+	}
+}

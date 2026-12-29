@@ -606,6 +606,21 @@ func appendImportedExchange(
 	}
 	seq := session.MaxExchangeSeq(target.Exchanges)
 	for _, importedAux := range exchange.Aux {
+		if strings.TrimSpace(importedAux.Thought) != "" {
+			thoughtID := strings.TrimSpace(importedAux.ThoughtID)
+			if thoughtID == "" {
+				thoughtID = "thought-" + randomHex(8)
+			}
+			if err := manager.AddExchangeAux(ctx, target.Key, session.ExchangeAux{
+				Seq:       seq,
+				Line:      importedAux.Line,
+				Thought:   importedAux.Thought,
+				ThoughtID: thoughtID,
+			}); err != nil {
+				return false, err
+			}
+			continue
+		}
 		if importedAux.Plan != nil {
 			plan := *importedAux.Plan
 			if err := manager.AddExchangeAux(ctx, target.Key, session.ExchangeAux{

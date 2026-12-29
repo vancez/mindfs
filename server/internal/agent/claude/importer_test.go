@@ -265,3 +265,51 @@ func TestClaudeRelationsParserPreservesOriginalParentToolCallOnResume(t *testing
 		t.Fatalf("Title = %q, want Initial research", rel.Title)
 	}
 }
+
+func TestReadClaudeImportedSubagentsIncludesThinkingAux(t *testing.T) {
+	dir := t.TempDir()
+	parentPath := filepath.Join(dir, "parent.jsonl")
+	parent := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool-agent-1","name":"Agent","input":{"description":"Inspect importer","subagent_type":"Explore","model":"sonnet"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-agent-1","content":"done"}]},"toolUseResult":{"agentId":"child-think","agentType":"Explore"}}
+`
+	if err := os.WriteFile(parentPath, []byte(parent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subagentDir := filepath.Join(dir, "parent", "subagents")
+	if err := os.MkdirAll(subagentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	child := `{"type":"user","agentId":"child-think","timestamp":"2026-07-28T01:00:00Z","message":{"content":"inspect"}}
+{"type":"assistant","agentId":"child-think","timestamp":"2026-07-28T01:00:01Z","message":{"content":[{"type":"thinking","thinking":"Check files first.","signature":"sig-1"}]}}
+{"type":"assistant","agentId":"child-think","timestamp":"2026-07-28T01:00:02Z","message":{"content":[{"type":"tool_use","id":"bash-1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","agentId":"child-think","timestamp":"2026-07-28T01:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"bash-1","content":"ok"}]}}
+{"type":"assistant","agentId":"child-think","timestamp":"2026-07-28T01:00:04Z","message":{"content":[{"type":"thinking","thinking":"Now summarize the finding."}]}}
+{"type":"assistant","agentId":"child-think","timestamp":"2026-07-28T01:00:05Z","message":{"content":[{"type":"text","text":"found it"}]}}
+`
+	if err := os.WriteFile(filepath.Join(subagentDir, "agent-child-think.jsonl"), []byte(child), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	items, err := readClaudeImportedSubagents(parentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || len(items[0].Exchanges) != 2 {
+		t.Fatalf("subagents = %#v", items)
+	}
+	agentEx := items[0].Exchanges[1]
+	if agentEx.Content != "found it" {
+		t.Fatalf("agent content = %q, want found it", agentEx.Content)
+	}
+	if len(agentEx.Aux) != 3 {
+		t.Fatalf("len(aux) = %d, want 3: %#v", len(agentEx.Aux), agentEx.Aux)
+	}
+	if agentEx.Aux[0].Thought != "Check files first." || agentEx.Aux[0].Line != 0 {
+		t.Fatalf("aux[0] = %#v, want first thought at line 0", agentEx.Aux[0])
+	}
+	if agentEx.Aux[1].ToolCall == nil || agentEx.Aux[1].ToolCall.CallID != "bash-1" || agentEx.Aux[1].ToolCall.Status != "complete" {
+		t.Fatalf("aux[1] = %#v, want completed bash tool call", agentEx.Aux[1])
+	}
+	if agentEx.Aux[2].Thought != "Now summarize the finding." || agentEx.Aux[2].Line != 0 {
+		t.Fatalf("aux[2] = %#v, want second thought at line 0", agentEx.Aux[2])
+	}
+}

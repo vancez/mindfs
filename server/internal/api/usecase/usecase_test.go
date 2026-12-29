@@ -4626,3 +4626,98 @@ func TestNormalizeAgentUpdatePathsPreservesDirectResourceURLs(t *testing.T) {
 		t.Fatalf("Meta[path] = %#v, want %q", got, "sub/doc.txt")
 	}
 }
+
+func TestClaudeSubagentRouterPersistsThinkingChunksAndIgnoresEmptyThought(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root", "Root", t.TempDir())
+	manager := session.NewManager(root)
+	parent, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "claude",
+		Name:  "Parent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created []*session.Session
+	var subEvents []agenttypes.Event
+	router := newClaudeSubagentRouter(subagentSessionInput{
+		RootID:    root.ID,
+		Parent:    parent,
+		Agent:     "claude",
+		Model:     "claude-sonnet",
+		Manager:   manager,
+		OnCreated: func(child *session.Session) { created = append(created, child) },
+		OnUpdate:  func(_ string, ev agenttypes.Event) { subEvents = append(subEvents, ev) },
+	})
+
+	router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call_think_0",
+			Title:   "Agent",
+			Status:  "running",
+			Kind:    agenttypes.ToolKindTask,
+			RawType: "tool_use",
+			Meta:    map[string]any{"prompt": "Solve 17*23"},
+		},
+	})
+	// Blank thinking chunk must be consumed without materializing a ghost child.
+	if !router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeThoughtChunk,
+		Data: agenttypes.ThoughtChunk{Content: "   ", ParentToolUseID: "call_think_0"},
+	}) {
+		t.Fatal("empty subagent thought chunk not consumed")
+	}
+	if len(created) != 0 {
+		t.Fatalf("created after blank thought = %d, want 0", len(created))
+	}
+
+	if !router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeThoughtChunk,
+		Data: agenttypes.ThoughtChunk{Content: "17*20=340 and 17*3=51.", ParentToolUseID: "call_think_0"},
+	}) {
+		t.Fatal("subagent thought chunk not consumed")
+	}
+	if !router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageChunk,
+		Data: agenttypes.MessageChunk{Content: "391", ParentToolUseID: "call_think_0"},
+	}) {
+		t.Fatal("subagent text chunk not consumed")
+	}
+	router.Handle(ctx, agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{ParentToolUseID: "call_think_0"},
+	})
+	router.FinishAll()
+
+	if len(created) != 1 {
+		t.Fatalf("created = %d, want 1", len(created))
+	}
+	sawLiveThought := false
+	for _, ev := range subEvents {
+		if ev.Type == agenttypes.EventTypeThoughtChunk {
+			if chunk, ok := ev.Data.(agenttypes.ThoughtChunk); ok && chunk.Content == "17*20=340 and 17*3=51." && chunk.ID != "" {
+				sawLiveThought = true
+			}
+		}
+	}
+	if !sawLiveThought {
+		t.Fatalf("missing live subagent thought chunk in events: %#v", subEvents)
+	}
+	loaded, err := manager.Get(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Exchanges) != 2 || loaded.Exchanges[1].Content != "391" {
+		t.Fatalf("child exchanges = %#v", loaded.Exchanges)
+	}
+	auxBySeq, err := manager.GetExchangeAux(ctx, created[0].Key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auxItems := auxBySeq[loaded.Exchanges[1].Seq]
+	if len(auxItems) != 1 || auxItems[0].Thought != "17*20=340 and 17*3=51." || auxItems[0].ThoughtID == "" {
+		t.Fatalf("persisted child aux = %#v, want thought", auxItems)
+	}
+}

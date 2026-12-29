@@ -3394,6 +3394,11 @@ func (r *claudeSubagentRouter) Handle(ctx context.Context, update agenttypes.Eve
 			return true
 		}
 	}
+	if update.Type == agenttypes.EventTypeThoughtChunk {
+		if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && strings.TrimSpace(chunk.Content) == "" && r.find(ref) == nil {
+			return true
+		}
+	}
 	if strings.TrimSpace(ref.ParentToolUseID) == "" && r.find(ref) == nil {
 		if !r.hasExistingBinding(ctx, ref) {
 			return false

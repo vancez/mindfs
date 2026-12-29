@@ -254,9 +254,11 @@ type ImportedExchange struct {
 // persisted; importers only need to preserve its position within the assistant
 // text and the normalized payload.
 type ImportedExchangeAux struct {
-	Line     int
-	ToolCall *ToolCall
-	Plan     *PlanUpdate
+	Line      int
+	Thought   string
+	ThoughtID string
+	ToolCall  *ToolCall
+	Plan      *PlanUpdate
 }
 
 type ImportedExternalSession struct {

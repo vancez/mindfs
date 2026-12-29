@@ -890,6 +890,17 @@ func extractClaudeToolUseAux(raw any) []agenttypes.ImportedExchangeAux {
 			if text := strings.TrimSpace(asString(item["text"])); text != "" {
 				textParts = append(textParts, text)
 			}
+		case "thinking":
+			thought := strings.TrimSpace(asString(item["thinking"]))
+			if thought == "" {
+				thought = strings.TrimSpace(asString(item["text"]))
+			}
+			if thought != "" {
+				aux = append(aux, agenttypes.ImportedExchangeAux{
+					Line:    importedAssistantLine(strings.Join(textParts, "\n\n")),
+					Thought: thought,
+				})
+			}
 		case "tool_use":
 			callID := strings.TrimSpace(asString(item["id"]))
 			name := strings.TrimSpace(asString(item["name"]))

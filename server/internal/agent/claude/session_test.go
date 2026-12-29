@@ -1917,6 +1917,127 @@ func messageChunkContents(events []types.Event) []string {
 	return chunks
 }
 
+func thoughtChunkEvents(events []types.Event) []types.ThoughtChunk {
+	chunks := make([]types.ThoughtChunk, 0)
+	for _, event := range events {
+		if event.Type != types.EventTypeThoughtChunk {
+			continue
+		}
+		if chunk, ok := event.Data.(types.ThoughtChunk); ok {
+			chunks = append(chunks, chunk)
+		}
+	}
+	return chunks
+}
+
+func TestClaudeSubagentFinalizedThinkingEmittedFromThinkingField(t *testing.T) {
+	var events []types.Event
+	s := &session{
+		sessionID: "claude-session",
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+	// Parent streamed thinking must not suppress a subagent's finalized thinking block.
+	s.sawThinkingDelta = true
+
+	parentID := "tool-agent-1"
+	msg := claudeagent.AssistantMessage{
+		ParentToolUseID: &parentID,
+		SubagentType:    "general-purpose",
+		TaskDescription: "Inspect files",
+	}
+	msg.Message.Content = []claudeagent.ContentBlock{
+		{Type: "thinking", Thinking: "   "},
+		{Type: "thinking", Thinking: "First inspect the repository layout.", Signature: "sig-1"},
+	}
+	s.handleAssistantMessage(msg, s.sawDelta)
+
+	chunks := thoughtChunkEvents(events)
+	if len(chunks) != 1 {
+		t.Fatalf("thought chunks = %#v, want 1", chunks)
+	}
+	if chunks[0].Content != "First inspect the repository layout." ||
+		chunks[0].ParentToolUseID != parentID ||
+		chunks[0].SubagentType != "general-purpose" ||
+		chunks[0].TaskDescription != "Inspect files" {
+		t.Fatalf("thought chunk = %#v", chunks[0])
+	}
+}
+
+func TestClaudeMainAndSubagentFinalizedThinkingDeduplicatedAfterDelta(t *testing.T) {
+	var events []types.Event
+	s := &session{
+		sessionID: "claude-session",
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+
+	// Main session: streamed thinking delta suppresses its finalized thinking
+	// block, then resets so a subsequent non-streamed finalized block still emits.
+	mainPartial, err := json.Marshal(map[string]any{
+		"type":  "content_block_delta",
+		"delta": map[string]any{"type": "thinking_delta", "thinking": "main streamed thought."},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handlePartialAssistantMessage(mainPartial, subagentMeta{})
+	s.flushAllDeltas()
+
+	mainFinal := claudeagent.AssistantMessage{}
+	mainFinal.Message.Content = []claudeagent.ContentBlock{
+		{Type: "thinking", Thinking: "main streamed thought."},
+	}
+	s.handleAssistantMessage(mainFinal, s.sawDelta)
+
+	mainSecondFinal := claudeagent.AssistantMessage{}
+	mainSecondFinal.Message.Content = []claudeagent.ContentBlock{
+		{Type: "thinking", Thinking: "main second thought."},
+	}
+	s.handleAssistantMessage(mainSecondFinal, s.sawDelta)
+
+	// Subagent: streamed thinking delta suppresses its finalized thinking block,
+	// then resets so a later finalized block without deltas is still emitted.
+	parentID := "tool-sub-1"
+	subPartial, err := json.Marshal(map[string]any{
+		"type":  "content_block_delta",
+		"delta": map[string]any{"type": "thinking_delta", "thinking": "sub streamed thought."},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handlePartialAssistantMessage(subPartial, subagentMeta{ParentToolUseID: parentID})
+
+	subFinal := claudeagent.AssistantMessage{ParentToolUseID: &parentID}
+	subFinal.Message.Content = []claudeagent.ContentBlock{
+		{Type: "thinking", Thinking: "sub streamed thought."},
+	}
+	s.handleAssistantMessage(subFinal, s.sawDelta)
+
+	subSecondFinal := claudeagent.AssistantMessage{ParentToolUseID: &parentID}
+	subSecondFinal.Message.Content = []claudeagent.ContentBlock{
+		{Type: "thinking", Thinking: "sub second thought."},
+	}
+	s.handleAssistantMessage(subSecondFinal, s.sawDelta)
+
+	chunks := thoughtChunkEvents(events)
+	want := []struct {
+		content string
+		parent  string
+	}{
+		{"main streamed thought.", ""},
+		{"main second thought.", ""},
+		{"sub streamed thought.", parentID},
+		{"sub second thought.", parentID},
+	}
+	if len(chunks) != len(want) {
+		t.Fatalf("thought chunks = %#v, want %d items", chunks, len(want))
+	}
+	for i, w := range want {
+		if chunks[i].Content != w.content || chunks[i].ParentToolUseID != w.parent {
+			t.Fatalf("thought[%d] = %#v, want content=%q parent=%q", i, chunks[i], w.content, w.parent)
+		}
+	}
+}
+
 func TestTaskListToolResultsEmitFullSnapshots(t *testing.T) {
 	var events []types.Event
 	s := &session{

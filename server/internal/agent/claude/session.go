@@ -252,8 +252,9 @@ type session struct {
 
 	agentDebugLog *logs.AgentLogger
 
-	sawDelta       bool
-	sawMessageText bool
+	sawDelta         bool
+	sawThinkingDelta bool
+	sawMessageText   bool
 	// outOfTurnActive tracks whether the stream consumer emitted content
 	// outside a user turn so an unexpected stream EOF can close the
 	// continuation cleanly instead of leaving an observer hanging.
@@ -263,6 +264,8 @@ type session struct {
 	// reflects only the parent turn, so finalized subagent text needs its own
 	// per-ref marker to avoid being emitted twice.
 	sawSubagentText map[string]bool
+	// sawSubagentThinking mirrors sawSubagentText for streamed thinking deltas.
+	sawSubagentThinking map[string]bool
 	// subagentUsage accumulates each subagent's prompt/context size and output
 	// tokens, keyed by parent tool use id. Only the stream consumer goroutine
 	// touches this map.
@@ -834,7 +837,9 @@ func (s *session) consumeMessages() {
 	//
 	// This function normalizes them into our internal session event stream.
 	s.sawDelta = false
+	s.sawThinkingDelta = false
 	s.sawSubagentText = nil
+	s.sawSubagentThinking = nil
 	s.pendingText.Reset()
 	s.pendingThinking.Reset()
 	for msg := range s.stream.Messages() {
@@ -978,7 +983,9 @@ func (s *session) handleResultMessage(m claudeagent.ResultMessage, raw []byte) {
 // resetTurnOutputState clears per-turn streaming markers at a result boundary.
 func (s *session) resetTurnOutputState() {
 	s.sawDelta = false
+	s.sawThinkingDelta = false
 	s.sawSubagentText = nil
+	s.sawSubagentThinking = nil
 	s.sawMessageText = false
 	s.setOutOfTurnActive(false)
 }
@@ -1013,6 +1020,7 @@ func (s *session) handlePartialAssistantMessage(rawEvent json.RawMessage, meta s
 	if meta.hasSubagentRef() {
 		s.flushAllDeltas()
 		if thinkingDelta != "" {
+			s.markSubagentThinkingDelta(meta)
 			s.emitThoughtChunkWithMeta(thinkingDelta, meta)
 		}
 		if textDelta != "" {
@@ -1393,6 +1401,7 @@ func (s *session) flushDelta(kind deltaType) {
 	delta := pending.String()
 	pending.Reset()
 	if kind == deltaTypeThinking {
+		s.sawThinkingDelta = true
 		s.emitThoughtChunk(delta)
 		return
 	}
@@ -1417,6 +1426,9 @@ func (s *session) emitThoughtChunk(content string) {
 }
 
 func (s *session) emitThoughtChunkWithMeta(content string, meta subagentMeta) {
+	if content == "" {
+		return
+	}
 	s.emit(types.Event{
 		Type:      types.EventTypeThoughtChunk,
 		SessionID: s.SessionID(),
@@ -1433,6 +1445,7 @@ func (s *session) emitThoughtChunkWithMeta(content string, meta subagentMeta) {
 func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDelta bool) {
 	meta := s.enrichSubagentMeta(subagentMetaFromAssistant(msg))
 	sawFinalizedText := false
+	sawFinalizedThinking := false
 	for _, block := range msg.Message.Content {
 		switch block.Type {
 		case "text":
@@ -1449,7 +1462,25 @@ func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDe
 			}
 			s.emitMessageChunkWithMeta(block.Text, meta)
 		case "thinking":
-			s.emitThoughtChunkWithMeta(block.Text, meta)
+			sawFinalizedThinking = true
+			thinking := block.Thinking
+			if thinking == "" {
+				thinking = block.Text
+			}
+			if strings.TrimSpace(thinking) == "" {
+				continue
+			}
+			// If thinking was already streamed via partial deltas, skip the
+			// duplicated finalized thinking block. Subagent turns stream
+			// independently from the parent, so they use their own per-ref marker.
+			if meta.hasSubagentRef() {
+				if s.subagentThinkingStreamed(meta) {
+					continue
+				}
+			} else if s.sawThinkingDelta {
+				continue
+			}
+			s.emitThoughtChunkWithMeta(thinking, meta)
 		case "tool_use":
 			// tool_use is the structured tool invocation request. Its completion
 			// arrives later as UserMessage + ToolUseResult.
@@ -1505,6 +1536,13 @@ func (s *session) handleAssistantMessage(msg claudeagent.AssistantMessage, sawDe
 	}
 	if sawFinalizedText && meta.hasSubagentRef() {
 		s.clearSubagentTextDelta(meta)
+	}
+	if sawFinalizedThinking {
+		if meta.hasSubagentRef() {
+			s.clearSubagentThinkingDelta(meta)
+		} else {
+			s.sawThinkingDelta = false
+		}
 	}
 }
 
@@ -2600,6 +2638,33 @@ func (s *session) clearSubagentTextDelta(meta subagentMeta) {
 	key := meta.refKey()
 	if key != "" {
 		delete(s.sawSubagentText, key)
+	}
+}
+
+// markSubagentThinkingDelta records that this subagent already streamed
+// thinking deltas, so its finalized assistant thinking block is not duplicated.
+func (s *session) markSubagentThinkingDelta(meta subagentMeta) {
+	key := meta.refKey()
+	if key == "" {
+		return
+	}
+	if s.sawSubagentThinking == nil {
+		s.sawSubagentThinking = make(map[string]bool)
+	}
+	s.sawSubagentThinking[key] = true
+}
+
+func (s *session) subagentThinkingStreamed(meta subagentMeta) bool {
+	key := meta.refKey()
+	return key != "" && s.sawSubagentThinking[key]
+}
+
+// clearSubagentThinkingDelta ends the current message's thinking marker so a
+// later finalized assistant thinking block without streamed deltas is emitted.
+func (s *session) clearSubagentThinkingDelta(meta subagentMeta) {
+	key := meta.refKey()
+	if key != "" {
+		delete(s.sawSubagentThinking, key)
 	}
 }
 
