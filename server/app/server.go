@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -77,7 +78,13 @@ func EnsureE2EEConfig(enabled bool) (E2EEEnsureResult, error) {
 }
 
 // Start boots the HTTP/WS server.
-func Start(ctx context.Context, addr string, opts StartOptions) error {
+func Start(ctx context.Context, addr string, opts StartOptions) (retErr error) {
+	startTime := time.Now()
+	defer func() {
+		if retErr != nil && !errors.Is(retErr, http.ErrServerClosed) {
+			log.Printf("[startup] start.error addr=%s elapsed=%s err=%v", addr, time.Since(startTime).Round(time.Millisecond), retErr)
+		}
+	}()
 	registry, err := fs.NewDefaultRegistry()
 	if err != nil {
 		return err
@@ -89,7 +96,6 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 	if prefsErr != nil {
 		log.Printf("[preferences] init.error err=%v", prefsErr)
 	}
-	autoAddExternalProjectRoots(registry, prefs)
 	startExternalProjectDiscoveryLoop(ctx, registry, prefs)
 
 	agentConfig, err := agent.LoadConfigWithExtra(opts.AgentConfigPath)
@@ -231,6 +237,7 @@ func Start(ctx context.Context, addr string, opts StartOptions) error {
 		services.E2EE.StartCleanup(ctx.Done())
 	}
 
+	log.Printf("[startup] listening addr=%s tls=%v e2ee=%v elapsed=%s", addr, opts.UseTLS, opts.E2EEConfig.Enabled, time.Since(startTime).Round(time.Millisecond))
 	if opts.UseTLS {
 		return server.ServeTLS(listener, opts.CertFile, opts.KeyFile)
 	}
@@ -387,6 +394,9 @@ func startExternalProjectDiscoveryLoop(ctx context.Context, registry *fs.Registr
 	ticker := time.NewTicker(externalProjectDiscoveryInterval)
 	go func() {
 		defer ticker.Stop()
+		if ctx.Err() == nil {
+			autoAddExternalProjectRoots(registry, prefs)
+		}
 		for {
 			select {
 			case <-ctx.Done():

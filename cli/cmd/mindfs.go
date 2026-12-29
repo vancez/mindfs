@@ -35,6 +35,7 @@ const (
 	internalRestartEnvKey = "MINDFS_INTERNAL_RESTART"
 	maxLogSizeBytes       = 10 * 1024 * 1024
 	maxLogBackups         = 3
+	serverStartupTimeout  = 15 * time.Second
 )
 
 func main() {
@@ -365,7 +366,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err.Error())
 			os.Exit(1)
 		}
-		if err := waitForServer(*addr, *tlsFlag, 8*time.Second); err != nil {
+		if err := waitForServer(*addr, *tlsFlag, serverStartupTimeout); err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			os.Exit(1)
 		}
@@ -426,9 +427,16 @@ func main() {
 			KeyFile:         resolvedKey,
 		})
 	}()
-	if err := waitForServer(*addr, *tlsFlag, 8*time.Second); err != nil {
+	if err := waitForServerOrError(*addr, *tlsFlag, serverStartupTimeout, errCh); err != nil {
 		cancel()
-		fmt.Fprintln(os.Stderr, err.Error())
+		log.Printf("[startup] failed addr=%s tls=%v e2ee=%v err=%v", *addr, *tlsFlag, *e2eeFlag, err)
+		select {
+		case startErr := <-errCh:
+			if startErr != nil && !errors.Is(startErr, context.Canceled) && !errors.Is(startErr, http.ErrServerClosed) {
+				log.Printf("[startup] app.Start returned err=%v", startErr)
+			}
+		case <-time.After(500 * time.Millisecond):
+		}
 		os.Exit(1)
 	}
 	rootID := ""
@@ -465,7 +473,7 @@ func main() {
 
 	runErr := waitForForegroundAppExit(ctx, errCh)
 	if runErr != nil && !errors.Is(runErr, http.ErrServerClosed) {
-		fmt.Fprintln(os.Stderr, runErr.Error())
+		log.Printf("[startup] server exited with error addr=%s err=%v", *addr, runErr)
 		os.Exit(1)
 	}
 }
@@ -1296,12 +1304,39 @@ func addrToURL(addr, path string, useTLS bool) string {
 }
 
 func waitForServer(addr string, useTLS bool, timeout time.Duration) error {
+	return waitForServerOrError(addr, useTLS, timeout, nil)
+}
+
+func waitForServerOrError(addr string, useTLS bool, timeout time.Duration, errCh <-chan error) error {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return fmt.Errorf("server exited before becoming ready on %s: %w", addr, err)
+			}
+			return fmt.Errorf("server exited before becoming ready on %s", addr)
+		default:
+		}
 		if serverRunning(addr, useTLS) {
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		sleep := 100 * time.Millisecond
+		if remaining < sleep {
+			sleep = remaining
+		}
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return fmt.Errorf("server exited before becoming ready on %s: %w", addr, err)
+			}
+			return fmt.Errorf("server exited before becoming ready on %s", addr)
+		case <-time.After(sleep):
+		}
 	}
 	return fmt.Errorf("server did not become ready on %s within %s", addr, timeout)
 }

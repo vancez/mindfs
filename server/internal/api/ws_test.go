@@ -1217,6 +1217,110 @@ func TestE2EEOpenRequiresCurrentProtocolVersion(t *testing.T) {
 	}
 }
 
+func TestHandleE2EEOpenRateLimitsPerIPOnlyOnAuthFailure(t *testing.T) {
+	const secret = "test-secret"
+	const nodeID = "node"
+	_, clientPub, err := e2ee.GenerateECDHKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientNonce := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	validProof := e2ee.BuildOpenProof(secret, nodeID, clientPub, clientNonce, e2ee.ProtocolVersion)
+
+	manager := e2ee.NewManager(e2ee.Config{Enabled: true, NodeID: nodeID, PairingSecret: secret})
+	handler := &HTTPHandler{AppContext: &AppContext{E2EE: manager}}
+
+	sendOpen := func(clientID, remoteAddr, proof string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"client_id":     clientID,
+			"node_id":       nodeID,
+			"client_eph_pk": clientPub,
+			"client_nonce":  clientNonce,
+			"proof":         proof,
+			"proto_version": e2ee.ProtocolVersion,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/e2ee/open", bytes.NewReader(body))
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		handler.handleE2EEOpen(rec, req)
+		return rec
+	}
+
+	// Multiple valid opens from the same IP and different IPs within 3s must all succeed.
+	for _, tc := range []struct {
+		clientID string
+		remote   string
+	}{
+		{"web-1", "192.168.0.50:50001"},
+		{"web-2", "192.168.0.50:50002"},
+		{"web-3", "192.168.0.102:50003"},
+	} {
+		rec := sendOpen(tc.clientID, tc.remote, validProof)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid open %s (%s) status = %d, body = %s", tc.clientID, tc.remote, rec.Code, rec.Body.String())
+		}
+	}
+
+	// A failed proof from IP A should rate-limit IP A, but NOT block IP B.
+	rec := sendOpen("bad-a", "192.168.0.10:40001", "wrong-proof")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bad proof status = %d, want 403", rec.Code)
+	}
+	rec = sendOpen("retry-a", "192.168.0.10:40002", validProof)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "e2ee_rate_limited") {
+		t.Fatalf("rate-limited IP A status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 response")
+	}
+
+	rec = sendOpen("good-b", "192.168.0.20:40001", validProof)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unrelated IP B status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPairingLimiterPerIPCooldownAndConcurrency(t *testing.T) {
+	var l pairingLimiter
+	now := time.Unix(1_700_000_000, 0)
+
+	// Concurrency cap still applies globally.
+	for i := 0; i < pairingMaxInFlight; i++ {
+		if ok, _ := l.begin("10.0.0.1", now); !ok {
+			t.Fatalf("slot %d rejected unexpectedly", i)
+		}
+	}
+	if ok, delay := l.begin("10.0.0.2", now); ok || delay < time.Second {
+		t.Fatalf("expected global in-flight cap, got ok=%v delay=%v", ok, delay)
+	}
+	for i := 0; i < pairingMaxInFlight; i++ {
+		l.finish("10.0.0.1", false, now)
+	}
+
+	// Auth failure sets per-IP cooldown that expires after pairingInterval.
+	if ok, _ := l.begin("10.0.0.1", now); !ok {
+		t.Fatal("expected begin to succeed")
+	}
+	l.finish("10.0.0.1", true, now)
+
+	if ok, delay := l.begin("10.0.0.1", now.Add(time.Second)); ok || delay != 2*time.Second {
+		t.Fatalf("expected 2s remaining cooldown, got ok=%v delay=%v", ok, delay)
+	}
+	if ok, _ := l.begin("10.0.0.2", now.Add(time.Second)); !ok {
+		t.Fatal("different IP should not be blocked")
+	}
+	l.finish("10.0.0.2", false, now.Add(time.Second))
+
+	if ok, _ := l.begin("10.0.0.1", now.Add(pairingInterval)); !ok {
+		t.Fatal("expected IP to be unblocked after pairingInterval")
+	}
+	l.finish("10.0.0.1", false, now.Add(pairingInterval))
+}
+
 func TestWSServeHTTPRejectsFrameReplayedAcrossConnections(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	manager := e2ee.NewManager(e2ee.Config{Enabled: true, NodeID: "node", PairingSecret: "secret"})

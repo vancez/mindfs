@@ -143,3 +143,18 @@ func TestApplyStartupConfigRemoteAgents(t *testing.T) {
 		t.Fatal("explicit gzip-static flag should override startup config")
 	}
 }
+
+func TestWaitForServerOrErrorReturnsEarlyOnStartFailure(t *testing.T) {
+	errCh := make(chan error, 1)
+	want := errors.New("listen tcp 0.0.0.0:7331: bind: address already in use")
+	errCh <- want
+
+	start := time.Now()
+	err := waitForServerOrError("127.0.0.1:1", false, 5*time.Second, errCh)
+	if !errors.Is(err, want) {
+		t.Fatalf("err = %v, want wrapped %v", err, want)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("waitForServerOrError took %v, expected immediate return on errCh", elapsed)
+	}
+}

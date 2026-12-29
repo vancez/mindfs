@@ -94,6 +94,7 @@ const (
 	requestProofMaxSkew   = 5 * time.Minute
 	pairingInterval       = 3 * time.Second
 	pairingMaxInFlight    = 4
+	pairingMaxTrackedIPs  = 1024
 	pairingRequestTimeout = 10 * time.Second
 )
 
@@ -3092,33 +3093,93 @@ func (h *HTTPHandler) handleRelayTips(w http.ResponseWriter, _ *http.Request) {
 	respondJSON(w, http.StatusOK, h.AppContext.GetRelayTipsService().Get())
 }
 
-// pairingLimiter bounds work per handler, without retaining client identities or
-// authentication failures. Admitted requests are spaced at least three seconds apart.
+// pairingLimiter bounds concurrent E2EE open requests globally and applies a
+// per-IP cooldown after authentication failures so legitimate multi-device
+// reconnects or page refreshes do not rate-limit each other.
 type pairingLimiter struct {
-	mu       sync.Mutex
-	next     time.Time
-	inFlight int
+	mu           sync.Mutex
+	blockedUntil map[string]time.Time
+	inFlight     int
 }
 
-func (l *pairingLimiter) begin(now time.Time) (bool, time.Duration) {
+func pairingClientIP(r *http.Request) string {
+	if r == nil {
+		return "unknown"
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if remote == "" {
+		return "unknown"
+	}
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		host = strings.TrimSpace(host)
+		if host != "" {
+			return host
+		}
+	}
+	return remote
+}
+
+func (l *pairingLimiter) begin(clientIP string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delay := max(0, l.next.Sub(now))
+	if clientIP == "" {
+		clientIP = "unknown"
+	}
+	var delay time.Duration
+	if until, ok := l.blockedUntil[clientIP]; ok {
+		if until.After(now) {
+			delay = until.Sub(now)
+		} else {
+			delete(l.blockedUntil, clientIP)
+		}
+	}
 	if l.inFlight >= pairingMaxInFlight {
 		delay = max(delay, time.Second)
 	}
 	if delay > 0 {
 		return false, delay
 	}
-	l.next = now.Add(pairingInterval)
 	l.inFlight++
 	return true, 0
 }
 
-func (l *pairingLimiter) finish() {
+func (l *pairingLimiter) finish(clientIP string, authFailed bool, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.inFlight--
+	if l.inFlight > 0 {
+		l.inFlight--
+	}
+	if clientIP == "" {
+		clientIP = "unknown"
+	}
+	if !authFailed {
+		delete(l.blockedUntil, clientIP)
+		return
+	}
+	if l.blockedUntil == nil {
+		l.blockedUntil = make(map[string]time.Time)
+	}
+	if len(l.blockedUntil) >= pairingMaxTrackedIPs {
+		for ip, until := range l.blockedUntil {
+			if !until.After(now) {
+				delete(l.blockedUntil, ip)
+			}
+		}
+		if len(l.blockedUntil) >= pairingMaxTrackedIPs {
+			var oldestIP string
+			var oldestUntil time.Time
+			for ip, until := range l.blockedUntil {
+				if oldestIP == "" || until.Before(oldestUntil) {
+					oldestIP = ip
+					oldestUntil = until
+				}
+			}
+			if oldestIP != "" {
+				delete(l.blockedUntil, oldestIP)
+			}
+		}
+	}
+	l.blockedUntil[clientIP] = now.Add(pairingInterval)
 }
 
 func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
@@ -3131,8 +3192,10 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, errServiceUnavailable("e2ee_required"))
 		return
 	}
-	if allowed, delay := h.pairingLimiter.begin(time.Now()); !allowed {
+	clientIP := pairingClientIP(r)
+	if allowed, delay := h.pairingLimiter.begin(clientIP, time.Now()); !allowed {
 		seconds := max(1, int((delay+time.Second-1)/time.Second))
+		log.Printf("[e2ee] open.rate_limited ip=%s remote=%s retry_after=%ds", clientIP, r.RemoteAddr, seconds)
 		w.Header().Set("Retry-After", strconv.Itoa(seconds))
 		respondJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error":       "e2ee_rate_limited",
@@ -3140,7 +3203,10 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	defer h.pairingLimiter.finish()
+	authFailed := false
+	defer func() {
+		h.pairingLimiter.finish(clientIP, authFailed, time.Now())
+	}()
 	var req struct {
 		ClientID     string `json:"client_id"`
 		NodeID       string `json:"node_id"`
@@ -3150,6 +3216,7 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 		ProtoVersion int    `json:"proto_version"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		log.Printf("[e2ee] open.bad_request ip=%s reason=invalid_payload err=%v", clientIP, err)
 		respondError(w, http.StatusBadRequest, errInvalidRequest("invalid e2ee open payload"))
 		return
 	}
@@ -3159,19 +3226,25 @@ func (h *HTTPHandler) handleE2EEOpen(w http.ResponseWriter, r *http.Request) {
 	req.ClientNonce = strings.TrimSpace(req.ClientNonce)
 	req.Proof = strings.TrimSpace(req.Proof)
 	if req.ClientID == "" || req.NodeID == "" || req.ClientEphPK == "" || req.ClientNonce == "" || req.Proof == "" {
+		log.Printf("[e2ee] open.bad_request ip=%s client=%s reason=missing_fields", clientIP, req.ClientID)
 		respondError(w, http.StatusBadRequest, errInvalidRequest("client_id, node_id, client_eph_pk, client_nonce and proof are required"))
 		return
 	}
 	if req.NodeID != manager.NodeID() {
+		authFailed = true
+		log.Printf("[e2ee] open.rejected ip=%s client=%s reason=node_id_mismatch", clientIP, req.ClientID)
 		respondError(w, http.StatusForbidden, errInvalidRequest("e2ee_proof_invalid"))
 		return
 	}
 	if req.ProtoVersion != e2ee.ProtocolVersion {
+		log.Printf("[e2ee] open.bad_request ip=%s client=%s reason=proto_version_unsupported version=%d", clientIP, req.ClientID, req.ProtoVersion)
 		respondError(w, http.StatusBadRequest, errInvalidRequest("e2ee_proto_version_unsupported"))
 		return
 	}
 	expectedProof := e2ee.BuildOpenProof(manager.PairingSecret(), req.NodeID, req.ClientEphPK, req.ClientNonce, req.ProtoVersion)
 	if !e2ee.VerifyProof(expectedProof, req.Proof) {
+		authFailed = true
+		log.Printf("[e2ee] open.rejected ip=%s client=%s reason=proof_invalid", clientIP, req.ClientID)
 		respondError(w, http.StatusForbidden, errInvalidRequest("e2ee_proof_invalid"))
 		return
 	}

@@ -12,7 +12,39 @@ import {
 import { responseProtectionError } from "./e2eeResponse";
 
 const SECRET_STORAGE_PREFIX = "mindfs.e2ee.secret.";
+const DEFAULT_RATE_LIMIT_RETRY_SECONDS = 3;
+const MAX_RATE_LIMIT_RETRY_SECONDS = 10;
+const RATE_LIMIT_RETRY_JITTER_MS = 150;
+const DEFAULT_MAX_RATE_LIMIT_RETRIES = 3;
 export const E2EE_HEADER = "X-MindFS-E2EE";
+
+class E2EEOpenError extends Error {
+  retryAfterSeconds?: number;
+
+  constructor(code: string, retryAfterSeconds?: number) {
+    super(code);
+    this.name = "E2EEOpenError";
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function parseRetryAfterSeconds(response: Response, payload: { retry_after?: unknown }): number {
+  const fromPayload = Number(payload?.retry_after);
+  if (Number.isFinite(fromPayload) && fromPayload > 0) {
+    return fromPayload;
+  }
+  const fromHeader = Number(response.headers.get("Retry-After"));
+  if (Number.isFinite(fromHeader) && fromHeader > 0) {
+    return fromHeader;
+  }
+  return DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 export const CLIENT_ID_HEADER = "X-MindFS-Client-ID";
 export const PROOF_HEADER = "X-MindFS-Proof";
 export const TS_HEADER = "X-MindFS-TS";
@@ -170,7 +202,7 @@ class E2EEService {
     this.clearSession();
   }
 
-  async ensureSession(): Promise<SessionContext | null> {
+  async ensureSession(options: { maxRateLimitRetries?: number } = {}): Promise<SessionContext | null> {
     if (!this.required) {
       return null;
     }
@@ -185,13 +217,38 @@ class E2EEService {
       this.emit();
       throw new Error("e2ee_secret_missing");
     }
-    this.openingPromise = this.open(secret);
+    const maxRetries = Math.max(0, Math.floor(options.maxRateLimitRetries ?? DEFAULT_MAX_RATE_LIMIT_RETRIES));
+    this.openingPromise = this.openWithRateLimitRetry(secret, maxRetries);
     try {
       this.session = await this.openingPromise;
       this.emit();
       return this.session;
     } finally {
       this.openingPromise = null;
+    }
+  }
+
+  private async openWithRateLimitRetry(secret: string, maxRateLimitRetries: number): Promise<SessionContext> {
+    const expectedNodeId = this.nodeId;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.open(secret);
+      } catch (err) {
+        const isRateLimited =
+          err instanceof Error &&
+          (err.message === "e2ee_rate_limited" || err.message === "e2ee_open_failed_429");
+        if (!isRateLimited || attempt >= maxRateLimitRetries) {
+          throw err;
+        }
+        const retrySeconds = err instanceof E2EEOpenError && err.retryAfterSeconds
+          ? err.retryAfterSeconds
+          : DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+        const clampedSeconds = Math.min(Math.max(retrySeconds, 1), MAX_RATE_LIMIT_RETRY_SECONDS);
+        await sleep(clampedSeconds * 1000 + RATE_LIMIT_RETRY_JITTER_MS);
+        if (!this.required || this.nodeId !== expectedNodeId || this.getSecret() !== secret) {
+          throw err;
+        }
+      }
     }
   }
 
@@ -501,11 +558,15 @@ class E2EEService {
     });
     const payload = (await response.json().catch(() => ({}))) as OpenResponse & {
       error?: string;
+      retry_after?: number;
     };
     if (!response.ok) {
       const code = String(payload?.error || `e2ee_open_failed_${response.status}`);
       this.handleServerError(code);
-      throw new Error(code);
+      if (response.status === 429 || code === "e2ee_rate_limited") {
+        throw new E2EEOpenError("e2ee_rate_limited", parseRetryAfterSeconds(response, payload));
+      }
+      throw new E2EEOpenError(code);
     }
     const nodeEphPK = String(payload.node_eph_pk || "").trim();
     const serverNonce = String(payload.server_nonce || "").trim();

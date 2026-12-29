@@ -109,7 +109,7 @@ class BootstrapService {
     }
     e2eeService.setSecret(trimmed);
     try {
-      await e2eeService.ensureSession();
+      await e2eeService.ensureSession({ maxRateLimitRetries: 1 });
       await this.refreshRelayStatus();
       this.setState({ phase: "ready", error: "" });
       return this.snapshot();
