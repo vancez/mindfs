@@ -37,9 +37,13 @@ func TestSteerUserAuxPersistenceAndCompaction(t *testing.T) {
 			Status:    "sent",
 			Timestamp: ts,
 			Selection: &ExchangeSelection{
-				FilePath:  "server/main.go",
-				StartLine: 10,
-				EndLine:   15,
+				Items: []ExchangeSelectionItem{
+					{
+						FilePath:  "server/main.go",
+						StartLine: 10,
+						EndLine:   15,
+					},
+				},
 			},
 		},
 	}
@@ -74,7 +78,7 @@ func TestSteerUserAuxPersistenceAndCompaction(t *testing.T) {
 	if got.SteerUser.ID != "steer-1" || got.SteerUser.Content != "actually keep it concise" || got.SteerUser.Status != "sent" {
 		t.Fatalf("unexpected SteerUser: %#v", got.SteerUser)
 	}
-	if got.SteerUser.Selection == nil || got.SteerUser.Selection.FilePath != "server/main.go" {
+	if got.SteerUser.Selection == nil || len(got.SteerUser.Selection.Items) != 1 || got.SteerUser.Selection.Items[0].FilePath != "server/main.go" {
 		t.Fatalf("unexpected Selection: %#v", got.SteerUser.Selection)
 	}
 }

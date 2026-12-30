@@ -1,12 +1,8 @@
 import type { AgentStatus } from "./agents";
 
-export type SteerSelectionLike = {
-  file_path?: string;
-  start_line?: number;
-  end_line?: number;
-  line_ranges?: Array<{ start_line: number; end_line: number }>;
-  text?: string;
-};
+import type { ClientSelection } from "./context";
+
+export type SteerSelectionLike = ClientSelection;
 
 export type SteerUserStatus = "pending" | "sent";
 

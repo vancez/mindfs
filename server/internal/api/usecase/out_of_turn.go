@@ -796,7 +796,7 @@ func (o *outOfTurnObserver) finishRun(run *outOfTurnRun) {
 	finalResponseText := run.responseText
 	finalContextWindow := run.lastContextWindow
 	finalTokenUsage := run.turnTokenUsage
-	hasContent := strings.TrimSpace(finalResponseText) != "" || len(run.auxBuffer) > 0 || finalTokenUsage != nil
+	hasContent := strings.TrimSpace(finalResponseText) != "" || len(run.auxBuffer) > 0
 	if !hasContent {
 		run.willNotPersist = true
 	}

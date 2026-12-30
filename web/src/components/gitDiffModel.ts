@@ -29,6 +29,36 @@ export type DiffCodeRow = {
   segments?: InlineDiffSegment[];
 };
 
+export function isWorkspaceDiffLineSelectionAllowed(
+  diff: {
+    path?: string;
+    source?: string;
+    commit?: string;
+    binary?: boolean;
+    property_only?: boolean;
+  } | null | undefined,
+): boolean {
+  if (!diff?.path) return false;
+  if (diff.source === "commit" || diff.source === "commit_range") return false;
+  if (diff.commit) return false;
+  if (diff.binary || diff.property_only) return false;
+  return true;
+}
+
+export function buildDiffNewLineMap(lines: readonly DiffLine[]): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const line of lines) {
+    if (
+      (line.kind === "add" || line.kind === "ctx") &&
+      typeof line.newLine === "number" &&
+      line.newLine >= 1
+    ) {
+      map.set(line.newLine, line.text);
+    }
+  }
+  return map;
+}
+
 export function buildDiffLines(content: string): DiffLine[] {
   const source = String(content || "").split("\n");
   const lines: DiffLine[] = [];

@@ -36,12 +36,16 @@ type SelectionLineRange struct {
 	EndLine   int `json:"end_line"`
 }
 
-type Selection struct {
+type SelectionItem struct {
 	FilePath   string               `json:"file_path"`
 	StartLine  int                  `json:"start_line,omitempty"`
 	EndLine    int                  `json:"end_line,omitempty"`
 	LineRanges []SelectionLineRange `json:"line_ranges,omitempty"`
 	Text       string               `json:"text,omitempty"`
+}
+
+type Selection struct {
+	Items []SelectionItem `json:"items,omitempty"`
 }
 
 const maxExchangeSelectionTextRunes = 200
@@ -51,30 +55,37 @@ const maxExchangeSelectionTextRunes = 200
 // capped because the transcript only shows a short preview and the full text
 // is already included in the agent prompt.
 func ExchangeSelectionFrom(sel *Selection) *session.ExchangeSelection {
-	if sel == nil {
+	if sel == nil || len(sel.Items) == 0 {
 		return nil
 	}
-	out := &session.ExchangeSelection{
-		FilePath:  strings.TrimSpace(sel.FilePath),
-		StartLine: sel.StartLine,
-		EndLine:   sel.EndLine,
-	}
-	for _, r := range sel.LineRanges {
-		out.LineRanges = append(out.LineRanges, session.ExchangeSelectionRange{
-			StartLine: r.StartLine,
-			EndLine:   r.EndLine,
-		})
-	}
-	if text := []rune(strings.TrimSpace(sel.Text)); len(text) > 0 {
-		if len(text) > maxExchangeSelectionTextRunes {
-			text = text[:maxExchangeSelectionTextRunes]
+	items := make([]session.ExchangeSelectionItem, 0, len(sel.Items))
+	for _, raw := range sel.Items {
+		item := session.ExchangeSelectionItem{
+			FilePath:  strings.TrimSpace(raw.FilePath),
+			StartLine: raw.StartLine,
+			EndLine:   raw.EndLine,
 		}
-		out.Text = string(text)
+		for _, r := range raw.LineRanges {
+			item.LineRanges = append(item.LineRanges, session.ExchangeSelectionRange{
+				StartLine: r.StartLine,
+				EndLine:   r.EndLine,
+			})
+		}
+		if text := []rune(strings.TrimSpace(raw.Text)); len(text) > 0 {
+			if len(text) > maxExchangeSelectionTextRunes {
+				text = text[:maxExchangeSelectionTextRunes]
+			}
+			item.Text = string(text)
+		}
+		if item.FilePath == "" && item.StartLine <= 0 && item.EndLine <= 0 && len(item.LineRanges) == 0 && item.Text == "" {
+			continue
+		}
+		items = append(items, item)
 	}
-	if out.FilePath == "" && out.StartLine <= 0 && out.EndLine <= 0 && len(out.LineRanges) == 0 && out.Text == "" {
+	if len(items) == 0 {
 		return nil
 	}
-	return out
+	return &session.ExchangeSelection{Items: items}
 }
 
 type ListSessionsInput struct {
@@ -2063,33 +2074,55 @@ func appendReplyTips(prompt string) string {
 	return strings.TrimSpace(prompt) + "\n\n" + replyTips
 }
 
+func formatSelectionLines(sel *SelectionItem) []string {
+	if sel == nil {
+		return nil
+	}
+	var lines []string
+	if sel.FilePath != "" {
+		lines = append(lines, "file: "+sel.FilePath)
+	}
+	if len(sel.LineRanges) > 0 {
+		formatted := make([]string, 0, len(sel.LineRanges))
+		for _, r := range sel.LineRanges {
+			if r.StartLine <= 0 && r.EndLine <= 0 {
+				continue
+			}
+			if r.StartLine == r.EndLine || r.EndLine <= 0 {
+				formatted = append(formatted, strconv.Itoa(r.StartLine))
+			} else {
+				formatted = append(formatted, strconv.Itoa(r.StartLine)+"-"+strconv.Itoa(r.EndLine))
+			}
+		}
+		if len(formatted) > 0 {
+			lines = append(lines, "line ranges: "+strings.Join(formatted, ", "))
+		}
+	} else if sel.StartLine > 0 || sel.EndLine > 0 {
+		lines = append(lines, "line range: "+strconv.Itoa(sel.StartLine)+"-"+strconv.Itoa(sel.EndLine))
+	}
+	if strings.TrimSpace(sel.Text) != "" {
+		lines = append(lines, "selected text: "+sel.Text)
+	}
+	return lines
+}
+
 func buildUserPrompt(message string, clientCtx ClientContext) string {
 	lines := []string{strings.TrimSpace(message)}
-	if clientCtx.Selection != nil {
-		lines = append(lines, "[USER_SELECTION]")
-		if clientCtx.Selection.FilePath != "" {
-			lines = append(lines, "file: "+clientCtx.Selection.FilePath)
-		}
-		if len(clientCtx.Selection.LineRanges) > 0 {
-			formatted := make([]string, 0, len(clientCtx.Selection.LineRanges))
-			for _, r := range clientCtx.Selection.LineRanges {
-				if r.StartLine <= 0 && r.EndLine <= 0 {
-					continue
-				}
-				if r.StartLine == r.EndLine || r.EndLine <= 0 {
-					formatted = append(formatted, strconv.Itoa(r.StartLine))
-				} else {
-					formatted = append(formatted, strconv.Itoa(r.StartLine)+"-"+strconv.Itoa(r.EndLine))
-				}
+	if clientCtx.Selection != nil && len(clientCtx.Selection.Items) > 0 {
+		blocks := make([][]string, 0, len(clientCtx.Selection.Items))
+		for i := range clientCtx.Selection.Items {
+			if block := formatSelectionLines(&clientCtx.Selection.Items[i]); len(block) > 0 {
+				blocks = append(blocks, block)
 			}
-			if len(formatted) > 0 {
-				lines = append(lines, "line ranges: "+strings.Join(formatted, ", "))
-			}
-		} else if clientCtx.Selection.StartLine > 0 || clientCtx.Selection.EndLine > 0 {
-			lines = append(lines, "line range: "+strconv.Itoa(clientCtx.Selection.StartLine)+"-"+strconv.Itoa(clientCtx.Selection.EndLine))
 		}
-		if strings.TrimSpace(clientCtx.Selection.Text) != "" {
-			lines = append(lines, "selected text: "+clientCtx.Selection.Text)
+		if len(blocks) > 0 {
+			lines = append(lines, "[USER_SELECTION]")
+			for i, block := range blocks {
+				if i > 0 {
+					lines = append(lines, "")
+				}
+				lines = append(lines, block...)
+			}
 		}
 	}
 	return strings.Join(lines, "\n")

@@ -180,3 +180,25 @@ assert.match(
   /projectTreeTabRef\.current === "svn"[\s\S]*?refreshSvnStatus/,
   "watcher-driven SVN status refresh should only run while the SVN tab is visible",
 );
+assert.match(
+  svnPanel,
+  /selectedPath\?:\s*string;[\s\S]*?onOpenItem\?:\s*\(item: SvnStatusItem\) => void;/,
+  "SVN panel should accept controlled selectedPath and onOpenItem props like GitStatusPanel",
+);
+assert.match(
+  svnPanel,
+  /showActions \? \([\s\S]*?<OpenFileIcon \/>[\s\S]*?<UndoIcon \/>[\s\S]*?\) : null/,
+  "SVN row hover/selection actions should render Git-style floating open-file and revert icon buttons",
+);
+assert.doesNotMatch(
+  svnPanel,
+  /StageIcon|UnstageIcon|onStageItem/,
+  "SVN row floating actions should only keep open-file and revert without Git stage/unstage buttons",
+);
+assert.match(
+  app,
+  /<SvnStatusPanel[\s\S]*?selectedPath=\{[\s\S]*?activeWorktreeSvnDiff[\s\S]*?onOpenItem=\{\(item\) => \{[\s\S]*?actionHandlers\.open\(\{ path: item\.path, root \}\);/,
+  "App should bind selectedPath and onOpenItem for SvnStatusPanel",
+);
+assert.match(zhCN, /"svn\.openFile"/, "zh-CN should define svn.openFile");
+assert.match(enUS, /"svn\.openFile"/, "en-US should define svn.openFile");

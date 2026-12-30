@@ -2161,12 +2161,16 @@ func TestFileCandidateProviderFuzzySearch(t *testing.T) {
 	prompt := buildUserPrompt("check these", ClientContext{
 		CurrentRoot: "mindfs",
 		Selection: &Selection{
-			FilePath: "web/src/App.tsx",
-			LineRanges: []SelectionLineRange{
-				{StartLine: 3, EndLine: 5},
-				{StartLine: 12, EndLine: 12},
+			Items: []SelectionItem{
+				{
+					FilePath: "web/src/App.tsx",
+					LineRanges: []SelectionLineRange{
+						{StartLine: 3, EndLine: 5},
+						{StartLine: 12, EndLine: 12},
+					},
+					Text: "[L3-5]\nfoo\n\n[L12]\nbar",
+				},
 			},
-			Text: "[L3-5]\nfoo\n\n[L12]\nbar",
 		},
 	})
 	if !strings.Contains(prompt, "line ranges: 3-5, 12") {
@@ -2856,7 +2860,7 @@ func TestBuildUserPromptSelectionOnly(t *testing.T) {
 
 	got = buildUserPrompt("hello", ClientContext{
 		Selection: &Selection{
-			FilePath: "design/README.md",
+			Items: []SelectionItem{{FilePath: "design/README.md"}},
 		},
 	})
 	if !strings.Contains(got, "[USER_SELECTION]\nfile: design/README.md") {
@@ -2865,10 +2869,12 @@ func TestBuildUserPromptSelectionOnly(t *testing.T) {
 
 	got = buildUserPrompt("hello", ClientContext{
 		Selection: &Selection{
-			FilePath:  "design/README.md",
-			StartLine: 1,
-			EndLine:   3,
-			Text:      "abc",
+			Items: []SelectionItem{{
+				FilePath:  "design/README.md",
+				StartLine: 1,
+				EndLine:   3,
+				Text:      "abc",
+			}},
 		},
 	})
 	if !strings.Contains(got, "[USER_SELECTION]\nfile: design/README.md") {
@@ -2885,23 +2891,83 @@ func TestExchangeSelectionFrom(t *testing.T) {
 	}
 	longText := strings.Repeat("字", maxExchangeSelectionTextRunes+5)
 	got := ExchangeSelectionFrom(&Selection{
-		FilePath:   " design/README.md ",
-		StartLine:  2,
-		EndLine:    4,
-		LineRanges: []SelectionLineRange{{StartLine: 2, EndLine: 4}},
-		Text:       longText,
+		Items: []SelectionItem{
+			{
+				FilePath:   " design/README.md ",
+				StartLine:  2,
+				EndLine:    4,
+				LineRanges: []SelectionLineRange{{StartLine: 2, EndLine: 4}},
+				Text:       longText,
+			},
+		},
 	})
-	if got == nil {
-		t.Fatal("selection = nil, want persisted selection")
+	if got == nil || len(got.Items) != 1 {
+		t.Fatalf("selection = %#v, want 1 persisted item", got)
 	}
-	if got.FilePath != "design/README.md" {
-		t.Fatalf("FilePath = %q, want trimmed path", got.FilePath)
+	item := got.Items[0]
+	if item.FilePath != "design/README.md" {
+		t.Fatalf("FilePath = %q, want trimmed path", item.FilePath)
 	}
-	if len(got.LineRanges) != 1 || got.LineRanges[0].StartLine != 2 || got.LineRanges[0].EndLine != 4 {
-		t.Fatalf("LineRanges = %#v", got.LineRanges)
+	if len(item.LineRanges) != 1 || item.LineRanges[0].StartLine != 2 || item.LineRanges[0].EndLine != 4 {
+		t.Fatalf("LineRanges = %#v", item.LineRanges)
 	}
-	if runes := []rune(got.Text); len(runes) != maxExchangeSelectionTextRunes {
+	if runes := []rune(item.Text); len(runes) != maxExchangeSelectionTextRunes {
 		t.Fatalf("text runes = %d, want %d", len(runes), maxExchangeSelectionTextRunes)
+	}
+}
+
+func TestMultiFileSelectionPromptAndPersistence(t *testing.T) {
+	multi := &Selection{
+		Items: []SelectionItem{
+			{
+				FilePath:  " src/App.tsx ",
+				StartLine: 10,
+				EndLine:   15,
+				Text:      "first snippet",
+			},
+			{
+				FilePath: "src/components/GitDiffViewer.tsx",
+				LineRanges: []SelectionLineRange{
+					{StartLine: 20, EndLine: 22},
+					{StartLine: 40, EndLine: 40},
+				},
+				Text: "second snippet",
+			},
+		},
+	}
+
+	got := ExchangeSelectionFrom(multi)
+	if got == nil || len(got.Items) != 2 {
+		t.Fatalf("ExchangeSelectionFrom multi = %#v, want 2 items", got)
+	}
+	if got.Items[0].FilePath != "src/App.tsx" || got.Items[1].FilePath != "src/components/GitDiffViewer.tsx" {
+		t.Fatalf("unexpected persisted items: %#v", got.Items)
+	}
+
+	filtered := ExchangeSelectionFrom(&Selection{
+		Items: []SelectionItem{
+			{FilePath: "only.ts", StartLine: 5, EndLine: 5},
+			{},
+		},
+	})
+	if filtered == nil || len(filtered.Items) != 1 || filtered.Items[0].FilePath != "only.ts" {
+		t.Fatalf("empty items should be filtered out, got %#v", filtered)
+	}
+
+	prompt := buildUserPrompt("compare these", ClientContext{Selection: multi})
+	want := strings.Join([]string{
+		"compare these",
+		"[USER_SELECTION]",
+		"file:  src/App.tsx ",
+		"line range: 10-15",
+		"selected text: first snippet",
+		"",
+		"file: src/components/GitDiffViewer.tsx",
+		"line ranges: 20-22, 40",
+		"selected text: second snippet",
+	}, "\n")
+	if prompt != want {
+		t.Fatalf("buildUserPrompt multi mismatch:\ngot:\n%s\n\nwant:\n%s", prompt, want)
 	}
 }
 

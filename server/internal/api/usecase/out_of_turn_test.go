@@ -493,7 +493,12 @@ func TestOutOfTurnObserverEmptyTurnCallsSilentDoneWithoutPersisting(t *testing.T
 	obs.Start()
 
 	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeTurnStart})
-	runtimeSess.onUpdate(agenttypes.Event{Type: agenttypes.EventTypeMessageDone, Data: agenttypes.MessageDone{}})
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeMessageDone,
+		Data: agenttypes.MessageDone{
+			TokenUsage: &agenttypes.TokenUsage{InputTokens: 10, OutputTokens: 0},
+		},
+	})
 
 	if doneCount != 0 || silentDoneCount != 1 {
 		t.Fatalf("expected done=0 silentDone=1, got done=%d silentDone=%d", doneCount, silentDoneCount)

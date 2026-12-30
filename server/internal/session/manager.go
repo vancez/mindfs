@@ -707,17 +707,27 @@ func WithExchangeModelDisplayName(ctx context.Context, displayName string) conte
 	return context.WithValue(ctx, exchangeModelDisplayNameContextKey{}, displayName)
 }
 
+func cloneExchangeSelection(selection *ExchangeSelection) *ExchangeSelection {
+	if selection == nil || len(selection.Items) == 0 {
+		return nil
+	}
+	items := make([]ExchangeSelectionItem, len(selection.Items))
+	for i, item := range selection.Items {
+		if len(item.LineRanges) > 0 {
+			item.LineRanges = append([]ExchangeSelectionRange(nil), item.LineRanges...)
+		}
+		items[i] = item
+	}
+	return &ExchangeSelection{Items: items}
+}
+
 // WithExchangeSelection attaches the user message's selection context to the
 // exchange record created by AddExchangeForAgent(At).
 func WithExchangeSelection(ctx context.Context, selection *ExchangeSelection) context.Context {
 	if ctx == nil || selection == nil {
 		return ctx
 	}
-	copy := *selection
-	if len(selection.LineRanges) > 0 {
-		copy.LineRanges = append([]ExchangeSelectionRange(nil), selection.LineRanges...)
-	}
-	return context.WithValue(ctx, exchangeSelectionContextKey{}, &copy)
+	return context.WithValue(ctx, exchangeSelectionContextKey{}, cloneExchangeSelection(selection))
 }
 
 func exchangeSelectionFromContext(ctx context.Context) *ExchangeSelection {
@@ -725,14 +735,7 @@ func exchangeSelectionFromContext(ctx context.Context) *ExchangeSelection {
 		return nil
 	}
 	selection, _ := ctx.Value(exchangeSelectionContextKey{}).(*ExchangeSelection)
-	if selection == nil {
-		return nil
-	}
-	copy := *selection
-	if len(selection.LineRanges) > 0 {
-		copy.LineRanges = append([]ExchangeSelectionRange(nil), selection.LineRanges...)
-	}
-	return &copy
+	return cloneExchangeSelection(selection)
 }
 
 func exchangeModelDisplayNameFromContext(ctx context.Context) string {

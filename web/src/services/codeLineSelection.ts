@@ -130,6 +130,86 @@ export function extractLineRangesText(
   return extractLineRangesFromLines(content.split("\n"), ranges);
 }
 
+export function applySparseLineRangeOperation(
+  baseRanges: readonly CodeLineRange[],
+  anchorLine: number,
+  targetLine: number,
+  mode: "add" | "remove",
+  availableLines: readonly number[],
+): CodeLineRange[] {
+  if (mode === "remove") {
+    return applyLineRangeOperation(baseRanges, anchorLine, targetLine, "remove");
+  }
+  const opRange = normalizeLineRange({ startLine: anchorLine, endLine: targetLine });
+  const base = mergeLineRanges(baseRanges);
+  if (!opRange || availableLines.length === 0) return base;
+
+  const addedRanges: CodeLineRange[] = [];
+  let runStart: number | null = null;
+  let runEnd: number | null = null;
+  for (const line of availableLines) {
+    if (line < opRange.startLine) continue;
+    if (line > opRange.endLine) break;
+    if (runStart === null || runEnd === null) {
+      runStart = line;
+      runEnd = line;
+    } else if (line <= runEnd + 1) {
+      if (line > runEnd) runEnd = line;
+    } else {
+      addedRanges.push({ startLine: runStart, endLine: runEnd });
+      runStart = line;
+      runEnd = line;
+    }
+  }
+  if (runStart !== null && runEnd !== null) {
+    addedRanges.push({ startLine: runStart, endLine: runEnd });
+  }
+  if (addedRanges.length === 0) return base;
+  return mergeLineRanges([...base, ...addedRanges]);
+}
+
+export function extractLineRangesFromMap(
+  lineTextByNumber: ReadonlyMap<number, string>,
+  ranges: readonly CodeLineRange[],
+): string {
+  const merged = mergeLineRanges(ranges);
+  if (merged.length === 0) return "";
+  const sections: Array<{ range: CodeLineRange; lines: string[] }> = [];
+  for (const range of merged) {
+    let currentStart: number | null = null;
+    let currentEnd: number | null = null;
+    let currentLines: string[] = [];
+    const flush = () => {
+      if (currentStart !== null && currentEnd !== null) {
+        sections.push({
+          range: { startLine: currentStart, endLine: currentEnd },
+          lines: currentLines,
+        });
+      }
+      currentStart = null;
+      currentEnd = null;
+      currentLines = [];
+    };
+    for (let line = range.startLine; line <= range.endLine; line += 1) {
+      if (lineTextByNumber.has(line)) {
+        if (currentStart === null) currentStart = line;
+        currentEnd = line;
+        currentLines.push(lineTextByNumber.get(line) ?? "");
+      } else {
+        flush();
+      }
+    }
+    flush();
+  }
+  if (sections.length === 0) return "";
+  if (sections.length === 1) {
+    return sections[0].lines.join("\n");
+  }
+  return sections
+    .map((section) => `[${formatLineRange(section.range)}]\n${section.lines.join("\n")}`)
+    .join("\n\n");
+}
+
 export function lineNumberFromGutterClientY(
   clientY: number,
   gutterTop: number,

@@ -487,20 +487,25 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
 
   const handleCodeLineRangesChange = useCallback(
     (ranges: CodeLineRange[]) => {
-      if (!onLineSelectionChange) return;
-      if (!file || ranges.length === 0) {
-        onLineSelectionChange(null);
-        return;
-      }
-      const merged = mergeLineRanges(ranges, contentLines.length);
+      if (!onLineSelectionChange || !file) return;
+      const fileName = file.name || file.path.split("/").pop() || file.path;
+      const merged = ranges.length > 0 ? mergeLineRanges(ranges, contentLines.length) : [];
       if (merged.length === 0) {
-        onLineSelectionChange(null);
+        onLineSelectionChange({
+          filePath: file.path,
+          fileName,
+          rootId: file.root,
+          startLine: 0,
+          endLine: 0,
+          lineRanges: [],
+          text: "",
+        });
         return;
       }
       const text = extractLineRangesFromLines(contentLines, merged);
       onLineSelectionChange({
         filePath: file.path,
-        fileName: file.name || file.path.split("/").pop() || file.path,
+        fileName,
         rootId: file.root,
         startLine: merged[0].startLine,
         endLine: merged[merged.length - 1].endLine,

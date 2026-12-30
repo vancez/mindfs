@@ -32,6 +32,7 @@ type SessionActivityBroadcaster interface {
 	BroadcastSessionUpdate(rootID, sessionKey string, update agenttypes.Event)
 	BroadcastSessionError(rootID, sessionKey, message string)
 	BroadcastSessionDone(rootID, sessionKey, requestID string)
+	BroadcastSubSessionDone(rootID, sessionKey string)
 	BroadcastAgentStatusChanged(agentName string)
 	BroadcastScheduledTaskDone(rootID, taskID, taskName, sessionKey, summary string)
 	BroadcastScheduledTaskFailed(rootID, taskID, taskName, sessionKey, message string)
@@ -549,7 +550,7 @@ func (s *Service) runTask(ctx context.Context, task Task, force bool) error {
 		OnSubSessionUpdate: func(sessionKey string, update agenttypes.Event) {
 			broadcaster.BroadcastSessionUpdate(current.RootID, sessionKey, update)
 			if update.Type == agenttypes.EventTypeMessageDone {
-				broadcaster.BroadcastSessionDone(current.RootID, sessionKey, "")
+				broadcaster.BroadcastSubSessionDone(current.RootID, sessionKey)
 			}
 		},
 	})

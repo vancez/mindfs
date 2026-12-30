@@ -284,6 +284,7 @@ export const zhCN = {
   "svn.committing": "提交中...",
   "svn.commitMessagePlaceholder": "输入提交信息（支持多行，Ctrl+Enter 提交）",
   "svn.cancel": "取消",
+  "svn.openFile": "打开文件",
   "svn.revert": "还原",
   "svn.revertFile": "还原 {name} 的本地修改",
   "svn.revertConfirm": "确定要还原 {path} 的本地修改吗？此操作不可撤销。",

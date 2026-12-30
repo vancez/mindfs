@@ -998,14 +998,18 @@ func TestManagerPersistsExchangeSelection(t *testing.T) {
 		t.Fatalf("create session: %v", err)
 	}
 	selection := &ExchangeSelection{
-		FilePath:  "web/src/App.tsx",
-		StartLine: 10,
-		EndLine:   12,
-		LineRanges: []ExchangeSelectionRange{
-			{StartLine: 10, EndLine: 12},
-			{StartLine: 20, EndLine: 20},
+		Items: []ExchangeSelectionItem{
+			{
+				FilePath:  "web/src/App.tsx",
+				StartLine: 10,
+				EndLine:   12,
+				LineRanges: []ExchangeSelectionRange{
+					{StartLine: 10, EndLine: 12},
+					{StartLine: 20, EndLine: 20},
+				},
+				Text: "const x = 1",
+			},
 		},
-		Text: "const x = 1",
 	}
 	ctx := WithExchangeSelection(context.Background(), selection)
 	if err := manager.AddExchangeForAgentAt(ctx, created, "user", "look at this", "codex", "", "", "", time.Now()); err != nil {
@@ -1024,14 +1028,15 @@ func TestManagerPersistsExchangeSelection(t *testing.T) {
 		t.Fatalf("exchanges = %d, want 2", len(current.Exchanges))
 	}
 	got := current.Exchanges[0].Selection
-	if got == nil {
-		t.Fatal("reloaded user exchange selection is nil")
+	if got == nil || len(got.Items) != 1 {
+		t.Fatalf("reloaded user exchange selection = %#v, want 1 item", got)
 	}
-	if got.FilePath != selection.FilePath || got.StartLine != 10 || got.EndLine != 12 || got.Text != "const x = 1" {
-		t.Fatalf("reloaded selection = %#v", got)
+	item := got.Items[0]
+	if item.FilePath != "web/src/App.tsx" || item.StartLine != 10 || item.EndLine != 12 || item.Text != "const x = 1" {
+		t.Fatalf("reloaded selection = %#v", item)
 	}
-	if len(got.LineRanges) != 2 || got.LineRanges[1].StartLine != 20 || got.LineRanges[1].EndLine != 20 {
-		t.Fatalf("reloaded selection ranges = %#v", got.LineRanges)
+	if len(item.LineRanges) != 2 || item.LineRanges[1].StartLine != 20 || item.LineRanges[1].EndLine != 20 {
+		t.Fatalf("reloaded selection ranges = %#v", item.LineRanges)
 	}
 	if current.Exchanges[1].Selection != nil {
 		t.Fatalf("agent exchange selection = %#v, want nil", current.Exchanges[1].Selection)

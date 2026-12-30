@@ -70,7 +70,7 @@ import {
   type TokenUsage,
   type QueuedUserMessage,
 } from "./services/session";
-import { buildClientContext } from "./services/context";
+import { buildClientContext, type ClientSelection } from "./services/context";
 import { e2eeService, type E2EEState } from "./services/e2ee";
 import {
   bootstrapService,
@@ -231,6 +231,7 @@ import {
 } from "./components/FileTree";
 import { FileViewer } from "./components/FileViewer";
 import { GitDiffViewer } from "./components/GitDiffViewer";
+import { isWorkspaceDiffLineSelectionAllowed } from "./components/gitDiffModel";
 import { SvnStatusPanel } from "./components/SvnStatusPanel";
 import { GitHistoryPanel } from "./components/GitHistoryPanel";
 import { GitStatusPanel } from "./components/GitStatusPanel";
@@ -766,13 +767,7 @@ function mergeToolCallForSession(existing: any, incoming: any) {
   }
   return merged;
 }
-type ExchangeSelection = {
-  file_path?: string;
-  start_line?: number;
-  end_line?: number;
-  line_ranges?: Array<{ start_line: number; end_line: number }>;
-  text?: string;
-};
+type ExchangeSelection = ClientSelection;
 type Exchange = {
   seq?: number;
   persisted?: boolean;
@@ -835,6 +830,28 @@ type AttachedFileContext = {
   text?: string;
   pinned?: boolean;
 };
+
+function matchesAttachedFileContext(
+  item: { filePath: string; rootId?: string },
+  rootId: string | null | undefined,
+  filePath: string | null | undefined,
+): boolean {
+  if (!filePath || item.filePath !== filePath) return false;
+  return !item.rootId || !rootId || item.rootId === rootId;
+}
+
+function getAttachedLineRangesForTarget(
+  contexts: readonly AttachedFileContext[],
+  rootId: string | null | undefined,
+  filePath: string | null | undefined,
+): Array<{ startLine: number; endLine: number }> | undefined {
+  const matched = contexts.find(
+    (item) => item.pinned && matchesAttachedFileContext(item, rootId, filePath),
+  );
+  return matched?.lineRanges && matched.lineRanges.length > 0
+    ? matched.lineRanges
+    : undefined;
+}
 type RelatedFileClickTarget = {
   path: string;
   head?: string;
@@ -1698,6 +1715,9 @@ export function App({ onGoHome }: AppProps) {
   const pluginManagerRef = useRef<PluginManager>(new PluginManager());
   const completionAudioContextRef = useRef<AudioContext | null>(null);
   const completionAudioUnlockedRef = useRef(false);
+  const activeCompletionSoundsRef = useRef<
+    Set<{ scheduledAt: number; cancel: () => void }>
+  >(new Set());
   const managedRootIdsRef = useRef<Set<string>>(new Set());
   const expandedRef = useRef<string[]>([]);
   const selectedDirRef = useRef<string | null>(null);
@@ -2986,6 +3006,10 @@ export function App({ onGoHome }: AppProps) {
     rootId: string;
     repoPath: string;
   } | null>(null);
+  const [activeSvnDiffOrigin, setActiveSvnDiffOrigin] = useState<{
+    rootId: string;
+    path: string;
+  } | null>(null);
   const [svnStatus, setSvnStatus] = useState<SvnStatusPayload | null>(null);
   const [svnStatusRootID, setSvnStatusRootID] = useState("");
   const [svnStatusLoading, setSvnStatusLoading] = useState(false);
@@ -3046,10 +3070,11 @@ export function App({ onGoHome }: AppProps) {
   const currentFileEditing = useSyncExternalStore(fileEditStore.subscribe, () => !!file?.root && fileEditStore.has(file.root, file.path));
   const [viewerSelection, setViewerSelection] =
     useState<ViewerSelection | null>(null);
-  const [attachedFileContext, setAttachedFileContext] =
-    useState<AttachedFileContext | null>(null);
-  const attachedFileContextRef = useRef<AttachedFileContext | null>(null);
-  attachedFileContextRef.current = attachedFileContext;
+  const [attachedFileContexts, setAttachedFileContexts] = useState<
+    AttachedFileContext[]
+  >([]);
+  const attachedFileContextsRef = useRef<AttachedFileContext[]>([]);
+  attachedFileContextsRef.current = attachedFileContexts;
   const [pluginVersion, setPluginVersion] = useState(0);
   const [pluginLoading, setPluginLoading] = useState(false);
   const [pendingPluginTrust, setPendingPluginTrust] = useState<{
@@ -3104,11 +3129,21 @@ export function App({ onGoHome }: AppProps) {
     return completionAudioContextRef.current;
   }, []);
 
+  const flushStaleCompletionSounds = useCallback((maxAgeMs = 600) => {
+    const nowMs = Date.now();
+    for (const entry of Array.from(activeCompletionSoundsRef.current)) {
+      if (nowMs - entry.scheduledAt >= maxAgeMs) {
+        entry.cancel();
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (typeof window === "undefined") {
       return;
     }
     const unlockAudio = () => {
+      flushStaleCompletionSounds();
       const audioContext = ensureCompletionAudioContext();
       if (!audioContext) {
         return;
@@ -3124,16 +3159,23 @@ export function App({ onGoHome }: AppProps) {
         })
         .catch(() => {});
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        flushStaleCompletionSounds();
+      }
+    };
     const options: AddEventListenerOptions = { passive: true };
     window.addEventListener("pointerdown", unlockAudio, options);
     window.addEventListener("keydown", unlockAudio, options);
     window.addEventListener("touchstart", unlockAudio, options);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       window.removeEventListener("pointerdown", unlockAudio);
       window.removeEventListener("keydown", unlockAudio);
       window.removeEventListener("touchstart", unlockAudio);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [ensureCompletionAudioContext]);
+  }, [ensureCompletionAudioContext, flushStaleCompletionSounds]);
 
   const handleStartUpdate = useCallback(async () => {
     const next = normalizeUpdateState(updateState);
@@ -3178,6 +3220,7 @@ export function App({ onGoHome }: AppProps) {
   }, [updateState]);
 
   const playCompletionSound = useCallback(() => {
+    flushStaleCompletionSounds();
     const audioContext = ensureCompletionAudioContext();
     if (!audioContext) {
       return;
@@ -3198,6 +3241,41 @@ export function App({ onGoHome }: AppProps) {
       gainNode.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
       oscillator.connect(gainNode);
       gainNode.connect(audioContext.destination);
+
+      let cleaned = false;
+      let failsafeTimer: number | null = null;
+      const cleanup = () => {
+        if (cleaned) {
+          return;
+        }
+        cleaned = true;
+        if (failsafeTimer !== null) {
+          window.clearTimeout(failsafeTimer);
+          failsafeTimer = null;
+        }
+        activeCompletionSoundsRef.current.delete(entry);
+        try {
+          oscillator.onended = null;
+          oscillator.stop();
+        } catch {}
+        try {
+          oscillator.disconnect();
+        } catch {}
+        try {
+          gainNode.disconnect();
+        } catch {}
+      };
+      const entry = {
+        scheduledAt: Date.now(),
+        cancel: cleanup,
+      };
+      activeCompletionSoundsRef.current.add(entry);
+      oscillator.onended = cleanup;
+      // If the browser throttled or paused the audio render thread while the
+      // tab was backgrounded, cancel the queued oscillator shortly after so it
+      // cannot chime minutes later when audio resumes.
+      failsafeTimer = window.setTimeout(cleanup, 600);
+
       oscillator.start(now);
       oscillator.stop(now + 0.2);
     } catch (error) {
@@ -3205,7 +3283,7 @@ export function App({ onGoHome }: AppProps) {
         console.error("Failed to play completion sound:", error);
       }
     }
-  }, [ensureCompletionAudioContext]);
+  }, [ensureCompletionAudioContext, flushStaleCompletionSounds]);
 
   useEffect(() => {
     currentRootIdRef.current = currentRootId;
@@ -6333,6 +6411,7 @@ export function App({ onGoHome }: AppProps) {
         rootId: rootID,
         repoPath: String(options?.repoPath || "").trim(),
       });
+      setActiveSvnDiffOrigin(null);
       replaceURLState({
         root: rootID,
         file: "",
@@ -6375,6 +6454,7 @@ export function App({ onGoHome }: AppProps) {
       setFile(null);
       setGitDiff(null);
       setActiveGitDiffOrigin(null);
+      setActiveSvnDiffOrigin({ rootId: rootID, path: item.path });
       activeSvnDiffRequestRef.current = null;
       replaceURLState({
         root: rootID,
@@ -6424,6 +6504,7 @@ export function App({ onGoHome }: AppProps) {
       setFile(null);
       setGitDiff(null);
       setActiveGitDiffOrigin(null);
+      setActiveSvnDiffOrigin(null);
       replaceURLState({
         root: rootID,
         file: "",
@@ -8006,19 +8087,20 @@ export function App({ onGoHome }: AppProps) {
       const tempKey = sendSessionKey ? "" : session?.key || "";
       const isNewDraft = !sendSessionKey && !!tempKey;
       const explicitFileContext = hasExplicitFileContext(message);
-      const selection =
-        explicitFileContext || !attachedFileContext?.filePath
-          ? undefined
-          : {
-              filePath: attachedFileContext.filePath,
-              startLine: attachedFileContext.startLine,
-              endLine: attachedFileContext.endLine,
-              lineRanges: attachedFileContext.lineRanges,
-              text: attachedFileContext.text,
-            };
+      const selections = explicitFileContext
+        ? undefined
+        : attachedFileContexts
+            .filter((item) => Boolean(item?.filePath))
+            .map((item) => ({
+              filePath: item.filePath,
+              startLine: item.startLine,
+              endLine: item.endLine,
+              lineRanges: item.lineRanges,
+              text: item.text,
+            }));
       const context = buildClientContext({
         currentRoot: activeRoot,
-        selection,
+        selections: selections && selections.length > 0 ? selections : undefined,
         pluginCatalog:
           effectiveMode === "plugin" ? getViewModeSystemPrompt() : undefined,
       });
@@ -8278,7 +8360,7 @@ export function App({ onGoHome }: AppProps) {
       }
     },
     [
-      attachedFileContext,
+      attachedFileContexts,
       getInputSession,
       isMobile,
       rootSessionKey,
@@ -9139,7 +9221,7 @@ export function App({ onGoHome }: AppProps) {
   );
 
   const handleRequestFileContext = useCallback(() => {
-    if (attachedFileContextRef.current?.pinned) {
+    if (attachedFileContextsRef.current.some((item) => item.pinned)) {
       return;
     }
     const currentSource = currentSelectionSource;
@@ -9158,15 +9240,40 @@ export function App({ onGoHome }: AppProps) {
           ? fallbackSelection
           : null;
     const next = buildAttachedFileContext(currentSource, nextSelection);
-    setAttachedFileContext(next);
+    const nextList = next ? [next] : [];
+    attachedFileContextsRef.current = nextList;
+    setAttachedFileContexts(nextList);
   }, [buildAttachedFileContext, currentSelectionSource]);
 
   const handleClearFileContext = useCallback(() => {
     dismissedSelectionFileRef.current = currentSelectionSource?.path || null;
     lastViewerSelectionRef.current = null;
-    attachedFileContextRef.current = null;
-    setAttachedFileContext(null);
+    attachedFileContextsRef.current = [];
+    setAttachedFileContexts([]);
   }, [currentSelectionSource]);
+
+  const handleRemoveFileContext = useCallback(
+    (target: { filePath: string; rootId?: string }) => {
+      const prev = attachedFileContextsRef.current;
+      const removed = prev.find((item) =>
+        matchesAttachedFileContext(item, target.rootId, target.filePath),
+      );
+      if (
+        removed &&
+        !removed.pinned &&
+        currentSelectionSource?.path === target.filePath
+      ) {
+        dismissedSelectionFileRef.current = target.filePath;
+        lastViewerSelectionRef.current = null;
+      }
+      const nextList = prev.filter(
+        (item) => !matchesAttachedFileContext(item, target.rootId, target.filePath),
+      );
+      attachedFileContextsRef.current = nextList;
+      setAttachedFileContexts(nextList);
+    },
+    [currentSelectionSource],
+  );
 
   const handleLineSelectionChange = useCallback(
     (
@@ -9180,9 +9287,18 @@ export function App({ onGoHome }: AppProps) {
         text: string;
       } | null,
     ) => {
-      if (!next || next.lineRanges.length === 0) {
-        attachedFileContextRef.current = null;
-        setAttachedFileContext(null);
+      if (!next) {
+        attachedFileContextsRef.current = [];
+        setAttachedFileContexts([]);
+        return;
+      }
+      if (next.lineRanges.length === 0) {
+        const nextList = attachedFileContextsRef.current.filter(
+          (item) =>
+            !matchesAttachedFileContext(item, next.rootId, next.filePath),
+        );
+        attachedFileContextsRef.current = nextList;
+        setAttachedFileContexts(nextList);
         return;
       }
       dismissedSelectionFileRef.current = null;
@@ -9196,8 +9312,20 @@ export function App({ onGoHome }: AppProps) {
         text: next.text,
         pinned: true,
       };
-      attachedFileContextRef.current = pinnedContext;
-      setAttachedFileContext(pinnedContext);
+      const existingPinned = attachedFileContextsRef.current.filter(
+        (item) => item.pinned,
+      );
+      const existingIdx = existingPinned.findIndex((item) =>
+        matchesAttachedFileContext(item, next.rootId, next.filePath),
+      );
+      const nextList =
+        existingIdx >= 0
+          ? existingPinned.map((item, idx) =>
+              idx === existingIdx ? pinnedContext : item,
+            )
+          : [...existingPinned, pinnedContext];
+      attachedFileContextsRef.current = nextList;
+      setAttachedFileContexts(nextList);
     },
     [],
   );
@@ -9219,7 +9347,10 @@ export function App({ onGoHome }: AppProps) {
       dismissedSelectionFileRef.current = null;
       lastViewerSelectionRef.current = null;
       setViewerSelection(null);
-      setAttachedFileContext((prev) => (prev?.pinned ? prev : null));
+      setAttachedFileContexts((prev) => {
+        const pinnedOnly = prev.filter((item) => item.pinned);
+        return pinnedOnly.length === prev.length ? prev : pinnedOnly;
+      });
       return;
     }
     if (
@@ -9234,30 +9365,34 @@ export function App({ onGoHome }: AppProps) {
     setViewerSelection((prev) =>
       prev?.filePath === currentPath ? prev : null,
     );
-    setAttachedFileContext((prev) => {
-      if (!prev) {
+    setAttachedFileContexts((prev) => {
+      if (prev.length === 0) {
         return prev;
       }
-      if (prev.pinned) {
-        return prev;
-      }
-      if (prev.filePath !== currentPath) {
-        return null;
-      }
-      return prev;
+      const next = prev.filter(
+        (item) => item.pinned || item.filePath === currentPath,
+      );
+      return next.length === prev.length ? prev : next;
     });
   }, [currentSelectionSource?.path]);
 
   useEffect(() => {
     const currentPath = currentSelectionSource?.path;
-    setAttachedFileContext((prev) => {
-      if (!prev || prev.pinned || prev.filePath !== currentPath) {
+    setAttachedFileContexts((prev) => {
+      if (prev.length === 0 || prev.some((item) => item.pinned)) {
+        return prev;
+      }
+      if (prev[0]?.filePath !== currentPath) {
         return prev;
       }
       if (!viewerSelection || viewerSelection.filePath !== currentPath) {
         return prev;
       }
-      return buildAttachedFileContext(currentSelectionSource, viewerSelection);
+      const rebuilt = buildAttachedFileContext(
+        currentSelectionSource,
+        viewerSelection,
+      );
+      return rebuilt ? [rebuilt] : [];
     });
   }, [buildAttachedFileContext, currentSelectionSource, viewerSelection]);
 
@@ -9725,6 +9860,7 @@ export function App({ onGoHome }: AppProps) {
       setFile(null);
       setGitDiff(null);
       setActiveGitDiffOrigin(null);
+      setActiveSvnDiffOrigin(null);
       replaceURLState({
         root: rootID,
         file: "",
@@ -14106,7 +14242,7 @@ export function App({ onGoHome }: AppProps) {
     // both that case and regular session-to-session switches. Draft promotion
     // (pending -> real key) keeps the context that was just sent.
     if (key.startsWith("pending-") || previous.startsWith("pending-")) return;
-    if (attachedFileContextRef.current?.pinned) return;
+    if (attachedFileContextsRef.current.some((item) => item.pinned)) return;
     handleClearFileContext();
   }, [actionBarSessionKey, handleClearFileContext]);
 
@@ -15367,6 +15503,20 @@ export function App({ onGoHome }: AppProps) {
           path: gitDiff.path,
         }
       : null;
+  const activeWorktreeSvnDiff =
+    !selectedSession &&
+    !activePendingPluginTrust &&
+    gitDiff &&
+    gitDiff.source !== "commit" &&
+    gitDiff.source !== "commit_range" &&
+    !gitDiff.commit &&
+    activeSvnDiffOrigin &&
+    activeSvnDiffOrigin.path === gitDiff.path
+      ? {
+          rootId: activeSvnDiffOrigin.rootId,
+          path: gitDiff.path,
+        }
+      : null;
   // Opening a file or a diff clears the main session selection. The related
   // list must keep following the session the user just left instead of
   // rebinding to the drawer/bound session (usually the newest one), otherwise
@@ -15922,6 +16072,11 @@ export function App({ onGoHome }: AppProps) {
         key={root}
         stateKey={root}
         status={svnStatusRootID === root ? svnStatus : null}
+        selectedPath={
+          activeWorktreeSvnDiff && activeWorktreeSvnDiff.rootId === root
+            ? activeWorktreeSvnDiff.path
+            : ""
+        }
         loading={svnStatusRootID === root && svnStatusLoading}
         error={svnStatusRootID === root ? svnStatusError : ""}
         actionBusy={
@@ -15933,6 +16088,17 @@ export function App({ onGoHome }: AppProps) {
         onRefresh={() => refreshSvnStatus(root)}
         onSelectItem={(item) => {
           void openSvnDiff(root, item);
+        }}
+        onOpenItem={(item) => {
+          if (
+            !root ||
+            item.is_dir === true ||
+            item.status === "D" ||
+            item.status === "!"
+          ) {
+            return;
+          }
+          actionHandlers.open({ path: item.path, root });
         }}
         onUpdate={() => handleSvnUpdate(root)}
         onCommit={(message, paths) => handleSvnCommit(root, message, paths)}
@@ -17175,6 +17341,7 @@ export function App({ onGoHome }: AppProps) {
       </div>
     );
   } else if (gitDiff) {
+    const canSelectDiffLines = isWorkspaceDiffLineSelectionAllowed(gitDiff);
     workspaceView = (
       <GitDiffViewer
         diff={gitDiff}
@@ -17187,6 +17354,18 @@ export function App({ onGoHome }: AppProps) {
         onBackToSession={activeReturnTarget ? handleReturnToSession : undefined}
         backToSessionName={activeReturnTarget?.sessionName}
         onSelectionChange={handleViewerSelectionChange}
+        selectedLineRanges={
+          canSelectDiffLines
+            ? getAttachedLineRangesForTarget(
+                attachedFileContexts,
+                currentRootId,
+                gitDiff.path,
+              )
+            : undefined
+        }
+        onLineSelectionChange={
+          canSelectDiffLines ? handleLineSelectionChange : undefined
+        }
       />
     );
   } else if (file) {
@@ -17370,21 +17549,12 @@ export function App({ onGoHome }: AppProps) {
             isVisible={!selectedSession}
             onSelectionChange={handleViewerSelectionChange}
             selectedLineRanges={
-              attachedFileContext?.pinned &&
-              file &&
-              attachedFileContext.filePath === file.path &&
-              (!attachedFileContext.rootId || !file.root || attachedFileContext.rootId === file.root)
-                ? attachedFileContext.lineRanges && attachedFileContext.lineRanges.length > 0
-                  ? attachedFileContext.lineRanges
-                  : typeof attachedFileContext.startLine === "number" &&
-                      typeof attachedFileContext.endLine === "number"
-                    ? [
-                        {
-                          startLine: attachedFileContext.startLine,
-                          endLine: attachedFileContext.endLine,
-                        },
-                      ]
-                    : undefined
+              file
+                ? getAttachedLineRangesForTarget(
+                    attachedFileContexts,
+                    file.root,
+                    file.path,
+                  )
                 : undefined
             }
             onLineSelectionChange={handleLineSelectionChange}
@@ -18467,7 +18637,7 @@ export function App({ onGoHome }: AppProps) {
               onExitBTWMode={handleExitBTWMode}
               onSendBTW={handleSendBTW}
               pendingPlanMode={pendingPlanMode}
-              attachedFileContext={attachedFileContext}
+              attachedFileContexts={attachedFileContexts}
               editDraftRequest={editDraftRequest}
               queuedMessages={actionBarQueuedMessages}
               inputHistory={actionBarInputHistory}
@@ -18480,6 +18650,7 @@ export function App({ onGoHome }: AppProps) {
               mobileEnterKeySends={mobileEnterKeySends}
               sendShortcut={sendShortcut}
               onRequestFileContext={handleRequestFileContext}
+              onRemoveFileContext={handleRemoveFileContext}
               onClearFileContext={handleClearFileContext}
               onToggleLeftSidebar={() => setIsLeftOpen((v) => !v)}
               onToggleRightSidebar={() => setIsRightOpen((v) => !v)}

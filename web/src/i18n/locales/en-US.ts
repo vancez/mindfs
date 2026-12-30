@@ -286,6 +286,7 @@ export const enUS = {
   "svn.committing": "Committing...",
   "svn.commitMessagePlaceholder": "Enter commit message (multiline; Ctrl+Enter to commit)",
   "svn.cancel": "Cancel",
+  "svn.openFile": "Open file",
   "svn.revert": "Revert",
   "svn.revertFile": "Revert local changes to {name}",
   "svn.revertConfirm": "Revert local changes to {path}? This cannot be undone.",

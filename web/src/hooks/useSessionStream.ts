@@ -14,13 +14,9 @@ import type { SteerUserAux } from "../services/steer";
 import type { ContextBreakdown } from "../services/sessionMetrics";
 import { translateNow } from "../i18n";
 
-export type ExchangeSelectionLike = {
-  file_path?: string;
-  start_line?: number;
-  end_line?: number;
-  line_ranges?: Array<{ start_line: number; end_line: number }>;
-  text?: string;
-};
+import type { ClientSelection } from "../services/context";
+
+export type ExchangeSelectionLike = ClientSelection;
 
 type ExchangeLike = {
   seq?: number;

@@ -59,15 +59,20 @@ type ExchangeSelectionRange struct {
 	EndLine   int `json:"end_line"`
 }
 
-// ExchangeSelection records the editor selection that was attached to a user
-// message via ClientContext. It is persisted with the user exchange so clients
-// can show the same file/line chip in the transcript that the agent received.
-type ExchangeSelection struct {
+// ExchangeSelectionItem is one file selection attached to a user message.
+type ExchangeSelectionItem struct {
 	FilePath   string                   `json:"file_path"`
 	StartLine  int                      `json:"start_line,omitempty"`
 	EndLine    int                      `json:"end_line,omitempty"`
 	LineRanges []ExchangeSelectionRange `json:"line_ranges,omitempty"`
 	Text       string                   `json:"text,omitempty"`
+}
+
+// ExchangeSelection records the editor selections that were attached to a user
+// message via ClientContext. It is persisted with the user exchange so clients
+// can show the same file/line chips in the transcript that the agent received.
+type ExchangeSelection struct {
+	Items []ExchangeSelectionItem `json:"items,omitempty"`
 }
 
 // SteerUserAux records a user message injected mid-turn into an active

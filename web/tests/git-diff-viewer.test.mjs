@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   buildDiffCodeRows,
   buildDiffLines,
+  buildDiffNewLineMap,
   buildSideBySideRows,
   buildUnifiedRows,
   getInlineDiffSegments,
+  isWorkspaceDiffLineSelectionAllowed,
 } from "../src/components/gitDiffModel.ts";
+import {
+  applySparseLineRangeOperation,
+  extractLineRangesFromMap,
+} from "../src/services/codeLineSelection.ts";
 
 const insertedFieldDiff = [
   "@@ -1,5 +1,6 @@",
@@ -134,4 +141,100 @@ assert.equal(
 assert.equal(
   insertedArgument.some((segment) => segment.kind === "ctx" && segment.text.includes("job.User.Content")),
   true,
+);
+
+// Workspace diff line selection gating: allowed for worktree/SVN working-copy diffs,
+// disallowed for commit history, commit range, binary, and property-only diffs.
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "src/app.ts", source: "worktree" }),
+  true,
+);
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "src/app.ts", svn_status: "M" }),
+  true,
+);
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "src/app.ts", source: "commit", commit: "abc123" }),
+  false,
+);
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "src/app.ts", source: "commit_range" }),
+  false,
+);
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "src/app.ts", commit: "deadbeef" }),
+  false,
+);
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "img.png", source: "worktree", binary: true }),
+  false,
+);
+assert.equal(
+  isWorkspaceDiffLineSelectionAllowed({ path: "dir", property_only: true }),
+  false,
+);
+
+// Right-side (new file) line map & sparse range selection across deleted lines and multiple hunks.
+const multiHunkDiff = [
+  "@@ -10,4 +10,4 @@",
+  " keep10",
+  "-old11",
+  "-old12",
+  "+new11",
+  " keep12",
+  "@@ -50,2 +50,3 @@",
+  " keep50",
+  "+new51",
+  " keep52",
+].join("\n");
+const multiHunkLines = buildDiffLines(multiHunkDiff);
+const newLineMap = buildDiffNewLineMap(multiHunkLines);
+assert.deepEqual(Array.from(newLineMap.keys()), [10, 11, 12, 50, 51, 52]);
+assert.equal(newLineMap.get(11), "new11");
+assert.equal(newLineMap.get(51), "new51");
+
+const available = Array.from(newLineMap.keys());
+const crossHunkAdded = applySparseLineRangeOperation([], 11, 51, "add", available);
+assert.deepEqual(crossHunkAdded, [
+  { startLine: 11, endLine: 12 },
+  { startLine: 50, endLine: 51 },
+]);
+assert.equal(
+  extractLineRangesFromMap(newLineMap, crossHunkAdded),
+  "[L11-12]\nnew11\nkeep12\n\n[L50-51]\nkeep50\nnew51",
+);
+const afterRemove = applySparseLineRangeOperation(crossHunkAdded, 12, 50, "remove", available);
+assert.deepEqual(afterRemove, [
+  { startLine: 11, endLine: 11 },
+  { startLine: 51, endLine: 51 },
+]);
+assert.equal(
+  extractLineRangesFromMap(newLineMap, afterRemove),
+  "[L11]\nnew11\n\n[L51]\nnew51",
+);
+
+const diffViewerSource = readFileSync(
+  new URL("../src/components/GitDiffViewer.tsx", import.meta.url),
+  "utf8",
+);
+const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+assert.match(
+  diffViewerSource,
+  /const lineSelectionEnabled = Boolean\(\s*onLineSelectionChange && isWorkspaceDiffLineSelectionAllowed\(diff\),\s*\);/,
+  "GitDiffViewer should enforce workspace-only diff line selection",
+);
+assert.doesNotMatch(
+  diffViewerSource,
+  /data-diff-new-line=[\s\S]*?displayOldLineNumber/,
+  "left-side old line numbers must never be selectable",
+);
+assert.match(
+  diffViewerSource,
+  /data-diff-new-line=\{canSelectRightLine \? rightNewLine : undefined\}[\s\S]*?displayNewLineNumber\(row\.right\)/,
+  "side-by-side mode should only allow selecting right-side new line numbers",
+);
+assert.match(
+  appSource,
+  /const canSelectDiffLines = isWorkspaceDiffLineSelectionAllowed\(gitDiff\);[\s\S]*?<GitDiffViewer[\s\S]*?onLineSelectionChange=\{\s*canSelectDiffLines \? handleLineSelectionChange : undefined\s*\}/,
+  "App should only wire line selection for workspace diffs",
 );

@@ -5,9 +5,11 @@ import type { SvnStatusItem, SvnStatusPayload } from "../services/svn";
 type SvnStatusPanelProps = {
   stateKey?: string;
   status: SvnStatusPayload | null;
+  selectedPath?: string;
   loading?: boolean;
   error?: string | null;
   onSelectItem?: (item: SvnStatusItem) => void;
+  onOpenItem?: (item: SvnStatusItem) => void;
   onUpdate?: () => void | Promise<void>;
   onCommit?: (message: string, paths: string[]) => void | Promise<void>;
   onRevert?: (item: SvnStatusItem) => void | Promise<void>;
@@ -64,12 +66,110 @@ function statusStyle(status: string) {
   };
 }
 
+function SvnUpdateIcon() {
+  return (
+    <svg width="1em" height="1em" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M0 0h16v16H0z" fill="none" />
+      <g fill="currentColor">
+        <path d="M4.85 6.15a.48.48 0 0 0-.7 0a.48.48 0 0 0 0 .7l3 3a.48.48 0 0 0 .7 0l3-3a.48.48 0 0 0 0-.7a.48.48 0 0 0-.7 0L8 8.29V1.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5v6.79z" />
+        <path fillRule="evenodd" d="M9.95 13h2.55c.28 0 .5.22.5.5s-.22.5-.5.5H9.95a2.5 2.5 0 0 1-4.9 0H2.5c-.28 0-.5-.22-.5-.5s.22-.5.5-.5h2.55a2.5 2.5 0 0 1 4.9 0m-3.86 1a1.495 1.495 0 0 0 2.82 0c.06-.16.09-.32.09-.5s-.03-.34-.09-.5a1.495 1.495 0 0 0-2.82 0c-.06.16-.09.32-.09.5s.03.34.09.5" clipRule="evenodd" />
+      </g>
+    </svg>
+  );
+}
+
+function SvnCommitIcon() {
+  return (
+    <svg width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M0 0h24v24H0z" fill="none" />
+      <path fill="currentColor" d="M22 11h-6.141a3.981 3.981 0 0 0-7.718 0H2v2h6.141a3.981 3.981 0 0 0 7.718 0H22Z" />
+    </svg>
+  );
+}
+
+function CommitSubmitIcon() {
+  return (
+    <svg width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M0 0h24v24H0z" fill="none" />
+      <g fill="none" fillRule="evenodd">
+        <path d="m12.593 23.258l-.011.002l-.071.035l-.02.004l-.014-.004l-.071-.035q-.016-.005-.024.005l-.004.01l-.017.428l.005.02l.01.013l.104.074l.015.004l.012-.004l.104-.074l.012-.016l.004-.017l-.017-.427q-.004-.016-.017-.018m.265-.113l-.013.002l-.185.093l-.01.01l-.003.011l.018.43l.005.012l.008.007l.201.093q.019.005.029-.008l.004-.014l-.034-.614q-.005-.018-.02-.022m-.715.002a.02.02 0 0 0-.027.006l-.006.014l-.034.614q.001.018.017.024l.015-.002l.201-.093l.01-.008l.004-.011l.017-.43l-.003-.012l-.01-.01z" />
+        <path fill="currentColor" d="M21.546 5.111a1.5 1.5 0 0 1 0 2.121L10.303 18.475a1.6 1.6 0 0 1-2.263 0L2.454 12.89a1.5 1.5 0 1 1 2.121-2.121l4.596 4.596L19.424 5.111a1.5 1.5 0 0 1 2.122 0" />
+      </g>
+    </svg>
+  );
+}
+
+function OpenFileIcon() {
+  return (
+    <svg width="1em" height="1em" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M0 0h24v24H0z" fill="none" />
+      <path fill="currentColor" d="M6.616 21q-.691 0-1.153-.462T5 19.385V4.615q0-.69.463-1.152T6.616 3H14.5L19 7.5v7h-1V8h-4V4H6.616q-.231 0-.424.192T6 4.615v14.77q0 .23.192.423t.423.192H15.5v1zm15.334.663l-3.45-3.45v2.956h-1V16.5h4.67v1h-2.982l3.45 3.45zM6 20V4z" />
+    </svg>
+  );
+}
+
+function UndoIcon() {
+  return (
+    <svg width="1em" height="1em" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M0 0h16v16H0z" fill="none" />
+      <path fill="currentColor" d="M3.001 2.5a.5.5 0 1 1 1 0v3.843l3.171-3.171a4 4 0 0 1 5.657 5.656l-5.025 5.026a.5.5 0 0 1-.707-.708l5.025-5.025A3 3 0 0 0 7.879 3.88L4.758 7H8.5a.5.5 0 0 1 0 1H3.6a.6.6 0 0 1-.6-.6z" />
+    </svg>
+  );
+}
+
+function SvnIconButton({
+  title,
+  disabled,
+  active,
+  children,
+  onClick,
+}: {
+  title: string;
+  disabled?: boolean;
+  active?: boolean;
+  children: React.ReactNode;
+  onClick?: () => void | Promise<void>;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      disabled={disabled}
+      onClick={(event) => {
+        event.stopPropagation();
+        void onClick?.();
+      }}
+      style={{
+        width: "18px",
+        height: "18px",
+        border: "none",
+        borderRadius: "5px",
+        background: active ? "rgba(59, 130, 246, 0.12)" : "transparent",
+        color: active ? "var(--accent-color)" : "var(--text-secondary)",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: disabled ? "not-allowed" : "pointer",
+        padding: 0,
+        opacity: disabled ? 0.45 : 1,
+        fontSize: "13px",
+        flexShrink: 0,
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
 export function SvnStatusPanel({
   stateKey = "",
   status,
+  selectedPath,
   loading = false,
   error = null,
   onSelectItem,
+  onOpenItem,
   onUpdate,
   onCommit,
   onRevert,
@@ -81,12 +181,37 @@ export function SvnStatusPanel({
   onDismissAction,
 }: SvnStatusPanelProps) {
   const { t } = useI18n();
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
+  const selectAllRef = React.useRef<HTMLInputElement | null>(null);
+  const isSelectionControlled = selectedPath !== undefined;
   const persisted = stateKey ? panelStateCache.get(stateKey) : undefined;
   const [commitOpen, setCommitOpen] = React.useState(persisted?.commitOpen ?? false);
   const [commitMessage, setCommitMessage] = React.useState(persisted?.commitMessage ?? "");
   const [selectedPaths, setSelectedPaths] = React.useState<Set<string>>(
     () => new Set(persisted?.selectedPaths ?? []),
   );
+  const [selectedActionPath, setSelectedActionPath] = React.useState("");
+  const [hoveredActionPath, setHoveredActionPath] = React.useState("");
+
+  React.useEffect(() => {
+    if (isSelectionControlled && !selectedPath) {
+      setHoveredActionPath("");
+      setSelectedActionPath("");
+    }
+  }, [isSelectionControlled, selectedPath]);
+
+  React.useEffect(() => {
+    if (!selectedActionPath) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!panelRef.current?.contains(event.target as Node)) {
+        setSelectedActionPath("");
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [selectedActionPath]);
   React.useEffect(() => {
     if (!stateKey) {
       return;
@@ -130,6 +255,12 @@ export function SvnStatusPanel({
   const allSelected =
     selectablePaths.length > 0 &&
     selectablePaths.every((path) => selectedPaths.has(path));
+  React.useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate =
+        selectedPaths.size > 0 && !allSelected;
+    }
+  }, [allSelected, selectedPaths.size]);
   const commitDisabled =
     !!actionBusy ||
     selectablePaths.length === 0 ||
@@ -234,86 +365,135 @@ export function SvnStatusPanel({
 
   const revision = String(status.revision || "").trim();
   const showRevision = /^\d+$/.test(revision) && revision !== "0";
+  const hasItems = status.items.length > 0;
+  const headerMarginBottom = commitOpen ? "6px" : hasItems ? "10px" : "4px";
+  const countTitle =
+    selectedPaths.size > 0
+      ? `${t("svn.selectedCount", { count: selectedPaths.size })} · ${t("svn.dirtyCount", { count: status.dirty_count })}`
+      : t("svn.dirtyCount", { count: status.dirty_count });
+  const countLabel = loading
+    ? "..."
+    : selectedPaths.size > 0
+      ? `${selectedPaths.size}/${status.dirty_count}`
+      : String(status.dirty_count);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "2px", padding: "4px 2px", minWidth: 0 }}>
+    <div ref={panelRef} style={{ display: "flex", flexDirection: "column", padding: 0, flexShrink: 0, minWidth: 0 }}>
       <div
         style={{
-          display: "flex",
+          display: "grid",
+          gridTemplateColumns: "minmax(0, 1fr) auto",
           alignItems: "center",
-          justifyContent: "space-between",
           gap: "8px",
-          padding: "2px 6px 4px",
-          fontSize: "11px",
-          color: "var(--text-secondary)",
+          minHeight: "24px",
+          marginBottom: headerMarginBottom,
+          padding: "0 4px 0 0",
           minWidth: 0,
+          width: "100%",
         }}
       >
-        <span style={{ fontWeight: 700, letterSpacing: "0.02em" }}>SVN</span>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
-          {showRevision ? <span>{t("svn.revision", { revision })}</span> : null}
-          <span>{t("svn.dirtyCount", { count: status.dirty_count })}</span>
-          {loading ? <span style={{ opacity: 0.6 }}>{t("svn.refreshing")}</span> : null}
-        </span>
-      </div>
-
-      {onUpdate || onCommit ? (
-        <div style={{ display: "flex", alignItems: "center", gap: "4px", padding: "0 6px 4px", minWidth: 0 }}>
-          {onUpdate ? (
-            <button
-              type="button"
-              disabled={!!actionBusy}
-              onClick={() => void runUpdate()}
-              style={{
-                ...actionButtonStyle,
-                cursor: actionBusy ? "not-allowed" : "pointer",
-                opacity: actionBusy ? 0.55 : 1,
-              }}
-            >
-              {actionBusy === "update" ? t("svn.updating") : t("svn.update")}
-            </button>
-          ) : null}
-          {onCommit ? (
-            <button
-              type="button"
-              disabled={commitDisabled && !commitOpen}
-              onClick={() => setCommitOpen((open) => !open)}
-              style={{
-                ...actionButtonStyle,
-                cursor: commitDisabled && !commitOpen ? "not-allowed" : "pointer",
-                opacity: commitDisabled && !commitOpen ? 0.55 : 1,
-              }}
-            >
-              {actionBusy === "commit" ? t("svn.committing") : t("svn.commit")}
-            </button>
-          ) : null}
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
           {onCommit && selectablePaths.length > 0 ? (
+            <input
+              ref={selectAllRef}
+              type="checkbox"
+              checked={allSelected}
+              disabled={!!actionBusy}
+              onChange={toggleAll}
+              title={allSelected ? t("svn.clearSelection") : t("svn.selectAll")}
+              aria-label={allSelected ? t("svn.clearSelection") : t("svn.selectAll")}
+              style={{
+                flexShrink: 0,
+                width: "13px",
+                height: "13px",
+                margin: 0,
+                accentColor: "var(--accent-color)",
+                cursor: actionBusy ? "not-allowed" : "pointer",
+              }}
+            />
+          ) : null}
+          {showRevision ? (
+            <span
+              title={t("svn.revision", { revision })}
+              style={{
+                padding: "3px 6px",
+                fontSize: "12px",
+                fontWeight: 600,
+                color: "var(--text-primary)",
+                fontVariantNumeric: "tabular-nums",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {t("svn.revision", { revision })}
+            </span>
+          ) : onCommit && selectablePaths.length > 0 ? (
             <button
               type="button"
               disabled={!!actionBusy}
               onClick={toggleAll}
               style={{
-                ...actionButtonStyle,
+                border: "none",
+                background: "transparent",
+                padding: "3px 6px",
+                fontSize: "12px",
+                fontWeight: 500,
+                color: "var(--text-secondary)",
                 cursor: actionBusy ? "not-allowed" : "pointer",
-                opacity: actionBusy ? 0.55 : 1,
+                whiteSpace: "nowrap",
               }}
             >
               {allSelected ? t("svn.clearSelection") : t("svn.selectAll")}
             </button>
           ) : null}
-          {onCommit && selectablePaths.length > 0 ? (
-            <span style={{ marginLeft: "auto", fontSize: "10px", color: "var(--text-secondary)", flexShrink: 0 }}>
-              {t("svn.selectedCount", { count: selectedPaths.size })}
-            </span>
-          ) : null}
         </div>
-      ) : null}
+        <div style={{ display: "flex", alignItems: "center", gap: "4px", flex: "0 0 auto", minWidth: "fit-content" }}>
+          {onUpdate ? (
+            <SvnIconButton
+              title={actionBusy === "update" ? t("svn.updating") : t("svn.update")}
+              disabled={!!actionBusy}
+              onClick={() => void runUpdate()}
+            >
+              <SvnUpdateIcon />
+            </SvnIconButton>
+          ) : null}
+          {onCommit ? (
+            <SvnIconButton
+              title={actionBusy === "commit" ? t("svn.committing") : t("svn.commit")}
+              active={commitOpen}
+              disabled={commitDisabled && !commitOpen}
+              onClick={() => setCommitOpen((open) => !open)}
+            >
+              <SvnCommitIcon />
+            </SvnIconButton>
+          ) : null}
+          <div
+            title={countTitle}
+            style={{
+              fontSize: "11px",
+              fontWeight: 700,
+              color: selectedPaths.size > 0 ? "var(--accent-color)" : "var(--text-secondary)",
+              fontVariantNumeric: "tabular-nums",
+              paddingLeft: "4px",
+            }}
+          >
+            {countLabel}
+          </div>
+        </div>
+      </div>
 
       {commitOpen && onCommit ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: "4px", padding: "0 6px 6px", minWidth: 0 }}>
-          <div style={{ fontSize: "10px", color: "var(--text-secondary)" }}>
-            {t("svn.selectedCount", { count: selectedPaths.size })}
-          </div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-end",
+            gap: "6px",
+            marginBottom: "10px",
+            padding: "0 4px 0 0",
+            minWidth: 0,
+          }}
+        >
           <textarea
             value={commitMessage}
             disabled={actionBusy === "commit"}
@@ -337,8 +517,8 @@ export function SvnStatusPanel({
               }
             }}
             style={{
-              width: "100%",
-              boxSizing: "border-box",
+              flex: 1,
+              minWidth: 0,
               minHeight: "54px",
               resize: "vertical",
               border: "1px solid var(--border-color)",
@@ -352,48 +532,53 @@ export function SvnStatusPanel({
               outline: "none",
             }}
           />
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: "4px" }}>
-            <button
-              type="button"
-              disabled={actionBusy === "commit"}
-              onClick={() => setCommitOpen(false)}
-              style={actionButtonStyle}
-            >
-              {t("svn.cancel")}
-            </button>
-            <button
-              type="button"
-              disabled={
+          <button
+            type="button"
+            title={
+              actionBusy === "commit"
+                ? t("svn.committing")
+                : t("svn.commitSelected", { count: selectedPaths.size })
+            }
+            aria-label={
+              actionBusy === "commit"
+                ? t("svn.committing")
+                : t("svn.commitSelected", { count: selectedPaths.size })
+            }
+            disabled={
+              !commitMessage.trim() ||
+              selectedPaths.size === 0 ||
+              !!actionBusy
+            }
+            onClick={() => void submitCommit()}
+            style={{
+              width: "26px",
+              height: "26px",
+              border: "none",
+              borderRadius: "7px",
+              background: "var(--accent-color)",
+              color: "#fff",
+              padding: 0,
+              fontSize: "15px",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+              opacity:
                 !commitMessage.trim() ||
                 selectedPaths.size === 0 ||
                 !!actionBusy
-              }
-              onClick={() => void submitCommit()}
-              style={{
-                ...actionButtonStyle,
-                border: "none",
-                background: "var(--accent-color)",
-                color: "#fff",
-                fontWeight: 600,
-                opacity:
-                  !commitMessage.trim() ||
-                  selectedPaths.size === 0 ||
-                  !!actionBusy
-                    ? 0.55
-                    : 1,
-                cursor:
-                  !commitMessage.trim() ||
-                  selectedPaths.size === 0 ||
-                  !!actionBusy
-                    ? "not-allowed"
-                    : "pointer",
-              }}
-            >
-              {actionBusy === "commit"
-                ? t("svn.committing")
-                : t("svn.commitSelected", { count: selectedPaths.size })}
-            </button>
-          </div>
+                  ? 0.55
+                  : 1,
+              cursor:
+                !commitMessage.trim() ||
+                selectedPaths.size === 0 ||
+                !!actionBusy
+                  ? "not-allowed"
+                  : "pointer",
+            }}
+          >
+            <CommitSubmitIcon />
+          </button>
         </div>
       ) : null}
 
@@ -403,7 +588,7 @@ export function SvnStatusPanel({
             display: "flex",
             flexDirection: "column",
             gap: "3px",
-            margin: "0 6px 4px",
+            margin: "0 4px 8px 0",
             minWidth: 0,
           }}
         >
@@ -454,16 +639,30 @@ export function SvnStatusPanel({
           {t("svn.emptyChanges")}
         </div>
       ) : (
-        status.items.map((item) => {
+        <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 }}>
+        {status.items.map((item) => {
           const style = statusStyle(item.status);
+          const actionKey = `${item.status}:${item.path}`;
           // Directory content is not expanded by `svn status`; only a
           // property-only (M) directory has a useful depth-empty diff.
           const clickable = item.is_dir !== true || item.status === "M";
+          const canOpen =
+            !!onOpenItem &&
+            item.is_dir !== true &&
+            item.status !== "D" &&
+            item.status !== "!";
           const canRevert = !!onRevert && item.status !== "??";
           const canResolve = !!onResolve && (item.conflicted === true || item.status === "C");
           const selectable = item.status !== "C" && item.status !== "~";
+          const isSelected = isSelectionControlled
+            ? !clickable
+              ? selectedActionPath === actionKey
+              : selectedPath === item.path
+            : selectedActionPath === actionKey;
+          const isHovered = hoveredActionPath === actionKey;
+          const showActions = isSelected || isHovered;
           return (
-            <div key={item.path} style={{ display: "flex", alignItems: "center", gap: "2px", minWidth: 0 }}>
+            <div key={item.path} style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
               {selectable ? (
                 <input
                   type="checkbox"
@@ -483,120 +682,156 @@ export function SvnStatusPanel({
               ) : (
                 <span aria-hidden="true" style={{ width: "13px", flexShrink: 0 }} />
               )}
-              <button
-                type="button"
-                disabled={!clickable}
+              <div
+                role="button"
+                tabIndex={clickable ? 0 : -1}
                 title={item.path}
                 onClick={() => {
-                  if (clickable) onSelectItem?.(item);
+                  if (!clickable) {
+                    setSelectedActionPath((current) =>
+                      current === actionKey ? "" : actionKey,
+                    );
+                    return;
+                  }
+                  if (!isSelectionControlled) {
+                    setSelectedActionPath(actionKey);
+                  } else if (selectedActionPath) {
+                    setSelectedActionPath("");
+                  }
+                  if (!actionBusy) {
+                    onSelectItem?.(item);
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    (event.key === "Enter" || event.key === " ") &&
+                    clickable &&
+                    !actionBusy
+                  ) {
+                    event.preventDefault();
+                    if (!isSelectionControlled) {
+                      setSelectedActionPath(actionKey);
+                    } else if (selectedActionPath) {
+                      setSelectedActionPath("");
+                    }
+                    onSelectItem?.(item);
+                  }
                 }}
                 style={{
+                  position: "relative",
                   display: "flex",
                   alignItems: "center",
-                  gap: "7px",
+                  gap: "6px",
                   flex: 1,
                   minWidth: 0,
                   border: "none",
-                  background: "transparent",
-                  borderRadius: "6px",
-                  padding: "4px 6px",
+                  background: isSelected
+                    ? "linear-gradient(180deg, rgba(59, 130, 246, 0.14), rgba(59, 130, 246, 0.06))"
+                    : isHovered
+                      ? "linear-gradient(180deg, rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.05))"
+                      : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))",
+                  borderRadius: "8px",
+                  padding: "6px 7px",
                   textAlign: "left",
                   cursor: clickable ? "pointer" : "default",
                   color: "var(--text-primary)",
                   fontSize: "12px",
+                  transition: "background 0.15s",
+                  opacity: !clickable ? 0.72 : 1,
                 }}
-                onMouseEnter={(event) => {
-                  if (clickable) event.currentTarget.style.background = "rgba(0,0,0,0.04)";
+                onMouseEnter={() => {
+                  setHoveredActionPath(actionKey);
                 }}
-                onMouseLeave={(event) => {
-                  event.currentTarget.style.background = "transparent";
-                }}
-              >
-              <span
-                aria-hidden="true"
-                style={{
-                  flexShrink: 0,
-                  width: "18px",
-                  height: "16px",
-                  borderRadius: "4px",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  fontSize: "10px",
-                  fontWeight: 700,
-                  color: style.color,
-                  background: style.background,
+                onMouseLeave={() => {
+                  setHoveredActionPath((current) =>
+                    current === actionKey ? "" : current,
+                  );
                 }}
               >
-                {displayStatus(item.status)}
-              </span>
-              <span
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  color: item.is_dir ? "var(--text-secondary)" : "inherit",
-                }}
-              >
-                {item.old_path
-                  ? `${item.old_path} → ${item.path}`
-                  : item.path === "."
-                    ? "/"
-                    : item.is_dir
-                      ? `${item.path}/`
-                      : item.path}
-              </span>
-              {item.conflicted ? (
-                <span style={{ flexShrink: 0, fontSize: "10px", fontWeight: 700, color: "#dc2626" }}>
-                  {t("svn.conflicted")}
-                </span>
-              ) : null}
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "5px",
-                  flexShrink: 0,
-                  fontSize: "11px",
-                  color: "var(--text-secondary)",
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                <span style={{ color: "#15803d" }}>+{item.additions}</span>
-                <span style={{ color: "#b91c1c" }}>-{item.deletions}</span>
-              </span>
-              </button>
-              {canRevert ? (
-                <button
-                  type="button"
-                  disabled={!!actionBusy}
-                  title={t("svn.revertFile", { name: item.path })}
-                  aria-label={t("svn.revertFile", { name: item.path })}
-                  onClick={() => void runRevert(item)}
+                <span
+                  aria-hidden="true"
                   style={{
+                    width: "18px",
+                    color: style.color,
+                    fontSize: "12px",
+                    fontWeight: 700,
                     flexShrink: 0,
-                    border: "none",
-                    borderRadius: "5px",
-                    background: "transparent",
-                    color: "#b45309",
-                    padding: "3px 4px",
-                    fontSize: "10px",
-                    lineHeight: "14px",
-                    cursor: actionBusy ? "not-allowed" : "pointer",
-                    opacity: actionBusy ? 0.5 : 0.85,
-                  }}
-                  onMouseEnter={(event) => {
-                    if (!actionBusy) event.currentTarget.style.background = "rgba(245, 158, 11, 0.10)";
-                  }}
-                  onMouseLeave={(event) => {
-                    event.currentTarget.style.background = "transparent";
                   }}
                 >
-                  {t("svn.revert")}
-                </button>
-              ) : null}
+                  {displayStatus(item.status)}
+                </span>
+                <span
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    color: item.is_dir ? "var(--text-secondary)" : "inherit",
+                  }}
+                >
+                  {item.old_path
+                    ? `${item.old_path} → ${item.path}`
+                    : item.path === "."
+                      ? "/"
+                      : item.is_dir
+                        ? `${item.path}/`
+                        : item.path}
+                </span>
+                {item.conflicted ? (
+                  <span style={{ flexShrink: 0, fontSize: "10px", fontWeight: 700, color: "#dc2626" }}>
+                    {t("svn.conflicted")}
+                  </span>
+                ) : null}
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "2px",
+                    flexShrink: 0,
+                    fontSize: "11px",
+                    color: "var(--text-secondary)",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  <span style={{ color: "#15803d" }}>+{item.additions}</span>
+                  <span style={{ color: "#b91c1c" }}>-{item.deletions}</span>
+                </span>
+                {showActions ? (
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: "50%",
+                      right: "4px",
+                      transform: "translateY(-50%)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 0,
+                      padding: "2px",
+                      borderRadius: "7px",
+                      border: "1px solid var(--border-color)",
+                      background: "var(--menu-bg)",
+                      boxShadow: "0 6px 16px rgba(15, 23, 42, 0.14)",
+                      zIndex: 3,
+                    }}
+                  >
+                    <SvnIconButton
+                      title={t("svn.openFile")}
+                      disabled={!canOpen || !!actionBusy}
+                      onClick={() => onOpenItem?.(item)}
+                    >
+                      <OpenFileIcon />
+                    </SvnIconButton>
+                    <SvnIconButton
+                      title={t("svn.revertFile", { name: item.path })}
+                      disabled={!canRevert || !!actionBusy}
+                      onClick={() => void runRevert(item)}
+                    >
+                      <UndoIcon />
+                    </SvnIconButton>
+                  </span>
+                ) : null}
+              </div>
               {canResolve ? (
                 <button
                   type="button"
@@ -622,7 +857,8 @@ export function SvnStatusPanel({
               ) : null}
             </div>
           );
-        })
+        })}
+        </div>
       )}
     </div>
   );

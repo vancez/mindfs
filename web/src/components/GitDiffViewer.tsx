@@ -5,12 +5,23 @@ import { rootBadgeStyle } from "./rootBadgeStyle";
 import { BackToSessionButton } from "./BackToSessionButton";
 import {
   buildDiffLines,
+  buildDiffNewLineMap,
   buildSideBySideRows,
   buildUnifiedRows,
   getInlineDiffSegments,
+  isWorkspaceDiffLineSelectionAllowed,
   type DiffLine,
 } from "./gitDiffModel";
 import { languageForPath, renderHighlightedCode } from "./codeHighlight";
+import {
+  applySparseLineRangeOperation,
+  extractLineRangesFromMap,
+  isLineSelected,
+  mergeLineRanges,
+  type CodeLineRange,
+} from "../services/codeLineSelection";
+
+const EMPTY_LINE_RANGES: CodeLineRange[] = [];
 
 type GitDiffViewerProps = {
   diff: GitDiffPayload;
@@ -25,6 +36,16 @@ type GitDiffViewerProps = {
     text?: string;
     startLine?: number;
     endLine?: number;
+  } | null) => void;
+  selectedLineRanges?: CodeLineRange[];
+  onLineSelectionChange?: (selection: {
+    filePath: string;
+    fileName: string;
+    rootId?: string;
+    startLine: number;
+    endLine: number;
+    lineRanges: CodeLineRange[];
+    text: string;
   } | null) => void;
 };
 
@@ -233,7 +254,7 @@ function normalizeRelatedSessions(raw: unknown): RelatedSession[] {
   });
 }
 
-export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onSessionClick, onBackToSession, backToSessionName, onSelectionChange }: GitDiffViewerProps) {
+export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sideBySide = false, onPathClick, onSessionClick, onBackToSession, backToSessionName, onSelectionChange, selectedLineRanges = EMPTY_LINE_RANGES, onLineSelectionChange }: GitDiffViewerProps) {
   const { t } = useI18n();
   const notice = diff.binary
     ? t("svn.binaryDiff")
@@ -245,6 +266,14 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
   const lines = React.useMemo(() => buildDiffLines(diff.content), [diff.content]);
   const sideBySideRows = React.useMemo(() => buildSideBySideRows(lines), [lines]);
   const unifiedRows = React.useMemo(() => buildUnifiedRows(lines), [lines]);
+  const newLineTextMap = React.useMemo(() => buildDiffNewLineMap(lines), [lines]);
+  const availableNewLines = React.useMemo(
+    () => Array.from(newLineTextMap.keys()).sort((a, b) => a - b),
+    [newLineTextMap],
+  );
+  const lineSelectionEnabled = Boolean(
+    onLineSelectionChange && isWorkspaceDiffLineSelectionAllowed(diff),
+  );
   const relatedSessions = React.useMemo(() => normalizeRelatedSessions(diff.file_meta), [diff.file_meta]);
   const displayPath = diff.display_path || diff.path;
   const diffLanguage = React.useMemo(
@@ -252,6 +281,194 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
     [diff.path, displayPath],
   );
   const contentRootRef = React.useRef<HTMLDivElement | null>(null);
+  const isDraggingRef = React.useRef(false);
+  const dragAnchorRef = React.useRef<number | null>(null);
+  const dragLastLineRef = React.useRef<number | null>(null);
+  const dragModeRef = React.useRef<"add" | "remove">("add");
+  const dragBaseRangesRef = React.useRef<CodeLineRange[]>(EMPTY_LINE_RANGES);
+  const draftRangesRef = React.useRef<CodeLineRange[] | null>(null);
+  const [draftRanges, setDraftRanges] = React.useState<CodeLineRange[] | null>(null);
+
+  const onLineSelectionChangeRef = React.useRef(onLineSelectionChange);
+  onLineSelectionChangeRef.current = onLineSelectionChange;
+  const availableNewLinesRef = React.useRef(availableNewLines);
+  availableNewLinesRef.current = availableNewLines;
+  const newLineTextMapRef = React.useRef(newLineTextMap);
+  newLineTextMapRef.current = newLineTextMap;
+  const diffIdentityRef = React.useRef({ path: diff.path, root: root || undefined });
+  diffIdentityRef.current = { path: diff.path, root: root || undefined };
+
+  const clampedSelectedRanges = React.useMemo(
+    () => (lineSelectionEnabled ? mergeLineRanges(selectedLineRanges) : EMPTY_LINE_RANGES),
+    [lineSelectionEnabled, selectedLineRanges],
+  );
+  const clampedSelectedRangesRef = React.useRef<CodeLineRange[]>(clampedSelectedRanges);
+  clampedSelectedRangesRef.current = clampedSelectedRanges;
+
+  const displayRanges = draftRanges ?? clampedSelectedRanges;
+
+  const emitLineRanges = React.useCallback((ranges: CodeLineRange[]) => {
+    const callback = onLineSelectionChangeRef.current;
+    if (!callback) return;
+    const { path: filePath, root: rootId } = diffIdentityRef.current;
+    const fileName = filePath.split("/").pop() || filePath;
+    const merged = mergeLineRanges(ranges);
+    if (merged.length === 0) {
+      callback({
+        filePath,
+        fileName,
+        rootId,
+        startLine: 0,
+        endLine: 0,
+        lineRanges: [],
+        text: "",
+      });
+      return;
+    }
+    const text = extractLineRangesFromMap(newLineTextMapRef.current, merged);
+    callback({
+      filePath,
+      fileName,
+      rootId,
+      startLine: merged[0].startLine,
+      endLine: merged[merged.length - 1].endLine,
+      lineRanges: merged,
+      text,
+    });
+  }, []);
+
+  React.useEffect(() => {
+    isDraggingRef.current = false;
+    dragAnchorRef.current = null;
+    dragLastLineRef.current = null;
+    dragBaseRangesRef.current = EMPTY_LINE_RANGES;
+    draftRangesRef.current = null;
+    setDraftRanges(null);
+  }, [diff.path, diff.content, lineSelectionEnabled]);
+
+  React.useEffect(() => {
+    if (
+      clampedSelectedRanges.length === 0 &&
+      !isDraggingRef.current &&
+      draftRangesRef.current === null
+    ) {
+      dragAnchorRef.current = null;
+    }
+  }, [clampedSelectedRanges]);
+
+  React.useEffect(() => {
+    const findLineFromClientY = (clientY: number, anchorLine: number): number | null => {
+      const rootNode = contentRootRef.current;
+      if (!rootNode) return null;
+      const cells = Array.from(rootNode.querySelectorAll<HTMLElement>("[data-diff-new-line]"));
+      if (cells.length === 0) return null;
+      const entries: Array<{ line: number; top: number; bottom: number }> = [];
+      for (const cell of cells) {
+        const line = Number.parseInt(cell.dataset.diffNewLine || "", 10);
+        if (!Number.isFinite(line)) continue;
+        const rect = cell.getBoundingClientRect();
+        entries.push({ line, top: rect.top, bottom: rect.bottom });
+      }
+      if (entries.length === 0) return null;
+      if (clientY <= entries[0].top) return entries[0].line;
+      if (clientY >= entries[entries.length - 1].bottom) {
+        return entries[entries.length - 1].line;
+      }
+      for (const entry of entries) {
+        if (clientY >= entry.top && clientY <= entry.bottom) {
+          return entry.line;
+        }
+      }
+      const anchorEntry = entries.find((entry) => entry.line === anchorLine);
+      const draggingDown = anchorEntry ? clientY >= anchorEntry.top : true;
+      if (draggingDown) {
+        for (let i = entries.length - 1; i >= 0; i -= 1) {
+          if (entries[i].top <= clientY) return entries[i].line;
+        }
+        return entries[0].line;
+      }
+      for (let i = 0; i < entries.length; i += 1) {
+        if (entries[i].bottom >= clientY) return entries[i].line;
+      }
+      return entries[entries.length - 1].line;
+    };
+
+    const commitDrag = () => {
+      if (!isDraggingRef.current) return;
+      isDraggingRef.current = false;
+      dragLastLineRef.current = null;
+      const finalRanges = draftRangesRef.current;
+      draftRangesRef.current = null;
+      setDraftRanges(null);
+      if (finalRanges !== null) {
+        emitLineRanges(finalRanges);
+      }
+    };
+
+    const handleWindowMouseMove = (event: MouseEvent) => {
+      if (!isDraggingRef.current || dragAnchorRef.current === null) return;
+      const lineNumber = findLineFromClientY(event.clientY, dragAnchorRef.current);
+      if (lineNumber === null || lineNumber === dragLastLineRef.current) return;
+      dragLastLineRef.current = lineNumber;
+      const next = applySparseLineRangeOperation(
+        dragBaseRangesRef.current,
+        dragAnchorRef.current,
+        lineNumber,
+        dragModeRef.current,
+        availableNewLinesRef.current,
+      );
+      draftRangesRef.current = next;
+      setDraftRanges(next);
+    };
+
+    window.addEventListener("mousemove", handleWindowMouseMove);
+    window.addEventListener("mouseup", commitDrag);
+    window.addEventListener("blur", commitDrag);
+    return () => {
+      window.removeEventListener("mousemove", handleWindowMouseMove);
+      window.removeEventListener("mouseup", commitDrag);
+      window.removeEventListener("blur", commitDrag);
+    };
+  }, [emitLineRanges]);
+
+  const handleNewLineMouseDown = (event: React.MouseEvent<HTMLDivElement>, lineNumber: number) => {
+    if (event.button !== 0 || !lineSelectionEnabled || !onLineSelectionChangeRef.current) return;
+    event.preventDefault();
+    const currentRanges = clampedSelectedRangesRef.current;
+    const alreadySelected = isLineSelected(currentRanges, lineNumber);
+    const mode: "add" | "remove" = alreadySelected ? "remove" : "add";
+    const anchor =
+      event.shiftKey && dragAnchorRef.current !== null
+        ? dragAnchorRef.current
+        : lineNumber;
+    dragAnchorRef.current = anchor;
+    dragLastLineRef.current = lineNumber;
+    dragModeRef.current = mode;
+    dragBaseRangesRef.current = currentRanges;
+    isDraggingRef.current = true;
+    const next = applySparseLineRangeOperation(
+      currentRanges,
+      anchor,
+      lineNumber,
+      mode,
+      availableNewLinesRef.current,
+    );
+    draftRangesRef.current = next;
+    setDraftRanges(next);
+  };
+
+  const handleNewLineContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!lineSelectionEnabled || !onLineSelectionChangeRef.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    isDraggingRef.current = false;
+    dragAnchorRef.current = null;
+    dragLastLineRef.current = null;
+    dragBaseRangesRef.current = EMPTY_LINE_RANGES;
+    draftRangesRef.current = null;
+    setDraftRanges(null);
+    emitLineRanges([]);
+  };
   const [isMobile, setIsMobile] = React.useState(() => {
     if (typeof window === "undefined") return false;
     return window.innerWidth <= 768;
@@ -460,10 +677,16 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                     }
                     const leftKind = row.left?.kind || "ctx";
                     const rightKind = row.right?.kind || "ctx";
+                    const rightNewLine =
+                      typeof row.right?.newLine === "number" ? row.right.newLine : undefined;
+                    const canSelectRightLine =
+                      lineSelectionEnabled && typeof rightNewLine === "number";
+                    const isRightSelected =
+                      canSelectRightLine && isLineSelected(displayRanges, rightNewLine);
                     return (
                       <div
                         key={`${index}-${row.left?.oldLine || 0}-${row.right?.newLine || 0}`}
-                        data-line-number={typeof row.right?.newLine === "number" ? row.right.newLine : undefined}
+                        data-line-number={rightNewLine}
                         style={{
                           display: "grid",
                           gridTemplateColumns: "48px minmax(0, 1fr) 48px minmax(0, 1fr)",
@@ -497,14 +720,27 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                           {row.left ? renderDiffLineContent(row.left, row.right, true, diffLanguage) : " "}
                         </div>
                         <div
+                          data-diff-new-line={canSelectRightLine ? rightNewLine : undefined}
+                          data-diff-selected-line={isRightSelected ? rightNewLine : undefined}
+                          onMouseDown={
+                            canSelectRightLine
+                              ? (event) => handleNewLineMouseDown(event, rightNewLine)
+                              : undefined
+                          }
+                          onContextMenu={canSelectRightLine ? handleNewLineContextMenu : undefined}
                           style={{
                             padding: "0 6px 0 0",
                             textAlign: "right",
-                            color: "var(--text-secondary)",
-                            opacity: 0.55,
+                            color: isRightSelected ? "var(--accent-color)" : "var(--text-secondary)",
+                            opacity: isRightSelected ? 1 : 0.55,
+                            fontWeight: isRightSelected ? 600 : undefined,
                             userSelect: "none",
                             fontVariantNumeric: "tabular-nums",
-                            background: row.right ? lineBackground(rightKind) : "rgba(148, 163, 184, 0.05)",
+                            cursor: canSelectRightLine ? "pointer" : undefined,
+                            backgroundColor: row.right ? lineBackground(rightKind) : "rgba(148, 163, 184, 0.05)",
+                            backgroundImage: isRightSelected
+                              ? "linear-gradient(rgba(59, 130, 246, 0.22), rgba(59, 130, 246, 0.22))"
+                              : undefined,
                           }}
                         >
                           {displayNewLineNumber(row.right)}
@@ -514,7 +750,13 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                             padding: "0 12px 0 6px",
                             whiteSpace: "pre-wrap",
                             wordBreak: "break-word",
-                            background: row.right ? lineBackground(rightKind) : "rgba(148, 163, 184, 0.05)",
+                            backgroundColor: row.right ? lineBackground(rightKind) : "rgba(148, 163, 184, 0.05)",
+                            backgroundImage: isRightSelected
+                              ? "linear-gradient(rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.12))"
+                              : undefined,
+                            boxShadow: isRightSelected
+                              ? "inset 2px 0 0 var(--accent-color)"
+                              : undefined,
                             color: row.right ? lineColor(rightKind) : "var(--text-secondary)",
                           }}
                         >
@@ -543,6 +785,15 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                       );
                     }
                     const line = row.line;
+                    const unifiedNewLine =
+                      (line.kind === "add" || line.kind === "ctx") &&
+                      typeof line.newLine === "number"
+                        ? line.newLine
+                        : undefined;
+                    const canSelectUnifiedLine =
+                      lineSelectionEnabled && typeof unifiedNewLine === "number";
+                    const isUnifiedSelected =
+                      canSelectUnifiedLine && isLineSelected(displayRanges, unifiedNewLine);
                     return (
                       <div
                         key={`${index}-${line.kind}-${line.oldLine || 0}-${line.newLine || 0}`}
@@ -556,21 +807,55 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                         }}
                       >
                         <div
+                          data-diff-new-line={canSelectUnifiedLine ? unifiedNewLine : undefined}
+                          data-diff-selected-line={isUnifiedSelected ? unifiedNewLine : undefined}
+                          onMouseDown={
+                            canSelectUnifiedLine
+                              ? (event) => handleNewLineMouseDown(event, unifiedNewLine)
+                              : undefined
+                          }
+                          onContextMenu={canSelectUnifiedLine ? handleNewLineContextMenu : undefined}
                           style={{
                             padding: "0 4px 0 0",
                             textAlign: "right",
-                            color: "var(--text-secondary)",
-                            opacity: 0.55,
+                            color: isUnifiedSelected ? "var(--accent-color)" : "var(--text-secondary)",
+                            opacity: isUnifiedSelected ? 1 : 0.55,
+                            fontWeight: isUnifiedSelected ? 600 : undefined,
                             userSelect: "none",
                             fontVariantNumeric: "tabular-nums",
+                            cursor: canSelectUnifiedLine ? "pointer" : undefined,
+                            backgroundImage: isUnifiedSelected
+                              ? "linear-gradient(rgba(59, 130, 246, 0.22), rgba(59, 130, 246, 0.22))"
+                              : undefined,
                           }}
                         >
                           {displayLineNumber(line)}
                         </div>
-                        <div style={{ padding: "0", userSelect: "none", fontWeight: 700 }}>
+                        <div
+                          style={{
+                            padding: "0",
+                            userSelect: "none",
+                            fontWeight: 700,
+                            backgroundImage: isUnifiedSelected
+                              ? "linear-gradient(rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.12))"
+                              : undefined,
+                            boxShadow: isUnifiedSelected
+                              ? "inset 2px 0 0 var(--accent-color)"
+                              : undefined,
+                          }}
+                        >
                           {line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "ctx" ? " " : ""}
                         </div>
-                        <div style={{ padding: "0 12px 0 4px", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                        <div
+                          style={{
+                            padding: "0 12px 0 4px",
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                            backgroundImage: isUnifiedSelected
+                              ? "linear-gradient(rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.12))"
+                              : undefined,
+                          }}
+                        >
                           {renderDiffLineContent(line, row.counterpart, false, diffLanguage)}
                         </div>
                       </div>

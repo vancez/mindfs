@@ -1011,7 +1011,7 @@ func (h *WSHandler) handleSessionPlanModeSet(ctx context.Context, conn *websocke
 	reservation, reserved := h.reserveRequest(clientID, req)
 	if !reserved {
 		h.sendWSAccepted(conn, clientID, requestID, rootID, key)
-		_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false))
+		_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false, true))
 		return
 	}
 	requestSucceeded := false
@@ -1045,7 +1045,7 @@ func (h *WSHandler) handleSessionPlanModeSet(ctx context.Context, conn *websocke
 	}
 	h.sendWSAccepted(conn, clientID, requestID, rootID, key)
 	h.broadcastSessionMetaUpdated(rootID, updated)
-	_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false))
+	_ = h.writeWSJSON(clientID, conn, buildSessionDoneResponse(rootID, key, requestID, false, true))
 	requestSucceeded = true
 }
 

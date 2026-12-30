@@ -82,6 +82,7 @@ type SessionInfo = {
 type AttachedFileContext = {
   filePath: string;
   fileName: string;
+  rootId?: string;
   startLine?: number;
   endLine?: number;
   lineRanges?: Array<{ startLine: number; endLine: number }>;
@@ -129,7 +130,7 @@ type ActionBarProps = {
   currentRootIsGitRepo?: boolean;
   currentSession?: SessionInfo | null;
   pendingPlanMode?: boolean;
-  attachedFileContext?: AttachedFileContext | null;
+  attachedFileContexts?: AttachedFileContext[];
   editDraftRequest?: {
     id: number;
     content: string;
@@ -171,6 +172,7 @@ type ActionBarProps = {
     options?: { anchorSeq?: number; quote?: string },
   ) => boolean | void | Promise<boolean | void>;
   onRequestFileContext?: () => void;
+  onRemoveFileContext?: (target: { filePath: string; rootId?: string }) => void;
   onClearFileContext?: () => void;
   onToggleLeftSidebar?: () => void;
   onToggleRightSidebar?: () => void;
@@ -474,7 +476,7 @@ export function ActionBar({
   currentRootIsGitRepo = false,
   currentSession,
   pendingPlanMode = false,
-  attachedFileContext,
+  attachedFileContexts = [],
   editDraftRequest = null,
   queuedMessages = [],
   inputHistory = [],
@@ -489,6 +491,7 @@ export function ActionBar({
   onExitBTWMode,
   onSendBTW,
   onRequestFileContext,
+  onRemoveFileContext,
   onClearFileContext,
   onToggleLeftSidebar,
   onToggleRightSidebar,
@@ -2919,69 +2922,75 @@ export function ActionBar({
 
           {sidebarsSwapped ? mobileFileSidebarButton : mobileSessionSidebarButton}
         </div>
-        {attachedFileContext ? (
+        {attachedFileContexts.length > 0 ? (
           <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", padding: isMobile ? "6px 4px 0" : "0 4px" }}>
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "8px",
-                minWidth: 0,
-                maxWidth: "100%",
-                padding: "4px 8px",
-                borderRadius: "999px",
-                background: isDark ? "rgba(59,130,246,0.14)" : "rgba(59,130,246,0.08)",
-                color: "var(--text-primary)",
-                fontSize: "12px",
-              }}
-            >
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: isMobile ? "96px" : "140px" }}>
-                {attachedFileContext.fileName}
-              </span>
-              {attachedFileContext.lineRanges && attachedFileContext.lineRanges.length > 0 ? (
-                <span
-                  style={{
-                    color: "var(--text-secondary)",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    maxWidth: isMobile ? "140px" : "240px",
-                  }}
-                  title={formatLineRanges(attachedFileContext.lineRanges)}
-                >
-                  {formatLineRanges(attachedFileContext.lineRanges)}
-                </span>
-              ) : typeof attachedFileContext.startLine === "number" && typeof attachedFileContext.endLine === "number" ? (
-                <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
-                  {attachedFileContext.startLine === attachedFileContext.endLine
-                    ? `L${attachedFileContext.startLine}`
-                    : `L${attachedFileContext.startLine}-${attachedFileContext.endLine}`}
-                </span>
-              ) : attachedFileContext.text ? (
-                <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
-                  {getSelectionPreview(attachedFileContext.text)}
-                </span>
-              ) : null}
-              <button
-                type="button"
-                onClick={onClearFileContext}
-                onMouseDown={(event) => event.preventDefault()}
-                onTouchStart={(event) => event.preventDefault()}
+            {attachedFileContexts.map((ctx) => (
+              <span
+                key={`${ctx.rootId || ""}\0${ctx.filePath}`}
                 style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--text-secondary)",
-                  cursor: "pointer",
-                  padding: 0,
-                  lineHeight: 1,
-                  fontSize: "14px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  minWidth: 0,
+                  maxWidth: "100%",
+                  padding: "4px 8px",
+                  borderRadius: "999px",
+                  background: isDark ? "rgba(59,130,246,0.14)" : "rgba(59,130,246,0.08)",
+                  color: "var(--text-primary)",
+                  fontSize: "12px",
                 }}
-                aria-label={t("action.removeFileContext", { name: attachedFileContext.fileName })}
-                title={t("action.removeItem", { name: attachedFileContext.fileName })}
               >
-                ×
-              </button>
-            </span>
+                <span
+                  title={ctx.filePath}
+                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: isMobile ? "96px" : "140px" }}
+                >
+                  {ctx.fileName}
+                </span>
+                {ctx.lineRanges && ctx.lineRanges.length > 0 ? (
+                  <span
+                    style={{
+                      color: "var(--text-secondary)",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      maxWidth: isMobile ? "140px" : "240px",
+                    }}
+                    title={formatLineRanges(ctx.lineRanges)}
+                  >
+                    {formatLineRanges(ctx.lineRanges)}
+                  </span>
+                ) : typeof ctx.startLine === "number" && typeof ctx.endLine === "number" ? (
+                  <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                    {ctx.startLine === ctx.endLine
+                      ? `L${ctx.startLine}`
+                      : `L${ctx.startLine}-${ctx.endLine}`}
+                  </span>
+                ) : ctx.text ? (
+                  <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                    {getSelectionPreview(ctx.text)}
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => onRemoveFileContext?.({ filePath: ctx.filePath, rootId: ctx.rootId })}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onTouchStart={(event) => event.preventDefault()}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--text-secondary)",
+                    cursor: "pointer",
+                    padding: 0,
+                    lineHeight: 1,
+                    fontSize: "14px",
+                  }}
+                  aria-label={t("action.removeFileContext", { name: ctx.fileName })}
+                  title={t("action.removeItem", { name: ctx.fileName })}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
           </div>
         ) : null}
         {pendingAttachments.length > 0 || uploadProgress ? (

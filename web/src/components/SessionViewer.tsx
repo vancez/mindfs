@@ -1262,7 +1262,7 @@ function TaskListRows({
             >
               {completed ? "☑" : failed ? "✕" : skipped ? "–" : running ? "◐" : "☐"}
             </span>
-            <span style={{ minWidth: 0 }}>
+            <span style={{ minWidth: 0, overflowWrap: "anywhere", wordBreak: "break-word" }}>
               <SearchHighlightedText
                 text={label}
                 query={highlightQuery}
@@ -6477,36 +6477,39 @@ function SessionViewerInner({
       ? stripImageAttachmentTokens(item.content || "")
       : item.content || "";
     const userSelection = isUser ? item.selection : undefined;
-    const userSelectionPath = String(userSelection?.file_path || "").trim();
-    const userSelectionRanges =
-      userSelection?.line_ranges && userSelection.line_ranges.length > 0
-        ? userSelection.line_ranges
-            .filter((range) => range.start_line > 0)
-            .map((range) => ({
-              startLine: range.start_line,
-              endLine: range.end_line > 0 ? range.end_line : range.start_line,
-            }))
-        : typeof userSelection?.start_line === "number" && userSelection.start_line > 0
-          ? [
-              {
-                startLine: userSelection.start_line,
-                endLine:
-                  typeof userSelection.end_line === "number" && userSelection.end_line > 0
-                    ? userSelection.end_line
-                    : userSelection.start_line,
-              },
-            ]
-          : [];
-    const userSelectionLabel =
-      userSelectionRanges.length > 0
-        ? formatLineRanges(userSelectionRanges)
-        : String(userSelection?.text || "").trim()
-          ? `${Array.from(String(userSelection?.text || "").trim()).slice(0, 3).join("")}...`
-          : "";
-    const userSelectionTargetLine = userSelectionRanges[0]?.startLine;
-    const userSelectionTitle = userSelectionPath
-      ? [userSelectionPath, userSelectionLabel].filter(Boolean).join(" ")
-      : "";
+    const userSelectionChips = (userSelection?.items || [])
+      .filter((sel) => Boolean(String(sel?.file_path || "").trim()))
+      .map((sel) => {
+      const path = String(sel.file_path || "").trim();
+      const ranges =
+        sel.line_ranges && sel.line_ranges.length > 0
+          ? sel.line_ranges
+              .filter((range) => range.start_line > 0)
+              .map((range) => ({
+                startLine: range.start_line,
+                endLine: range.end_line > 0 ? range.end_line : range.start_line,
+              }))
+          : typeof sel.start_line === "number" && sel.start_line > 0
+            ? [
+                {
+                  startLine: sel.start_line,
+                  endLine:
+                    typeof sel.end_line === "number" && sel.end_line > 0
+                      ? sel.end_line
+                      : sel.start_line,
+                },
+              ]
+            : [];
+      const label =
+        ranges.length > 0
+          ? formatLineRanges(ranges)
+          : String(sel.text || "").trim()
+            ? `${Array.from(String(sel.text || "").trim()).slice(0, 3).join("")}...`
+            : "";
+      const targetLine = ranges[0]?.startLine;
+      const title = path ? [path, label].filter(Boolean).join(" ") : "";
+      return { path, label, targetLine, title };
+    });
     const promptSaveContent = isUser
       ? stripUploadAttachmentTokens(item.content || "")
       : "";
@@ -6570,7 +6573,7 @@ function SessionViewerInner({
               minWidth: 0,
             }}
           >
-            {!isEditing && userSelectionPath ? (
+            {!isEditing && userSelectionChips.length > 0 ? (
               <div
                 style={{
                   display: "flex",
@@ -6580,55 +6583,58 @@ function SessionViewerInner({
                   maxWidth: "100%",
                 }}
               >
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleMarkdownFileClick(
-                      userSelectionTargetLine
-                        ? `${userSelectionPath}#L${userSelectionTargetLine}`
-                        : userSelectionPath,
-                    )
-                  }
-                  title={userSelectionTitle}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "8px",
-                    minWidth: 0,
-                    maxWidth: "100%",
-                    padding: "4px 8px",
-                    borderRadius: "999px",
-                    border: "none",
-                    background: "rgba(59,130,246,0.10)",
-                    color: "var(--text-primary)",
-                    fontSize: "12px",
-                    cursor: "pointer",
-                  }}
-                >
-                  <span
+                {userSelectionChips.map((chip, chipIdx) => (
+                  <button
+                    key={`${chip.path}-${chipIdx}`}
+                    type="button"
+                    onClick={() =>
+                      handleMarkdownFileClick(
+                        chip.targetLine
+                          ? `${chip.path}#L${chip.targetLine}`
+                          : chip.path,
+                      )
+                    }
+                    title={chip.title}
                     style={{
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      maxWidth: isMobile ? "96px" : "180px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      minWidth: 0,
+                      maxWidth: "100%",
+                      padding: "4px 8px",
+                      borderRadius: "999px",
+                      border: "none",
+                      background: "rgba(59,130,246,0.10)",
+                      color: "var(--text-primary)",
+                      fontSize: "12px",
+                      cursor: "pointer",
                     }}
                   >
-                    {basename(userSelectionPath)}
-                  </span>
-                  {userSelectionLabel ? (
                     <span
                       style={{
-                        color: "var(--text-secondary)",
-                        whiteSpace: "nowrap",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
-                        maxWidth: isMobile ? "140px" : "240px",
+                        whiteSpace: "nowrap",
+                        maxWidth: isMobile ? "96px" : "180px",
                       }}
                     >
-                      {userSelectionLabel}
+                      {basename(chip.path)}
                     </span>
-                  ) : null}
-                </button>
+                    {chip.label ? (
+                      <span
+                        style={{
+                          color: "var(--text-secondary)",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          maxWidth: isMobile ? "140px" : "240px",
+                        }}
+                      >
+                        {chip.label}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
               </div>
             ) : null}
             {!isEditing && hasRichUserAttachments ? (
@@ -8118,9 +8124,11 @@ function SessionViewerInner({
                         position: "absolute",
                         left: 0,
                         bottom: "calc(100% + 8px)",
-                        width: "min(360px, calc(100vw - 48px))",
+                        width: "min(360px, calc(100vw - 32px))",
+                        maxWidth: "calc(100vw - 32px)",
                         maxHeight: "260px",
                         overflowY: "auto",
+                        overflowX: "hidden",
                         padding: "6px",
                         display: "flex",
                         flexDirection: "column",
@@ -8229,6 +8237,7 @@ function SessionViewerInner({
             })() : null}
             <div
               style={{
+                position: "relative",
                 display: "flex",
                 alignItems: "center",
                 gap: "6px",
@@ -8272,7 +8281,6 @@ function SessionViewerInner({
                 onMouseEnter={() => setTaskPanelHoverOpen(true)}
                 onMouseLeave={() => setTaskPanelHoverOpen(false)}
                 style={{
-                  position: "relative",
                   display: "inline-flex",
                 }}
               >
@@ -8284,7 +8292,7 @@ function SessionViewerInner({
                         position: "absolute",
                         right: 0,
                         bottom: "100%",
-                        width: "min(340px, calc(100vw - 72px))",
+                        width: "min(340px, calc(100vw - 32px))",
                         height: "8px",
                       }}
                     />
@@ -8295,9 +8303,11 @@ function SessionViewerInner({
                         position: "absolute",
                         right: 0,
                         bottom: "calc(100% + 8px)",
-                        width: "min(340px, calc(100vw - 72px))",
+                        width: "min(340px, calc(100vw - 32px))",
+                        maxWidth: "calc(100vw - 32px)",
                         maxHeight: "280px",
                         overflowY: "auto",
+                        overflowX: "hidden",
                         padding: "8px",
                         borderRadius: "8px",
                         border: "1px solid var(--menu-border)",
@@ -8463,7 +8473,7 @@ function SessionViewerInner({
                         position: "absolute",
                         right: 0,
                         bottom: "100%",
-                        width: "min(320px, calc(100vw - 72px))",
+                        width: "min(320px, calc(100vw - 32px))",
                         height: "8px",
                       }}
                     />
@@ -8474,9 +8484,11 @@ function SessionViewerInner({
                         position: "absolute",
                         right: 0,
                         bottom: "calc(100% + 8px)",
-                        width: "min(320px, calc(100vw - 72px))",
+                        width: "min(320px, calc(100vw - 32px))",
+                        maxWidth: "calc(100vw - 32px)",
                         maxHeight: "260px",
                         overflowY: "auto",
+                        overflowX: "hidden",
                         padding: "6px",
                         borderRadius: "8px",
                         border: "1px solid var(--menu-border)",
