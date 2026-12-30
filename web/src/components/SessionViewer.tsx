@@ -15,7 +15,7 @@ import {
   type SessionViewportController,
 } from "../services/sessionReturn";
 import { useSessionStream, type ExchangeSelectionLike, type TimelineItem } from "../hooks/useSessionStream";
-import { sessionService, isSubagentBackgroundTask, isSubagentOwnedBackgroundTask, type BackgroundTask, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
+import { sessionService, isSubagentBackgroundTask, isSubagentOwnedBackgroundTask, type BackgroundTask, type CompactNotice, type TaskItem, type TaskListUpdate, type TodoUpdate } from "../services/session";
 import { formatLineRanges } from "../services/codeLineSelection";
 import { ThinkingBlock } from "./stream/ThinkingBlock";
 import { ToolCallCard, renderToolIcon, type ToolCallViewCache } from "./stream/ToolCallCard";
@@ -36,7 +36,7 @@ import { reportError } from "../services/error";
 import { copyText } from "../services/clipboard";
 import type { AgentStatus } from "../services/agents";
 import { ContextBreakdownModal } from "./ContextBreakdownModal";
-import type { ContextBreakdown } from "../services/sessionMetrics";
+import { formatTurnTokens, type ContextBreakdown } from "../services/sessionMetrics";
 import { useI18n, type Locale } from "../i18n";
 import { formatSessionDuration } from "../services/sessionDuration";
 import { DEFAULT_REPLY_INFO_PREFERENCES, useReplyInfoPreferences } from "../services/replyInfoPreferences";
@@ -921,35 +921,167 @@ function normalizeCompactSummary(summary?: string): string {
     .trim();
 }
 
+function formatCompactDurationMs(durationMs?: number): string {
+  const ms = Math.max(0, Number(durationMs) || 0);
+  if (ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function formatCompactPercentReduction(preTokens: number, postTokens: number): string {
+  if (preTokens <= 0 || postTokens <= 0 || postTokens >= preTokens) return "";
+  const pct = ((preTokens - postTokens) / preTokens) * 100;
+  const rounded = pct >= 99.95 ? 99.9 : Number(pct.toFixed(1));
+  return `-${rounded}%`;
+}
+
+function parseLegacyCompactSummary(summary: string): {
+  trigger?: string;
+  preTokens?: number;
+  isLegacyOnly: boolean;
+} {
+  const lines = summary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || lines.length > 2) {
+    return { isLegacyOnly: false };
+  }
+  let trigger: string | undefined;
+  let preTokens: number | undefined;
+  for (const line of lines) {
+    const triggerMatch = /^trigger:\s*(.+)$/i.exec(line);
+    if (triggerMatch) {
+      trigger = triggerMatch[1].trim().toLowerCase();
+      continue;
+    }
+    const tokensMatch = /^tokens before compact:\s*(\d+)$/i.exec(line);
+    if (tokensMatch) {
+      const parsed = Number(tokensMatch[1]);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        preTokens = parsed;
+        continue;
+      }
+    }
+    return { isLegacyOnly: false };
+  }
+  return {
+    trigger,
+    preTokens,
+    isLegacyOnly: Boolean(trigger || preTokens),
+  };
+}
+
 function CompactNoticeCard({
+  notice,
   status,
   summary,
   rootId,
   onFileClick,
 }: {
+  notice?: CompactNotice;
   status?: string;
   summary?: string;
   rootId?: string | null;
   onFileClick?: (path: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const normalizedStatus = `${status || ""}`.toLowerCase();
-  const label =
-    normalizedStatus === "running"
-      ? "Compacting context"
-      : normalizedStatus === "error"
-        ? "Context compaction failed"
-        : "Context compacted";
-  const cleanedSummary = useMemo(() => normalizeCompactSummary(summary), [summary]);
-  const hasSummary = cleanedSummary.length > 0;
+  const resolved = useMemo(() => {
+    const rawStatus = `${notice?.status || status || ""}`.trim().toLowerCase();
+    const rawSummary = normalizeCompactSummary(notice?.summary ?? summary);
+    const legacy = parseLegacyCompactSummary(rawSummary);
+    let trigger = `${notice?.trigger || ""}`.trim().toLowerCase();
+    if (!trigger && (rawStatus === "manual" || rawStatus === "auto")) {
+      trigger = rawStatus;
+    }
+    if (!trigger && legacy.trigger) {
+      trigger = legacy.trigger;
+    }
+    const preTokens = Math.max(0, Number(notice?.preTokens || legacy.preTokens || 0));
+    const postTokens = Math.max(0, Number(notice?.postTokens || 0));
+    const durationMs = Math.max(0, Number(notice?.durationMs || 0));
+    const cumulativeDroppedTokens = Math.max(0, Number(notice?.cumulativeDroppedTokens || 0));
+    const preservedMessages = Math.max(0, Number(notice?.preservedMessages || 0));
+    const fileReferences = Array.isArray(notice?.fileReferences)
+      ? notice.fileReferences.map((item) => `${item || ""}`.trim()).filter(Boolean)
+      : [];
+    const instructions = `${notice?.instructions || ""}`.trim();
+    const error = `${notice?.error || ""}`.trim();
+    const cleanedSummary = legacy.isLegacyOnly ? "" : rawSummary;
+
+    const label =
+      rawStatus === "running"
+        ? "Compacting context"
+        : rawStatus === "error" || rawStatus === "failed"
+          ? "Context compaction failed"
+          : "Context compacted";
+    const isError = rawStatus === "error" || rawStatus === "failed";
+
+    const reductionPct = formatCompactPercentReduction(preTokens, postTokens);
+    const headerTokenText =
+      preTokens > 0 && postTokens > 0
+        ? `${formatTurnTokens(preTokens)} → ${formatTurnTokens(postTokens)}${reductionPct ? ` (${reductionPct})` : ""}`
+        : preTokens > 0
+          ? formatTurnTokens(preTokens)
+          : postTokens > 0
+            ? `→ ${formatTurnTokens(postTokens)}`
+            : "";
+    const durationText = formatCompactDurationMs(durationMs);
+
+    const hasMetadata = Boolean(
+      trigger ||
+        preTokens > 0 ||
+        postTokens > 0 ||
+        durationMs > 0 ||
+        cumulativeDroppedTokens > 0 ||
+        preservedMessages > 0 ||
+        instructions,
+    );
+    const hasDetails = Boolean(
+      cleanedSummary || error || fileReferences.length > 0 || hasMetadata,
+    );
+
+    return {
+      label,
+      isError,
+      trigger,
+      preTokens,
+      postTokens,
+      durationMs,
+      durationText,
+      reductionPct,
+      headerTokenText,
+      cumulativeDroppedTokens,
+      preservedMessages,
+      fileReferences,
+      instructions,
+      error,
+      cleanedSummary,
+      hasMetadata,
+      hasDetails,
+    };
+  }, [notice, status, summary]);
+
+  const savedTokens =
+    resolved.preTokens > 0 && resolved.postTokens > 0 && resolved.preTokens > resolved.postTokens
+      ? resolved.preTokens - resolved.postTokens
+      : 0;
+
   return (
     <div
       style={{
         width: "100%",
         minWidth: 0,
         borderRadius: "10px",
-        border: "1px solid rgba(148, 163, 184, 0.28)",
-        background: "rgba(148, 163, 184, 0.08)",
+        border: resolved.isError
+          ? "1px solid rgba(239, 68, 68, 0.35)"
+          : "1px solid rgba(148, 163, 184, 0.28)",
+        background: resolved.isError
+          ? "rgba(239, 68, 68, 0.06)"
+          : "rgba(148, 163, 184, 0.08)",
         color: "var(--text-secondary)",
         fontSize: "12px",
         overflow: "hidden",
@@ -957,9 +1089,9 @@ function CompactNoticeCard({
     >
       <button
         type="button"
-        disabled={!hasSummary}
-        aria-expanded={hasSummary ? expanded : undefined}
-        onClick={hasSummary ? () => setExpanded((prev) => !prev) : undefined}
+        disabled={!resolved.hasDetails}
+        aria-expanded={resolved.hasDetails ? expanded : undefined}
+        onClick={resolved.hasDetails ? () => setExpanded((prev) => !prev) : undefined}
         style={{
           width: "100%",
           display: "flex",
@@ -969,45 +1101,222 @@ function CompactNoticeCard({
           padding: "7px 10px",
           background: "transparent",
           border: "none",
-          cursor: hasSummary ? "pointer" : "default",
+          cursor: resolved.hasDetails ? "pointer" : "default",
           textAlign: "left",
           color: "var(--text-primary)",
           fontSize: "12px",
           fontWeight: 600,
         }}
       >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            minWidth: 0,
+            flexWrap: "wrap",
+          }}
+        >
           <span>🗜️</span>
-          <span>{label}</span>
+          <span>{resolved.label}</span>
+          {resolved.trigger ? (
+            <span
+              style={{
+                fontSize: "10px",
+                fontWeight: 600,
+                lineHeight: 1.4,
+                padding: "1px 6px",
+                borderRadius: "999px",
+                background: "rgba(148, 163, 184, 0.18)",
+                color: "var(--text-secondary)",
+                textTransform: "lowercase",
+              }}
+            >
+              {resolved.trigger}
+            </span>
+          ) : null}
         </span>
-        {hasSummary ? (
-          <span
-            style={{
-              flexShrink: 0,
-              display: "inline-flex",
-              alignItems: "center",
-              color: "var(--text-secondary)",
-              transform: expanded ? "rotate(90deg)" : "rotate(0deg)",
-              transition: "transform 0.2s",
-            }}
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="9 18 15 12 9 6" />
-            </svg>
-          </span>
-        ) : null}
+        <span
+          style={{
+            flexShrink: 0,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "8px",
+            color: "var(--text-secondary)",
+            fontSize: "11px",
+            fontWeight: 500,
+          }}
+        >
+          {resolved.headerTokenText ? (
+            <span style={{ fontVariantNumeric: "tabular-nums" }}>{resolved.headerTokenText}</span>
+          ) : null}
+          {resolved.headerTokenText && resolved.durationText ? (
+            <span style={{ opacity: 0.55 }}>·</span>
+          ) : null}
+          {resolved.durationText ? (
+            <span style={{ fontVariantNumeric: "tabular-nums" }}>{resolved.durationText}</span>
+          ) : null}
+          {resolved.hasDetails ? (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                transform: expanded ? "rotate(90deg)" : "rotate(0deg)",
+                transition: "transform 0.2s",
+              }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+            </span>
+          ) : null}
+        </span>
       </button>
-      {hasSummary && expanded ? (
+      {resolved.hasDetails && expanded ? (
         <div
           style={{
             borderTop: "1px solid rgba(148, 163, 184, 0.22)",
             padding: "10px",
-            maxHeight: "360px",
+            maxHeight: "420px",
             overflowY: "auto",
             fontSize: "13px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "10px",
           }}
         >
-          <MarkdownViewer content={cleanedSummary} root={rootId || undefined} onFileClick={onFileClick} />
+          {resolved.error ? (
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: "6px",
+                background: "rgba(239, 68, 68, 0.1)",
+                color: "var(--text-primary)",
+                fontSize: "12px",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              {resolved.error}
+            </div>
+          ) : null}
+          {resolved.hasMetadata ? (
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "6px 14px",
+                fontSize: "12px",
+                color: "var(--text-secondary)",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {resolved.trigger ? (
+                <span>
+                  <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Trigger:</strong>{" "}
+                  {resolved.trigger}
+                </span>
+              ) : null}
+              {resolved.preTokens > 0 || resolved.postTokens > 0 ? (
+                <span>
+                  <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Tokens:</strong>{" "}
+                  {resolved.preTokens > 0 && resolved.postTokens > 0
+                    ? `${resolved.preTokens.toLocaleString()} → ${resolved.postTokens.toLocaleString()}${
+                        savedTokens > 0
+                          ? ` (-${savedTokens.toLocaleString()}${resolved.reductionPct ? `, ${resolved.reductionPct}` : ""})`
+                          : ""
+                      }`
+                    : resolved.preTokens > 0
+                      ? `${resolved.preTokens.toLocaleString()} (before)`
+                      : `${resolved.postTokens.toLocaleString()} (after)`}
+                </span>
+              ) : null}
+              {resolved.durationText ? (
+                <span>
+                  <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Duration:</strong>{" "}
+                  {resolved.durationText}
+                </span>
+              ) : null}
+              {resolved.cumulativeDroppedTokens > 0 ? (
+                <span>
+                  <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Cumulative dropped:</strong>{" "}
+                  {resolved.cumulativeDroppedTokens.toLocaleString()}
+                </span>
+              ) : null}
+              {resolved.preservedMessages > 0 ? (
+                <span>
+                  <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Preserved messages:</strong>{" "}
+                  {resolved.preservedMessages}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {resolved.instructions ? (
+            <div
+              style={{
+                fontSize: "12px",
+                color: "var(--text-secondary)",
+                padding: "6px 8px",
+                borderRadius: "6px",
+                background: "rgba(148, 163, 184, 0.1)",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Instructions:</strong>{" "}
+              {resolved.instructions}
+            </div>
+          ) : null}
+          {resolved.fileReferences.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+              <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
+                Re-attached files ({resolved.fileReferences.length})
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                {resolved.fileReferences.map((filePath) => (
+                  <button
+                    key={filePath}
+                    type="button"
+                    onClick={() => onFileClick?.(filePath)}
+                    disabled={!onFileClick}
+                    title={filePath}
+                    style={{
+                      fontSize: "11px",
+                      lineHeight: 1.4,
+                      padding: "2px 7px",
+                      borderRadius: "6px",
+                      border: "1px solid rgba(148, 163, 184, 0.28)",
+                      background: "rgba(148, 163, 184, 0.1)",
+                      color: "var(--text-primary)",
+                      cursor: onFileClick ? "pointer" : "default",
+                      maxWidth: "100%",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {filePath}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {resolved.cleanedSummary ? (
+            <div
+              style={{
+                borderTop:
+                  resolved.hasMetadata || resolved.fileReferences.length > 0 || resolved.error
+                    ? "1px solid rgba(148, 163, 184, 0.18)"
+                    : "none",
+                paddingTop:
+                  resolved.hasMetadata || resolved.fileReferences.length > 0 || resolved.error
+                    ? "8px"
+                    : "0",
+              }}
+            >
+              <MarkdownViewer content={resolved.cleanedSummary} root={rootId || undefined} onFileClick={onFileClick} />
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -6296,6 +6605,7 @@ function SessionViewerInner({
       return (
         <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
           <CompactNoticeCard
+            notice={item.compactNotice}
             status={item.compactNotice?.status}
             summary={item.compactNotice?.summary}
             rootId={rootId}

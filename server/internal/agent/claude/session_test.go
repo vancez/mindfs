@@ -87,7 +87,7 @@ func TestClaudeCompactBoundaryEmitsCompactNotice(t *testing.T) {
 	if !ok {
 		t.Fatalf("event data = %T, want CompactNotice", got.Data)
 	}
-	if notice.ID != "compact-1" || notice.Status != "auto" || !strings.Contains(notice.Summary, "1200") {
+	if notice.ID != "compact-1" || notice.Status != "completed" || notice.Trigger != "auto" || notice.PreTokens != 1200 {
 		t.Fatalf("notice = %#v", notice)
 	}
 }
@@ -2982,5 +2982,312 @@ func TestSummarizeGenericToolResultValueEdgeCases(t *testing.T) {
 		if got := summarizeToolResult(kind, map[string]any{"message": "should stay empty"}); got != "" {
 			t.Fatalf("summarizeToolResult(%q) = %q, want empty", kind, got)
 		}
+	}
+}
+
+func TestClaudeCompactLifecycleEnrichesFromTranscript(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	rootPath := filepath.Join(t.TempDir(), "project")
+	projectDir := filepath.Join(home, ".claude", "projects", claudeProjectDirName(rootPath))
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(projectDir, "sess-compact-rich.jsonl")
+
+	var events []types.Event
+	s := &session{
+		sessionID: "sess-compact-rich",
+		rootPath:  rootPath,
+		context:   types.ContextWindow{TotalTokens: 633038, ModelContextWindow: 1000000},
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+
+	compacting := claudeagent.SDKStatusCompacting
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype: "status",
+		Status:  &compacting,
+		UUID:    "status-running-1",
+	})
+	if len(events) != 1 || events[0].Type != types.EventTypeCompact {
+		t.Fatalf("running events = %#v", events)
+	}
+	runningNotice := events[0].Data.(types.CompactNotice)
+	if runningNotice.ID != "status-running-1" || runningNotice.Status != "running" || runningNotice.PreTokens != 633038 {
+		t.Fatalf("running notice = %#v", runningNotice)
+	}
+
+	s.handleCompactBoundaryMessage(claudeagent.CompactBoundaryMessage{
+		UUID:      "boundary-uuid-1",
+		SessionID: "sess-compact-rich",
+		CompactMetadata: claudeagent.CompactMetadata{
+			Trigger:   "manual",
+			PreTokens: 633038,
+		},
+	})
+	if len(events) != 2 || events[1].Type != types.EventTypeCompact {
+		t.Fatalf("boundary events = %#v", events)
+	}
+	boundaryNotice := events[1].Data.(types.CompactNotice)
+	if boundaryNotice.ID != "status-running-1" || boundaryNotice.Status != "completed" || boundaryNotice.Trigger != "manual" || boundaryNotice.PreTokens != 633038 {
+		t.Fatalf("boundary notice = %#v", boundaryNotice)
+	}
+
+	transcript := strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"boundary-uuid-1","compactMetadata":{"trigger":"manual","preTokens":633038,"postTokens":7058,"durationMs":43271,"cumulativeDroppedTokens":625980,"preservedMessages":{"anchorUuid":"sum-1","uuids":["m1","m2"]}}}`,
+		`{"type":"user","uuid":"sum-1","parentUuid":"boundary-uuid-1","isCompactSummary":true,"message":{"role":"user","content":"### Summary\n1. Kept essential bug list."}}`,
+		`{"type":"user","parentUuid":"sum-1","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>ignore</local-command-caveat>"}}`,
+		`{"type":"user","parentUuid":"sum-1","message":{"role":"user","content":"<command-name>/compact</command-name>\n<command-args>keep bug list only</command-args>"}}`,
+		`{"type":"attachment","attachment":{"type":"compact_file_reference","filename":"D:\\mindfs\\web\\src\\components\\SessionViewer.tsx","displayPath":"web\\src\\components\\SessionViewer.tsx"}}`,
+		`{"type":"attachment","attachment":{"type":"compact_file_reference","filename":"D:\\mindfs\\server\\internal\\agent\\claude\\session.go","displayPath":"server\\internal\\agent\\claude\\session.go"}}`,
+		`{"type":"user","message":{"role":"user","content":"next real prompt"}}`,
+		`{"type":"attachment","attachment":{"type":"compact_file_reference","displayPath":"should-not-leak.go"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype:       "status",
+		CompactResult: claudeagent.CompactResultSuccess,
+	})
+
+	if len(events) != 4 {
+		t.Fatalf("events count = %d, want 4 (%#v)", len(events), events)
+	}
+	if events[2].Type != types.EventTypeCompact {
+		t.Fatalf("events[2].Type = %q, want compact", events[2].Type)
+	}
+	enriched := events[2].Data.(types.CompactNotice)
+	if enriched.ID != "status-running-1" ||
+		enriched.Status != "completed" ||
+		enriched.Trigger != "manual" ||
+		enriched.PreTokens != 633038 ||
+		enriched.PostTokens != 7058 ||
+		enriched.DurationMs != 43271 ||
+		enriched.CumulativeDroppedTokens != 625980 ||
+		enriched.PreservedMessages != 2 ||
+		enriched.Instructions != "keep bug list only" ||
+		!strings.Contains(enriched.Summary, "Kept essential bug list.") {
+		t.Fatalf("enriched notice = %#v", enriched)
+	}
+	if len(enriched.FileReferences) != 2 ||
+		enriched.FileReferences[0] != `web\src\components\SessionViewer.tsx` ||
+		enriched.FileReferences[1] != `server\internal\agent\claude\session.go` {
+		t.Fatalf("FileReferences = %#v", enriched.FileReferences)
+	}
+	if events[3].Type != types.EventTypeContextUpdate {
+		t.Fatalf("events[3].Type = %q, want context_update", events[3].Type)
+	}
+}
+
+func TestClaudeCompactFailedEmitsErrorNotice(t *testing.T) {
+	var events []types.Event
+	s := &session{
+		sessionID: "claude-session",
+		context:   types.ContextWindow{TotalTokens: 42000},
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+	compacting := claudeagent.SDKStatusCompacting
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype: "status",
+		Status:  &compacting,
+		UUID:    "compact-run-1",
+	})
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype:       "status",
+		CompactResult: claudeagent.CompactResultFailed,
+		CompactError:  "context too small to compact",
+		UUID:          "compact-fail-2",
+	})
+	if len(events) != 2 {
+		t.Fatalf("events = %#v", events)
+	}
+	failed := events[1].Data.(types.CompactNotice)
+	if failed.ID != "compact-run-1" || failed.Status != "error" || failed.Error != "context too small to compact" || failed.PreTokens != 42000 {
+		t.Fatalf("failed notice = %#v", failed)
+	}
+}
+
+func TestClaudeCompactStatusSuccessBeforeBoundaryDoesNotDuplicate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	rootPath := filepath.Join(t.TempDir(), "project")
+	projectDir := filepath.Join(home, ".claude", "projects", claudeProjectDirName(rootPath))
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(projectDir, "sess-order-a.jsonl")
+
+	var events []types.Event
+	s := &session{
+		sessionID: "sess-order-a",
+		rootPath:  rootPath,
+		context:   types.ContextWindow{TotalTokens: 120000, ModelContextWindow: 200000},
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+
+	compacting := claudeagent.SDKStatusCompacting
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype: "status",
+		Status:  &compacting,
+		UUID:    "status-run-1",
+	})
+
+	transcript := strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"boundary-1","compactMetadata":{"trigger":"manual","preTokens":120000,"postTokens":8500,"durationMs":12345,"cumulativeDroppedTokens":111500}}`,
+		`{"type":"user","uuid":"sum-1","parentUuid":"boundary-1","isCompactSummary":true,"message":{"role":"user","content":"First compact summary"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claude CLI emits compact_result=success BEFORE compact_boundary.
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype:       "status",
+		CompactResult: claudeagent.CompactResultSuccess,
+		UUID:          "status-done-1",
+	})
+	s.handleCompactBoundaryMessage(claudeagent.CompactBoundaryMessage{
+		UUID:      "boundary-1",
+		SessionID: "sess-order-a",
+		CompactMetadata: claudeagent.CompactMetadata{
+			Trigger:   "manual",
+			PreTokens: 120000,
+		},
+	})
+
+	compactIDs := map[string]struct{}{}
+	var lastCompact types.CompactNotice
+	for _, ev := range events {
+		if ev.Type == types.EventTypeCompact {
+			n := ev.Data.(types.CompactNotice)
+			compactIDs[n.ID] = struct{}{}
+			lastCompact = n
+		}
+	}
+	if len(compactIDs) != 1 {
+		t.Fatalf("expected exactly 1 compact notice ID across running/success/boundary, got %v (events=%#v)", compactIDs, events)
+	}
+	if lastCompact.ID != "status-run-1" || lastCompact.Status != "completed" || lastCompact.PreTokens != 120000 || lastCompact.PostTokens != 8500 || lastCompact.Summary != "First compact summary" {
+		t.Fatalf("last compact = %#v", lastCompact)
+	}
+
+	// A second compaction later in the same session must emit a distinct ID
+	// and read the second boundary rather than the stale first one.
+	events = nil
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype: "status",
+		Status:  &compacting,
+		UUID:    "status-run-2",
+	})
+	transcript2 := transcript + strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"boundary-2","compactMetadata":{"trigger":"auto","preTokens":150000,"postTokens":9200,"durationMs":9800,"cumulativeDroppedTokens":252300}}`,
+		`{"type":"user","uuid":"sum-2","parentUuid":"boundary-2","isCompactSummary":true,"message":{"role":"user","content":"Second compact summary"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype:       "status",
+		CompactResult: claudeagent.CompactResultSuccess,
+		UUID:          "status-done-2",
+	})
+	s.handleCompactBoundaryMessage(claudeagent.CompactBoundaryMessage{
+		UUID:      "boundary-2",
+		SessionID: "sess-order-a",
+		CompactMetadata: claudeagent.CompactMetadata{
+			Trigger:   "auto",
+			PreTokens: 150000,
+		},
+	})
+	compactIDs = map[string]struct{}{}
+	for _, ev := range events {
+		if ev.Type == types.EventTypeCompact {
+			n := ev.Data.(types.CompactNotice)
+			compactIDs[n.ID] = struct{}{}
+			lastCompact = n
+		}
+	}
+	if len(compactIDs) != 1 || lastCompact.ID != "status-run-2" || lastCompact.PostTokens != 9200 || lastCompact.Summary != "Second compact summary" {
+		t.Fatalf("second compact IDs=%v last=%#v", compactIDs, lastCompact)
+	}
+}
+
+func TestClaudeCompactForkedTranscriptSkipsInheritedBoundary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	rootPath := filepath.Join(t.TempDir(), "project")
+	projectDir := filepath.Join(home, ".claude", "projects", claudeProjectDirName(rootPath))
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(projectDir, "sess-forked.jsonl")
+
+	// Forked transcript already contains an older compact_boundary inherited
+	// from the parent session before this process ever started.
+	parentHistory := strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"parent-old-boundary","compactMetadata":{"trigger":"manual","preTokens":500000,"postTokens":6000,"durationMs":30000}}`,
+		`{"type":"user","uuid":"parent-sum","parentUuid":"parent-old-boundary","isCompactSummary":true,"message":{"role":"user","content":"Old parent summary"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(parentHistory), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []types.Event
+	s := &session{
+		sessionID: "sess-forked",
+		rootPath:  rootPath,
+		context:   types.ContextWindow{TotalTokens: 90000, ModelContextWindow: 200000},
+		onUpdate:  func(event types.Event) { events = append(events, event) },
+	}
+
+	compacting := claudeagent.SDKStatusCompacting
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype: "status",
+		Status:  &compacting,
+		UUID:    "fork-status-1",
+	})
+
+	// New compaction appends its boundary to the forked transcript.
+	withNewCompact := parentHistory + strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"fork-new-boundary","compactMetadata":{"trigger":"manual","preTokens":90000,"postTokens":4500,"durationMs":5400}}`,
+		`{"type":"user","uuid":"fork-sum","parentUuid":"fork-new-boundary","isCompactSummary":true,"message":{"role":"user","content":"New forked summary"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(withNewCompact), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s.handleStatusMessage(claudeagent.StatusMessage{
+		Subtype:       "status",
+		CompactResult: claudeagent.CompactResultSuccess,
+		UUID:          "fork-status-done",
+	})
+	s.handleCompactBoundaryMessage(claudeagent.CompactBoundaryMessage{
+		UUID:      "fork-new-boundary",
+		SessionID: "sess-forked",
+		CompactMetadata: claudeagent.CompactMetadata{
+			Trigger:   "manual",
+			PreTokens: 90000,
+		},
+	})
+
+	compactIDs := map[string]struct{}{}
+	var lastCompact types.CompactNotice
+	for _, ev := range events {
+		if ev.Type == types.EventTypeCompact {
+			n := ev.Data.(types.CompactNotice)
+			compactIDs[n.ID] = struct{}{}
+			lastCompact = n
+		}
+	}
+	if len(compactIDs) != 1 {
+		t.Fatalf("expected 1 compact ID in forked session, got %v (events=%#v)", compactIDs, events)
+	}
+	if lastCompact.ID != "fork-status-1" || lastCompact.PreTokens != 90000 || lastCompact.PostTokens != 4500 || lastCompact.Summary != "New forked summary" {
+		t.Fatalf("lastCompact = %#v", lastCompact)
 	}
 }

@@ -74,6 +74,9 @@ type session struct {
 	lastCascadeConfig json.RawMessage
 	onUpdate          func(types.Event)
 	contextWindow     types.ContextWindow
+	activeCompact     *types.CompactNotice
+	lastDropPreTokens int
+	lastDropPostTokens int
 	tracker           *stepTracker
 	stepsCache        []TrajectoryStep
 	trajectoryID      string
@@ -719,6 +722,9 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 	s.outOfTurnActive = false
 	s.outOfTurnSawContent = false
 	s.bgHandoffUntil = time.Time{}
+	s.activeCompact = nil
+	s.lastDropPreTokens = 0
+	s.lastDropPostTokens = 0
 	s.mu.Unlock()
 
 	defer func() {
@@ -1313,11 +1319,41 @@ func (s *session) consumeStateStreamOnce() int {
 				ModelContextWindow: int(cwu.MaxContextTokens),
 			}
 			if cw.TotalTokens > 0 || cw.ModelContextWindow > 0 {
+				var compactBackfill *types.CompactNotice
 				s.mu.Lock()
+				prevTokens := s.contextWindow.TotalTokens
 				cw = cw.PreserveBreakdownFrom(s.contextWindow)
 				changed := !cw.Equal(s.contextWindow)
 				s.contextWindow = cw.Clone()
+				if cw.TotalTokens > 0 && prevTokens > 0 && cw.TotalTokens < prevTokens {
+					if s.activeCompact != nil && s.activeCompact.PostTokens == 0 {
+						if s.activeCompact.PreTokens == 0 {
+							s.activeCompact.PreTokens = prevTokens
+						}
+						s.activeCompact.PostTokens = cw.TotalTokens
+						if s.activeCompact.Status != "running" {
+							noticeCopy := *s.activeCompact
+							compactBackfill = &noticeCopy
+						}
+					} else if s.activeCompact == nil {
+						s.lastDropPreTokens = prevTokens
+						s.lastDropPostTokens = cw.TotalTokens
+					}
+				} else if cw.TotalTokens > 0 && s.lastDropPreTokens > 0 && cw.TotalTokens > s.lastDropPostTokens {
+					// Context grew again without a checkpoint consuming the
+					// earlier drop; clear it so estimation jitter cannot be
+					// misattributed to a later checkpoint.
+					s.lastDropPreTokens = 0
+					s.lastDropPostTokens = 0
+				}
 				s.mu.Unlock()
+				if compactBackfill != nil {
+					s.emit(types.Event{
+						Type:      types.EventTypeCompact,
+						SessionID: s.cascadeID,
+						Data:      *compactBackfill,
+					})
+				}
 				if changed {
 					s.emit(types.Event{
 						Type:      types.EventTypeContextUpdate,
@@ -1523,6 +1559,11 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		if callID, ok := askToolEventCallID(ev); ok && s.isCanceledAskLocked(callID) {
 			continue
 		}
+		if ev.Type == types.EventTypeCompact {
+			if notice, ok := ev.Data.(types.CompactNotice); ok {
+				ev.Data = s.enrichCompactNoticeLocked(notice)
+			}
+		}
 		diffEvents = append(diffEvents, ev)
 	}
 	waiter := s.activeTurn
@@ -1697,17 +1738,25 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	switch completionKind {
 	case completionKindWaiter:
 		s.refreshBackgroundTasks(fetchCtx)
-		tokenUsage, metaCW := s.consumeTurnTokenUsage(fetchCtx)
+		tokenUsage, metaCW, genEntries := s.consumeTurnTokenUsageWithEntries(fetchCtx)
 		doneCW := mergeContextWindow(completionCW, metaCW)
 		s.syncMu.Lock()
 		s.mu.Lock()
 		if doneCW.TotalTokens > 0 || doneCW.ModelContextWindow > 0 {
 			s.contextWindow = doneCW.Clone()
 		}
+		compactFinal := s.finalizeActiveCompactLocked(genEntries, doneCW)
 		stillValid := s.activeTurn == completionWaiter && !completionWaiter.canceled &&
 			s.cancelGen == completionCancelGen &&
 			(completionWaiter.turnGen == 0 || s.turnGen == completionTurnGen)
 		if stillValid {
+			if compactFinal != nil {
+				s.enqueueEvent(types.Event{
+					Type:      types.EventTypeCompact,
+					SessionID: s.cascadeID,
+					Data:      *compactFinal,
+				})
+			}
 			waiterToFinish := completionWaiter
 			s.enqueueEventWithAfter(types.Event{
 				Type:      types.EventTypeMessageDone,
@@ -1729,14 +1778,23 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		s.refreshBackgroundTasks(fetchCtx)
 		var tokenUsage *types.TokenUsage
 		var metaCW types.ContextWindow
+		var genEntries []UpstreamGeneratorMetadata
 		if sawContentForCompletion {
-			tokenUsage, metaCW = s.consumeTurnTokenUsage(fetchCtx)
+			tokenUsage, metaCW, genEntries = s.consumeTurnTokenUsageWithEntries(fetchCtx)
 		}
 		doneCW := mergeContextWindow(completionCW, metaCW)
+		s.mu.Lock()
 		if doneCW.TotalTokens > 0 || doneCW.ModelContextWindow > 0 {
-			s.mu.Lock()
 			s.contextWindow = doneCW.Clone()
-			s.mu.Unlock()
+		}
+		compactFinal := s.finalizeActiveCompactLocked(genEntries, doneCW)
+		s.mu.Unlock()
+		if compactFinal != nil {
+			s.emit(types.Event{
+				Type:      types.EventTypeCompact,
+				SessionID: s.cascadeID,
+				Data:      *compactFinal,
+			})
 		}
 		s.emit(types.Event{
 			Type:      types.EventTypeMessageDone,
@@ -2032,13 +2090,18 @@ func (s *session) seedGeneratorMetadataOffset(ctx context.Context) {
 }
 
 func (s *session) consumeTurnTokenUsage(ctx context.Context) (*types.TokenUsage, types.ContextWindow) {
+	usage, cw, _ := s.consumeTurnTokenUsageWithEntries(ctx)
+	return usage, cw
+}
+
+func (s *session) consumeTurnTokenUsageWithEntries(ctx context.Context) (*types.TokenUsage, types.ContextWindow, []UpstreamGeneratorMetadata) {
 	if s == nil || s.inst == nil || s.inst.client == nil || s.cascadeID == "" {
-		return nil, types.ContextWindow{}
+		return nil, types.ContextWindow{}, nil
 	}
 	s.mu.Lock()
 	if s.genMetaUnsupported {
 		s.mu.Unlock()
-		return nil, types.ContextWindow{}
+		return nil, types.ContextWindow{}, nil
 	}
 	cid := s.cascadeID
 	offset := s.genMetaOffset
@@ -2054,14 +2117,79 @@ func (s *session) consumeTurnTokenUsage(ctx context.Context) (*types.TokenUsage,
 			s.genMetaUnsupported = true
 			s.mu.Unlock()
 		}
-		return nil, types.ContextWindow{}
+		return nil, types.ContextWindow{}, nil
 	}
 	s.mu.Lock()
 	s.genMetaOffset = offset + len(entries)
 	s.genMetaInit = true
 	steps := append([]TrajectoryStep(nil), s.stepsCache...)
 	s.mu.Unlock()
-	return aggregateGeneratorMetadataUsage(entries, steps)
+	usage, cw := aggregateGeneratorMetadataUsage(entries, steps)
+	return usage, cw, entries
+}
+
+func (s *session) enrichCompactNoticeLocked(notice types.CompactNotice) types.CompactNotice {
+	if s.activeCompact != nil && s.activeCompact.ID == notice.ID {
+		notice = types.MergeCompactNotice(*s.activeCompact, notice)
+	}
+	isRunning := strings.EqualFold(notice.Status, "running")
+	if isRunning {
+		if notice.PreTokens == 0 && s.contextWindow.TotalTokens > 0 {
+			notice.PreTokens = s.contextWindow.TotalTokens
+		}
+		s.lastDropPreTokens = 0
+		s.lastDropPostTokens = 0
+	} else if notice.PreTokens == 0 {
+		if s.lastDropPreTokens > 0 {
+			notice.PreTokens = s.lastDropPreTokens
+			if notice.PostTokens == 0 && s.lastDropPostTokens > 0 {
+				notice.PostTokens = s.lastDropPostTokens
+			}
+			s.lastDropPreTokens = 0
+			s.lastDropPostTokens = 0
+		} else if s.contextWindow.TotalTokens > 0 {
+			notice.PreTokens = s.contextWindow.TotalTokens
+		}
+	} else if notice.PostTokens == 0 && s.lastDropPostTokens > 0 && s.lastDropPostTokens < notice.PreTokens {
+		notice.PostTokens = s.lastDropPostTokens
+		s.lastDropPreTokens = 0
+		s.lastDropPostTokens = 0
+	}
+	if strings.EqualFold(notice.Status, "error") {
+		s.activeCompact = nil
+	} else {
+		noticeCopy := notice
+		s.activeCompact = &noticeCopy
+	}
+	return notice
+}
+
+func (s *session) finalizeActiveCompactLocked(entries []UpstreamGeneratorMetadata, doneCW types.ContextWindow) *types.CompactNotice {
+	if s.activeCompact == nil {
+		s.lastDropPreTokens = 0
+		s.lastDropPostTokens = 0
+		return nil
+	}
+	compact := *s.activeCompact
+	s.activeCompact = nil
+	s.lastDropPreTokens = 0
+	s.lastDropPostTokens = 0
+	if compact.Status == "running" || compact.Status == "error" || compact.PostTokens > 0 {
+		return nil
+	}
+	dropPre, dropPost := extractCompactTokensFromGeneratorMetadata(entries, compact.PreTokens)
+	if dropPre > 0 && (compact.PreTokens == 0 || dropPre > compact.PreTokens) {
+		compact.PreTokens = dropPre
+	}
+	if dropPost > 0 {
+		compact.PostTokens = dropPost
+	} else if doneCW.TotalTokens > 0 && (compact.PreTokens == 0 || doneCW.TotalTokens < compact.PreTokens) {
+		compact.PostTokens = doneCW.TotalTokens
+	}
+	if compact.PostTokens <= 0 {
+		return nil
+	}
+	return &compact
 }
 
 func (s *session) consumeSubagentTokenUsage(ctx context.Context, childCascadeID string) (*types.TokenUsage, types.ContextWindow) {

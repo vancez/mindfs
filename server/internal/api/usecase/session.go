@@ -5511,7 +5511,8 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 	lastTodoIndex := -1
 	lastTasksIndex := -1
 	lastPlanIndex := make(map[string]int, len(items))
-	lastCompactIndex := make(map[string]int, len(items))
+	firstCompactIndex := make(map[string]int, len(items))
+	latestCompact := make(map[string]agenttypes.CompactNotice, len(items))
 	firstSteerIndex := make(map[string]int, len(items))
 	latestSteer := make(map[string]session.SteerUserAux, len(items))
 	for index, item := range items {
@@ -5550,7 +5551,14 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 		}
 		if item.Compact != nil {
 			if compactID := strings.TrimSpace(item.Compact.ID); compactID != "" {
-				lastCompactIndex[compactID] = index
+				latest := *item.Compact
+				if existing, ok := latestCompact[compactID]; ok {
+					latest = agenttypes.MergeCompactNotice(existing, latest)
+				}
+				latestCompact[compactID] = latest
+				if _, ok := firstCompactIndex[compactID]; !ok {
+					firstCompactIndex[compactID] = index
+				}
 			}
 		}
 	}
@@ -5583,8 +5591,12 @@ func dedupeExchangeAuxBuffer(items []session.ExchangeAux) []session.ExchangeAux 
 			}
 		}
 		if item.Compact != nil {
-			if compactID := strings.TrimSpace(item.Compact.ID); compactID != "" && lastCompactIndex[compactID] != index {
-				continue
+			if compactID := strings.TrimSpace(item.Compact.ID); compactID != "" {
+				if firstCompactIndex[compactID] != index {
+					continue
+				}
+				latest := latestCompact[compactID]
+				item.Compact = &latest
 			}
 		}
 		if item.SteerUser != nil {

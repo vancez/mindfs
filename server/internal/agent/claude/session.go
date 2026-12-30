@@ -2,6 +2,7 @@ package claude
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -279,6 +280,12 @@ type session struct {
 	// background task launched inside a subagent can be attributed to it.
 	// Only the stream consumer goroutine touches it.
 	subagentToolMeta map[string]subagentMeta
+	// pendingCompact correlates a running status message, compact_boundary, and
+	// post-compact transcript enrichment onto one CompactNotice ID regardless of
+	// whether status(compact_result=success) arrives before or after
+	// compact_boundary. Only the stream consumer goroutine touches these fields.
+	pendingCompact          *claudePendingCompact
+	lastCompactBoundaryUUID string
 	// pendingText/pendingThinking coalesce token-level deltas for the turn.
 	pendingText     strings.Builder
 	pendingThinking strings.Builder
@@ -995,6 +1002,7 @@ func (s *session) resetTurnOutputState() {
 	s.sawSubagentText = nil
 	s.sawSubagentThinking = nil
 	s.sawMessageText = false
+	s.pendingCompact = nil
 	s.setOutOfTurnActive(false)
 }
 
@@ -1170,34 +1178,253 @@ func (s *session) sessionTranscriptPath() string {
 	return ""
 }
 
-func readClaudeCompactPostTokens(path string) int {
+type claudePendingCompact struct {
+	noticeID         string
+	boundaryUUID     string
+	baselineSkipUUID string
+	sawBoundary      bool
+	sawResult        bool
+	notice           types.CompactNotice
+}
+
+type claudeCompactDetails struct {
+	BoundaryUUID            string
+	Trigger                 string
+	PreTokens               int
+	PostTokens              int
+	DurationMs              int64
+	CumulativeDroppedTokens int
+	PreservedMessages       int
+	Summary                 string
+	FileReferences          []string
+	Instructions            string
+}
+
+func (d claudeCompactDetails) applyTo(notice types.CompactNotice) types.CompactNotice {
+	return types.MergeCompactNotice(notice, types.CompactNotice{
+		Trigger:                 d.Trigger,
+		PreTokens:               d.PreTokens,
+		PostTokens:              d.PostTokens,
+		DurationMs:              d.DurationMs,
+		CumulativeDroppedTokens: d.CumulativeDroppedTokens,
+		PreservedMessages:       d.PreservedMessages,
+		Summary:                 d.Summary,
+		FileReferences:          d.FileReferences,
+		Instructions:            d.Instructions,
+	})
+}
+
+func compactNoticesEqual(a, b types.CompactNotice) bool {
+	if a.ID != b.ID ||
+		a.Status != b.Status ||
+		a.Summary != b.Summary ||
+		a.Trigger != b.Trigger ||
+		a.PreTokens != b.PreTokens ||
+		a.PostTokens != b.PostTokens ||
+		a.DurationMs != b.DurationMs ||
+		a.CumulativeDroppedTokens != b.CumulativeDroppedTokens ||
+		a.PreservedMessages != b.PreservedMessages ||
+		a.Instructions != b.Instructions ||
+		a.Error != b.Error ||
+		len(a.FileReferences) != len(b.FileReferences) {
+		return false
+	}
+	for i := range a.FileReferences {
+		if a.FileReferences[i] != b.FileReferences[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func extractClaudeTranscriptMessageText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) == nil {
+		return strings.TrimSpace(text)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(trimmed, &blocks) == nil {
+		parts := make([]string, 0, len(blocks))
+		for _, block := range blocks {
+			if strings.TrimSpace(block.Text) != "" {
+				parts = append(parts, strings.TrimSpace(block.Text))
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	return ""
+}
+
+func extractClaudeCompactCommandArgs(content string) string {
+	if !strings.Contains(content, "<command-name>/compact</command-name>") {
+		return ""
+	}
+	const openTag = "<command-args>"
+	const closeTag = "</command-args>"
+	start := strings.Index(content, openTag)
+	if start < 0 {
+		return ""
+	}
+	rest := content[start+len(openTag):]
+	end := strings.Index(rest, closeTag)
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
+func readClaudeCompactDetails(path, boundaryUUID, skipUUID string) claudeCompactDetails {
 	if strings.TrimSpace(path) == "" {
-		return 0
+		return claudeCompactDetails{}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0
+		return claudeCompactDetails{}
 	}
-	postTokens := 0
-	for _, line := range strings.Split(string(data), "\n") {
+	type transcriptEntry struct {
+		Type             string `json:"type"`
+		Subtype          string `json:"subtype"`
+		UUID             string `json:"uuid"`
+		ParentUUID       string `json:"parentUuid"`
+		IsMeta           bool   `json:"isMeta"`
+		IsCompactSummary bool   `json:"isCompactSummary"`
+		CompactMetadata  struct {
+			Trigger                 string `json:"trigger"`
+			PreTokens               int    `json:"preTokens"`
+			PostTokens              int    `json:"postTokens"`
+			DurationMs              int64  `json:"durationMs"`
+			CumulativeDroppedTokens int    `json:"cumulativeDroppedTokens"`
+			PreservedMessages       *struct {
+				UUIDs    []string `json:"uuids"`
+				AllUUIDs []string `json:"allUuids"`
+			} `json:"preservedMessages"`
+		} `json:"compactMetadata"`
+		Message struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+		Attachment *struct {
+			Type        string `json:"type"`
+			Filename    string `json:"filename"`
+			DisplayPath string `json:"displayPath"`
+		} `json:"attachment"`
+	}
+
+	lines := strings.Split(string(data), "\n")
+	wantUUID := strings.TrimSpace(boundaryUUID)
+	ignoreUUID := strings.TrimSpace(skipUUID)
+	exactIdx := -1
+	lastIdx := -1
+	var exactEntry, lastEntry transcriptEntry
+
+	for i, line := range lines {
 		if !strings.Contains(line, "compact_boundary") {
 			continue
 		}
-		var entry struct {
-			Type            string `json:"type"`
-			Subtype         string `json:"subtype"`
-			CompactMetadata struct {
-				PostTokens int `json:"postTokens"`
-			} `json:"compactMetadata"`
-		}
+		var entry transcriptEntry
 		if json.Unmarshal([]byte(line), &entry) != nil {
 			continue
 		}
-		if entry.Type == "system" && entry.Subtype == "compact_boundary" && entry.CompactMetadata.PostTokens > 0 {
-			postTokens = entry.CompactMetadata.PostTokens
+		if entry.Type != "system" || entry.Subtype != "compact_boundary" {
+			continue
+		}
+		lastIdx = i
+		lastEntry = entry
+		if wantUUID != "" && strings.TrimSpace(entry.UUID) == wantUUID {
+			exactIdx = i
+			exactEntry = entry
 		}
 	}
-	return postTokens
+
+	targetIdx := lastIdx
+	targetEntry := lastEntry
+	if exactIdx >= 0 {
+		targetIdx = exactIdx
+		targetEntry = exactEntry
+	} else if wantUUID == "" && ignoreUUID != "" && targetIdx >= 0 && strings.TrimSpace(targetEntry.UUID) == ignoreUUID {
+		// The latest on-disk compact_boundary is still from the previous compaction.
+		return claudeCompactDetails{}
+	}
+	if targetIdx < 0 {
+		return claudeCompactDetails{}
+	}
+
+	details := claudeCompactDetails{
+		BoundaryUUID:            strings.TrimSpace(targetEntry.UUID),
+		Trigger:                 strings.TrimSpace(targetEntry.CompactMetadata.Trigger),
+		PreTokens:               targetEntry.CompactMetadata.PreTokens,
+		PostTokens:              targetEntry.CompactMetadata.PostTokens,
+		DurationMs:              targetEntry.CompactMetadata.DurationMs,
+		CumulativeDroppedTokens: targetEntry.CompactMetadata.CumulativeDroppedTokens,
+	}
+	if pm := targetEntry.CompactMetadata.PreservedMessages; pm != nil {
+		if len(pm.UUIDs) > 0 {
+			details.PreservedMessages = len(pm.UUIDs)
+		} else if len(pm.AllUUIDs) > 0 {
+			details.PreservedMessages = len(pm.AllUUIDs)
+		}
+	}
+
+	matchedUUID := strings.TrimSpace(targetEntry.UUID)
+	seenFiles := make(map[string]struct{})
+	for i := targetIdx + 1; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var entry transcriptEntry
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue
+		}
+		if entry.Type == "system" && entry.Subtype == "compact_boundary" {
+			break
+		}
+		if entry.Type == "assistant" {
+			break
+		}
+		if entry.Type == "user" {
+			text := extractClaudeTranscriptMessageText(entry.Message.Content)
+			if entry.IsCompactSummary {
+				if matchedUUID == "" || strings.TrimSpace(entry.ParentUUID) == matchedUUID || details.Summary == "" {
+					if text != "" {
+						details.Summary = text
+					}
+				}
+				continue
+			}
+			if args := extractClaudeCompactCommandArgs(text); args != "" && details.Instructions == "" {
+				details.Instructions = args
+				continue
+			}
+			if entry.IsMeta ||
+				strings.HasPrefix(text, "<local-command-") ||
+				strings.HasPrefix(text, "<command-name>") {
+				continue
+			}
+			// Reached the next user turn after compaction.
+			break
+		}
+		if entry.Type == "attachment" && entry.Attachment != nil && entry.Attachment.Type == "compact_file_reference" {
+			ref := firstNonEmpty(entry.Attachment.DisplayPath, entry.Attachment.Filename)
+			if ref != "" {
+				if _, exists := seenFiles[ref]; !exists {
+					seenFiles[ref] = struct{}{}
+					details.FileReferences = append(details.FileReferences, ref)
+				}
+			}
+		}
+	}
+	return details
+}
+
+func readClaudeCompactPostTokens(path string) int {
+	return readClaudeCompactDetails(path, "", "").PostTokens
 }
 
 func (s *session) subagentTranscriptDirs() []string {
@@ -1596,41 +1823,186 @@ func (s *session) handleStreamEvent(msg claudeagent.StreamEvent) {
 }
 
 func (s *session) handleCompactBoundaryMessage(msg claudeagent.CompactBoundaryMessage) {
+	msgUUID := strings.TrimSpace(msg.UUID)
+	noticeID := firstNonEmpty(msgUUID, msg.SessionID)
+	notice := types.CompactNotice{
+		ID: noticeID,
+	}
+	reusingPending := false
+	var prevEmitted types.CompactNotice
+	if s.pendingCompact != nil && !s.pendingCompact.sawBoundary && strings.TrimSpace(s.pendingCompact.noticeID) != "" {
+		reusingPending = true
+		noticeID = s.pendingCompact.noticeID
+		prevEmitted = s.pendingCompact.notice
+		notice = prevEmitted
+		notice.ID = noticeID
+	}
+	notice.Status = "completed"
+	if trigger := strings.TrimSpace(msg.CompactMetadata.Trigger); trigger != "" {
+		notice.Trigger = trigger
+	}
+	if msg.CompactMetadata.PreTokens > 0 {
+		notice.PreTokens = msg.CompactMetadata.PreTokens
+	}
+	if pm := msg.CompactMetadata.PreservedMessages; pm != nil && len(pm.UUIDs) > 0 {
+		notice.PreservedMessages = len(pm.UUIDs)
+	}
+	if details := readClaudeCompactDetails(s.sessionTranscriptPath(), msgUUID, ""); details.PostTokens > 0 || details.Summary != "" || details.DurationMs > 0 || len(details.FileReferences) > 0 || details.Instructions != "" {
+		notice = details.applyTo(notice)
+	}
+	if msgUUID != "" {
+		s.lastCompactBoundaryUUID = msgUUID
+	}
+	if reusingPending {
+		s.pendingCompact.sawBoundary = true
+		if msgUUID != "" {
+			s.pendingCompact.boundaryUUID = msgUUID
+		}
+		s.pendingCompact.notice = notice
+		if s.pendingCompact.sawResult {
+			s.pendingCompact = nil
+		}
+		if compactNoticesEqual(prevEmitted, notice) {
+			return
+		}
+	} else {
+		s.pendingCompact = &claudePendingCompact{
+			noticeID:     noticeID,
+			boundaryUUID: msgUUID,
+			sawBoundary:  true,
+			notice:       notice,
+		}
+	}
 	s.emit(types.Event{
 		Type:      types.EventTypeCompact,
 		SessionID: s.SessionID(),
-		Data: types.CompactNotice{
-			ID:      firstNonEmpty(msg.UUID, msg.SessionID),
-			Status:  strings.TrimSpace(msg.CompactMetadata.Trigger),
-			Summary: compactBoundarySummary(msg),
-		},
+		Data:      notice,
 	})
 }
 
 func (s *session) handleStatusMessage(msg claudeagent.StatusMessage) {
+	if msg.Status != nil && *msg.Status == claudeagent.SDKStatusCompacting {
+		if s.pendingCompact == nil || s.pendingCompact.notice.Status != "running" {
+			s.mu.Lock()
+			preTokens := s.context.TotalTokens
+			s.mu.Unlock()
+			noticeID := firstNonEmpty(msg.UUID, fmt.Sprintf("compact-%d", time.Now().UnixNano()))
+			notice := types.CompactNotice{
+				ID:        noticeID,
+				Status:    "running",
+				PreTokens: preTokens,
+			}
+			baselineSkipUUID := s.lastCompactBoundaryUUID
+			if baselineSkipUUID == "" {
+				// Forked or resumed sessions may already have historical
+				// compact_boundary entries in their transcript before this
+				// process started; snapshot the latest UUID so compact_result
+				// does not read a stale pre-existing boundary.
+				baselineSkipUUID = readClaudeCompactDetails(s.sessionTranscriptPath(), "", "").BoundaryUUID
+			}
+			s.pendingCompact = &claudePendingCompact{
+				noticeID:         noticeID,
+				baselineSkipUUID: baselineSkipUUID,
+				notice:           notice,
+			}
+			s.emit(types.Event{
+				Type:      types.EventTypeCompact,
+				SessionID: s.SessionID(),
+				Data:      notice,
+			})
+		}
+		return
+	}
+	if msg.CompactResult == claudeagent.CompactResultFailed {
+		noticeID := firstNonEmpty(msg.UUID, msg.SessionID)
+		var base types.CompactNotice
+		if s.pendingCompact != nil && strings.TrimSpace(s.pendingCompact.noticeID) != "" {
+			noticeID = s.pendingCompact.noticeID
+			base = s.pendingCompact.notice
+		}
+		base.ID = noticeID
+		base.Status = "error"
+		if errText := strings.TrimSpace(msg.CompactError); errText != "" {
+			base.Error = errText
+		}
+		s.pendingCompact = nil
+		s.emit(types.Event{
+			Type:      types.EventTypeCompact,
+			SessionID: s.SessionID(),
+			Data:      base,
+		})
+		return
+	}
 	if msg.CompactResult != claudeagent.CompactResultSuccess {
 		return
 	}
 	s.refreshContextWindowAfterCompact()
 }
 
-// refreshContextWindowAfterCompact updates the context badge as soon as a
-// compaction finishes. The stream's compact_boundary message only carries
-// pre_tokens; the post-compaction size is written to the session transcript's
-// compactMetadata.postTokens, so read it back with a short retry.
+// refreshContextWindowAfterCompact updates the context badge and enriches the
+// active CompactNotice as soon as compaction finishes. The stream's
+// compact_boundary message omits postTokens, duration, full summary, and
+// re-attached file references, all of which are written to the local session
+// transcript, so read them back with a short retry.
 func (s *session) refreshContextWindowAfterCompact() {
-	postTokens := 0
+	boundaryUUID := ""
+	skipUUID := ""
+	needSummary := false
+	if s.pendingCompact != nil {
+		boundaryUUID = s.pendingCompact.boundaryUUID
+		if boundaryUUID == "" {
+			skipUUID = firstNonEmpty(s.pendingCompact.baselineSkipUUID, s.lastCompactBoundaryUUID)
+		}
+		needSummary = strings.TrimSpace(s.pendingCompact.notice.Summary) == ""
+	}
+	var details claudeCompactDetails
 	deadline := time.Now().Add(800 * time.Millisecond)
+	var summaryGraceDeadline time.Time
 	for {
-		if tokens := readClaudeCompactPostTokens(s.sessionTranscriptPath()); tokens > 0 {
-			postTokens = tokens
-			break
+		details = readClaudeCompactDetails(s.sessionTranscriptPath(), boundaryUUID, skipUUID)
+		if details.PostTokens > 0 {
+			if !needSummary || strings.TrimSpace(details.Summary) != "" {
+				break
+			}
+			if summaryGraceDeadline.IsZero() {
+				summaryGraceDeadline = time.Now().Add(200 * time.Millisecond)
+			}
+			if time.Now().After(summaryGraceDeadline) {
+				break
+			}
 		}
 		if time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if details.BoundaryUUID != "" {
+		s.lastCompactBoundaryUUID = details.BoundaryUUID
+	}
+	if s.pendingCompact != nil {
+		prev := s.pendingCompact.notice
+		updated := details.applyTo(prev)
+		updated.Status = "completed"
+		s.pendingCompact.sawResult = true
+		if s.pendingCompact.boundaryUUID == "" && details.BoundaryUUID != "" {
+			s.pendingCompact.boundaryUUID = details.BoundaryUUID
+		}
+		s.pendingCompact.notice = updated
+		// Keep pendingCompact until compact_boundary also arrives when status
+		// finishes first, so handleCompactBoundaryMessage reuses noticeID
+		// instead of emitting a duplicate card.
+		if s.pendingCompact.sawBoundary {
+			s.pendingCompact = nil
+		}
+		if !compactNoticesEqual(prev, updated) {
+			s.emit(types.Event{
+				Type:      types.EventTypeCompact,
+				SessionID: s.SessionID(),
+				Data:      updated,
+			})
+		}
+	}
+	postTokens := details.PostTokens
 	if postTokens <= 0 {
 		return
 	}
@@ -2749,17 +3121,6 @@ func claudeTaskRunStatus(status string) string {
 	default:
 		return "running"
 	}
-}
-
-func compactBoundarySummary(msg claudeagent.CompactBoundaryMessage) string {
-	parts := make([]string, 0, 2)
-	if trigger := strings.TrimSpace(msg.CompactMetadata.Trigger); trigger != "" {
-		parts = append(parts, "trigger: "+trigger)
-	}
-	if msg.CompactMetadata.PreTokens > 0 {
-		parts = append(parts, fmt.Sprintf("tokens before compact: %d", msg.CompactMetadata.PreTokens))
-	}
-	return strings.Join(parts, "\n")
 }
 
 func firstNonEmpty(values ...string) string {

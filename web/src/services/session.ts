@@ -298,7 +298,42 @@ export type CompactNotice = {
   id?: string;
   status?: string;
   summary?: string;
+  trigger?: string;
+  preTokens?: number;
+  postTokens?: number;
+  durationMs?: number;
+  cumulativeDroppedTokens?: number;
+  preservedMessages?: number;
+  fileReferences?: string[];
+  instructions?: string;
+  error?: string;
 };
+
+export function mergeCompactNotice(
+  prev: CompactNotice | undefined,
+  next: CompactNotice,
+): CompactNotice {
+  const base: CompactNotice = prev ? { ...prev } : {};
+  if (next.id) base.id = next.id;
+  if (next.status) base.status = next.status;
+  if (next.summary) base.summary = next.summary;
+  if (next.trigger) base.trigger = next.trigger;
+  if (typeof next.preTokens === "number" && next.preTokens > 0) base.preTokens = next.preTokens;
+  if (typeof next.postTokens === "number" && next.postTokens > 0) base.postTokens = next.postTokens;
+  if (typeof next.durationMs === "number" && next.durationMs > 0) base.durationMs = next.durationMs;
+  if (typeof next.cumulativeDroppedTokens === "number" && next.cumulativeDroppedTokens > 0) {
+    base.cumulativeDroppedTokens = next.cumulativeDroppedTokens;
+  }
+  if (typeof next.preservedMessages === "number" && next.preservedMessages > 0) {
+    base.preservedMessages = next.preservedMessages;
+  }
+  if (Array.isArray(next.fileReferences) && next.fileReferences.length > 0) {
+    base.fileReferences = [...next.fileReferences];
+  }
+  if (next.instructions) base.instructions = next.instructions;
+  if (next.error) base.error = next.error;
+  return base;
+}
 
 export type StreamEvent = { event_cursor?: string } & (
   | { type: "message_chunk"; data: { content: string } }

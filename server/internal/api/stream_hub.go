@@ -1651,13 +1651,7 @@ func foldReplayEvent(tail *StreamEvent, next StreamEvent) bool {
 		}
 		// The client merges notices with the same id; omitted fields keep the
 		// existing value.
-		if cur.Status != "" {
-			prev.Status = cur.Status
-		}
-		if cur.Summary != "" {
-			prev.Summary = cur.Summary
-		}
-		tail.Data = prev
+		tail.Data = agenttypes.MergeCompactNotice(prev, cur)
 		return true
 	case "context_update":
 		if tail.Type != next.Type {

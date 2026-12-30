@@ -58,6 +58,7 @@ import {
   saveCachedSessionList,
   isSubagentBackgroundTask,
   isSubagentOwnedBackgroundTask,
+  mergeCompactNotice,
   sessionService,
   setCachedSessionRelatedFiles,
   syncSession,
@@ -5235,9 +5236,9 @@ export function App({ onGoHome }: AppProps) {
       if (!compactNotice) return;
       const now = new Date().toISOString();
       const cacheKey = rootSessionKey(rootID, sessionKey);
+      const compactId = `${compactNotice.id || ""}`;
       const updateList = (prevList: Exchange[]) => {
         const list = [...(prevList || [])];
-        const compactId = `${compactNotice.id || ""}`;
         if (compactId) {
           for (let i = list.length - 1; i >= 0; i -= 1) {
             if (list[i]?.role !== "compact") continue;
@@ -5245,7 +5246,7 @@ export function App({ onGoHome }: AppProps) {
             list[i] = {
               ...list[i],
               timestamp: now,
-              compactNotice: { ...list[i].compactNotice, ...compactNotice },
+              compactNotice: mergeCompactNotice(list[i].compactNotice, compactNotice),
             };
             return list;
           }
@@ -5265,9 +5266,41 @@ export function App({ onGoHome }: AppProps) {
           updated_at: new Date().toISOString(),
           exchanges: [],
         } as any);
+      const auxMap =
+        (base as any)?.exchange_aux && typeof (base as any).exchange_aux === "object"
+          ? ((base as any).exchange_aux as Record<string, any>)
+          : null;
+      let mergedInAux = false;
+      let nextAuxMap = auxMap;
+      if (compactId && auxMap) {
+        const updatedAux: Record<string, any> = {};
+        for (const [seq, list] of Object.entries(auxMap)) {
+          if (!Array.isArray(list)) {
+            updatedAux[seq] = list;
+            continue;
+          }
+          let listChanged = false;
+          const nextList = list.map((aux: any) => {
+            if (!aux?.compact || `${aux.compact.id || ""}` !== compactId) return aux;
+            listChanged = true;
+            return { ...aux, compact: mergeCompactNotice(aux.compact, compactNotice) };
+          });
+          if (listChanged) {
+            mergedInAux = true;
+            updatedAux[seq] = nextList;
+          } else {
+            updatedAux[seq] = list;
+          }
+        }
+        if (mergedInAux) {
+          nextAuxMap = updatedAux;
+        }
+      }
       sessionCacheRef.current[cacheKey] = {
         ...(base as any),
-        exchanges: updateList(((base as any).exchanges || []) as Exchange[]),
+        ...(mergedInAux
+          ? { exchange_aux: nextAuxMap }
+          : { exchanges: updateList(((base as any).exchanges || []) as Exchange[]) }),
         updated_at: new Date().toISOString(),
       } as Session;
       bumpCacheVersion();

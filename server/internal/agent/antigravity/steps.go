@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	types "mindfs/server/internal/agent/types"
@@ -232,6 +233,36 @@ func aggregateGeneratorMetadataUsage(entries []UpstreamGeneratorMetadata, steps 
 		CacheReadTokens:  &cr,
 		CacheWriteTokens: &cw,
 	}, latestCW
+}
+
+// extractCompactTokensFromGeneratorMetadata inspects a turn's model call
+// telemetry to locate a context-window token drop caused by compaction.
+func extractCompactTokensFromGeneratorMetadata(entries []UpstreamGeneratorMetadata, baselinePreTokens int) (int, int) {
+	peak := baselinePreTokens
+	dropPre := 0
+	dropPost := 0
+	for _, entry := range entries {
+		cm := entry.ChatModel
+		if cm.ChatStartMetadata == nil || cm.ChatStartMetadata.ContextWindowMetadata == nil {
+			continue
+		}
+		cwm := cm.ChatStartMetadata.ContextWindowMetadata
+		used := int(cwm.EstimatedTokensUsed)
+		if used <= 0 && cwm.TokenBreakdown != nil {
+			used = int(cwm.TokenBreakdown.TotalTokens)
+		}
+		if used <= 0 {
+			continue
+		}
+		if peak > 0 && used < peak {
+			dropPre = peak
+			dropPost = used
+			peak = used
+		} else if used > peak {
+			peak = used
+		}
+	}
+	return dropPre, dropPost
 }
 
 const maxBreakdownCategoryItems = 20
@@ -1191,7 +1222,12 @@ type TrajectoryStep struct {
 		FullError        string `json:"fullError,omitempty"`
 	} `json:"error,omitempty"`
 	Checkpoint *struct {
-		SessionSummary string `json:"sessionSummary,omitempty"`
+		SessionSummary string    `json:"sessionSummary,omitempty"`
+		Trigger        string    `json:"trigger,omitempty"`
+		IsAuto         *bool     `json:"isAuto,omitempty"`
+		Manual         *bool     `json:"manual,omitempty"`
+		PreTokens      flexInt64 `json:"preTokens,omitempty"`
+		PostTokens     flexInt64 `json:"postTokens,omitempty"`
 	} `json:"checkpoint,omitempty"`
 	ToolCall *struct {
 		ID            string `json:"id"`
@@ -1436,9 +1472,11 @@ type stepCursor struct {
 	emittedNotifyLen  int
 	toolEmitted       bool
 	toolLastStatus    string
-	toolLastOutputLen int
-	toolLastMetaSig   string
-	checkpointSent    bool
+	toolLastOutputLen     int
+	toolLastMetaSig       string
+	checkpointRunningSent bool
+	checkpointDoneSent    bool
+	checkpointSummarySent bool
 }
 
 type stepTracker struct {
@@ -1660,17 +1698,71 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 
 		// 5. Checkpoint / compaction notice.
 		if step.Type == "CORTEX_STEP_TYPE_CHECKPOINT" {
-			if !cur.checkpointSent && isTerminalStepStatus(step.Status) && step.Checkpoint != nil && strings.TrimSpace(step.Checkpoint.SessionSummary) != "" {
-				cur.checkpointSent = true
-				res.Events = append(res.Events, types.Event{
-					Type:      types.EventTypeCompact,
-					SessionID: t.sessionID,
-					Data: types.CompactNotice{
-						ID:      fmt.Sprintf("checkpoint-%d", idx),
-						Status:  "completed",
-						Summary: strings.TrimSpace(step.Checkpoint.SessionSummary),
-					},
-				})
+			compactID := fmt.Sprintf("checkpoint-%d", idx)
+			trigger, instructions := inferCheckpointTriggerAndInstructions(steps, idx)
+			durationMs := checkpointStepDurationMs(step)
+			preTokens := 0
+			postTokens := 0
+			summary := ""
+			if step.Checkpoint != nil {
+				preTokens = int(step.Checkpoint.PreTokens)
+				postTokens = int(step.Checkpoint.PostTokens)
+				summary = strings.TrimSpace(step.Checkpoint.SessionSummary)
+			}
+			if !isTerminalStepStatus(step.Status) {
+				if !cur.checkpointRunningSent {
+					cur.checkpointRunningSent = true
+					res.Events = append(res.Events, types.Event{
+						Type:      types.EventTypeCompact,
+						SessionID: t.sessionID,
+						Data: types.CompactNotice{
+							ID:           compactID,
+							Status:       "running",
+							Trigger:      trigger,
+							PreTokens:    preTokens,
+							Instructions: instructions,
+						},
+					})
+				}
+				continue
+			}
+			if !cur.checkpointDoneSent || (!cur.checkpointSummarySent && summary != "" && !isErrorCheckpointStepStatus(step.Status)) {
+				if isErrorCheckpointStepStatus(step.Status) {
+					cur.checkpointDoneSent = true
+					res.Events = append(res.Events, types.Event{
+						Type:      types.EventTypeCompact,
+						SessionID: t.sessionID,
+						Data: types.CompactNotice{
+							ID:           compactID,
+							Status:       "error",
+							Trigger:      trigger,
+							PreTokens:    preTokens,
+							PostTokens:   postTokens,
+							DurationMs:   durationMs,
+							Instructions: instructions,
+							Error:        extractCheckpointStepError(step),
+						},
+					})
+				} else if summary != "" || cur.checkpointRunningSent {
+					cur.checkpointDoneSent = true
+					if summary != "" {
+						cur.checkpointSummarySent = true
+					}
+					res.Events = append(res.Events, types.Event{
+						Type:      types.EventTypeCompact,
+						SessionID: t.sessionID,
+						Data: types.CompactNotice{
+							ID:           compactID,
+							Status:       "completed",
+							Summary:      summary,
+							Trigger:      trigger,
+							PreTokens:    preTokens,
+							PostTokens:   postTokens,
+							DurationMs:   durationMs,
+							Instructions: instructions,
+						},
+					})
+				}
 			}
 			continue
 		}
@@ -3428,4 +3520,149 @@ func extractUserInputText(step TrajectoryStep) string {
 		}
 	}
 	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+func inferCheckpointTriggerAndInstructions(steps []TrajectoryStep, idx int) (string, string) {
+	trigger := ""
+	instructions := ""
+	if idx >= 0 && idx < len(steps) && steps[idx].Checkpoint != nil {
+		cp := steps[idx].Checkpoint
+		if explicit := strings.ToLower(strings.TrimSpace(cp.Trigger)); explicit != "" {
+			trigger = explicit
+		} else if cp.Manual != nil {
+			if *cp.Manual {
+				trigger = "manual"
+			} else {
+				trigger = "auto"
+			}
+		} else if cp.IsAuto != nil {
+			if *cp.IsAuto {
+				trigger = "auto"
+			} else {
+				trigger = "manual"
+			}
+		}
+	}
+
+	for j := idx - 1; j >= 0; j-- {
+		prev := steps[j]
+		switch prev.Type {
+		case "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE",
+			"CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+			"CORTEX_STEP_TYPE_CONVERSATION_HISTORY",
+			"CORTEX_STEP_TYPE_TASK_BOUNDARY",
+			"":
+			continue
+		case "CORTEX_STEP_TYPE_USER_INPUT":
+			isCompactCmd, args := parseCompactSlashCommandUserInput(prev)
+			if isCompactCmd {
+				if trigger == "" {
+					trigger = "manual"
+				}
+				instructions = args
+			}
+		}
+		break
+	}
+	if trigger == "" {
+		trigger = "auto"
+	}
+	return trigger, instructions
+}
+
+func parseCompactSlashCommandUserInput(step TrajectoryStep) (bool, string) {
+	if step.UserInput == nil {
+		return false, ""
+	}
+	for _, it := range step.UserInput.Items {
+		if it.Item != nil && it.Item.SlashCommand != nil && it.Item.SlashCommand.Info != nil &&
+			strings.EqualFold(strings.TrimSpace(it.Item.SlashCommand.Info.Name), "compact") {
+			var argParts []string
+			for _, other := range step.UserInput.Items {
+				if txt := strings.TrimSpace(other.Text); txt != "" {
+					argParts = append(argParts, txt)
+				}
+			}
+			args := strings.TrimSpace(strings.Join(argParts, " "))
+			if args == "" {
+				if rest, ok := trimCompactCommandPrefix(step.UserInput.UserResponse); ok {
+					args = rest
+				}
+			}
+			return true, args
+		}
+	}
+	if rest, ok := trimCompactCommandPrefix(extractUserInputText(step)); ok {
+		return true, rest
+	}
+	return false, ""
+}
+
+func trimCompactCommandPrefix(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < len("/compact") || !strings.EqualFold(trimmed[:len("/compact")], "/compact") {
+		return "", false
+	}
+	rest := trimmed[len("/compact"):]
+	if rest == "" {
+		return "", true
+	}
+	switch rest[0] {
+	case ' ', '\t', '\r', '\n':
+		return strings.TrimSpace(rest), true
+	default:
+		return "", false
+	}
+}
+
+func parseCheckpointTimestamp(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return ts, true
+	}
+	if ts, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+func checkpointStepDurationMs(step TrajectoryStep) int64 {
+	end, okEnd := parseCheckpointTimestamp(step.Metadata.CompletedAt)
+	if !okEnd {
+		return 0
+	}
+	start, okStart := parseCheckpointTimestamp(step.Metadata.StartedAt)
+	if !okStart {
+		start, okStart = parseCheckpointTimestamp(step.Metadata.CreatedAt)
+	}
+	if !okStart || !end.After(start) {
+		return 0
+	}
+	return end.Sub(start).Milliseconds()
+}
+
+func isErrorCheckpointStepStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELED":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractCheckpointStepError(step TrajectoryStep) string {
+	if step.Error != nil {
+		if msg := firstNonEmpty(step.Error.UserErrorMessage, step.Error.ShortError, step.Error.FullError); msg != "" {
+			return msg
+		}
+	}
+	if step.ErrorMessage != nil {
+		if msg := firstNonEmpty(step.ErrorMessage.Error.UserErrorMessage, step.ErrorMessage.Error.ShortError, step.ErrorMessage.Error.FullError); msg != "" {
+			return msg
+		}
+	}
+	return ""
 }

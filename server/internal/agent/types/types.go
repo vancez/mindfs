@@ -3,6 +3,7 @@ package types
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -639,9 +640,62 @@ type PlanUpdate struct {
 }
 
 type CompactNotice struct {
-	ID      string `json:"id,omitempty"`
-	Status  string `json:"status,omitempty"`
-	Summary string `json:"summary,omitempty"`
+	ID                      string   `json:"id,omitempty"`
+	Status                  string   `json:"status,omitempty"`
+	Summary                 string   `json:"summary,omitempty"`
+	Trigger                 string   `json:"trigger,omitempty"`
+	PreTokens               int      `json:"preTokens,omitempty"`
+	PostTokens              int      `json:"postTokens,omitempty"`
+	DurationMs              int64    `json:"durationMs,omitempty"`
+	CumulativeDroppedTokens int      `json:"cumulativeDroppedTokens,omitempty"`
+	PreservedMessages       int      `json:"preservedMessages,omitempty"`
+	FileReferences          []string `json:"fileReferences,omitempty"`
+	Instructions            string   `json:"instructions,omitempty"`
+	Error                   string   `json:"error,omitempty"`
+}
+
+// MergeCompactNotice combines an incremental compact update onto an earlier
+// notice with the same ID, preserving non-empty fields that the later update
+// omits.
+func MergeCompactNotice(prev, next CompactNotice) CompactNotice {
+	out := prev
+	if strings.TrimSpace(next.ID) != "" {
+		out.ID = next.ID
+	}
+	if strings.TrimSpace(next.Status) != "" {
+		out.Status = next.Status
+	}
+	if strings.TrimSpace(next.Summary) != "" {
+		out.Summary = next.Summary
+	}
+	if strings.TrimSpace(next.Trigger) != "" {
+		out.Trigger = next.Trigger
+	}
+	if next.PreTokens > 0 {
+		out.PreTokens = next.PreTokens
+	}
+	if next.PostTokens > 0 {
+		out.PostTokens = next.PostTokens
+	}
+	if next.DurationMs > 0 {
+		out.DurationMs = next.DurationMs
+	}
+	if next.CumulativeDroppedTokens > 0 {
+		out.CumulativeDroppedTokens = next.CumulativeDroppedTokens
+	}
+	if next.PreservedMessages > 0 {
+		out.PreservedMessages = next.PreservedMessages
+	}
+	if len(next.FileReferences) > 0 {
+		out.FileReferences = append([]string(nil), next.FileReferences...)
+	}
+	if strings.TrimSpace(next.Instructions) != "" {
+		out.Instructions = next.Instructions
+	}
+	if strings.TrimSpace(next.Error) != "" {
+		out.Error = next.Error
+	}
+	return out
 }
 
 type LoginNotice struct {

@@ -635,3 +635,129 @@ func TestProcessStepsEmitsUpdateWhenMetaInputChangesWhileRunning(t *testing.T) {
 		t.Fatalf("updated tool call missing meta.input: %#v", second.Events[0].Data)
 	}
 }
+
+func TestProcessStepsCheckpointTriggerDurationAndLifecycle(t *testing.T) {
+	var userStep, runningStep, doneStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_USER_INPUT",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"userInput": {
+			"userResponse": "/compact keep active tasks",
+			"items": [
+				{"item": {"slashCommand": {"info": {"name": "compact"}}}},
+				{"text": "keep active tasks"}
+			]
+		}
+	}`), &userStep); err != nil {
+		t.Fatalf("unmarshal userStep: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_CHECKPOINT",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"createdAt": "2026-12-30T10:00:00.000Z", "startedAt": "2026-12-30T10:00:01.000Z"}
+	}`), &runningStep); err != nil {
+		t.Fatalf("unmarshal runningStep: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_CHECKPOINT",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"createdAt": "2026-12-30T10:00:00.000Z", "startedAt": "2026-12-30T10:00:01.000Z", "completedAt": "2026-12-30T10:00:13.500Z"},
+		"checkpoint": {"sessionSummary": "<summary>Compacted work summary</summary>"}
+	}`), &doneStep); err != nil {
+		t.Fatalf("unmarshal doneStep: %v", err)
+	}
+
+	tracker := newStepTracker("cascade-cp", 0, subagentAttribution{})
+	first := tracker.processSteps("traj-cp", []TrajectoryStep{userStep, runningStep})
+	if len(first.Events) != 1 || first.Events[0].Type != types.EventTypeCompact {
+		t.Fatalf("first events = %#v, want 1 compact running event", first.Events)
+	}
+	runningNotice := first.Events[0].Data.(types.CompactNotice)
+	if runningNotice.ID != "checkpoint-1" || runningNotice.Status != "running" || runningNotice.Trigger != "manual" || runningNotice.Instructions != "keep active tasks" {
+		t.Fatalf("running notice = %#v", runningNotice)
+	}
+
+	second := tracker.processSteps("traj-cp", []TrajectoryStep{userStep, doneStep})
+	if len(second.Events) != 1 || second.Events[0].Type != types.EventTypeCompact {
+		t.Fatalf("second events = %#v, want 1 compact completed event", second.Events)
+	}
+	doneNotice := second.Events[0].Data.(types.CompactNotice)
+	if doneNotice.ID != "checkpoint-1" ||
+		doneNotice.Status != "completed" ||
+		doneNotice.Trigger != "manual" ||
+		doneNotice.DurationMs != 12500 ||
+		doneNotice.Instructions != "keep active tasks" ||
+		doneNotice.Summary != "<summary>Compacted work summary</summary>" {
+		t.Fatalf("done notice = %#v", doneNotice)
+	}
+
+	// Auto checkpoint after a planner response (no preceding /compact user input).
+	var plannerStep, autoDoneStep TrajectoryStep
+	if err := json.Unmarshal([]byte(`{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"working"}}`), &plannerStep); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{
+		"type": "CORTEX_STEP_TYPE_CHECKPOINT",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"createdAt": "2026-12-30T10:01:00Z", "completedAt": "2026-12-30T10:01:08Z"},
+		"checkpoint": {"sessionSummary": "Auto summary"}
+	}`), &autoDoneStep); err != nil {
+		t.Fatal(err)
+	}
+	autoTracker := newStepTracker("cascade-auto", 0, subagentAttribution{})
+	autoRes := autoTracker.processSteps("traj-auto", []TrajectoryStep{plannerStep, autoDoneStep})
+	var autoNotice *types.CompactNotice
+	for _, ev := range autoRes.Events {
+		if ev.Type == types.EventTypeCompact {
+			n := ev.Data.(types.CompactNotice)
+			autoNotice = &n
+		}
+	}
+	if autoNotice == nil || autoNotice.Trigger != "auto" || autoNotice.DurationMs != 8000 || autoNotice.Summary != "Auto summary" {
+		t.Fatalf("auto notice = %#v", autoNotice)
+	}
+}
+
+func TestAntigravityCompactTokenEnrichment(t *testing.T) {
+	s := &session{
+		cascadeID:     "cascade-tok",
+		contextWindow: types.ContextWindow{TotalTokens: 185000, ModelContextWindow: 256000},
+	}
+	running := s.enrichCompactNoticeLocked(types.CompactNotice{
+		ID:      "checkpoint-3",
+		Status:  "running",
+		Trigger: "auto",
+	})
+	if running.PreTokens != 185000 || running.PostTokens != 0 {
+		t.Fatalf("running = %#v", running)
+	}
+
+	completed := s.enrichCompactNoticeLocked(types.CompactNotice{
+		ID:         "checkpoint-3",
+		Status:     "completed",
+		Trigger:    "auto",
+		DurationMs: 9200,
+		Summary:    "Summary body",
+	})
+	if completed.PreTokens != 185000 || completed.PostTokens != 0 {
+		t.Fatalf("completed = %#v", completed)
+	}
+
+	var entries []UpstreamGeneratorMetadata
+	if err := json.Unmarshal([]byte(`[
+		{"chatModel":{"chatStartMetadata":{"contextWindowMetadata":{"estimatedTokensUsed":192000,"maxContextTokens":256000}}}},
+		{"chatModel":{"chatStartMetadata":{"contextWindowMetadata":{"estimatedTokensUsed":14200,"maxContextTokens":256000}}}}
+	]`), &entries); err != nil {
+		t.Fatal(err)
+	}
+	final := s.finalizeActiveCompactLocked(entries, types.ContextWindow{TotalTokens: 14200, ModelContextWindow: 256000})
+	if final == nil {
+		t.Fatal("expected non-nil finalized compact notice")
+	}
+	if final.ID != "checkpoint-3" || final.PreTokens != 192000 || final.PostTokens != 14200 || final.DurationMs != 9200 || final.Summary != "Summary body" {
+		t.Fatalf("final = %#v", final)
+	}
+	if s.activeCompact != nil {
+		t.Fatalf("expected activeCompact cleared after finalize, got %#v", s.activeCompact)
+	}
+}
