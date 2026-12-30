@@ -85,10 +85,17 @@ export function applyPendingToSessionGroups<
     pendingByKey: Record<string, boolean>;
     activityAtByKey?: Record<string, string>;
     backgroundTasksByKey?: Record<string, unknown>;
+    authoritativePending?: boolean;
     makeKey: (rootId: string, key: string) => string;
   },
 ): G[] {
-  const { pendingByKey, activityAtByKey, backgroundTasksByKey, makeKey } = options;
+  const {
+    pendingByKey,
+    activityAtByKey,
+    backgroundTasksByKey,
+    authoritativePending = false,
+    makeKey,
+  } = options;
   const withSessions = groups.map((group) => {
     let latest = timeValue(group.latestSessionTime);
     const sessions = sortSessionItems(
@@ -106,11 +113,15 @@ export function applyPendingToSessionGroups<
           ...session,
           // Server-reported pending covers sessions whose stream events only
           // reach clients bound to them (for example subagent children).
-          // Local state is authoritative once received: an explicit false
-          // must clear a stale pending flag baked into an earlier list
-          // response, otherwise finished replies keep blinking.
+          // Local state is authoritative once received: an explicit false (or
+          // a complete /api/replying-sessions snapshot) must clear any stale
+          // pending flag baked into an earlier list response.
           pending:
-            typeof override === "boolean" ? override : !!session.pending,
+            typeof override === "boolean"
+              ? override
+              : authoritativePending
+                ? false
+                : !!session.pending,
           background_tasks:
             bgOverride !== undefined
               ? bgOverride

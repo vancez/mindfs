@@ -53,6 +53,7 @@ import {
   getCachedMultiRootSessionList,
   getCachedSession,
   getCachedSessionList,
+  isSessionDisplayEquivalent,
   saveCachedMultiRootSessionList,
   saveCachedSessionList,
   isSubagentBackgroundTask,
@@ -3944,11 +3945,16 @@ export function App({ onGoHome }: AppProps) {
     [rootSessionKey],
   );
   const applyPendingToMultiProjectGroups = useCallback(
-    (groups: MultiProjectSessionGroup[], pendingByKey: Record<string, boolean>) =>
+    (
+      groups: MultiProjectSessionGroup[],
+      pendingByKey: Record<string, boolean>,
+      options?: { authoritativePending?: boolean },
+    ) =>
       applyPendingToSessionGroups(groups, {
         pendingByKey,
         activityAtByKey: multiProjectActivityAtRef.current,
         backgroundTasksByKey: multiProjectBackgroundTasksRef.current,
+        authoritativePending: options?.authoritativePending,
         makeKey: rootSessionKey,
       }),
     [rootSessionKey],
@@ -4308,18 +4314,20 @@ export function App({ onGoHome }: AppProps) {
         serverPending === false
           ? false
           : resolvePendingForSession(resolvedRoot, resolvedKey, !!serverPending);
-      sessionCacheRef.current[cacheKey] = {
+      const nextSession = {
         ...(fullSession as any),
         key: resolvedKey,
         pending,
       } as Session;
-      bumpCacheVersion();
+      const unchanged =
+        !!cachedBeforeSync &&
+        isSessionDisplayEquivalent(cachedBeforeSync, nextSession);
+      if (!unchanged) {
+        sessionCacheRef.current[cacheKey] = nextSession;
+        bumpCacheVersion();
+      }
       await sessionService.markSessionReady(resolvedRoot, resolvedKey);
-      return {
-        ...(fullSession as any),
-        key: resolvedKey,
-        pending,
-      } as Session;
+      return unchanged && cachedBeforeSync ? cachedBeforeSync : nextSession;
     },
     [bumpCacheVersion, clearLocalPendingForSession, resolvePendingForSession, rootSessionKey],
   );
@@ -6315,7 +6323,11 @@ export function App({ onGoHome }: AppProps) {
       multiProjectBackgroundTasksRef.current = nextBg;
       multiProjectPendingRef.current = next;
       setMultiProjectPendingByKey(next);
-      setMultiProjectSessionGroups((groups) => applyPendingToMultiProjectGroups(groups, next));
+      setMultiProjectSessionGroups((groups) =>
+        applyPendingToMultiProjectGroups(groups, next, {
+          authoritativePending: true,
+        }),
+      );
     } catch (error) {
       console.warn("[multi-project-sessions] replying refresh failed", error);
     }
@@ -6789,12 +6801,14 @@ export function App({ onGoHome }: AppProps) {
       });
       selectedSessionByRootRef.current[targetRoot] = key;
       const cacheKey = rootSessionKey(targetRoot, key);
+      const cached = sessionCacheRef.current[cacheKey];
       const wasStale = isSessionStale(targetRoot, key);
       const hadInMemoryState =
         !!pendingBySessionRef.current[cacheKey] ||
-        hasSessionExchanges(sessionCacheRef.current[cacheKey]);
+        hasSessionExchanges(cached);
       const shouldSyncHistory = wasStale || !hadInMemoryState;
-      setSelectedSessionLoading(true);
+      const persistedPromise = cached ? null : getCachedSession(targetRoot, key);
+      setSelectedSessionLoading(!hadInMemoryState);
       setSelectedSession(
         toSessionItem(targetRoot, {
           ...(session as any),
@@ -6805,7 +6819,10 @@ export function App({ onGoHome }: AppProps) {
       setInteractionMode("main");
       setDrawerOpenForRoot(targetRoot, false);
       if (isMobile) setIsRightOpen(false);
-      await waitForNextPaint();
+      if (!hadInMemoryState) {
+        await waitForNextPaint();
+      }
+      let appliedSnapshot: Session | null = null;
       const applySession = (
         fullSession: Session,
         options?: { writeCache?: boolean },
@@ -6824,6 +6841,7 @@ export function App({ onGoHome }: AppProps) {
           key,
           pending,
         } as Session;
+        appliedSnapshot = normalized;
         if (shouldWriteCache) {
           sessionCacheRef.current[cacheKey] = normalized;
         }
@@ -6852,7 +6870,6 @@ export function App({ onGoHome }: AppProps) {
           bumpCacheVersion();
         }
       };
-      const cached = sessionCacheRef.current[cacheKey];
       if (cached) {
         applySession(cached);
         if (!shouldSyncHistory && hasSessionExchanges(cached)) {
@@ -6860,7 +6877,7 @@ export function App({ onGoHome }: AppProps) {
           return;
         }
       } else {
-        const persisted = await getCachedSession(targetRoot, key);
+        const persisted = await persistedPromise;
         if (persisted) {
           applySession(persisted);
           if (!shouldSyncHistory && hasSessionExchanges(persisted)) {
@@ -6875,7 +6892,14 @@ export function App({ onGoHome }: AppProps) {
       try {
         const restored = await restoreActiveSession(targetRoot, key);
         if (restored) {
-          applySession(restored, { writeCache: false });
+          if (
+            !appliedSnapshot ||
+            !isSessionDisplayEquivalent(appliedSnapshot, restored)
+          ) {
+            applySession(restored, { writeCache: false });
+          } else {
+            setSelectedSessionLoading(false);
+          }
           loadedSessionRef.current[cacheKey] = true;
           clearSessionStale(targetRoot, key);
         } else {
@@ -7818,6 +7842,31 @@ export function App({ onGoHome }: AppProps) {
     selectedExternalImportKeys,
   ]);
 
+  const scrollSessionViewerToLatest = useCallback(
+    (rootID: string | null | undefined, sessionKey: string | null | undefined) => {
+      const resolvedRoot = String(rootID || "");
+      const resolvedKey = String(sessionKey || "");
+      if (!resolvedRoot || !resolvedKey) return;
+      const selected = selectedSessionRef.current;
+      const selectedKey = selected?.key || selected?.session_key || "";
+      const selectedRoot =
+        (selected?.root_id as string | undefined) || currentRootIdRef.current || "";
+      if (
+        selectedKey === resolvedKey &&
+        selectedRoot === resolvedRoot &&
+        interactionModeRef.current !== "drawer"
+      ) {
+        mainSessionViewportRef.current?.jumpToLatest?.("auto");
+      }
+      const drawer = drawerSessionByRootRef.current[resolvedRoot];
+      const drawerKey = drawer?.key || drawer?.session_key || "";
+      if (drawerKey === resolvedKey && drawerOpenByRootRef.current[resolvedRoot]) {
+        drawerSessionViewportRef.current?.jumpToLatest?.("auto");
+      }
+    },
+    [],
+  );
+
   const handleSendMessage = useCallback(
     async (
       message: string,
@@ -8218,6 +8267,9 @@ export function App({ onGoHome }: AppProps) {
           pending: true,
         } as Session);
       }
+      if (sendSessionKey) {
+        scrollSessionViewerToLatest(activeRoot, sendSessionKey);
+      }
       let outgoingMessage = message;
       const applyPendingPlanPrefix = pendingPlanMode && !sendSessionKey;
       const currentFile = fileRef.current;
@@ -8377,6 +8429,7 @@ export function App({ onGoHome }: AppProps) {
       setMultiProjectSessionPending,
       updateSessionAgentForKey,
       pendingPlanMode,
+      scrollSessionViewerToLatest,
     ],
   );
 
@@ -8722,6 +8775,7 @@ export function App({ onGoHome }: AppProps) {
         });
       }
       markSessionPending(activeRoot, sessionKey, now);
+      scrollSessionViewerToLatest(activeRoot, sessionKey);
       const sent = await sessionService.sendQueuedMessageNow(
         activeRoot,
         sessionKey,
@@ -8746,6 +8800,7 @@ export function App({ onGoHome }: AppProps) {
       availableAgents,
       addPendingSteerForSession,
       removePendingSteerForSession,
+      scrollSessionViewerToLatest,
     ],
   );
 

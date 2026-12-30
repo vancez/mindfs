@@ -2395,22 +2395,70 @@ async function writeCachedSessionList<T>(cacheKey: string, payload: T): Promise<
   } catch {}
 }
 
-export function getCachedSessionList(rootId: string): Promise<SessionListPayload | null> {
-  if (!rootId) return Promise.resolve(null);
-  return readCachedSessionList<SessionListPayload>(buildSessionListCacheKey(rootId));
+function toPersistentSessionListItem(item: Session): Session {
+  return {
+    ...item,
+    pending: undefined,
+    background_tasks: undefined,
+  };
+}
+
+export function sanitizeCachedSessionListPayload(
+  payload: SessionListPayload,
+): SessionListPayload {
+  return {
+    ...payload,
+    items: Array.isArray(payload.items)
+      ? payload.items.map(toPersistentSessionListItem)
+      : [],
+    pinnedItems: Array.isArray(payload.pinnedItems)
+      ? payload.pinnedItems.map(toPersistentSessionListItem)
+      : [],
+    pinnedKeys: Array.isArray(payload.pinnedKeys) ? [...payload.pinnedKeys] : [],
+  };
+}
+
+export function sanitizeCachedMultiRootSessionGroups(
+  groups: MultiRootSessionGroup[],
+): MultiRootSessionGroup[] {
+  return Array.isArray(groups)
+    ? groups.map((group) => ({
+        ...group,
+        items: Array.isArray(group.items)
+          ? group.items.map(toPersistentSessionListItem)
+          : [],
+        pinnedItems: Array.isArray(group.pinnedItems)
+          ? group.pinnedItems.map(toPersistentSessionListItem)
+          : [],
+        pinnedKeys: Array.isArray(group.pinnedKeys) ? [...group.pinnedKeys] : [],
+      }))
+    : [];
+}
+
+export async function getCachedSessionList(rootId: string): Promise<SessionListPayload | null> {
+  if (!rootId) return null;
+  const cached = await readCachedSessionList<SessionListPayload>(buildSessionListCacheKey(rootId));
+  return cached ? sanitizeCachedSessionListPayload(cached) : null;
 }
 
 export function saveCachedSessionList(rootId: string, payload: SessionListPayload): Promise<void> {
   if (!rootId) return Promise.resolve();
-  return writeCachedSessionList(buildSessionListCacheKey(rootId), payload);
+  return writeCachedSessionList(
+    buildSessionListCacheKey(rootId),
+    sanitizeCachedSessionListPayload(payload),
+  );
 }
 
-export function getCachedMultiRootSessionList(): Promise<MultiRootSessionGroup[] | null> {
-  return readCachedSessionList<MultiRootSessionGroup[]>(MULTI_ROOT_SESSION_LIST_CACHE_KEY);
+export async function getCachedMultiRootSessionList(): Promise<MultiRootSessionGroup[] | null> {
+  const cached = await readCachedSessionList<MultiRootSessionGroup[]>(MULTI_ROOT_SESSION_LIST_CACHE_KEY);
+  return cached ? sanitizeCachedMultiRootSessionGroups(cached) : null;
 }
 
 export function saveCachedMultiRootSessionList(groups: MultiRootSessionGroup[]): Promise<void> {
-  return writeCachedSessionList(MULTI_ROOT_SESSION_LIST_CACHE_KEY, groups);
+  return writeCachedSessionList(
+    MULTI_ROOT_SESSION_LIST_CACHE_KEY,
+    sanitizeCachedMultiRootSessionGroups(groups),
+  );
 }
 
 function getSessionMaxSeq(session: Session | null | undefined): number {
@@ -2737,6 +2785,88 @@ export async function setCachedSessionRelatedFiles(
   return cloneSession(next);
 }
 
+function hasExchangeAuxEntries(
+  exchangeAux?: Record<string, ExchangeAux[]>,
+): boolean {
+  for (const items of Object.values(exchangeAux || {})) {
+    if (Array.isArray(items) && items.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stableJSONEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left == null && right == null) return true;
+  try {
+    return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+  } catch {
+    return false;
+  }
+}
+
+export function isSessionDisplayEquivalent(
+  left: Session | null | undefined,
+  right: Session | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (
+    left.key !== right.key ||
+    Number(left.history_revision || 0) !== Number(right.history_revision || 0) ||
+    Boolean(left.pending) !== Boolean(right.pending) ||
+    (left.name || "") !== (right.name || "") ||
+    (left.type || "") !== (right.type || "") ||
+    (left.agent || "") !== (right.agent || "") ||
+    (left.model || "") !== (right.model || "") ||
+    (left.mode || "") !== (right.mode || "") ||
+    (left.effort || "") !== (right.effort || "") ||
+    (left.fast_service || "") !== (right.fast_service || "") ||
+    Boolean(left.plan_mode) !== Boolean(right.plan_mode) ||
+    Boolean(left.supports_steer) !== Boolean(right.supports_steer) ||
+    (left.shell || "") !== (right.shell || "") ||
+    (left.source || "") !== (right.source || "") ||
+    (left.source_type || "") !== (right.source_type || "") ||
+    (left.parent_session_key || "") !== (right.parent_session_key || "") ||
+    (left.parent_tool_call_id || "") !== (right.parent_tool_call_id || "") ||
+    (left.task_id || "") !== (right.task_id || "") ||
+    (left.pinned_at || "") !== (right.pinned_at || "") ||
+    (left.updated_at || "") !== (right.updated_at || "") ||
+    (left.closed_at || "") !== (right.closed_at || "")
+  ) {
+    return false;
+  }
+  const leftExchanges = Array.isArray(left.exchanges) ? left.exchanges : [];
+  const rightExchanges = Array.isArray(right.exchanges) ? right.exchanges : [];
+  if (leftExchanges !== rightExchanges) {
+    if (leftExchanges.length !== rightExchanges.length) {
+      return false;
+    }
+    if (!stableJSONEqual(leftExchanges, rightExchanges)) {
+      return false;
+    }
+  }
+  const leftAux = left.exchange_aux || {};
+  const rightAux = right.exchange_aux || {};
+  if (leftAux !== rightAux && !stableJSONEqual(leftAux, rightAux)) {
+    return false;
+  }
+  if (!stableJSONEqual(left.context_window, right.context_window)) {
+    return false;
+  }
+  if (!stableJSONEqual(left.related_files || [], right.related_files || [])) {
+    return false;
+  }
+  if (!stableJSONEqual(left.related_worktree || null, right.related_worktree || null)) {
+    return false;
+  }
+  if (!stableJSONEqual(left.background_tasks || [], right.background_tasks || [])) {
+    return false;
+  }
+  return true;
+}
+
 export async function syncSession(
   rootId: string,
   sessionKey: string,
@@ -2764,24 +2894,72 @@ export async function syncSession(
   const transientTail = incomingExchanges.filter(
     (exchange) => Number((exchange as any)?.seq || 0) === 0,
   );
-  const persistedSession = appendSessionDelta(base, {
-    ...incoming,
-    key: sessionKey,
-    exchanges: persistedDelta,
-    exchange_aux: toPersistentExchangeAux(incoming.exchange_aux),
-  });
+  const incomingPersistentAux = toPersistentExchangeAux(incoming.exchange_aux);
+  const sameRevision =
+    !!base &&
+    Number(incoming.history_revision || 0) === Number(base.history_revision || 0);
+  const baseHasTransientExchanges =
+    Array.isArray(base?.exchanges) &&
+    base.exchanges.some((exchange) => Number((exchange as any)?.seq || 0) <= 0);
+  const canReuseBaseHistory =
+    sameRevision &&
+    persistedDelta.length === 0 &&
+    transientTail.length === 0 &&
+    !baseHasTransientExchanges &&
+    !hasExchangeAuxEntries(incomingPersistentAux);
+  let persistedSession: Session | null;
+  if (canReuseBaseHistory && base) {
+    const baseWithMeta = withSessionMeta(base, {
+      ...incoming,
+      key: sessionKey,
+      exchanges: [],
+      exchange_aux: undefined,
+    });
+    persistedSession = baseWithMeta
+      ? {
+          ...baseWithMeta,
+          exchanges: Array.isArray(base.exchanges) ? base.exchanges : [],
+          exchange_aux: base.exchange_aux || {},
+        }
+      : null;
+  } else {
+    persistedSession = appendSessionDelta(base, {
+      ...incoming,
+      key: sessionKey,
+      exchanges: persistedDelta,
+      exchange_aux: incomingPersistentAux,
+    });
+  }
   if (!persistedSession) {
     return { session: null, hasDelta: false };
   }
-  await saveCachedSession(rootId, persistedSession);
+  const shouldPersist =
+    !canReuseBaseHistory ||
+    !isSessionDisplayEquivalent(
+      base ? toPersistentSession(base) : null,
+      toPersistentSession(persistedSession),
+    );
+  if (shouldPersist) {
+    await saveCachedSession(rootId, persistedSession);
+  }
   const displaySession = withSessionMeta(persistedSession, {
     ...incoming,
     key: sessionKey,
-    exchanges: [...(persistedSession.exchanges || []), ...transientTail],
+    exchanges:
+      transientTail.length === 0
+        ? persistedSession.exchanges || []
+        : [...(persistedSession.exchanges || []), ...transientTail],
     exchange_aux: persistedSession.exchange_aux,
   });
+  if (!displaySession) {
+    return { session: null, hasDelta: persistedDelta.length > 0 };
+  }
+  if (canReuseBaseHistory) {
+    displaySession.exchanges = persistedSession.exchanges || [];
+    displaySession.exchange_aux = persistedSession.exchange_aux || {};
+  }
   return {
-    session: displaySession ? cloneSession(displaySession) : null,
+    session: canReuseBaseHistory ? displaySession : cloneSession(displaySession),
     hasDelta: persistedDelta.length > 0,
   };
 }

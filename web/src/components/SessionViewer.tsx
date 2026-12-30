@@ -4716,12 +4716,15 @@ function SessionViewerInner({
     writeScrollTop,
   ]);
 
-  // Sending a message always returns the view to the tail.
+  // Sending a message or steer follow-up always returns the view to the tail.
   useEffect(() => {
     let pendingUserId = "";
     for (let index = timeline.length - 1; index >= 0; index -= 1) {
       const item = timeline[index];
-      if (item.type === "user_text" && item.pendingAck) {
+      if (
+        (item.type === "user_text" && item.pendingAck) ||
+        (item.type === "steer_user" && item.status === "pending")
+      ) {
         pendingUserId = item.id;
         break;
       }
@@ -4734,6 +4737,9 @@ function SessionViewerInner({
       return;
     }
     lastPendingUserKeyRef.current = key;
+    if (targetSeq) {
+      targetSeqScrollKeyRef.current = `${sessionKey || ""}:${targetSeq}:${targetSeqRequestKey}`;
+    }
     jumpToLatest("auto");
     const frame = window.requestAnimationFrame(() => {
       if (isFollowingRef.current) {
@@ -4741,7 +4747,7 @@ function SessionViewerInner({
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [timeline, sessionKey, jumpToLatest, stickSessionToBottom]);
+  }, [timeline, sessionKey, targetSeq, targetSeqRequestKey, jumpToLatest, stickSessionToBottom]);
 
   useEffect(() => {
     onFileClickRef.current = onFileClick;
@@ -4995,11 +5001,34 @@ function SessionViewerInner({
           capturedAt: Date.now(),
         };
       },
+      jumpToLatest: (behavior: ScrollBehavior = "auto") => {
+        if (targetSeq) {
+          targetSeqScrollKeyRef.current = `${sessionKey || ""}:${targetSeq}:${targetSeqRequestKey}`;
+        }
+        jumpToLatest(behavior);
+        if (viewportStickFrameRef.current !== null) {
+          window.cancelAnimationFrame(viewportStickFrameRef.current);
+        }
+        viewportStickFrameRef.current = window.requestAnimationFrame(() => {
+          viewportStickFrameRef.current = null;
+          if (isFollowingRef.current) {
+            stickSessionToBottom("auto");
+          }
+        });
+      },
     };
     return () => {
       viewportControllerRef.current = null;
     };
-  }, [viewportControllerRef, captureReadingAnchor]);
+  }, [
+    viewportControllerRef,
+    captureReadingAnchor,
+    jumpToLatest,
+    stickSessionToBottom,
+    sessionKey,
+    targetSeq,
+    targetSeqRequestKey,
+  ]);
 
   // Follow session switches, initial loads, and genuine streamed content.
   useLayoutEffect(() => {

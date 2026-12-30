@@ -30,6 +30,7 @@ export type SessionViewportSnapshot = {
 
 export type SessionViewportController = {
   capture: () => SessionViewportSnapshot | null;
+  jumpToLatest?: (behavior?: ScrollBehavior) => void;
 };
 
 export type PendingSessionViewportRestore = {

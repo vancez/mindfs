@@ -167,3 +167,16 @@ const tiedGroups = applyPendingToSessionGroups(initialGroups, {
   makeKey: (rootId, key) => `${rootId}::${key}`,
 });
 assert.equal(JSON.stringify(tiedGroups.map((g) => g.rootId)), JSON.stringify(["dir-a", "dir-b"]));
+
+// Cold-start authoritative /api/replying-sessions snapshot must clear stale
+// pending flags baked into cached groups even when pendingByKey has no prior
+// entry for those sessions.
+const authoritativeGroups = applyPendingToSessionGroups(initialGroups, {
+  pendingByKey: { "dir-b::b1": true },
+  authoritativePending: true,
+  makeKey: (rootId, key) => `${rootId}::${key}`,
+});
+const dirA = authoritativeGroups.find((g) => g.rootId === "dir-a");
+const dirB = authoritativeGroups.find((g) => g.rootId === "dir-b");
+assert.equal(dirA?.sessions[0]?.pending, false);
+assert.equal(dirB?.sessions[0]?.pending, true);
