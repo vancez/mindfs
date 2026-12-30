@@ -1,6 +1,8 @@
 import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -1149,7 +1151,13 @@ function MarkdownViewerInner({
   const renderedMarkdown = useMemo(() => (
     <ReactMarkdown
         // Single tildes denote ranges (21~22, 6~7); require ~~ for strikethrough.
-        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkRepairAutolinks]}
+        remarkPlugins={[
+          [remarkGfm, { singleTilde: false }],
+          remarkCjkFriendly,
+          [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }],
+          remarkMath,
+          remarkRepairAutolinks,
+        ]}
         remarkRehypeOptions={{ allowDangerousHtml: true }}
         rehypePlugins={[
           rehypeRaw,

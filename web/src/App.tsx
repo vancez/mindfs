@@ -19191,7 +19191,9 @@ export function App({ onGoHome }: AppProps) {
                     left: "12px",
                     right: "12px",
                     bottom: "calc(100% + 6px)",
-                    maxHeight: isMobile ? "min(42vh, 260px)" : "260px",
+                    maxHeight: isMobile
+                      ? "min(260px, max(88px, calc(var(--mindfs-viewport-height, 100dvh) * 0.42)))"
+                      : "260px",
                     overflowY: "auto",
                     border: "1px solid var(--menu-border)",
                     borderRadius: "8px",

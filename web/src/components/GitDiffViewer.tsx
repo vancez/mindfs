@@ -13,6 +13,7 @@ import {
   type DiffLine,
 } from "./gitDiffModel";
 import { languageForPath, renderHighlightedCode } from "./codeHighlight";
+import { classifySwipeIntent } from "../services/edgeSwipe";
 import {
   applySparseLineRangeOperation,
   extractLineRangesFromMap,
@@ -22,6 +23,25 @@ import {
 } from "../services/codeLineSelection";
 
 const EMPTY_LINE_RANGES: CodeLineRange[] = [];
+const TOUCH_COMPAT_MOUSE_GUARD_MS = 700;
+const TOUCH_AUTO_SCROLL_EDGE_PX = 40;
+const TOUCH_AUTO_SCROLL_MAX_STEP_PX = 14;
+
+function computeAutoScrollDelta(clientY: number, container: HTMLElement): number {
+  const rect = container.getBoundingClientRect();
+  if (rect.height <= 0) return 0;
+  const topDist = clientY - rect.top;
+  if (topDist < TOUCH_AUTO_SCROLL_EDGE_PX) {
+    const ratio = Math.min(1, Math.max(0, (TOUCH_AUTO_SCROLL_EDGE_PX - topDist) / TOUCH_AUTO_SCROLL_EDGE_PX));
+    return -Math.max(2, Math.round(ratio * TOUCH_AUTO_SCROLL_MAX_STEP_PX));
+  }
+  const bottomDist = rect.bottom - clientY;
+  if (bottomDist < TOUCH_AUTO_SCROLL_EDGE_PX) {
+    const ratio = Math.min(1, Math.max(0, (TOUCH_AUTO_SCROLL_EDGE_PX - bottomDist) / TOUCH_AUTO_SCROLL_EDGE_PX));
+    return Math.max(2, Math.round(ratio * TOUCH_AUTO_SCROLL_MAX_STEP_PX));
+  }
+  return 0;
+}
 
 type GitDiffViewerProps = {
   diff: GitDiffPayload;
@@ -280,8 +300,19 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
     () => languageForPath(diff.path || displayPath),
     [diff.path, displayPath],
   );
+  const scrollContainerRef = React.useRef<HTMLDivElement | null>(null);
   const contentRootRef = React.useRef<HTMLDivElement | null>(null);
   const isDraggingRef = React.useRef(false);
+  const activeTouchIdRef = React.useRef<number | null>(null);
+  const pendingTouchRef = React.useRef<{
+    id: number;
+    startX: number;
+    startY: number;
+    startLine: number;
+  } | null>(null);
+  const lastTouchInteractionAtRef = React.useRef(0);
+  const touchClientYRef = React.useRef<number | null>(null);
+  const autoScrollFrameRef = React.useRef(0);
   const dragAnchorRef = React.useRef<number | null>(null);
   const dragLastLineRef = React.useRef<number | null>(null);
   const dragModeRef = React.useRef<"add" | "remove">("add");
@@ -339,6 +370,13 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
 
   React.useEffect(() => {
     isDraggingRef.current = false;
+    activeTouchIdRef.current = null;
+    pendingTouchRef.current = null;
+    touchClientYRef.current = null;
+    if (autoScrollFrameRef.current) {
+      window.cancelAnimationFrame(autoScrollFrameRef.current);
+      autoScrollFrameRef.current = 0;
+    }
     dragAnchorRef.current = null;
     dragLastLineRef.current = null;
     dragBaseRangesRef.current = EMPTY_LINE_RANGES;
@@ -355,6 +393,30 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
       dragAnchorRef.current = null;
     }
   }, [clampedSelectedRanges]);
+
+  const startNewLineDrag = React.useCallback((lineNumber: number, shiftKey: boolean) => {
+    const currentRanges = clampedSelectedRangesRef.current;
+    const alreadySelected = isLineSelected(currentRanges, lineNumber);
+    const mode: "add" | "remove" = alreadySelected ? "remove" : "add";
+    const anchor =
+      shiftKey && dragAnchorRef.current !== null
+        ? dragAnchorRef.current
+        : lineNumber;
+    dragAnchorRef.current = anchor;
+    dragLastLineRef.current = lineNumber;
+    dragModeRef.current = mode;
+    dragBaseRangesRef.current = currentRanges;
+    isDraggingRef.current = true;
+    const next = applySparseLineRangeOperation(
+      currentRanges,
+      anchor,
+      lineNumber,
+      mode,
+      availableNewLinesRef.current,
+    );
+    draftRangesRef.current = next;
+    setDraftRanges(next);
+  }, []);
 
   React.useEffect(() => {
     const findLineFromClientY = (clientY: number, anchorLine: number): number | null => {
@@ -393,21 +455,16 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
       return entries[entries.length - 1].line;
     };
 
-    const commitDrag = () => {
-      if (!isDraggingRef.current) return;
-      isDraggingRef.current = false;
-      dragLastLineRef.current = null;
-      const finalRanges = draftRangesRef.current;
-      draftRangesRef.current = null;
-      setDraftRanges(null);
-      if (finalRanges !== null) {
-        emitLineRanges(finalRanges);
+    const stopAutoScroll = () => {
+      if (autoScrollFrameRef.current) {
+        window.cancelAnimationFrame(autoScrollFrameRef.current);
+        autoScrollFrameRef.current = 0;
       }
     };
 
-    const handleWindowMouseMove = (event: MouseEvent) => {
+    const updateDragFromClientY = (clientY: number) => {
       if (!isDraggingRef.current || dragAnchorRef.current === null) return;
-      const lineNumber = findLineFromClientY(event.clientY, dragAnchorRef.current);
+      const lineNumber = findLineFromClientY(clientY, dragAnchorRef.current);
       if (lineNumber === null || lineNumber === dragLastLineRef.current) return;
       dragLastLineRef.current = lineNumber;
       const next = applySparseLineRangeOperation(
@@ -421,46 +478,194 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
       setDraftRanges(next);
     };
 
+    const stepTouchAutoScroll = () => {
+      autoScrollFrameRef.current = 0;
+      if (
+        !isDraggingRef.current ||
+        activeTouchIdRef.current === null ||
+        touchClientYRef.current === null
+      ) {
+        return;
+      }
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const delta = computeAutoScrollDelta(touchClientYRef.current, container);
+      if (delta === 0) return;
+      const prevTop = container.scrollTop;
+      container.scrollTop += delta;
+      if (container.scrollTop !== prevTop) {
+        updateDragFromClientY(touchClientYRef.current);
+        autoScrollFrameRef.current = window.requestAnimationFrame(stepTouchAutoScroll);
+      }
+    };
+
+    const commitDrag = () => {
+      stopAutoScroll();
+      activeTouchIdRef.current = null;
+      pendingTouchRef.current = null;
+      touchClientYRef.current = null;
+      if (!isDraggingRef.current) return;
+      isDraggingRef.current = false;
+      dragLastLineRef.current = null;
+      const finalRanges = draftRangesRef.current;
+      draftRangesRef.current = null;
+      setDraftRanges(null);
+      if (finalRanges !== null) {
+        emitLineRanges(finalRanges);
+      }
+    };
+
+    const handleWindowMouseMove = (event: MouseEvent) => {
+      if (activeTouchIdRef.current !== null || pendingTouchRef.current !== null) return;
+      updateDragFromClientY(event.clientY);
+    };
+
+    const handleWindowTouchMove = (event: TouchEvent) => {
+      const pending = pendingTouchRef.current;
+      if (pending !== null) {
+        const touch =
+          Array.from(event.touches).find((item) => item.identifier === pending.id) ||
+          Array.from(event.changedTouches).find((item) => item.identifier === pending.id);
+        if (!touch) return;
+        const dx = touch.clientX - pending.startX;
+        const dy = touch.clientY - pending.startY;
+        const intent = classifySwipeIntent(dx, dy);
+        if (
+          intent === "horizontal" ||
+          (Math.abs(dx) >= 18 && Math.abs(dx) >= Math.abs(dy))
+        ) {
+          // Horizontal gesture (e.g. left-edge sidebar swipe): yield without selecting lines.
+          pendingTouchRef.current = null;
+          return;
+        }
+        if (
+          intent === "vertical" ||
+          (Math.abs(dy) >= 18 && Math.abs(dy) > Math.abs(dx))
+        ) {
+          pendingTouchRef.current = null;
+          activeTouchIdRef.current = pending.id;
+          lastTouchInteractionAtRef.current = performance.now();
+          touchClientYRef.current = touch.clientY;
+          if (event.cancelable) {
+            event.preventDefault();
+          }
+          startNewLineDrag(pending.startLine, false);
+          updateDragFromClientY(touch.clientY);
+          const container = scrollContainerRef.current;
+          if (container && computeAutoScrollDelta(touch.clientY, container) !== 0) {
+            if (!autoScrollFrameRef.current) {
+              autoScrollFrameRef.current = window.requestAnimationFrame(stepTouchAutoScroll);
+            }
+          }
+        }
+        return;
+      }
+
+      const touchId = activeTouchIdRef.current;
+      if (!isDraggingRef.current || touchId === null) return;
+      const touch =
+        Array.from(event.touches).find((item) => item.identifier === touchId) ||
+        Array.from(event.changedTouches).find((item) => item.identifier === touchId);
+      if (!touch) return;
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+      lastTouchInteractionAtRef.current = performance.now();
+      touchClientYRef.current = touch.clientY;
+      updateDragFromClientY(touch.clientY);
+      const container = scrollContainerRef.current;
+      if (container && computeAutoScrollDelta(touch.clientY, container) !== 0) {
+        if (!autoScrollFrameRef.current) {
+          autoScrollFrameRef.current = window.requestAnimationFrame(stepTouchAutoScroll);
+        }
+      } else {
+        stopAutoScroll();
+      }
+    };
+
+    const handleWindowTouchEnd = (event: TouchEvent) => {
+      const pending = pendingTouchRef.current;
+      if (pending !== null) {
+        const oursEnded = Array.from(event.changedTouches).some(
+          (item) => item.identifier === pending.id,
+        );
+        if (!oursEnded && event.touches.length > 0) return;
+        pendingTouchRef.current = null;
+        lastTouchInteractionAtRef.current = performance.now();
+        if (event.type === "touchend") {
+          startNewLineDrag(pending.startLine, false);
+          commitDrag();
+        }
+        return;
+      }
+
+      const touchId = activeTouchIdRef.current;
+      if (touchId === null) return;
+      const oursEnded = Array.from(event.changedTouches).some(
+        (item) => item.identifier === touchId,
+      );
+      if (!oursEnded && event.touches.length > 0) return;
+      lastTouchInteractionAtRef.current = performance.now();
+      commitDrag();
+    };
+
     window.addEventListener("mousemove", handleWindowMouseMove);
     window.addEventListener("mouseup", commitDrag);
+    window.addEventListener("touchmove", handleWindowTouchMove, { passive: false });
+    window.addEventListener("touchend", handleWindowTouchEnd);
+    window.addEventListener("touchcancel", handleWindowTouchEnd);
     window.addEventListener("blur", commitDrag);
     return () => {
+      stopAutoScroll();
       window.removeEventListener("mousemove", handleWindowMouseMove);
       window.removeEventListener("mouseup", commitDrag);
+      window.removeEventListener("touchmove", handleWindowTouchMove);
+      window.removeEventListener("touchend", handleWindowTouchEnd);
+      window.removeEventListener("touchcancel", handleWindowTouchEnd);
       window.removeEventListener("blur", commitDrag);
     };
-  }, [emitLineRanges]);
+  }, [emitLineRanges, startNewLineDrag]);
 
   const handleNewLineMouseDown = (event: React.MouseEvent<HTMLDivElement>, lineNumber: number) => {
+    if (performance.now() - lastTouchInteractionAtRef.current < TOUCH_COMPAT_MOUSE_GUARD_MS) {
+      return;
+    }
     if (event.button !== 0 || !lineSelectionEnabled || !onLineSelectionChangeRef.current) return;
     event.preventDefault();
-    const currentRanges = clampedSelectedRangesRef.current;
-    const alreadySelected = isLineSelected(currentRanges, lineNumber);
-    const mode: "add" | "remove" = alreadySelected ? "remove" : "add";
-    const anchor =
-      event.shiftKey && dragAnchorRef.current !== null
-        ? dragAnchorRef.current
-        : lineNumber;
-    dragAnchorRef.current = anchor;
-    dragLastLineRef.current = lineNumber;
-    dragModeRef.current = mode;
-    dragBaseRangesRef.current = currentRanges;
-    isDraggingRef.current = true;
-    const next = applySparseLineRangeOperation(
-      currentRanges,
-      anchor,
-      lineNumber,
-      mode,
-      availableNewLinesRef.current,
-    );
-    draftRangesRef.current = next;
-    setDraftRanges(next);
+    startNewLineDrag(lineNumber, event.shiftKey);
+  };
+
+  const handleNewLineTouchStart = (event: React.TouchEvent<HTMLDivElement>, lineNumber: number) => {
+    if (!lineSelectionEnabled || !onLineSelectionChangeRef.current) return;
+    if (
+      event.touches.length !== 1 ||
+      activeTouchIdRef.current !== null ||
+      pendingTouchRef.current !== null
+    ) {
+      return;
+    }
+    const touch = event.changedTouches[0] || event.touches[0];
+    if (!touch) return;
+    lastTouchInteractionAtRef.current = performance.now();
+    pendingTouchRef.current = {
+      id: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      startLine: lineNumber,
+    };
   };
 
   const handleNewLineContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
     if (!lineSelectionEnabled || !onLineSelectionChangeRef.current) return;
     event.preventDefault();
     event.stopPropagation();
+    if (
+      activeTouchIdRef.current !== null ||
+      pendingTouchRef.current !== null ||
+      performance.now() - lastTouchInteractionAtRef.current < TOUCH_COMPAT_MOUSE_GUARD_MS
+    ) {
+      return;
+    }
     isDraggingRef.current = false;
     dragAnchorRef.current = null;
     dragLastLineRef.current = null;
@@ -643,7 +848,7 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
         </div>
       ) : null}
 
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+      <div ref={scrollContainerRef} style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         <div
           style={{
             fontFamily: 'Menlo, Monaco, "Courier New", monospace',
@@ -722,9 +927,15 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                         <div
                           data-diff-new-line={canSelectRightLine ? rightNewLine : undefined}
                           data-diff-selected-line={isRightSelected ? rightNewLine : undefined}
+                          data-line-select-gutter={canSelectRightLine ? "1" : undefined}
                           onMouseDown={
                             canSelectRightLine
                               ? (event) => handleNewLineMouseDown(event, rightNewLine)
+                              : undefined
+                          }
+                          onTouchStart={
+                            canSelectRightLine
+                              ? (event) => handleNewLineTouchStart(event, rightNewLine)
                               : undefined
                           }
                           onContextMenu={canSelectRightLine ? handleNewLineContextMenu : undefined}
@@ -735,6 +946,9 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                             opacity: isRightSelected ? 1 : 0.55,
                             fontWeight: isRightSelected ? 600 : undefined,
                             userSelect: "none",
+                            WebkitUserSelect: "none",
+                            WebkitTouchCallout: canSelectRightLine ? "none" : undefined,
+                            touchAction: canSelectRightLine ? "none" : undefined,
                             fontVariantNumeric: "tabular-nums",
                             cursor: canSelectRightLine ? "pointer" : undefined,
                             backgroundColor: row.right ? lineBackground(rightKind) : "rgba(148, 163, 184, 0.05)",
@@ -800,7 +1014,7 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                         data-line-number={typeof line.newLine === "number" ? line.newLine : undefined}
                         style={{
                           display: "grid",
-                          gridTemplateColumns: "34px 14px minmax(0, 1fr)",
+                          gridTemplateColumns: isMobile ? "40px 14px minmax(0, 1fr)" : "34px 14px minmax(0, 1fr)",
                           alignItems: "stretch",
                           background: lineBackground(line.kind),
                           color: lineColor(line.kind),
@@ -809,9 +1023,15 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                         <div
                           data-diff-new-line={canSelectUnifiedLine ? unifiedNewLine : undefined}
                           data-diff-selected-line={isUnifiedSelected ? unifiedNewLine : undefined}
+                          data-line-select-gutter={canSelectUnifiedLine ? "1" : undefined}
                           onMouseDown={
                             canSelectUnifiedLine
                               ? (event) => handleNewLineMouseDown(event, unifiedNewLine)
+                              : undefined
+                          }
+                          onTouchStart={
+                            canSelectUnifiedLine
+                              ? (event) => handleNewLineTouchStart(event, unifiedNewLine)
                               : undefined
                           }
                           onContextMenu={canSelectUnifiedLine ? handleNewLineContextMenu : undefined}
@@ -822,6 +1042,9 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
                             opacity: isUnifiedSelected ? 1 : 0.55,
                             fontWeight: isUnifiedSelected ? 600 : undefined,
                             userSelect: "none",
+                            WebkitUserSelect: "none",
+                            WebkitTouchCallout: canSelectUnifiedLine ? "none" : undefined,
+                            touchAction: canSelectUnifiedLine ? "none" : undefined,
                             fontVariantNumeric: "tabular-nums",
                             cursor: canSelectUnifiedLine ? "pointer" : undefined,
                             backgroundImage: isUnifiedSelected

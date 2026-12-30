@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { type SessionMode } from "./ModeSelector";
 import { ModeSelector } from "./ModeSelector";
 import { AgentSelector } from "./AgentSelector";
-import { useViewportMenuPosition } from "../hooks/useViewportMenuPosition";
+import { useAvailableHeightAbove, useViewportMenuPosition } from "../hooks/useViewportMenuPosition";
 import { fetchAgents, fetchShells, restartAgent, type AgentStatus, type ShellStatus } from "../services/agents";
 import { fetchCandidatesWithMeta, type CandidateItem } from "../services/candidates";
 import { fuzzyMatch, splitFuzzyHighlightSegments } from "../services/fuzzyMatch";
@@ -294,7 +294,11 @@ function ShellSelector({
         width: "max-content",
         minWidth: "104px",
         maxWidth: "min(72vw, 180px)",
-        maxHeight: viewportMenu ? "calc(var(--mindfs-viewport-height, 100dvh) - 16px)" : undefined,
+        maxHeight: viewportMenu
+          ? viewportMenuPosition
+            ? `${viewportMenuPosition.maxHeight}px`
+            : "calc(var(--mindfs-viewport-height, 100dvh) - 16px)"
+          : undefined,
         overflowY: viewportMenu ? "auto" : undefined,
         padding: "8px 0",
       }}
@@ -564,6 +568,7 @@ export function ActionBar({
   const [placeholderVariant, setPlaceholderVariant] = useState(0);
   const [isDark, setIsDark] = useState(() => getEffectiveAppearanceMode() === "dark");
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
   const [candidatesTruncatedInfo, setCandidatesTruncatedInfo] = useState<{ shown: number; total: number } | null>(null);
   const [activeCandidateIndex, setActiveCandidateIndex] = useState(0);
   const [addingPrompt, setAddingPrompt] = useState(false);
@@ -585,6 +590,7 @@ export function ActionBar({
   const [worktreeBranchError, setWorktreeBranchError] = useState("");
   const syncedSessionSignatureRef = useRef<string>("");
   const editorRef = useRef<TokenEditorHandle>(null);
+  const composerInputBoxRef = useRef<HTMLDivElement>(null);
   const candidateAbortRef = useRef<AbortController | null>(null);
   const candidateItemRefs = useRef<Array<HTMLDivElement | null>>([]);
   const suppressedCommandCandidateTextRef = useRef("");
@@ -976,6 +982,14 @@ export function ActionBar({
     }
   }, [inputHistory.length, inputHistoryIndex]);
 
+  const dismissCandidates = useCallback(() => {
+    candidateAbortRef.current?.abort();
+    setCandidates([]);
+    setCandidatesLoading(false);
+    setCandidatesTruncatedInfo(null);
+    setActiveCandidateIndex(0);
+  }, []);
+
   useEffect(() => () => candidateAbortRef.current?.abort(), []);
 
   useEffect(() => {
@@ -983,12 +997,10 @@ export function ActionBar({
       return;
     }
     if (!isFocused) {
-      candidateAbortRef.current?.abort();
+      dismissCandidates();
       setActiveToken(null);
-      setCandidates([]);
-      setActiveCandidateIndex(0);
     }
-  }, [mode, isFocused]);
+  }, [dismissCandidates, mode, isFocused]);
 
   useEffect(() => {
     return () => {
@@ -1023,14 +1035,12 @@ export function ActionBar({
 
   useEffect(() => {
     if (!activeToken || !currentRootId || (activeToken.type === "slash" && mode !== "command" && !agent)) {
-      candidateAbortRef.current?.abort();
-      setCandidates([]);
-      setCandidatesTruncatedInfo(null);
-      setActiveCandidateIndex(0);
+      dismissCandidates();
       return;
     }
+    const isSlashSkillSearch = activeToken.type === "slash" && mode !== "command";
     const btwCandidateMatch =
-      activeToken.type === "slash" && mode !== "command" && supportsBTW
+      isSlashSkillSearch && supportsBTW
         ? buildBTWCandidate(activeToken.query, t("btw.commandDescription"))
         : null;
     const btwCandidateItem: CandidateItem | null = btwCandidateMatch
@@ -1040,18 +1050,19 @@ export function ActionBar({
           description: btwCandidateMatch.description,
         }
       : null;
-    if (btwCandidateItem) {
-      setCandidates((prev) =>
-        prev.some((item) => item.type === "slash_command" && item.name.trim().toLowerCase() === "btw")
-          ? prev
-          : [btwCandidateItem, ...prev],
-      );
+    if (isSlashSkillSearch) {
+      setCandidates([]);
+      setCandidatesTruncatedInfo(null);
       setActiveCandidateIndex(0);
+      setCandidatesLoading(true);
+    } else {
+      setCandidatesLoading(false);
     }
     const controller = new AbortController();
     candidateAbortRef.current?.abort();
     candidateAbortRef.current = controller;
     const timer = window.setTimeout(() => {
+      if (controller.signal.aborted) return;
       fetchCandidatesWithMeta({
         rootId: currentRootId,
         type: activeToken.type === "file"
@@ -1062,11 +1073,12 @@ export function ActionBar({
               ? "command"
               : "skill",
         query: activeToken.query,
-        agent: activeToken.type === "slash" && mode !== "command" ? agent : undefined,
-        sessionKey: activeToken.type === "slash" && mode !== "command" ? activeSessionKey : undefined,
+        agent: isSlashSkillSearch ? agent : undefined,
+        sessionKey: isSlashSkillSearch ? activeSessionKey : undefined,
         signal: controller.signal,
       })
         .then((result) => {
+          if (controller.signal.aborted) return;
           const items = result.items;
           const supportsPlanCommand =
             activeToken.type !== "slash" ||
@@ -1092,6 +1104,7 @@ export function ActionBar({
             ? mergedItems.filter((item) => item.name.trim() !== activeToken.query.trim())
             : mergedItems;
           setCandidates(nextItems);
+          setCandidatesLoading(false);
           if (result.truncated && nextItems.length > 0) {
             const delta = nextItems.length - items.length;
             setCandidatesTruncatedInfo({
@@ -1107,6 +1120,7 @@ export function ActionBar({
           if (controller.signal.aborted) return;
           console.error("Failed to fetch candidates:", err);
           setCandidates(btwCandidateItem ? [btwCandidateItem] : []);
+          setCandidatesLoading(false);
           setCandidatesTruncatedInfo(null);
           setActiveCandidateIndex(0);
         });
@@ -1115,7 +1129,7 @@ export function ActionBar({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeToken, currentRootId, agent, mode, promptCandidateRefresh, activeSessionKey, supportsBTW, t]);
+  }, [activeToken, currentRootId, agent, mode, promptCandidateRefresh, activeSessionKey, supportsBTW, t, dismissCandidates]);
 
   useEffect(() => {
     if (activeToken?.type === "prompt") {
@@ -1159,13 +1173,12 @@ export function ActionBar({
     editorRef.current?.setText(nextText);
     setSerializedInput(nextText);
     setActiveToken(null);
-    setCandidates([]);
-    setActiveCandidateIndex(0);
+    dismissCandidates();
     requestAnimationFrame(() => {
       syncEditorHeight();
       editorRef.current?.focus();
     });
-  }, [editDraftRequest, syncEditorHeight]);
+  }, [dismissCandidates, editDraftRequest, syncEditorHeight]);
 
   const appendPendingAttachments = useCallback((files: File[]) => {
     if (files.length === 0) {
@@ -1230,13 +1243,12 @@ export function ActionBar({
     setSerializedInput(nextText);
     setInputHistoryIndex(index);
     setActiveToken(null);
-    setCandidates([]);
-    setActiveCandidateIndex(0);
+    dismissCandidates();
     requestAnimationFrame(() => {
       applyingInputHistoryRef.current = false;
       syncEditorHeight();
     });
-  }, [inputHistory, syncEditorHeight]);
+  }, [dismissCandidates, inputHistory, syncEditorHeight]);
 
   const navigateInputHistory = useCallback((direction: "previous" | "next"): boolean => {
     if (inputHistory.length === 0) {
@@ -1266,8 +1278,7 @@ export function ActionBar({
 
   const applyCandidate = useCallback((candidate: CandidateItem) => {
     if (!activeToken) return;
-    setCandidates([]);
-    setActiveCandidateIndex(0);
+    dismissCandidates();
     if (
       candidate.type === "slash_command" &&
       candidate.name.trim().toLowerCase() === "btw" &&
@@ -1306,7 +1317,7 @@ export function ActionBar({
     }
     editorRef.current?.focus();
     syncEditorHeight();
-  }, [activeToken, mode, onEnterBTWMode, serializedInput, supportsBTW, syncEditorHeight]);
+  }, [activeToken, dismissCandidates, mode, onEnterBTWMode, serializedInput, supportsBTW, syncEditorHeight]);
 
   const cancelAddPrompt = useCallback(() => {
     if (savingPrompt) return;
@@ -1378,16 +1389,14 @@ export function ActionBar({
         editorRef.current?.clear();
         setSerializedInput("");
         setActiveToken(null);
-        setCandidates([]);
-        setActiveCandidateIndex(0);
+        dismissCandidates();
         if (!isMobile) {
           requestAnimationFrame(() => editorRef.current?.focus());
         }
         return;
       }
       setSending(true);
-      setCandidates([]);
-      setActiveCandidateIndex(0);
+      dismissCandidates();
       try {
         const ok = await onSendBTW?.(question, {
           anchorSeq: btwMode?.anchorSeq,
@@ -1425,8 +1434,7 @@ export function ActionBar({
           editorRef.current?.clear();
           setSerializedInput("");
           setActiveToken(null);
-          setCandidates([]);
-          setActiveCandidateIndex(0);
+          dismissCandidates();
         } finally {
           setSending(false);
           if (!isMobile) {
@@ -1438,8 +1446,7 @@ export function ActionBar({
     }
     setSending(true);
     setUploadProgress(null);
-    setCandidates([]);
-    setActiveCandidateIndex(0);
+    dismissCandidates();
     try {
       let attachmentTokens = "";
       if (pendingAttachments.length > 0) {
@@ -1485,8 +1492,7 @@ export function ActionBar({
       setInputHistoryIndex(null);
       inputHistoryDraftRef.current = "";
       setActiveToken(null);
-      setCandidates([]);
-      setActiveCandidateIndex(0);
+      dismissCandidates();
       setPendingAttachments((prev) => {
         prev.forEach((attachment) => {
           if (attachment.previewUrl) {
@@ -1515,7 +1521,7 @@ export function ActionBar({
         requestAnimationFrame(() => editorRef.current?.focus());
       }
     }
-  }, [serializedInput, pendingAttachments, isConnected, sending, mode, agent, currentRootId, planSessionKey, planRootId, onSetPlanMode, isMobile, model, agentMode, onSendMessage, onClearFileContext, supportsEffort, effort, supportsServiceTier, fastService, shell, t, currentSession, currentRootIsGitRepo, createWorktree, worktreeBranchMode, worktreeBranch, isBTWModeActive, supportsBTW, btwAgentSupported, isCurrentSessionBTW, onEnterBTWMode, onExitBTWMode, onSendBTW, btwMode]);
+  }, [serializedInput, pendingAttachments, isConnected, sending, mode, agent, currentRootId, planSessionKey, planRootId, onSetPlanMode, isMobile, model, agentMode, onSendMessage, onClearFileContext, supportsEffort, effort, supportsServiceTier, fastService, shell, t, currentSession, currentRootIsGitRepo, createWorktree, worktreeBranchMode, worktreeBranch, isBTWModeActive, supportsBTW, btwAgentSupported, isCurrentSessionBTW, onEnterBTWMode, onExitBTWMode, onSendBTW, btwMode, dismissCandidates]);
 
   const handleCancel = useCallback(async () => {
     const sessionKey = currentSession?.key;
@@ -1600,8 +1606,7 @@ export function ActionBar({
     editorRef.current?.setText(nextText);
     setSerializedInput(nextText);
     setActiveToken(null);
-    setCandidates([]);
-    setActiveCandidateIndex(0);
+    dismissCandidates();
     setInputHistoryIndex(null);
     requestAnimationFrame(() => {
       syncEditorHeight();
@@ -1613,7 +1618,29 @@ export function ActionBar({
       void onRemoveQueuedMessage?.(item.id);
     }
     return true;
-  }, [isMobile, onRemoveQueuedMessage, queuedMessages, syncEditorHeight]);
+  }, [dismissCandidates, isMobile, onRemoveQueuedMessage, queuedMessages, syncEditorHeight]);
+
+  const showSlashCandidatesLoading =
+    activeToken?.type === "slash" && mode !== "command" && candidatesLoading;
+  const candidateMenuOpen = Boolean(
+    activeToken && (candidates.length > 0 || showSlashCandidatesLoading || activeToken.type === "prompt"),
+  );
+  const candidateMenuMaxHeight = useAvailableHeightAbove({
+    open: candidateMenuOpen,
+    anchorRef: composerInputBoxRef,
+    gap: 8,
+    margin: 8,
+    maxCap: isMobile ? 416 : 320,
+    deps: [
+      isMobile,
+      isMultiLine,
+      candidates.length,
+      showSlashCandidatesLoading,
+      addingPrompt,
+      queuedMessages.length,
+      pendingAttachments.length,
+    ],
+  });
 
   const handleActionBarEscape = useCallback(
     (event: KeyboardEvent) => {
@@ -1631,7 +1658,7 @@ export function ActionBar({
         isDoublePress,
         canCancelSession,
         isEditingQueue: editingQueueId !== null,
-        hasCandidates: candidates.length > 0,
+        hasCandidates: candidates.length > 0 || showSlashCandidatesLoading,
         isBTWMode: isBTWModeActive,
         hasQueuedMessages: hasRemainingQueued,
       });
@@ -1644,8 +1671,7 @@ export function ActionBar({
           cancelEditQueuedMessage();
         }
         if (action.closeCandidates) {
-          setCandidates([]);
-          setActiveCandidateIndex(0);
+          dismissCandidates();
         }
         if (action.exitBTW) {
           onExitBTWMode?.();
@@ -1667,8 +1693,7 @@ export function ActionBar({
       if (action.kind === "close_candidates") {
         event.preventDefault();
         event.stopPropagation();
-        setCandidates([]);
-        setActiveCandidateIndex(0);
+        dismissCandidates();
         return;
       }
       if (action.kind === "exit_btw") {
@@ -1687,12 +1712,14 @@ export function ActionBar({
       canCancelSession,
       cancelEditQueuedMessage,
       candidates.length,
+      dismissCandidates,
       editingQueueId,
       handleCancel,
       isBTWModeActive,
       onExitBTWMode,
       queuedMessages,
       restoreQueuedMessagesToInput,
+      showSlashCandidatesLoading,
     ],
   );
 
@@ -2351,6 +2378,7 @@ export function ActionBar({
             }}
           >
             <div
+              ref={composerInputBoxRef}
               data-mindfs-command-input-width="1"
               data-onboarding="message-input"
               data-file-drag-over={isFileDragOver ? "1" : undefined}
@@ -2433,7 +2461,6 @@ export function ActionBar({
                   onRequestFileContext?.();
                 }
               }}
-              onPointerDown={onRequestFileContext}
               onKeyDown={handleKeyDown}
               onPaste={handleEditorPaste}
               onEnter={handleEditorEnter}
@@ -2448,8 +2475,9 @@ export function ActionBar({
               }}
             />
 
-            {activeToken && (candidates.length > 0 || activeToken.type === "prompt") ? (
+            {activeToken && candidateMenuOpen ? (
               <div
+                data-candidate-menu="1"
                 style={{
                   position: "absolute",
                   left: "8px",
@@ -2461,13 +2489,50 @@ export function ActionBar({
                   boxShadow: "0 12px 32px rgba(0,0,0,0.16)",
                   overflowX: "hidden",
                   overflowY: "auto",
-                  maxHeight: isMobile ? "min(55vh, 416px)" : "320px",
+                  maxHeight: candidateMenuMaxHeight !== null
+                    ? `${candidateMenuMaxHeight}px`
+                    : isMobile
+                      ? "min(416px, max(64px, calc(var(--mindfs-viewport-height, 100dvh) - var(--mindfs-safe-area-top, env(safe-area-inset-top, 0px)) - 96px)))"
+                      : "320px",
                   WebkitOverflowScrolling: "touch",
                   scrollbarWidth: "thin",
                   zIndex: 20,
                 }}
               >
-                {candidates.length === 0 ? (
+                {showSlashCandidatesLoading ? (
+                  <div
+                    role="status"
+                    data-slash-candidates-loading="1"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      padding: "11px 12px",
+                      fontSize: "12px",
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      aria-hidden="true"
+                      style={{
+                        flexShrink: 0,
+                        opacity: 0.75,
+                        animation: "mindfs-update-spin 0.9s linear infinite",
+                      }}
+                    >
+                      <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                    </svg>
+                    <span>{t("common.loading")}</span>
+                  </div>
+                ) : candidates.length === 0 ? (
                   <div
                     style={{
                       padding: "11px 12px",

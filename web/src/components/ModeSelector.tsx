@@ -90,7 +90,11 @@ export function ModeSelector({
         width: "max-content",
         minWidth: "140px",
         maxWidth: "min(80vw, 260px)",
-        maxHeight: viewportMenu ? "calc(var(--mindfs-viewport-height, 100dvh) - 16px)" : undefined,
+        maxHeight: viewportMenu
+          ? viewportMenuPosition
+            ? `${viewportMenuPosition.maxHeight}px`
+            : "calc(var(--mindfs-viewport-height, 100dvh) - 16px)"
+          : undefined,
         overflowY: viewportMenu ? "auto" : undefined,
         padding: "8px 0",
       }}

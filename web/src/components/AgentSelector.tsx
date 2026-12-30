@@ -574,6 +574,19 @@ export function AgentSelector({
     [onAgentRestart, restartingAgent],
   );
 
+  const effectiveMaxMenuHeight =
+    viewportMenu && viewportMenuPosition
+      ? Math.min(360, viewportMenuPosition.maxHeight)
+      : 360;
+  const effectiveMaxBodyHeight = Math.min(
+    AGENT_MENU_MAX_BODY_HEIGHT,
+    Math.max(48, effectiveMaxMenuHeight - 16),
+  );
+  const effectiveMenuBodyHeight =
+    menuBodyHeight !== null
+      ? Math.min(menuBodyHeight, effectiveMaxBodyHeight)
+      : null;
+
   return (
     <div ref={dropdownRef} data-onboarding={onboardingId} style={{ position: "relative" }}>
       <style>{`
@@ -682,9 +695,11 @@ export function AgentSelector({
             padding: "8px 0",
             display: "flex",
             alignItems: "stretch",
-            height: menuBodyHeight ? `${menuBodyHeight + 16}px` : "auto",
+            height: effectiveMenuBodyHeight ? `${effectiveMenuBodyHeight + 16}px` : "auto",
             maxHeight: viewportMenu
-              ? "min(360px, calc(var(--mindfs-viewport-height, 100dvh) - 16px))"
+              ? viewportMenuPosition
+                ? `${effectiveMaxMenuHeight}px`
+                : "min(360px, calc(var(--mindfs-viewport-height, 100dvh) - 16px))"
               : "360px",
             transform:
               viewportMenu || menuHorizontalOffset === 0
@@ -701,8 +716,8 @@ export function AgentSelector({
                 submenuAgentStatus || errorAgentStatus
                   ? "min(44vw, 180px)"
                   : "min(72vw, 180px)",
-              height: menuBodyHeight ? `${menuBodyHeight}px` : "auto",
-              maxHeight: `${AGENT_MENU_MAX_BODY_HEIGHT}px`,
+              height: effectiveMenuBodyHeight ? `${effectiveMenuBodyHeight}px` : "auto",
+              maxHeight: `${effectiveMaxBodyHeight}px`,
               overflowY: "auto",
             }}
           >
@@ -877,8 +892,8 @@ export function AgentSelector({
                 submenuAgentStatus || errorAgentStatus
                   ? "1px solid var(--menu-divider)"
                   : "none",
-              height: menuBodyHeight ? `${menuBodyHeight}px` : "auto",
-              maxHeight: `${AGENT_MENU_MAX_BODY_HEIGHT}px`,
+              height: effectiveMenuBodyHeight ? `${effectiveMenuBodyHeight}px` : "auto",
+              maxHeight: `${effectiveMaxBodyHeight}px`,
               overflowY: "auto",
               overflowX: "hidden",
               transition: "width 0.16s ease, border-left-color 0.16s ease",
