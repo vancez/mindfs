@@ -29,6 +29,9 @@ type ExchangeLike = {
   content?: string;
   selection?: ExchangeSelectionLike;
   thought_id?: string;
+  thought_started_at?: number;
+  thought_duration_ms?: number;
+  thought_done?: boolean;
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
@@ -68,7 +71,15 @@ export type TimelineItem =
       };
       tokenUsage?: TokenUsage;
     }
-  | { id: string; type: "thought"; content: string; thoughtId?: string }
+  | {
+      id: string;
+      type: "thought";
+      content: string;
+      thoughtId?: string;
+      startedAt?: number;
+      durationMs?: number;
+      active?: boolean;
+    }
   | { id: string; type: "tool"; toolCall: ToolCall }
   | { id: string; type: "todo"; todoUpdate: TodoUpdate; timestamp?: string }
   | { id: string; type: "tasks"; tasksUpdate: TaskListUpdate; timestamp?: string }
@@ -283,6 +294,11 @@ function buildAssistantTimeline(
         type: "thought",
         content: aux.thought,
         thoughtId: aux.thought_id || undefined,
+        durationMs:
+          typeof aux.thought_duration_ms === "number" && aux.thought_duration_ms > 0
+            ? aux.thought_duration_ms
+            : undefined,
+        active: false,
       });
       segmentIndex += 1;
     } else if (aux.plan) {
@@ -471,6 +487,15 @@ export function buildBaseTimeline(
         type: "thought",
         content,
         thoughtId: ex.thought_id || undefined,
+        startedAt:
+          typeof ex.thought_started_at === "number" && ex.thought_started_at > 0
+            ? ex.thought_started_at
+            : undefined,
+        durationMs:
+          typeof ex.thought_duration_ms === "number" && ex.thought_duration_ms > 0
+            ? ex.thought_duration_ms
+            : undefined,
+        active: ex.thought_done !== true,
       });
       continue;
     }

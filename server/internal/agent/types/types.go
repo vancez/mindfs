@@ -421,11 +421,12 @@ type ImportedExchange struct {
 // persisted; importers only need to preserve its position within the assistant
 // text and the normalized payload.
 type ImportedExchangeAux struct {
-	Line      int
-	Thought   string
-	ThoughtID string
-	ToolCall  *ToolCall
-	Plan      *PlanUpdate
+	Line              int
+	Thought           string
+	ThoughtID         string
+	ThoughtDurationMs int64
+	ToolCall          *ToolCall
+	Plan              *PlanUpdate
 }
 
 type ImportedExternalSession struct {
@@ -541,6 +542,8 @@ type MessageChunk struct {
 type ThoughtChunk struct {
 	ID              string `json:"id,omitempty"`
 	Content         string `json:"content"`
+	StartedAt       int64  `json:"startedAt,omitempty"`
+	DurationMs      int64  `json:"durationMs,omitempty"`
 	ParentToolUseID string `json:"parentToolUseId,omitempty"`
 	TaskID          string `json:"taskId,omitempty"`
 	SubagentType    string `json:"subagentType,omitempty"`
@@ -759,14 +762,16 @@ type ToolCallContentItem struct {
 }
 
 type ToolCall struct {
-	CallID    string                `json:"callId"`
-	Title     string                `json:"title,omitempty"`
-	Status    string                `json:"status"`
-	Kind      ToolKind              `json:"kind"`
-	Content   []ToolCallContentItem `json:"content,omitempty"`
-	Locations []ToolCallLocation    `json:"locations,omitempty"`
-	RawType   string                `json:"rawType,omitempty"`
-	Meta      map[string]any        `json:"meta,omitempty"`
+	CallID     string                `json:"callId"`
+	Title      string                `json:"title,omitempty"`
+	Status     string                `json:"status"`
+	Kind       ToolKind              `json:"kind"`
+	Content    []ToolCallContentItem `json:"content,omitempty"`
+	Locations  []ToolCallLocation    `json:"locations,omitempty"`
+	RawType    string                `json:"rawType,omitempty"`
+	Meta       map[string]any        `json:"meta,omitempty"`
+	StartedAt  int64                 `json:"startedAt,omitempty"`
+	DurationMs int64                 `json:"durationMs,omitempty"`
 }
 
 func (tc ToolCall) IsWriteOperation() bool {

@@ -5,6 +5,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"mindfs/server/internal/agent"
 	agenttypes "mindfs/server/internal/agent/types"
@@ -63,6 +64,7 @@ type outOfTurnRun struct {
 	thoughtBuffer         strings.Builder
 	currentThoughtID      string
 	seenToolCalls         map[string]bool
+	blockTiming           blockTimingTracker
 	lastUpdateType        string
 	lastContextWindow     agenttypes.ContextWindow
 	turnTokenUsage        *agenttypes.TokenUsage
@@ -452,6 +454,20 @@ func mergeSilentToolCallUpdate(existing *agenttypes.ToolCall, incoming agenttype
 			existing.Status = incoming.Status
 		}
 	}
+	if incoming.StartedAt > 0 && (existing.StartedAt <= 0 || incoming.StartedAt < existing.StartedAt) {
+		existing.StartedAt = incoming.StartedAt
+	}
+	if incoming.DurationMs > 0 {
+		existing.DurationMs = incoming.DurationMs
+	} else if existing.DurationMs <= 0 && existing.Kind != agenttypes.ToolKindAskUser && isTerminalToolCallStatus(existing.Status) {
+		if metaDur := extractMetaDurationMs(incoming.Meta); metaDur > 0 {
+			existing.DurationMs = metaDur
+		} else if existing.StartedAt > 0 {
+			if dur := time.Now().UnixMilli() - existing.StartedAt; dur > 0 {
+				existing.DurationMs = dur
+			}
+		}
+	}
 	if len(incoming.Meta) > 0 {
 		if existing.Meta == nil {
 			existing.Meta = make(map[string]any, len(incoming.Meta))
@@ -576,16 +592,19 @@ func flushOutOfTurnThoughtLocked(run *outOfTurnRun) {
 	if strings.TrimSpace(thought) == "" {
 		run.thoughtBuffer.Reset()
 		run.currentThoughtID = ""
+		run.blockTiming.ResetThought()
 		return
 	}
 	thoughtID := run.currentThoughtID
+	thoughtDurationMs := run.blockTiming.FinishThought(time.Now())
 	run.thoughtBuffer.Reset()
 	run.currentThoughtID = ""
 	run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
-		Seq:       run.plannedAssistantSeq,
-		Line:      currentAssistantLine(run.responseText),
-		Thought:   thought,
-		ThoughtID: thoughtID,
+		Seq:               run.plannedAssistantSeq,
+		Line:              currentAssistantLine(run.responseText),
+		Thought:           thought,
+		ThoughtID:         thoughtID,
+		ThoughtDurationMs: thoughtDurationMs,
 	})
 }
 
@@ -626,6 +645,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	}
 
 	run.mu.Lock()
+	now := time.Now()
 	switch update.Type {
 	case agenttypes.EventTypeThoughtChunk:
 		if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -633,12 +653,19 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 				run.currentThoughtID = "thought-" + randomHex(8)
 			}
 			chunk.ID = run.currentThoughtID
+			run.blockTiming.OnThoughtChunk(&chunk, now)
 			update.Data = chunk
 			run.thoughtBuffer.WriteString(chunk.Content)
 		}
 	default:
 		if !foldedToolUpdate && isThoughtBoundary(update, run.seenToolCalls) {
 			flushOutOfTurnThoughtLocked(run)
+		}
+	}
+	if (update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate) && !foldedToolUpdate {
+		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+			run.blockTiming.OnToolEvent(&toolCall, now)
+			update.Data = toolCall
 		}
 	}
 	run.mu.Unlock()

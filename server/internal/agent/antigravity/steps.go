@@ -1803,11 +1803,12 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 				callID := fmt.Sprintf("subagent-%s", cid)
 				title := firstNonEmpty(spec.Role, spec.TypeName, "Subagent")
 				tc := types.ToolCall{
-					CallID:  callID,
-					Title:   title,
-					Status:  "in_progress",
-					Kind:    types.ToolKindTask,
-					RawType: "claude_task", // recognized by MindFS parent task lifecycle filter
+					CallID:    callID,
+					Title:     title,
+					Status:    "in_progress",
+					Kind:      types.ToolKindTask,
+					RawType:   "claude_task", // recognized by MindFS parent task lifecycle filter
+					StartedAt: stepStartMillis(step),
 					Meta: map[string]any{
 						"parentToolUseId": callID,
 						"taskId":          cid,
@@ -2407,6 +2408,14 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		errMsg := firstNonEmpty(step.Error.UserErrorMessage, step.Error.ShortError, step.Error.FullError)
 		if errMsg != "" {
 			tc.Content = append(tc.Content, types.ToolCallContentItem{Type: "text", Text: truncateToolResultText(errMsg)})
+		}
+	}
+	if tc.Kind != types.ToolKindAskUser {
+		if startedAt := stepStartMillis(step); startedAt > 0 {
+			tc.StartedAt = startedAt
+		}
+		if durationMs := checkpointStepDurationMs(step); durationMs > 0 {
+			tc.DurationMs = durationMs
 		}
 	}
 	return tc, true
@@ -3627,6 +3636,17 @@ func parseCheckpointTimestamp(raw string) (time.Time, bool) {
 		return ts, true
 	}
 	return time.Time{}, false
+}
+
+func stepStartMillis(step TrajectoryStep) int64 {
+	start, ok := parseCheckpointTimestamp(step.Metadata.StartedAt)
+	if !ok {
+		start, ok = parseCheckpointTimestamp(step.Metadata.CreatedAt)
+	}
+	if !ok {
+		return 0
+	}
+	return start.UnixMilli()
 }
 
 func checkpointStepDurationMs(step TrajectoryStep) int64 {

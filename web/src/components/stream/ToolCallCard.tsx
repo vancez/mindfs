@@ -15,6 +15,7 @@ import {
 import { computeProseMatchOccurrence } from "../sessionSearch";
 import { languageForPath } from "../codeHighlight";
 import { useI18n } from "../../i18n";
+import { useLiveBlockDuration } from "../../hooks/useLiveBlockDuration";
 
 type ToolCallCardProps = {
   kind?: string;
@@ -25,6 +26,8 @@ type ToolCallCardProps = {
   result?: string;
   locations?: ToolCallLocation[];
   meta?: Record<string, unknown>;
+  startedAt?: number;
+  durationMs?: number;
   updateSeq?: number;
   rootPath?: string;
   rootId?: string | null;
@@ -814,6 +817,8 @@ export const ToolCallCard = memo(function ToolCallCard({
   result: suppliedResult,
   locations,
   meta,
+  startedAt,
+  durationMs,
   updateSeq,
   rootPath,
   rootId,
@@ -1053,6 +1058,27 @@ export const ToolCallCard = memo(function ToolCallCard({
     : displayTitle || "tool";
   const isRunning = normalizedStatus === "running" || normalizedStatus === "in_progress";
   const isActive = isRunningStatus(effectiveStatus);
+  const isAskUserKind = `${effectiveKind || ""}`.toLowerCase() === "ask_user";
+  const resolvedStartedAt =
+    typeof startedAt === "number" && startedAt > 0
+      ? startedAt
+      : typeof loadedToolCall?.startedAt === "number" && loadedToolCall.startedAt > 0
+        ? loadedToolCall.startedAt
+        : undefined;
+  const resolvedDurationMs =
+    typeof durationMs === "number" && durationMs > 0
+      ? durationMs
+      : typeof loadedToolCall?.durationMs === "number" && loadedToolCall.durationMs > 0
+        ? loadedToolCall.durationMs
+        : typeof effectiveMeta?.durationMs === "number" && effectiveMeta.durationMs > 0
+          ? effectiveMeta.durationMs
+          : undefined;
+  const durationText = useLiveBlockDuration({
+    active: isActive && !isAskUserKind,
+    startedAt: resolvedStartedAt,
+    durationMs: resolvedDurationMs,
+    disabled: isAskUserKind,
+  });
   const isComplete = normalizedStatus === "complete" || normalizedStatus === "success";
   const isFailed = normalizedStatus === "failed" || normalizedStatus === "error";
   const progressText = toolProgressText(effectiveMeta);
@@ -1400,6 +1426,21 @@ export const ToolCallCard = memo(function ToolCallCard({
             </span>
           ) : null}
         </span>
+        {durationText ? (
+          <span
+            data-mindfs-block-duration="1"
+            style={{
+              flexShrink: 0,
+              fontSize: "11px",
+              fontWeight: 500,
+              color: "var(--text-secondary)",
+              fontVariantNumeric: "tabular-nums",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {durationText}
+          </span>
+        ) : null}
         <span
           style={{
             display: "flex",

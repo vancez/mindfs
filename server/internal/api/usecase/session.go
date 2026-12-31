@@ -2802,21 +2802,25 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	var thoughtBuffer strings.Builder
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
+	var blockTiming blockTimingTracker
 	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
 		if strings.TrimSpace(thought) == "" {
 			thoughtBuffer.Reset()
 			currentThoughtID = ""
+			blockTiming.ResetThought()
 			return
 		}
 		thoughtID := currentThoughtID
+		thoughtDurationMs := blockTiming.FinishThought(time.Now())
 		thoughtBuffer.Reset()
 		currentThoughtID = ""
 		auxBuffer = append(auxBuffer, session.ExchangeAux{
-			Seq:       plannedAssistantSeq,
-			Line:      currentAssistantLine(responseText),
-			Thought:   thought,
-			ThoughtID: thoughtID,
+			Seq:               plannedAssistantSeq,
+			Line:              currentAssistantLine(responseText),
+			Thought:           thought,
+			ThoughtID:         thoughtID,
+			ThoughtDurationMs: thoughtDurationMs,
 		})
 	}
 	flushThought := func() {
@@ -2917,6 +2921,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 				}
 			}
 			turnAuxMu.Lock()
+			now := time.Now()
 			switch update.Type {
 			case agenttypes.EventTypeThoughtChunk:
 				if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -2924,12 +2929,19 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 						currentThoughtID = "thought-" + randomHex(8)
 					}
 					chunk.ID = currentThoughtID
+					blockTiming.OnThoughtChunk(&chunk, now)
 					update.Data = chunk
 					thoughtBuffer.WriteString(chunk.Content)
 				}
 			default:
 				if isThoughtBoundary(update, seenToolCalls) {
 					flushThoughtLocked()
+				}
+			}
+			if (update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate) && !foldedToolUpdate {
+				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+					blockTiming.OnToolEvent(&toolCall, now)
+					update.Data = toolCall
 				}
 			}
 			turnAuxMu.Unlock()
@@ -4472,21 +4484,25 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	}
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
+	var blockTiming blockTimingTracker
 	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
 		if strings.TrimSpace(thought) == "" {
 			thoughtBuffer.Reset()
 			currentThoughtID = ""
+			blockTiming.ResetThought()
 			return
 		}
 		thoughtID := currentThoughtID
+		thoughtDurationMs := blockTiming.FinishThought(time.Now())
 		thoughtBuffer.Reset()
 		currentThoughtID = ""
 		auxBuffer = append(auxBuffer, session.ExchangeAux{
-			Seq:       plannedAssistantSeq,
-			Line:      currentAssistantLine(responseText),
-			Thought:   thought,
-			ThoughtID: thoughtID,
+			Seq:               plannedAssistantSeq,
+			Line:              currentAssistantLine(responseText),
+			Thought:           thought,
+			ThoughtID:         thoughtID,
+			ThoughtDurationMs: thoughtDurationMs,
 		})
 	}
 	finish := func(emit bool) {
@@ -4507,6 +4523,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		lastResponseUpdateType = ""
 		currentThoughtID = ""
 		seenToolCalls = make(map[string]bool)
+		blockTiming.ResetAll()
 		contextWindow, tokenUsage := consumeUsageLocked()
 		mu.Unlock()
 
@@ -4587,6 +4604,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			mu.Unlock()
 			return
 		}
+		now := time.Now()
 		switch update.Type {
 		case agenttypes.EventTypeThoughtChunk:
 			if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -4594,12 +4612,19 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 					currentThoughtID = "thought-" + randomHex(8)
 				}
 				chunk.ID = currentThoughtID
+				blockTiming.OnThoughtChunk(&chunk, now)
 				update.Data = chunk
 				thoughtBuffer.WriteString(chunk.Content)
 			}
 		default:
 			if isThoughtBoundary(update, seenToolCalls) {
 				flushThoughtLocked()
+			}
+		}
+		if update.Type == agenttypes.EventTypeToolCall || update.Type == agenttypes.EventTypeToolUpdate {
+			if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+				blockTiming.OnToolEvent(&toolCall, now)
+				update.Data = toolCall
 			}
 		}
 		if update.Type == agenttypes.EventTypeContextUpdate {
@@ -4733,11 +4758,12 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 	plannedAssistantSeq := session.MaxExchangeSeq(current.Exchanges) + 2
 	defer manager.ClearPendingExchangeAux(context.Background(), current.Key)
 	startTool := agenttypes.ToolCall{
-		CallID:  callID,
-		Title:   in.Content,
-		Status:  "running",
-		Kind:    agenttypes.ToolKindExecute,
-		RawType: "commandExecution",
+		CallID:    callID,
+		Title:     in.Content,
+		Status:    "running",
+		Kind:      agenttypes.ToolKindExecute,
+		RawType:   "commandExecution",
+		StartedAt: time.Now().UnixMilli(),
 		Meta: map[string]any{
 			"source":       "userShell",
 			"phase":        "start",
@@ -4835,6 +4861,7 @@ func (s *Service) sendCommandMessage(ctx context.Context, in SendMessageInput, m
 	if outputBytes > persistedBytes {
 		text = fmt.Sprintf("[output truncated: showing last %d bytes of %d bytes]\n%s", persistedBytes, outputBytes, text)
 	}
+	final.DurationMs = result.Duration.Milliseconds()
 	final.Meta = map[string]any{
 		"source":         "userShell",
 		"phase":          "final",
@@ -5687,6 +5714,22 @@ func mergeBufferedToolCall(base, next agenttypes.ToolCall) agenttypes.ToolCall {
 	}
 	if strings.TrimSpace(next.RawType) != "" {
 		merged.RawType = next.RawType
+	}
+	if base.StartedAt > 0 && next.StartedAt > 0 {
+		if next.StartedAt < base.StartedAt {
+			merged.StartedAt = next.StartedAt
+		} else {
+			merged.StartedAt = base.StartedAt
+		}
+	} else if base.StartedAt > 0 {
+		merged.StartedAt = base.StartedAt
+	} else if next.StartedAt > 0 {
+		merged.StartedAt = next.StartedAt
+	}
+	if next.DurationMs > 0 {
+		merged.DurationMs = next.DurationMs
+	} else if base.DurationMs > 0 {
+		merged.DurationMs = base.DurationMs
 	}
 	if len(base.Meta) > 0 || len(next.Meta) > 0 {
 		merged.Meta = make(map[string]any, len(base.Meta)+len(next.Meta))

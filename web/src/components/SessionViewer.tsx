@@ -6435,6 +6435,9 @@ function SessionViewerInner({
         >
           <ThinkingBlock
             content={item.content || ""}
+            startedAt={item.startedAt}
+            durationMs={item.durationMs}
+            active={Boolean(item.active) && (isAwaiting || isStreaming)}
             defaultExpanded={toolViewCache.expanded.get(thoughtCacheKey) ?? false}
             revealToken={itemSearchRevealToken}
             highlightQuery={itemSearchQuery}
@@ -6516,6 +6519,8 @@ function SessionViewerInner({
               }
               locations={tc.locations}
               meta={tc.meta}
+              startedAt={tc.startedAt}
+              durationMs={tc.durationMs}
               updateSeq={tc.updateSeq}
               rootPath={rootPath || undefined}
               rootId={rootId}

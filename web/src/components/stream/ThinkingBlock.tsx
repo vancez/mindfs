@@ -1,5 +1,6 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
+import { useLiveBlockDuration } from "../../hooks/useLiveBlockDuration";
 import {
   SearchHighlightedText,
   type SessionSearchOptions,
@@ -7,6 +8,9 @@ import {
 
 type ThinkingBlockProps = {
   content: string;
+  startedAt?: number;
+  durationMs?: number;
+  active?: boolean;
   defaultExpanded?: boolean;
   revealToken?: number;
   highlightQuery?: string;
@@ -33,6 +37,9 @@ function snapThinkingBodyHeightToInteger(el: HTMLElement | null) {
 
 export const ThinkingBlock = memo(function ThinkingBlock({
   content,
+  startedAt,
+  durationMs,
+  active = false,
   defaultExpanded = false,
   revealToken,
   highlightQuery,
@@ -43,6 +50,11 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   onLayoutAdjust,
 }: ThinkingBlockProps) {
   const { t } = useI18n();
+  const durationText = useLiveBlockDuration({
+    active,
+    startedAt,
+    durationMs,
+  });
   const [expanded, setExpanded] = useState(defaultExpanded);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const layoutAdjustRef = useRef(onLayoutAdjust);
@@ -120,6 +132,21 @@ export const ThinkingBlock = memo(function ThinkingBlock({
             ({t("common.characterCount", { count: content.length })})
           </span>
         </span>
+        {durationText ? (
+          <span
+            data-mindfs-block-duration="1"
+            style={{
+              flexShrink: 0,
+              fontSize: "11px",
+              fontWeight: 500,
+              color: "var(--text-secondary)",
+              fontVariantNumeric: "tabular-nums",
+              marginRight: "2px",
+            }}
+          >
+            {durationText}
+          </span>
+        ) : null}
         <span
           style={{
             flexShrink: 0,

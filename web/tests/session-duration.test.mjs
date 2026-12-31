@@ -19,7 +19,7 @@ const sandbox = {
 };
 vm.runInNewContext(compiled, sandbox, { filename: sourcePath });
 
-const { formatSessionDuration } = sandbox.exports;
+const { formatSessionDuration, formatBlockDurationMs } = sandbox.exports;
 
 assert.equal(
   formatSessionDuration("2026-07-29T10:00:00.000Z", "2026-07-29T10:00:33.000Z"),
@@ -56,3 +56,24 @@ assert.equal(
   formatSessionDuration("2026-07-29T10:02:00.000Z", "2026-07-29T10:02:45.000Z"),
   "(45s)",
 );
+
+// Block durations: only show strictly > 1s.
+assert.equal(formatBlockDurationMs(undefined), "");
+assert.equal(formatBlockDurationMs(0), "");
+assert.equal(formatBlockDurationMs(999), "");
+assert.equal(formatBlockDurationMs(1000), "");
+assert.equal(formatBlockDurationMs(1001), "1.0s");
+assert.equal(formatBlockDurationMs(1250), "1.3s");
+assert.equal(formatBlockDurationMs(12400), "12.4s");
+assert.equal(formatBlockDurationMs(60000), "1m");
+assert.equal(formatBlockDurationMs(65400), "1m 5s");
+assert.equal(formatBlockDurationMs(59990), "60.0s");
+assert.equal(formatBlockDurationMs(119600), "2m");
+
+// Live mode ticks whole seconds and also hides <= 1s.
+assert.equal(formatBlockDurationMs(999, { live: true }), "");
+assert.equal(formatBlockDurationMs(1000, { live: true }), "");
+assert.equal(formatBlockDurationMs(1001, { live: true }), "1s");
+assert.equal(formatBlockDurationMs(4999, { live: true }), "4s");
+assert.equal(formatBlockDurationMs(60000, { live: true }), "1m");
+assert.equal(formatBlockDurationMs(65999, { live: true }), "1m 5s");

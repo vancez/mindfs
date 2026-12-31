@@ -725,6 +725,44 @@ function normalizeBackgroundTasks(raw: unknown): BackgroundTask[] | undefined {
   return tasks;
 }
 
+function isTerminalToolStatus(status?: string): boolean {
+  const value = `${status || ""}`.trim().toLowerCase();
+  return (
+    value === "complete" ||
+    value === "completed" ||
+    value === "success" ||
+    value === "failed" ||
+    value === "error" ||
+    value === "cancelled" ||
+    value === "canceled"
+  );
+}
+
+function positiveTimingMs(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function freezeTrailingThought(list: Exchange[], boundaryAtMs?: number): Exchange[] {
+  if (!list.length) return list;
+  const lastIndex = list.length - 1;
+  const last = list[lastIndex];
+  if (!last || last.role !== "thought" || last.thought_done === true) {
+    return list;
+  }
+  const startedAt = positiveTimingMs(last.thought_started_at);
+  const existingDuration = positiveTimingMs(last.thought_duration_ms);
+  const endAt = positiveTimingMs(boundaryAtMs) || Date.now();
+  const computed = startedAt > 0 ? Math.max(0, endAt - startedAt) : 0;
+  const durationMs = Math.max(existingDuration, computed);
+  list[lastIndex] = {
+    ...last,
+    thought_done: true,
+    ...(durationMs > 0 ? { thought_duration_ms: durationMs } : {}),
+  };
+  return list;
+}
+
 function mergeToolCallForSession(existing: any, incoming: any) {
   const merged = {
     ...(existing || {}),
@@ -767,6 +805,38 @@ function mergeToolCallForSession(existing: any, incoming: any) {
   ) {
     merged.status = existing.status;
   }
+  const kind = `${merged.kind || ""}`.toLowerCase();
+  if (kind === "ask_user") {
+    delete merged.startedAt;
+    delete merged.durationMs;
+  } else {
+    const existingStart = positiveTimingMs(existing?.startedAt);
+    const incomingStart = positiveTimingMs(incoming?.startedAt);
+    const startedAt =
+      existingStart > 0 && incomingStart > 0
+        ? Math.min(existingStart, incomingStart)
+        : existingStart || incomingStart;
+    if (startedAt > 0) {
+      merged.startedAt = startedAt;
+    }
+    const incomingDur = positiveTimingMs(incoming?.durationMs);
+    const existingDur = positiveTimingMs(existing?.durationMs);
+    const metaDur = positiveTimingMs(merged.meta?.durationMs);
+    if (incomingDur > 0) {
+      merged.durationMs = incomingDur;
+    } else if (existingDur > 0) {
+      merged.durationMs = existingDur;
+    } else if (isTerminalToolStatus(merged.status)) {
+      if (metaDur > 0) {
+        merged.durationMs = metaDur;
+      } else if (startedAt > 0) {
+        const computed = Date.now() - startedAt;
+        if (computed > 0) {
+          merged.durationMs = computed;
+        }
+      }
+    }
+  }
   return merged;
 }
 type ExchangeSelection = ClientSelection;
@@ -783,6 +853,9 @@ type Exchange = {
   content?: string;
   selection?: ExchangeSelection;
   thought_id?: string;
+  thought_started_at?: number;
+  thought_duration_ms?: number;
+  thought_done?: boolean;
   context_window?: {
     totalTokens: number;
     modelContextWindow: number;
@@ -4891,7 +4964,7 @@ export function App({ onGoHome }: AppProps) {
         runtimeHint,
       );
       const updateList = (prevList: Exchange[]) => {
-        const list = [...(prevList || [])];
+        const list = freezeTrailingThought([...(prevList || [])]);
         const last = list.length > 0 ? list[list.length - 1] : null;
         if (
           last &&
@@ -4958,9 +5031,19 @@ export function App({ onGoHome }: AppProps) {
   );
 
   const appendThoughtChunkForSession = useCallback(
-    (rootID: string, sessionKey: string, content: string, thoughtID?: string) => {
+    (
+      rootID: string,
+      sessionKey: string,
+      content: string,
+      thoughtID?: string,
+      startedAt?: number,
+      durationMs?: number,
+    ) => {
       if (!content) return;
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const incomingStart = positiveTimingMs(startedAt);
+      const incomingDur = positiveTimingMs(durationMs);
       const cacheKey = rootSessionKey(rootID, sessionKey);
       const updateList = (prevList: Exchange[]) => {
         const list = [...(prevList || [])];
@@ -4977,25 +5060,57 @@ export function App({ onGoHome }: AppProps) {
             } else if (!existingContent.includes(content)) {
               nextContent = `${existingContent}${content}`;
             }
+            const existingStart = positiveTimingMs(existing.thought_started_at);
+            const nextStart =
+              existingStart > 0 && incomingStart > 0
+                ? Math.min(existingStart, incomingStart)
+                : existingStart || incomingStart || nowMs;
+            const nextDur = Math.max(
+              positiveTimingMs(existing.thought_duration_ms),
+              incomingDur,
+            );
             list[existingIndex] = {
               ...existing,
               content: nextContent,
               timestamp: now,
+              thought_started_at: nextStart,
+              ...(nextDur > 0 ? { thought_duration_ms: nextDur } : {}),
+              thought_done: false,
             };
             return list;
           }
         }
         const last = list.length > 0 ? list[list.length - 1] : null;
         if (last && last.role === "thought" && (!thoughtID || !last.thought_id)) {
+          const existingStart = positiveTimingMs(last.thought_started_at);
+          const nextStart =
+            existingStart > 0 && incomingStart > 0
+              ? Math.min(existingStart, incomingStart)
+              : existingStart || incomingStart || nowMs;
+          const nextDur = Math.max(
+            positiveTimingMs(last.thought_duration_ms),
+            incomingDur,
+          );
           list[list.length - 1] = {
             ...last,
             content: `${last.content || ""}${content}`,
             thought_id: thoughtID || last.thought_id,
             timestamp: now,
+            thought_started_at: nextStart,
+            ...(nextDur > 0 ? { thought_duration_ms: nextDur } : {}),
+            thought_done: false,
           };
           return list;
         }
-        list.push({ role: "thought", content, thought_id: thoughtID, timestamp: now });
+        list.push({
+          role: "thought",
+          content,
+          thought_id: thoughtID,
+          timestamp: now,
+          thought_started_at: incomingStart || nowMs,
+          ...(incomingDur > 0 ? { thought_duration_ms: incomingDur } : {}),
+          thought_done: false,
+        });
         return list;
       };
       const cached = sessionCacheRef.current[cacheKey];
@@ -5033,6 +5148,12 @@ export function App({ onGoHome }: AppProps) {
         const list = [...(prevList || [])];
         const callId =
           toolCall.callId || toolCall.toolCallId || toolCall.tool_call_id || "";
+        const incomingStart = positiveTimingMs(toolCall.startedAt);
+        const shouldFreezeThought =
+          !update || isTerminalToolStatus(toolCall.status);
+        if (shouldFreezeThought) {
+          freezeTrailingThought(list, !update ? incomingStart : undefined);
+        }
         if (callId) {
           for (let i = list.length - 1; i >= 0; i--) {
             if (
@@ -5050,7 +5171,19 @@ export function App({ onGoHome }: AppProps) {
             }
           }
         }
-        list.push({ role: "tool", content: "", timestamp: now, toolCall });
+        freezeTrailingThought(list, incomingStart);
+        const nextToolCall =
+          `${toolCall.kind || ""}`.toLowerCase() === "ask_user"
+            ? toolCall
+            : {
+                ...toolCall,
+                ...(incomingStart > 0
+                  ? { startedAt: incomingStart }
+                  : !isTerminalToolStatus(toolCall.status)
+                    ? { startedAt: Date.now() }
+                    : {}),
+              };
+        list.push({ role: "tool", content: "", timestamp: now, toolCall: nextToolCall });
         return list;
       };
       const cached = sessionCacheRef.current[cacheKey];
@@ -11963,6 +12096,8 @@ export function App({ onGoHome }: AppProps) {
             streamKey,
             event.data?.content || "",
             event.data?.id || "",
+            event.data?.startedAt,
+            event.data?.durationMs,
           );
           updateDrawerIfShowingStream();
           break;
@@ -12023,7 +12158,20 @@ export function App({ onGoHome }: AppProps) {
             event.data?.contextWindow,
           );
           break;
-        case "message_done":
+        case "message_done": {
+          const doneSession = sessionCacheRef.current[ck];
+          if (doneSession && Array.isArray((doneSession as any).exchanges)) {
+            const list = [...((doneSession as any).exchanges as Exchange[])];
+            const prevLast = list[list.length - 1];
+            freezeTrailingThought(list);
+            if (list[list.length - 1] !== prevLast) {
+              sessionCacheRef.current[ck] = {
+                ...(doneSession as any),
+                exchanges: list,
+              } as Session;
+              bumpCacheVersion();
+            }
+          }
           attachContextWindowToLatestAssistant(
             activeRoot,
             streamKey,
@@ -12034,6 +12182,7 @@ export function App({ onGoHome }: AppProps) {
           setCodexRateLimitsRefreshToken((value) => value + 1);
           setAntigravityQuotaRefreshToken((value) => value + 1);
           break;
+        }
         case "error":
           reportError(
             "session.resume_failed",

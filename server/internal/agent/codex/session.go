@@ -1677,8 +1677,12 @@ func mapDynamicToolCall(raw json.RawMessage, started bool) (types.ToolCall, bool
 	if payload.Success != nil {
 		meta["success"] = *payload.Success
 	}
+	var durationMs int64
 	if payload.DurationMs != nil {
 		meta["durationMs"] = *payload.DurationMs
+		if *payload.DurationMs > 0 {
+			durationMs = int64(*payload.DurationMs)
+		}
 	}
 	content := make([]types.ToolCallContentItem, 0, len(payload.ContentItems))
 	for _, item := range payload.ContentItems {
@@ -1689,13 +1693,14 @@ func mapDynamicToolCall(raw json.RawMessage, started bool) (types.ToolCall, bool
 		}
 	}
 	return types.ToolCall{
-		CallID:  payload.ID,
-		Title:   firstNonEmpty(payload.Tool, "dynamic tool"),
-		Status:  normalizeStatus(payload.Status, started),
-		Kind:    types.ToolKindOther,
-		Content: content,
-		RawType: "dynamicToolCall",
-		Meta:    meta,
+		CallID:     payload.ID,
+		Title:      firstNonEmpty(payload.Tool, "dynamic tool"),
+		Status:     normalizeStatus(payload.Status, started),
+		Kind:       types.ToolKindOther,
+		Content:    content,
+		RawType:    "dynamicToolCall",
+		Meta:       meta,
+		DurationMs: durationMs,
 	}, true
 }
 

@@ -100,6 +100,7 @@ export type ExchangeAux = {
   toolcall?: ToolCall | null;
   thought?: string | null;
   thought_id?: string;
+  thought_duration_ms?: number;
   todo?: TodoUpdate | null;
   tasks?: TaskListUpdate | null;
   plan?: PlanUpdate | null;
@@ -263,6 +264,8 @@ export type ToolCall = {
   locations?: ToolCallLocation[];
   meta?: Record<string, unknown>;
   rawType?: string;
+  startedAt?: number;
+  durationMs?: number;
   updateSeq?: number;
 };
 
@@ -337,7 +340,10 @@ export function mergeCompactNotice(
 
 export type StreamEvent = { event_cursor?: string } & (
   | { type: "message_chunk"; data: { content: string } }
-  | { type: "thought_chunk"; data: { id?: string; content: string } }
+  | {
+      type: "thought_chunk";
+      data: { id?: string; content: string; startedAt?: number; durationMs?: number };
+    }
   | { type: "tool_call"; data: ToolCall }
   | { type: "tool_call_update"; data: ToolCall }
   | { type: "todo_update"; data: TodoUpdate }

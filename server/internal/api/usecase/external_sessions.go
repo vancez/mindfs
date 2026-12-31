@@ -612,10 +612,11 @@ func appendImportedExchange(
 				thoughtID = "thought-" + randomHex(8)
 			}
 			if err := manager.AddExchangeAux(ctx, target.Key, session.ExchangeAux{
-				Seq:       seq,
-				Line:      importedAux.Line,
-				Thought:   importedAux.Thought,
-				ThoughtID: thoughtID,
+				Seq:               seq,
+				Line:              importedAux.Line,
+				Thought:           importedAux.Thought,
+				ThoughtID:         thoughtID,
+				ThoughtDurationMs: importedAux.ThoughtDurationMs,
 			}); err != nil {
 				return false, err
 			}

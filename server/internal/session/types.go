@@ -86,16 +86,17 @@ type SteerUserAux struct {
 }
 
 type ExchangeAux struct {
-	Seq       int                        `json:"seq"`
-	Line      int                        `json:"line"`
-	ToolCall  *agenttypes.ToolCall       `json:"toolcall,omitempty"`
-	Thought   string                     `json:"thought,omitempty"`
-	ThoughtID string                     `json:"thought_id,omitempty"`
-	Todo      *agenttypes.TodoUpdate     `json:"todo,omitempty"`
-	Tasks     *agenttypes.TaskListUpdate `json:"tasks,omitempty"`
-	Plan      *agenttypes.PlanUpdate     `json:"plan,omitempty"`
-	Compact   *agenttypes.CompactNotice  `json:"compact,omitempty"`
-	SteerUser *SteerUserAux              `json:"steer_user,omitempty"`
+	Seq               int                        `json:"seq"`
+	Line              int                        `json:"line"`
+	ToolCall          *agenttypes.ToolCall       `json:"toolcall,omitempty"`
+	Thought           string                     `json:"thought,omitempty"`
+	ThoughtID         string                     `json:"thought_id,omitempty"`
+	ThoughtDurationMs int64                      `json:"thought_duration_ms,omitempty"`
+	Todo              *agenttypes.TodoUpdate     `json:"todo,omitempty"`
+	Tasks             *agenttypes.TaskListUpdate `json:"tasks,omitempty"`
+	Plan              *agenttypes.PlanUpdate     `json:"plan,omitempty"`
+	Compact           *agenttypes.CompactNotice  `json:"compact,omitempty"`
+	SteerUser         *SteerUserAux              `json:"steer_user,omitempty"`
 }
 
 // ToolCallSearchOptions controls how SearchToolCalls matches persisted tool
