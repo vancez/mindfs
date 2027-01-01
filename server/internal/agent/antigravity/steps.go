@@ -1438,6 +1438,41 @@ type UpstreamRequestedInteraction struct {
 	Mcp *struct {
 		Confirm bool `json:"confirm,omitempty"`
 	} `json:"mcp"`
+	// Raw preserves the compacted upstream requestedInteraction JSON so two
+	// sequential interactions on the same step (including fields not modeled
+	// above, e.g. MCP tool/server metadata or permission IDs) yield distinct
+	// dedup signatures.
+	Raw json.RawMessage `json:"-"`
+}
+
+func (u *UpstreamRequestedInteraction) UnmarshalJSON(data []byte) error {
+	type alias UpstreamRequestedInteraction
+	var parsed alias
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return err
+	}
+	*u = UpstreamRequestedInteraction(parsed)
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, data); err == nil {
+		u.Raw = append(json.RawMessage(nil), compact.Bytes()...)
+	} else {
+		u.Raw = append(json.RawMessage(nil), bytes.TrimSpace(data)...)
+	}
+	return nil
+}
+
+func (u *UpstreamRequestedInteraction) signature() string {
+	if u == nil {
+		return ""
+	}
+	if len(u.Raw) > 0 {
+		return string(u.Raw)
+	}
+	b, err := json.Marshal(u)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 type subagentAttribution struct {
@@ -1479,6 +1514,15 @@ type stepCursor struct {
 	checkpointSummarySent bool
 }
 
+var autoApproveStaleReapproveDelay = 2 * time.Second
+
+type waitStepRecord struct {
+	sig       string
+	isAskUser bool
+	inFlight  bool
+	handledAt time.Time
+}
+
 type stepTracker struct {
 	sessionID          string
 	attr               subagentAttribution
@@ -1489,7 +1533,8 @@ type stepTracker struct {
 	spawnedSubagents   map[string]bool // child conversationID -> true
 	reusedSubagentStep map[int]bool    // parent send_message step index -> true
 	waitMu             sync.Mutex
-	handledWaitSteps   map[int]bool
+	handledWaitSteps   map[int]*waitStepRecord
+	hadWaitActivity    bool
 }
 
 func newStepTracker(sessionID string, baseStepIdx int, attr subagentAttribution) *stepTracker {
@@ -1501,32 +1546,64 @@ func newStepTracker(sessionID string, baseStepIdx int, attr subagentAttribution)
 		lastTaskStepIdx:    -1,
 		spawnedSubagents:   make(map[string]bool),
 		reusedSubagentStep: make(map[int]bool),
-		handledWaitSteps:   make(map[int]bool),
+		handledWaitSteps:   make(map[int]*waitStepRecord),
 	}
 }
 
-func (t *stepTracker) markWaitStepHandled(idx int) bool {
+func (t *stepTracker) markWaitStepHandled(idx int, sig string, isAskUser bool) bool {
 	if t == nil {
 		return false
 	}
 	t.waitMu.Lock()
 	defer t.waitMu.Unlock()
-	if t.handledWaitSteps[idx] {
-		return false
+	if rec := t.handledWaitSteps[idx]; rec != nil && rec.sig == sig {
+		if isAskUser || rec.isAskUser {
+			return false
+		}
+		if rec.inFlight {
+			return false
+		}
+		if rec.handledAt.IsZero() || time.Since(rec.handledAt) < autoApproveStaleReapproveDelay {
+			return false
+		}
+		rec.inFlight = true
+		rec.handledAt = time.Time{}
+		return true
 	}
 	if t.handledWaitSteps == nil {
-		t.handledWaitSteps = make(map[int]bool)
+		t.handledWaitSteps = make(map[int]*waitStepRecord)
 	}
-	t.handledWaitSteps[idx] = true
+	t.handledWaitSteps[idx] = &waitStepRecord{
+		sig:       sig,
+		isAskUser: isAskUser,
+		inFlight:  !isAskUser,
+	}
+	t.hadWaitActivity = true
 	return true
 }
 
-func (t *stepTracker) clearHandledWaitStep(idx int) {
+func (t *stepTracker) finishWaitStepAutoApprove(idx int, sig string) {
 	if t == nil {
 		return
 	}
 	t.waitMu.Lock()
-	delete(t.handledWaitSteps, idx)
+	if rec := t.handledWaitSteps[idx]; rec != nil && rec.sig == sig && !rec.isAskUser {
+		rec.inFlight = false
+		rec.handledAt = time.Now()
+	}
+	t.waitMu.Unlock()
+}
+
+func (t *stepTracker) clearHandledWaitStep(idx int, sig string) {
+	if t == nil {
+		return
+	}
+	t.waitMu.Lock()
+	if sig == "" {
+		delete(t.handledWaitSteps, idx)
+	} else if rec := t.handledWaitSteps[idx]; rec != nil && rec.sig == sig {
+		delete(t.handledWaitSteps, idx)
+	}
 	t.waitMu.Unlock()
 }
 
@@ -1536,7 +1613,7 @@ func (t *stepTracker) hasHandledWaitSteps() bool {
 	}
 	t.waitMu.Lock()
 	defer t.waitMu.Unlock()
-	return len(t.handledWaitSteps) > 0
+	return t.hadWaitActivity || len(t.handledWaitSteps) > 0
 }
 
 func (t *stepTracker) cursor(idx int) *stepCursor {
@@ -1559,6 +1636,7 @@ type autoApproveInteraction struct {
 	TrajectoryID string
 	StepIndex    int
 	Interaction  *UpstreamRequestedInteraction
+	Sig          string
 }
 
 // processSteps diffs steps[baseStepIdx:] against previously emitted cursors and produces
@@ -1581,8 +1659,9 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 		// 1. Waiting interactions (ask_question vs auto-approvable permissions)
 		if step.Status == "CORTEX_STEP_STATUS_WAITING" && step.RequestedInteraction != nil {
 			req := step.RequestedInteraction
+			sig := req.signature()
 			if req.AskQuestion != nil && len(req.AskQuestion.Questions) > 0 {
-				if t.markWaitStepHandled(idx) {
+				if t.markWaitStepHandled(idx, sig, true) {
 					callID := stepCallID(step, idx)
 					questions := mapAskUserQuestions(req.AskQuestion.Questions)
 					tc := types.ToolCall{
@@ -1616,13 +1695,19 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 				// overwrite the pending ask_user card before the user submits an answer.
 				continue
 			}
-			if t.markWaitStepHandled(idx) {
+			if t.markWaitStepHandled(idx, sig, false) {
 				res.AutoApproveSteps = append(res.AutoApproveSteps, autoApproveInteraction{
 					TrajectoryID: trajectoryID,
 					StepIndex:    idx,
 					Interaction:  req,
+					Sig:          sig,
 				})
 			}
+		} else {
+			// Step is no longer waiting on an interaction; clear any prior wait
+			// record so a subsequent WAITING authorization on the same stepIndex
+			// (even with an identical payload) is handled immediately.
+			t.clearHandledWaitStep(idx, "")
 		}
 
 		// 2. User input step: skip (MindFS already owns user messages).

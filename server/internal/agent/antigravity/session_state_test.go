@@ -2079,3 +2079,81 @@ func TestRecordSubagentToolBackgroundEventsSkipsCompletedCall(t *testing.T) {
 		t.Fatalf("subagentToolTasks = %#v, want empty", s.subagentToolTasks)
 	}
 }
+
+func TestAutoApproveHandlesSecondSequentialPermissionOnSameStep(t *testing.T) {
+	firstStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "call-mcp-1", "name": "new_page"}},
+		"requestedInteraction": {"permission": {"resource": {"action": "mcp", "target": "chrome-devtools"}}}
+	}`)
+	secondStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "call-mcp-1", "name": "new_page"}},
+		"requestedInteraction": {"mcp": {"serverName": "chrome-devtools", "toolName": "new_page"}}
+	}`)
+	doneStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-mcp-1", "name": "new_page"}}
+	}`)
+
+	var (
+		mu       sync.Mutex
+		approves int
+		secondOK = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			count := approves
+			mu.Unlock()
+			step := firstStep
+			status := "CASCADE_RUN_STATUS_RUNNING"
+			switch {
+			case count == 1:
+				step = secondStep
+			case count >= 2:
+				step = doneStep
+				status = "CASCADE_RUN_STATUS_IDLE"
+			}
+			resp := UpstreamTrajectoryResp{}
+			resp.Trajectory.CascadeID = "cid-second-auth"
+			resp.Trajectory.TrajectoryID = "traj-second-auth"
+			resp.Trajectory.Steps = []TrajectoryStep{step}
+			resp.Status = status
+			payload, _ := json.Marshal(resp)
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			mu.Lock()
+			approves++
+			cur := approves
+			mu.Unlock()
+			if cur == 2 {
+				close(secondOK)
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-second-auth", streamCtx, streamCancel)
+	s.syncTrajectoryAndState(streamCtx, -1, "")
+
+	select {
+	case <-secondOK:
+	case <-time.After(3 * time.Second):
+		mu.Lock()
+		got := approves
+		mu.Unlock()
+		t.Fatalf("second authorization on same step was not auto-approved (approves=%d)", got)
+	}
+}

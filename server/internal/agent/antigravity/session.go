@@ -1726,7 +1726,12 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 					return
 				case <-timer.C:
 				}
-				s.tracker.clearHandledWaitStep(item.StepIndex)
+				s.tracker.clearHandledWaitStep(item.StepIndex, item.Sig)
+				s.scheduleSync()
+				return
+			}
+			if err == nil && s.streamCtx.Err() == nil {
+				s.tracker.finishWaitStepAutoApprove(item.StepIndex, item.Sig)
 				s.scheduleSync()
 			}
 		}()
@@ -2855,7 +2860,15 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 						return
 					case <-timer.C:
 					}
-					tracker.clearHandledWaitStep(item.StepIndex)
+					tracker.clearHandledWaitStep(item.StepIndex, item.Sig)
+					select {
+					case wakeCh <- struct{}{}:
+					default:
+					}
+					return
+				}
+				if err == nil && subCtx.Err() == nil {
+					tracker.finishWaitStepAutoApprove(item.StepIndex, item.Sig)
 					select {
 					case wakeCh <- struct{}{}:
 					default:

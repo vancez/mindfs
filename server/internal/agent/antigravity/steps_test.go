@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	types "mindfs/server/internal/agent/types"
@@ -760,4 +761,104 @@ func TestAntigravityCompactTokenEnrichment(t *testing.T) {
 	if s.activeCompact != nil {
 		t.Fatalf("expected activeCompact cleared after finalize, got %#v", s.activeCompact)
 	}
+}
+
+func TestProcessStepsAutoApproveSecondInteractionOnSameStep(t *testing.T) {
+	oldStaleDelay := autoApproveStaleReapproveDelay
+	autoApproveStaleReapproveDelay = 30 * time.Millisecond
+	t.Cleanup(func() { autoApproveStaleReapproveDelay = oldStaleDelay })
+
+	parseStep := func(raw string) TrajectoryStep {
+		t.Helper()
+		var step TrajectoryStep
+		if err := json.Unmarshal([]byte(raw), &step); err != nil {
+			t.Fatalf("unmarshal step: %v", err)
+		}
+		return step
+	}
+
+	t.Run("distinct requestedInteraction payload on same WAITING step triggers second auto-approve", func(t *testing.T) {
+		tracker := newStepTracker("cascade-1", 0, subagentAttribution{})
+		step1 := parseStep(`{
+			"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+			"status": "CORTEX_STEP_STATUS_WAITING",
+			"requestedInteraction": {"mcp": {"serverName": "chrome-devtools", "toolName": "list_pages"}}
+		}`)
+		diff1 := tracker.processSteps("traj-1", []TrajectoryStep{step1})
+		if len(diff1.AutoApproveSteps) != 1 {
+			t.Fatalf("poll 1 auto-approves = %d, want 1", len(diff1.AutoApproveSteps))
+		}
+		// While still in-flight with the identical payload, do not duplicate.
+		diffDup := tracker.processSteps("traj-1", []TrajectoryStep{step1})
+		if len(diffDup.AutoApproveSteps) != 0 {
+			t.Fatalf("duplicate poll auto-approves = %d, want 0", len(diffDup.AutoApproveSteps))
+		}
+		tracker.finishWaitStepAutoApprove(0, diff1.AutoApproveSteps[0].Sig)
+
+		// Second authorization on the same stepIndex with a different unmodeled MCP field.
+		step2 := parseStep(`{
+			"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+			"status": "CORTEX_STEP_STATUS_WAITING",
+			"requestedInteraction": {"mcp": {"serverName": "chrome-devtools", "toolName": "new_page"}}
+		}`)
+		diff2 := tracker.processSteps("traj-1", []TrajectoryStep{step2})
+		if len(diff2.AutoApproveSteps) != 1 {
+			t.Fatalf("poll 2 (new interaction on same step) auto-approves = %d, want 1", len(diff2.AutoApproveSteps))
+		}
+	})
+
+	t.Run("leaving WAITING clears dedup so identical second WAITING re-approves immediately", func(t *testing.T) {
+		tracker := newStepTracker("cascade-2", 0, subagentAttribution{})
+		waiting := parseStep(`{
+			"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+			"status": "CORTEX_STEP_STATUS_WAITING",
+			"requestedInteraction": {"mcp": {}}
+		}`)
+		diff1 := tracker.processSteps("traj-2", []TrajectoryStep{waiting})
+		if len(diff1.AutoApproveSteps) != 1 {
+			t.Fatalf("poll 1 auto-approves = %d, want 1", len(diff1.AutoApproveSteps))
+		}
+		tracker.finishWaitStepAutoApprove(0, diff1.AutoApproveSteps[0].Sig)
+
+		running := parseStep(`{
+			"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+			"status": "CORTEX_STEP_STATUS_RUNNING"
+		}`)
+		_ = tracker.processSteps("traj-2", []TrajectoryStep{running})
+		if !tracker.hasHandledWaitSteps() {
+			t.Fatal("expected hasHandledWaitSteps() to remain true after step leaves WAITING")
+		}
+
+		// Re-entering WAITING on the same stepIndex with identical payload must auto-approve immediately.
+		diff2 := tracker.processSteps("traj-2", []TrajectoryStep{waiting})
+		if len(diff2.AutoApproveSteps) != 1 {
+			t.Fatalf("poll 2 (re-entered WAITING) auto-approves = %d, want 1", len(diff2.AutoApproveSteps))
+		}
+	})
+
+	t.Run("identical WAITING payload re-approves after stale delay once RPC completed", func(t *testing.T) {
+		tracker := newStepTracker("cascade-3", 0, subagentAttribution{})
+		waiting := parseStep(`{
+			"type": "CORTEX_STEP_TYPE_MCP_TOOL",
+			"status": "CORTEX_STEP_STATUS_WAITING",
+			"requestedInteraction": {"mcp": {}}
+		}`)
+		diff1 := tracker.processSteps("traj-3", []TrajectoryStep{waiting})
+		if len(diff1.AutoApproveSteps) != 1 {
+			t.Fatalf("poll 1 auto-approves = %d, want 1", len(diff1.AutoApproveSteps))
+		}
+		tracker.finishWaitStepAutoApprove(0, diff1.AutoApproveSteps[0].Sig)
+
+		// Within grace window: do not re-approve yet.
+		diffEarly := tracker.processSteps("traj-3", []TrajectoryStep{waiting})
+		if len(diffEarly.AutoApproveSteps) != 0 {
+			t.Fatalf("early poll auto-approves = %d, want 0", len(diffEarly.AutoApproveSteps))
+		}
+
+		time.Sleep(45 * time.Millisecond)
+		diffStale := tracker.processSteps("traj-3", []TrajectoryStep{waiting})
+		if len(diffStale.AutoApproveSteps) != 1 {
+			t.Fatalf("stale poll auto-approves = %d, want 1", len(diffStale.AutoApproveSteps))
+		}
+	})
 }
