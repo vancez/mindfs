@@ -174,6 +174,17 @@ func (r *Runtime) getOrCreateClient(opts OpenOptions) *codexsdk.Codex {
 	return client
 }
 
+// HasClient reports whether agentName currently has an initialized Codex client.
+func (r *Runtime) HasClient(agentName string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	client := r.clients[strings.TrimSpace(agentName)]
+	r.mu.Unlock()
+	return client != nil
+}
+
 // ProcessIDs returns the app-server PID keyed by configured agent.
 func (r *Runtime) ProcessIDs() map[string]int {
 	if r == nil {

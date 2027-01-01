@@ -123,8 +123,7 @@ type ActionBarProps = {
   sessionStatusBadge?: React.ReactNode;
   status?: WSStatus;
   agentsVersion?: number;
-  codexRateLimitsRefreshToken?: number;
-  antigravityQuotaRefreshToken?: number;
+  agentMemoryRefreshToken?: number;
   onOverlayHeightChange?: (height: number) => void;
   currentRootId?: string | null;
   currentRootIsGitRepo?: boolean;
@@ -473,8 +472,7 @@ export function ActionBar({
   sessionStatusBadge,
   status = "disconnected",
   agentsVersion = 0,
-  codexRateLimitsRefreshToken = 0,
-  antigravityQuotaRefreshToken = 0,
+  agentMemoryRefreshToken = 0,
   onOverlayHeightChange,
   currentRootId,
   currentRootIsGitRepo = false,
@@ -2161,9 +2159,9 @@ export function ActionBar({
                 maxWidth: "100%",
               }}
             >
-              <AgentMemoryIndicator refreshToken={agentsVersion + codexRateLimitsRefreshToken} compact={isMobile} />
-              <CodexRateLimitIndicator agent={agent} refreshToken={codexRateLimitsRefreshToken} />
-              <AntigravityQuotaIndicator agent={agent} model={model} refreshToken={antigravityQuotaRefreshToken} compact={isMobile} />
+              <AgentMemoryIndicator refreshToken={agentsVersion + agentMemoryRefreshToken} compact={isMobile} />
+              <CodexRateLimitIndicator agent={agent} />
+              <AntigravityQuotaIndicator agent={agent} model={model} compact={isMobile} />
             </div>
         </div>
         {queuedMessages.length > 0 ? (

@@ -30,6 +30,7 @@ type Pool struct {
 	claude           *claude.Runtime
 	codex            *codex.Runtime
 	antigravityQuota *antigravityQuotaStore
+	codexRateLimits  *codexRateLimitStore
 	runtimeLocksMu   sync.Mutex
 	runtimeLocks     map[runtimeGroup]*sync.Mutex
 	memoryMu            sync.RWMutex
@@ -63,6 +64,7 @@ func NewPool(cfg Config) *Pool {
 		claude:           claude.NewRuntime(),
 		codex:            codex.NewRuntime(),
 		antigravityQuota: newAntigravityQuotaStore(),
+		codexRateLimits:  newCodexRateLimitStore(),
 		runtimeLocks:     make(map[runtimeGroup]*sync.Mutex),
 	}
 }
@@ -487,6 +489,7 @@ func (p *Pool) KillAgentProcess(agentName string, wait time.Duration) (string, b
 	case ProtocolCodexSDK:
 		p.closeSessionsForAgent(agentName, ProtocolCodexSDK)
 		_ = p.codex.Close(agentName)
+		p.codexRateLimits.invalidate(agentName)
 		log.Printf("[agent/pool] kill_agent_process.codex_closed agent=%s", agentName)
 		return "", true
 	case ProtocolAntigravityRPC:
@@ -579,22 +582,6 @@ func (p *Pool) Config() Config {
 	return p.cfg
 }
 
-func (p *Pool) CodexRateLimits(ctx context.Context, agentName string) (codex.RateLimitStatus, error) {
-	opts, err := p.codexRuntimeOptions(agentName)
-	if err != nil {
-		return codex.RateLimitStatus{}, err
-	}
-	return p.codex.ReadRateLimits(ctx, opts)
-}
-
-func (p *Pool) ConsumeCodexRateLimitReset(ctx context.Context, agentName, idempotencyKey, creditID string) (codex.ConsumeRateLimitResetResult, error) {
-	opts, err := p.codexRuntimeOptions(agentName)
-	if err != nil {
-		return codex.ConsumeRateLimitResetResult{}, err
-	}
-	return p.codex.ConsumeRateLimitReset(ctx, opts, idempotencyKey, creditID)
-}
-
 func (p *Pool) codexRuntimeOptions(agentName string) (codex.OpenOptions, error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
@@ -630,6 +617,7 @@ func (p *Pool) UpdateConfig(cfg Config) Config {
 	cfg = p.applyRuntimeEnvOverridesLocked(cfg)
 	p.cfg = cfg
 	p.antigravityQuota.invalidate("")
+	p.codexRateLimits.invalidate("")
 	return p.cfg
 }
 
@@ -646,6 +634,7 @@ func (p *Pool) SetAgentEnv(agentName string, env map[string]string) error {
 		p.runtimeEnv[agentName] = cloneEnv(env)
 		p.cfg.Agents[i].Env = cloneEnv(env)
 		p.antigravityQuota.invalidate(agentName)
+		p.codexRateLimits.invalidate(agentName)
 		return nil
 	}
 	return errors.New("agent not configured: " + agentName)
@@ -708,6 +697,8 @@ func (p *Pool) CloseAll() {
 	if cancel != nil {
 		cancel()
 	}
+	p.antigravityQuota.invalidate("")
+	p.codexRateLimits.invalidate("")
 
 	unlockRuntimes := p.lockRuntimeGroups(groups)
 	defer unlockRuntimes()

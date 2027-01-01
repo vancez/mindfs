@@ -1136,10 +1136,17 @@ func (s *AppContext) completeSession(rootID, sessionKey, requestID string, notif
 	hub := s.GetSessionStreamHub()
 	pending := hub.PendingSessionSnapshot(sessionKey)
 	activityAt := hub.PendingActivityAt(sessionKey)
+	var sessAgent string
 	if manager, err := s.GetSessionManager(rootID); err == nil {
-		if sess, getErr := manager.Get(context.Background(), sessionKey, 0); getErr == nil && sess != nil && sess.UpdatedAt.After(activityAt) {
-			activityAt = sess.UpdatedAt
+		if sess, getErr := manager.Get(context.Background(), sessionKey, 0); getErr == nil && sess != nil {
+			sessAgent = strings.TrimSpace(session.InferAgentFromSession(sess))
+			if sess.UpdatedAt.After(activityAt) {
+				activityAt = sess.UpdatedAt
+			}
 		}
+	}
+	if sessAgent == "" {
+		sessAgent = strings.TrimSpace(usecase.ActiveTurnAgent(rootID, sessionKey))
 	}
 	if notifyDone {
 		sendSessionDoneNotification(s, rootID, sessionKey, requestID, pending)
@@ -1153,6 +1160,12 @@ func (s *AppContext) completeSession(rootID, sessionKey, requestID string, notif
 	// Bound clients learn the reply ended from session.done. Everyone else only
 	// holds a session list, so the pending flag has to be broadcast globally.
 	hub.BroadcastSessionPending(rootID, sessionKey, false, activityAt)
+	if sessAgent != "" {
+		if pool := s.GetAgentPool(); pool != nil {
+			pool.RefreshAntigravityQuotaAsync(sessAgent, true)
+			pool.RefreshCodexRateLimitsAsync(sessAgent, true)
+		}
+	}
 	if service, err := s.GetKanbanService(); err == nil {
 		service.Schedule(rootID)
 	}

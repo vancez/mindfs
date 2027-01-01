@@ -356,3 +356,250 @@ func TestPoolAntigravityQuotaPrefersConnectRPC(t *testing.T) {
 		t.Fatalf("rpcCalls = %d, want 1", got)
 	}
 }
+
+func TestPoolAntigravityQuotaOverduePreservesFetchedAtAndRetriesUntilRollover(t *testing.T) {
+	pool := NewPool(Config{
+		Agents: []Definition{
+			{
+				Name:     "antigravity",
+				Command:  "agy",
+				Protocol: ProtocolAntigravityRPC,
+			},
+		},
+	})
+	defer pool.CloseAll()
+
+	baseTime := time.Date(2026, 12, 20, 12, 55, 0, 0, time.UTC)
+	resetTime := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
+	nextResetTime := time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC)
+
+	var timeMu sync.Mutex
+	currentTime := baseTime
+	pool.antigravityQuota.now = func() time.Time {
+		timeMu.Lock()
+		defer timeMu.Unlock()
+		return currentTime
+	}
+	pool.antigravityQuota.resetGrace = 10 * time.Millisecond
+	pool.antigravityQuota.resetRetryInterval = 15 * time.Millisecond
+	pool.antigravityQuota.resetRetryMaxAttempts = 10
+
+	type quotaEvent struct {
+		agent  string
+		status AntigravityQuotaStatus
+	}
+	events := make(chan quotaEvent, 16)
+	pool.AddAntigravityQuotaListener(func(agentName string, status AntigravityQuotaStatus) {
+		events <- quotaEvent{agent: agentName, status: status}
+	})
+
+	var calls atomic.Int32
+	pool.antigravityQuota.runRPCQuota = func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error) {
+		n := calls.Add(1)
+		timeMu.Lock()
+		now := currentTime
+		timeMu.Unlock()
+		switch {
+		case n <= 3:
+			// Call 1: initial fetch before reset.
+			// Calls 2 & 3: stale pre-rollover snapshots returned after resetTime elapsed.
+			return antigravity.QuotaStatus{
+				Available: true,
+				FetchedAt: now.Unix(),
+				Groups: []antigravity.QuotaGroup{
+					{
+						Name: "Gemini Models",
+						Buckets: []antigravity.QuotaBucket{
+							{
+								ID:                "gemini-5h",
+								Name:              "Five Hour Limit Remaining",
+								Window:            "5h",
+								RemainingFraction: 0.60,
+								RemainingPercent:  60,
+								ResetTime:         resetTime.Format(time.RFC3339),
+								ResetsAt:          resetTime.Unix(),
+							},
+						},
+					},
+				},
+			}, nil
+		default:
+			// Call 4+: upstream finally rolled over to 100% and a new 5h window.
+			return antigravity.QuotaStatus{
+				Available: true,
+				FetchedAt: now.Unix(),
+				Groups: []antigravity.QuotaGroup{
+					{
+						Name: "Gemini Models",
+						Buckets: []antigravity.QuotaBucket{
+							{
+								ID:                "gemini-5h",
+								Name:              "Five Hour Limit Remaining",
+								Window:            "5h",
+								RemainingFraction: 1.0,
+								RemainingPercent:  100,
+								ResetTime:         nextResetTime.Format(time.RFC3339),
+								ResetsAt:          nextResetTime.Unix(),
+							},
+						},
+					},
+				},
+			}, nil
+		}
+	}
+
+	// 1. Initial fetch before reset -> notifies once with baseTime.
+	st1, err := pool.AntigravityQuota(context.Background(), "antigravity", false)
+	if err != nil {
+		t.Fatalf("initial AntigravityQuota err: %v", err)
+	}
+	if st1.FetchedAt != baseTime.Unix() || st1.Groups[0].Buckets[0].RemainingPercent != 60 {
+		t.Fatalf("unexpected initial status: %#v", st1)
+	}
+	select {
+	case ev := <-events:
+		if ev.agent != "antigravity" || ev.status.FetchedAt != baseTime.Unix() || ev.status.Groups[0].Buckets[0].RemainingPercent != 60 {
+			t.Fatalf("unexpected initial event: %#v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for initial quota event")
+	}
+
+	// 2. Advance clock past resetTime and trigger a force refresh that hits stale upstream snapshot.
+	staleFetchTime := resetTime.Add(10 * time.Second)
+	timeMu.Lock()
+	currentTime = staleFetchTime
+	timeMu.Unlock()
+
+	st2, err := pool.AntigravityQuota(context.Background(), "antigravity", true)
+	if err != nil {
+		t.Fatalf("stale force refresh err: %v", err)
+	}
+	// Stale unchanged overdue snapshot MUST preserve previous FetchedAt.
+	if st2.FetchedAt != baseTime.Unix() {
+		t.Fatalf("stale overdue FetchedAt = %d, want preserved %d", st2.FetchedAt, baseTime.Unix())
+	}
+	if st2.Groups[0].Buckets[0].RemainingPercent != 60 {
+		t.Fatalf("stale overdue percent = %d, want 60", st2.Groups[0].Buckets[0].RemainingPercent)
+	}
+
+	// 3. Background retries should keep polling without emitting stale events,
+	// then emit a single atomic update once call #4 returns the rolled-over snapshot.
+	rolloverTime := resetTime.Add(25 * time.Second)
+	timeMu.Lock()
+	currentTime = rolloverTime
+	timeMu.Unlock()
+
+	select {
+	case ev := <-events:
+		if ev.status.Groups[0].Buckets[0].RemainingPercent != 100 {
+			t.Fatalf("expected rolled-over percent=100, got stale event: %#v", ev)
+		}
+		if ev.status.Groups[0].Buckets[0].ResetsAt != nextResetTime.Unix() {
+			t.Fatalf("expected rolled-over ResetsAt=%d, got %d", nextResetTime.Unix(), ev.status.Groups[0].Buckets[0].ResetsAt)
+		}
+		if ev.status.FetchedAt != rolloverTime.Unix() {
+			t.Fatalf("expected rolled-over FetchedAt=%d, got %d", rolloverTime.Unix(), ev.status.FetchedAt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for rolled-over quota event (calls=%d)", calls.Load())
+	}
+
+	// Cached snapshot should now reflect the rolled-over state.
+	cached := pool.CachedAntigravityQuotas()
+	got, ok := cached["antigravity"]
+	if !ok || got.Groups[0].Buckets[0].RemainingPercent != 100 || got.FetchedAt != rolloverTime.Unix() {
+		t.Fatalf("unexpected cached snapshot after rollover: %#v", cached)
+	}
+}
+
+func TestPoolAntigravityQuotaAutoRefreshesAtScheduledReset(t *testing.T) {
+	pool := NewPool(Config{
+		Agents: []Definition{
+			{
+				Name:     "antigravity",
+				Command:  "agy",
+				Protocol: ProtocolAntigravityRPC,
+			},
+		},
+	})
+	defer pool.CloseAll()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// Schedule reset 1s in the future with 0 grace so the real timer fires quickly.
+	soonReset := now.Add(time.Second)
+	laterReset := now.Add(5 * time.Hour)
+
+	pool.antigravityQuota.resetGrace = 0
+	pool.antigravityQuota.resetRetryInterval = 20 * time.Millisecond
+
+	events := make(chan AntigravityQuotaStatus, 8)
+	pool.AddAntigravityQuotaListener(func(_ string, status AntigravityQuotaStatus) {
+		events <- status
+	})
+
+	var calls atomic.Int32
+	pool.antigravityQuota.runRPCQuota = func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error) {
+		if calls.Add(1) == 1 {
+			return antigravity.QuotaStatus{
+				Available: true,
+				FetchedAt: now.Unix(),
+				Groups: []antigravity.QuotaGroup{
+					{
+						Name: "Gemini Models",
+						Buckets: []antigravity.QuotaBucket{
+							{
+								ID:                "gemini-5h",
+								Window:            "5h",
+								RemainingFraction: 0.4,
+								RemainingPercent:  40,
+								ResetsAt:          soonReset.Unix(),
+							},
+						},
+					},
+				},
+			}, nil
+		}
+		return antigravity.QuotaStatus{
+			Available: true,
+			FetchedAt: time.Now().Unix(),
+			Groups: []antigravity.QuotaGroup{
+				{
+					Name: "Gemini Models",
+					Buckets: []antigravity.QuotaBucket{
+						{
+							ID:                "gemini-5h",
+							Window:            "5h",
+							RemainingFraction: 1.0,
+							RemainingPercent:  100,
+							ResetsAt:          laterReset.Unix(),
+						},
+					},
+				},
+			},
+		}, nil
+	}
+
+	if _, err := pool.AntigravityQuota(context.Background(), "antigravity", false); err != nil {
+		t.Fatalf("initial fetch err: %v", err)
+	}
+	// Drain initial event.
+	select {
+	case ev := <-events:
+		if ev.Groups[0].Buckets[0].RemainingPercent != 40 {
+			t.Fatalf("unexpected initial percent: %d", ev.Groups[0].Buckets[0].RemainingPercent)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("missing initial event")
+	}
+
+	// Scheduled reset timer should automatically trigger and push the 100% snapshot.
+	select {
+	case ev := <-events:
+		if ev.Groups[0].Buckets[0].RemainingPercent != 100 {
+			t.Fatalf("unexpected rolled-over percent: %d", ev.Groups[0].Buckets[0].RemainingPercent)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for scheduled auto-refresh (calls=%d)", calls.Load())
+	}
+}

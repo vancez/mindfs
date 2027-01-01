@@ -260,6 +260,18 @@ func (r *Runtime) markServerRunFailed() {
 	r.mu.Unlock()
 }
 
+// HasInstance reports whether agentName currently has a live connected server instance.
+func (r *Runtime) HasInstance(agentName string) bool {
+	if r == nil {
+		return false
+	}
+	key := normalizeAgentKey(agentName)
+	r.mu.Lock()
+	inst := r.instances[key]
+	r.mu.Unlock()
+	return inst != nil && inst.client != nil && (inst.managed == nil || !inst.managed.exited())
+}
+
 // ProcessIDs returns the PIDs of active connected Antigravity servers keyed by agent name.
 func (r *Runtime) ProcessIDs() map[string]int {
 	if r == nil {

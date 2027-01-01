@@ -471,6 +471,12 @@ func triggerAgentConfigSwitchProbe(app *AppContext, agentName string) {
 			return
 		}
 		log.Printf("[agent-config] switch_probe.completed agent=%s available=%t", agentName, status.Available)
+		if status.Available {
+			if pool := app.GetAgentPool(); pool != nil {
+				pool.RefreshAntigravityQuotaAsync(agentName, false)
+				pool.RefreshCodexRateLimitsAsync(agentName, false)
+			}
+		}
 	}()
 }
 

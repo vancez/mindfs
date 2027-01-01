@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { protectedAPIReady } from "../services/api";
 import { bootstrapService } from "../services/bootstrap";
+import { sessionService } from "../services/session";
 import {
   fetchAntigravityQuota,
   type AntigravityQuotaBucket,
@@ -10,21 +11,12 @@ import {
   type AntigravityQuotaStatus,
 } from "../services/antigravityQuota";
 
-const FOCUS_REFRESH_MAX_AGE_MS = 60 * 1000;
-const RESET_REFRESH_GRACE_MS = 5_000;
-// The upstream quota snapshot can lag behind the advertised reset time, so
-// keep polling briefly when a fetched bucket still carries an elapsed reset.
-const RESET_RETRY_INTERVAL_MS = 5_000;
-const RESET_RETRY_MAX_ATTEMPTS = 36;
-const MAX_TIMEOUT_DELAY_MS = 2_147_000_000;
 const THIRD_PARTY_MODEL_PATTERN = /(claude|gpt|openai|anthropic|\bo1\b|\bo3\b|\bo4\b)/i;
 
 type Props = {
   agent: string;
   model?: string;
-  refreshToken?: number;
   compact?: boolean;
-  onStatusChange?: (status: AntigravityQuotaStatus | null) => void;
 };
 
 function isAntigravityAgentName(agent: string): boolean {
@@ -121,20 +113,6 @@ function formatResetTime(unixSeconds: number | undefined): string {
   }).format(new Date(unixSeconds * 1000));
 }
 
-// Returns the earliest reset timestamp that is already in the past, which
-// means the fetched quota snapshot has not rolled over yet.
-export function findOverdueResetAt(status: AntigravityQuotaStatus | null, nowMs: number): number {
-  let earliest = 0;
-  for (const group of status?.groups || []) {
-    for (const bucket of group.buckets || []) {
-      const ts = bucket.resets_at || 0;
-      if (ts <= 0 || ts * 1000 > nowMs) continue;
-      if (earliest === 0 || ts < earliest) earliest = ts;
-    }
-  }
-  return earliest;
-}
-
 function formatResetCountdown(unixSeconds: number | undefined, nowMs: number): string {
   if (!unixSeconds) return "";
   const diffMs = unixSeconds * 1000 - nowMs;
@@ -174,7 +152,7 @@ function toneForPercent(percent: number | null): {
   };
 }
 
-export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0, compact = false, onStatusChange }: Props) {
+export function AntigravityQuotaIndicator({ agent, model = "", compact = false }: Props) {
   const { t } = useI18n();
   const [status, setStatus] = useState<AntigravityQuotaStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -184,10 +162,6 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [apiReady, setAPIReady] = useState(protectedAPIReady);
   const requestRef = useRef(0);
-  const activeRequestsRef = useRef(0);
-  const lastSuccessfulFetchAtRef = useRef(0);
-  const lastTriggeredResetAtRef = useRef(0);
-  const pendingExpiryResetAtRef = useRef(0);
 
   const normalizedAgent = agent.trim().toLowerCase();
   const active = isAntigravityAgentName(agent);
@@ -195,24 +169,20 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   const refresh = async (forceRefresh = false) => {
     if (!active || !apiReady) return;
     const request = ++requestRef.current;
-    activeRequestsRef.current += 1;
     setLoading(true);
     setError("");
     try {
       const next = await fetchAntigravityQuota(agent, { refresh: forceRefresh });
       if (request !== requestRef.current) return;
-      lastSuccessfulFetchAtRef.current = Date.now();
       setStatus(next);
-      onStatusChange?.(next);
+      setNowMs(Date.now());
     } catch (err) {
       if (request !== requestRef.current) return;
       setError(String((err as Error)?.message || t("antigravityQuota.loadFailed")));
       if (!forceRefresh) {
         setStatus(null);
-        onStatusChange?.(null);
       }
     } finally {
-      activeRequestsRef.current = Math.max(0, activeRequestsRef.current - 1);
       if (request === requestRef.current) {
         setLoading(false);
         setSettledAgent(normalizedAgent);
@@ -229,71 +199,33 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
   useEffect(() => {
     if (!active) {
       requestRef.current += 1;
-      lastSuccessfulFetchAtRef.current = 0;
-      lastTriggeredResetAtRef.current = 0;
-      pendingExpiryResetAtRef.current = 0;
       setLoading(false);
       setSettledAgent("");
       setStatus(null);
       setError("");
       setOpen(false);
-      onStatusChange?.(null);
       return;
     }
     if (!apiReady) return;
-    void refresh(true);
-    // Keep message_done-triggered refresh alongside focus staleness checks.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, agent, apiReady, refreshToken]);
-
-  useEffect(() => {
-    if (!active || !apiReady) return;
-    const maybeRefreshOnReturn = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      const age = Date.now() - lastSuccessfulFetchAtRef.current;
-      if (age < FOCUS_REFRESH_MAX_AGE_MS || activeRequestsRef.current > 0) return;
-      void refresh(true);
-    };
-    window.addEventListener("focus", maybeRefreshOnReturn);
-    document.addEventListener("visibilitychange", maybeRefreshOnReturn);
-    return () => {
-      window.removeEventListener("focus", maybeRefreshOnReturn);
-      document.removeEventListener("visibilitychange", maybeRefreshOnReturn);
-    };
+    void refresh(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, agent, apiReady]);
 
-  const overdueResetAt = useMemo(() => findOverdueResetAt(status, Date.now()), [status]);
-
   useEffect(() => {
-    if (!active || !apiReady || !overdueResetAt) return;
-    let cancelled = false;
-    let attempts = 0;
-    let timer: number | undefined;
-
-    const scheduleNext = () => {
-      if (cancelled || attempts >= RESET_RETRY_MAX_ATTEMPTS) return;
-      attempts += 1;
-      timer = window.setTimeout(() => {
-        if (cancelled) return;
-        if (activeRequestsRef.current > 0) {
-          scheduleNext();
-          return;
-        }
-        void refresh(true);
-        scheduleNext();
-      }, RESET_RETRY_INTERVAL_MS);
-    };
-
-    scheduleNext();
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-    // Poll until the fetched quota no longer reports an elapsed reset
-    // boundary. The effect only re-runs when the overdue boundary changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, agent, apiReady, overdueResetAt]);
+    if (!active || !apiReady) return;
+    return sessionService.subscribeEvents((event) => {
+      if (event.type !== "antigravity.quota.updated") return;
+      const payload = event.payload as { agent?: unknown; status?: unknown } | undefined;
+      const eventAgent = typeof payload?.agent === "string" ? payload.agent.trim().toLowerCase() : "";
+      if (eventAgent && eventAgent !== normalizedAgent) return;
+      const next = payload?.status as AntigravityQuotaStatus | undefined;
+      if (!next || typeof next !== "object") return;
+      setStatus(next);
+      setError("");
+      setSettledAgent(normalizedAgent);
+      setNowMs(Date.now());
+    });
+  }, [active, apiReady, normalizedAgent]);
 
   useEffect(() => {
     if (!open) return;
@@ -309,81 +241,12 @@ export function AntigravityQuotaIndicator({ agent, model = "", refreshToken = 0,
     [status?.groups],
   );
 
-  const nextResetAt = useMemo(() => {
-    const fetchedAtMs = lastSuccessfulFetchAtRef.current;
-    let earliest = 0;
-    for (const group of status?.groups || []) {
-      for (const bucket of group.buckets || []) {
-        const ts = bucket.resets_at || 0;
-        if (ts <= 0) continue;
-        if (ts <= lastTriggeredResetAtRef.current) continue;
-        if (fetchedAtMs > 0 && ts * 1000 <= fetchedAtMs) continue;
-        if (earliest === 0 || ts < earliest) {
-          earliest = ts;
-        }
-      }
-    }
-    return earliest;
-  }, [status]);
-
   useEffect(() => {
     if (!hasAnyReset) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, [hasAnyReset]);
-
-  useEffect(() => {
-    if (!active || !apiReady || !nextResetAt) return;
-    if (nextResetAt <= lastTriggeredResetAtRef.current) return;
-    const fetchedAtMs = lastSuccessfulFetchAtRef.current;
-    if (fetchedAtMs > 0 && nextResetAt * 1000 <= fetchedAtMs) return;
-
-    let timer: number | undefined;
-    const triggerRefresh = () => {
-      if (activeRequestsRef.current > 0) return;
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        pendingExpiryResetAtRef.current = nextResetAt;
-        return;
-      }
-      lastTriggeredResetAtRef.current = nextResetAt;
-      pendingExpiryResetAtRef.current = 0;
-      void refresh(true);
-    };
-
-    const schedule = () => {
-      const remainingMs = nextResetAt * 1000 + RESET_REFRESH_GRACE_MS - Date.now();
-      if (remainingMs <= 0) {
-        triggerRefresh();
-        return;
-      }
-      const delayMs = Math.min(remainingMs, MAX_TIMEOUT_DELAY_MS);
-      timer = window.setTimeout(() => {
-        if (Date.now() >= nextResetAt * 1000) {
-          triggerRefresh();
-        } else {
-          schedule();
-        }
-      }, delayMs);
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      const pending = pendingExpiryResetAtRef.current;
-      if (pending > lastTriggeredResetAtRef.current && Date.now() >= pending * 1000) {
-        triggerRefresh();
-      }
-    };
-
-    schedule();
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-    // Re-arm when the earliest upcoming reset timestamp changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, agent, apiReady, nextResetAt]);
 
   const groups = status?.groups || [];
   const primaryGroup = useMemo(() => selectPrimaryAntigravityGroup(groups, model), [groups, model]);

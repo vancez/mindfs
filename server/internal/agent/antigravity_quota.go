@@ -20,9 +20,15 @@ import (
 )
 
 const (
-	antigravityQuotaCacheTTL = 45 * time.Second
-	antigravityQuotaTimeout  = 25 * time.Second
+	antigravityQuotaCacheTTL             = 45 * time.Second
+	antigravityQuotaTimeout              = 25 * time.Second
+	antigravityQuotaResetGrace           = 5 * time.Second
+	antigravityQuotaResetRetryInterval   = 5 * time.Second
+	antigravityQuotaResetRetryMaxAttempt = 36
 )
+
+// AntigravityQuotaListener receives updated Antigravity quota snapshots.
+type AntigravityQuotaListener func(agentName string, status AntigravityQuotaStatus)
 
 type AntigravityQuotaBucket struct {
 	ID                string  `json:"id,omitempty"`
@@ -49,8 +55,14 @@ type AntigravityQuotaStatus struct {
 }
 
 type antigravityQuotaCacheEntry struct {
+	agentName string
 	status    AntigravityQuotaStatus
 	fetchedAt time.Time
+}
+
+type antigravityQuotaOverdueState struct {
+	boundary int64
+	attempts int
 }
 
 type antigravityQuotaCall struct {
@@ -60,21 +72,34 @@ type antigravityQuotaCall struct {
 }
 
 type antigravityQuotaStore struct {
-	mu          sync.Mutex
-	cache       map[string]antigravityQuotaCacheEntry
-	inFlight    map[string]*antigravityQuotaCall
-	now         func() time.Time
-	runRPCQuota func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error)
-	runACPUsage func(ctx context.Context, opts acp.OpenOptions) (string, bool, error)
-	runCmd      func(ctx context.Context, command string, args []string, env map[string]string) ([]byte, []byte, error)
+	mu                    sync.Mutex
+	cache                 map[string]antigravityQuotaCacheEntry
+	inFlight              map[string]*antigravityQuotaCall
+	timers                map[string]*time.Timer
+	overdue               map[string]*antigravityQuotaOverdueState
+	generation            map[string]uint64
+	globalGeneration      uint64
+	listeners             []AntigravityQuotaListener
+	now                   func() time.Time
+	resetGrace            time.Duration
+	resetRetryInterval    time.Duration
+	resetRetryMaxAttempts int
+	runRPCQuota           func(ctx context.Context, opts antigravity.OpenOptions) (antigravity.QuotaStatus, error)
+	runACPUsage           func(ctx context.Context, opts acp.OpenOptions) (string, bool, error)
+	runCmd                func(ctx context.Context, command string, args []string, env map[string]string) ([]byte, []byte, error)
 }
 
 func newAntigravityQuotaStore() *antigravityQuotaStore {
 	return &antigravityQuotaStore{
-		cache:    make(map[string]antigravityQuotaCacheEntry),
-		inFlight: make(map[string]*antigravityQuotaCall),
-		now:      time.Now,
-		runCmd:   acp.RunCommand,
+		cache:                 make(map[string]antigravityQuotaCacheEntry),
+		inFlight:              make(map[string]*antigravityQuotaCall),
+		timers:                make(map[string]*time.Timer),
+		overdue:               make(map[string]*antigravityQuotaOverdueState),
+		generation:            make(map[string]uint64),
+		now:                   time.Now,
+		resetGrace:            antigravityQuotaResetGrace,
+		resetRetryInterval:    antigravityQuotaResetRetryInterval,
+		resetRetryMaxAttempts: antigravityQuotaResetRetryMaxAttempt,
 	}
 }
 
@@ -86,10 +111,169 @@ func (s *antigravityQuotaStore) invalidate(agentName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if key == "" {
+		s.globalGeneration++
 		clear(s.cache)
+		clear(s.overdue)
+		clear(s.generation)
+		for k, timer := range s.timers {
+			if timer != nil {
+				timer.Stop()
+			}
+			delete(s.timers, k)
+		}
 		return
 	}
+	s.generation[key]++
 	delete(s.cache, key)
+	delete(s.overdue, key)
+	if timer := s.timers[key]; timer != nil {
+		timer.Stop()
+	}
+	delete(s.timers, key)
+}
+
+func (s *antigravityQuotaStore) stopTimerLocked(key string) {
+	if timer := s.timers[key]; timer != nil {
+		timer.Stop()
+	}
+	delete(s.timers, key)
+}
+
+func (s *antigravityQuotaStore) scheduleTimerLocked(key string, delay time.Duration, fn func()) {
+	s.stopTimerLocked(key)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	s.timers[key] = time.AfterFunc(delay, fn)
+}
+
+// AddAntigravityQuotaListener registers a callback invoked whenever an
+// Antigravity quota snapshot updates with fresh data.
+func (p *Pool) AddAntigravityQuotaListener(fn AntigravityQuotaListener) {
+	if p == nil || p.antigravityQuota == nil || fn == nil {
+		return
+	}
+	store := p.antigravityQuota
+	store.mu.Lock()
+	store.listeners = append(store.listeners, fn)
+	store.mu.Unlock()
+}
+
+// CachedAntigravityQuotas returns a copy of all currently cached available
+// Antigravity quota snapshots keyed by agent name.
+func (p *Pool) CachedAntigravityQuotas() map[string]AntigravityQuotaStatus {
+	if p == nil || p.antigravityQuota == nil {
+		return nil
+	}
+	store := p.antigravityQuota
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.cache) == 0 {
+		return nil
+	}
+	out := make(map[string]AntigravityQuotaStatus, len(store.cache))
+	for key, entry := range store.cache {
+		if !entry.status.Available {
+			continue
+		}
+		name := strings.TrimSpace(entry.agentName)
+		if name == "" {
+			name = key
+		}
+		out[name] = cloneAntigravityQuotaStatus(entry.status)
+	}
+	return out
+}
+
+// RefreshAntigravityQuotaAsync triggers a non-blocking quota refresh for an
+// Antigravity agent. When requireActive is true, it only runs if the runtime is
+// already active or a quota snapshot is cached.
+func (p *Pool) RefreshAntigravityQuotaAsync(agentName string, requireActive bool) {
+	if p == nil || p.antigravityQuota == nil {
+		return
+	}
+	agentName = strings.TrimSpace(agentName)
+	if agentName == "" {
+		return
+	}
+	_, protocol, err := p.antigravityOpenOptions(agentName)
+	if err != nil {
+		return
+	}
+	if requireActive {
+		key := strings.ToLower(agentName)
+		store := p.antigravityQuota
+		store.mu.Lock()
+		_, hasCached := store.cache[key]
+		store.mu.Unlock()
+		if !hasCached && !p.hasActiveAntigravityRuntime(agentName, protocol) {
+			return
+		}
+	}
+	parentCtx := p.Context()
+	if parentCtx.Err() != nil {
+		return
+	}
+	go func() {
+		_, _ = p.AntigravityQuota(parentCtx, agentName, true)
+	}()
+}
+
+func (p *Pool) hasActiveAntigravityRuntime(agentName string, protocol Protocol) bool {
+	if p == nil {
+		return false
+	}
+	if store := p.antigravityQuota; store != nil {
+		store.mu.Lock()
+		hasHook := store.runRPCQuota != nil || store.runACPUsage != nil || store.runCmd != nil
+		store.mu.Unlock()
+		if hasHook {
+			return true
+		}
+	}
+	switch protocol {
+	case ProtocolAntigravityRPC:
+		return p.antigravity != nil && p.antigravity.HasInstance(agentName)
+	case ProtocolACP:
+		if p.acp == nil {
+			return false
+		}
+		pids := p.acp.ProcessIDs()
+		trimmed := strings.TrimSpace(agentName)
+		return pids[trimmed] > 0 || pids[strings.ToLower(trimmed)] > 0
+	default:
+		return false
+	}
+}
+
+func (p *Pool) runScheduledAntigravityQuotaRefresh(key, agentName string, expectedGlobalGen, expectedKeyGen uint64) {
+	if p == nil || p.antigravityQuota == nil {
+		return
+	}
+	parentCtx := p.Context()
+	if parentCtx.Err() != nil {
+		return
+	}
+	store := p.antigravityQuota
+	store.mu.Lock()
+	if store.globalGeneration != expectedGlobalGen || store.generation[key] != expectedKeyGen {
+		store.mu.Unlock()
+		return
+	}
+	if _, ok := store.cache[key]; !ok {
+		store.mu.Unlock()
+		return
+	}
+	store.mu.Unlock()
+
+	_, protocol, err := p.antigravityOpenOptions(agentName)
+	if err != nil {
+		return
+	}
+	if !p.hasActiveAntigravityRuntime(agentName, protocol) {
+		return
+	}
+	_, _ = p.AntigravityQuota(parentCtx, agentName, true)
 }
 
 func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefresh bool) (AntigravityQuotaStatus, error) {
@@ -133,6 +317,8 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 	if !existing {
 		call = &antigravityQuotaCall{done: make(chan struct{})}
 		store.inFlight[key] = call
+		globalGen := store.globalGeneration
+		keyGen := store.generation[key]
 		rpcRunner := store.runRPCQuota
 		if rpcRunner == nil && protocol == ProtocolAntigravityRPC && p.antigravity != nil {
 			rpcRunner = p.antigravity.FetchQuota
@@ -151,14 +337,48 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 			defer cancel()
 
 			status, fetchErr := fetchAntigravityQuotaWithRPC(runCtx, opts, nowFn, rpcRunner, acpRunner, cmdRunner)
+			fetchNow := nowFn()
+
+			var listeners []AntigravityQuotaListener
+			var notifyStatus AntigravityQuotaStatus
+			shouldNotify := false
 
 			store.mu.Lock()
+			staleGeneration := store.globalGeneration != globalGen || store.generation[key] != keyGen || parentCtx.Err() != nil
 			if fetchErr == nil {
-				store.cache[key] = antigravityQuotaCacheEntry{
-					status:    cloneAntigravityQuotaStatus(status),
-					fetchedAt: nowFn(),
+				if status.FetchedAt == 0 {
+					status.FetchedAt = fetchNow.Unix()
 				}
+				if !staleGeneration {
+					prevEntry, hasPrev := store.cache[key]
+					overdueAt := earliestOverdueAntigravityResetAt(status, fetchNow)
+					isUnchangedOverdue := overdueAt > 0 && hasPrev && prevEntry.status.Available && antigravityQuotaDataEqual(prevEntry.status, status)
+					if isUnchangedOverdue {
+						// Upstream has not rolled over the expired window yet: keep
+						// the previous fetched_at so the UI does not advance its
+						// "updated at" timestamp before the quota actually updates.
+						status.FetchedAt = prevEntry.status.FetchedAt
+					} else if status.Available {
+						if !hasPrev || !antigravityQuotaDataEqual(prevEntry.status, status) || status.FetchedAt != prevEntry.status.FetchedAt {
+							shouldNotify = true
+							notifyStatus = cloneAntigravityQuotaStatus(status)
+							if len(store.listeners) > 0 {
+								listeners = append([]AntigravityQuotaListener(nil), store.listeners...)
+							}
+						}
+					}
+
+					store.cache[key] = antigravityQuotaCacheEntry{
+						agentName: agentName,
+						status:    cloneAntigravityQuotaStatus(status),
+						fetchedAt: fetchNow,
+					}
+					p.scheduleAntigravityQuotaRefreshLocked(store, key, agentName, status, fetchNow, overdueAt, isUnchangedOverdue, globalGen, keyGen)
+				}
+			} else if !staleGeneration {
+				p.rescheduleOverdueOnErrorLocked(store, key, agentName, globalGen, keyGen)
 			}
+
 			call.status = status
 			call.err = fetchErr
 			if store.inFlight[key] == call {
@@ -166,6 +386,12 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 			}
 			close(call.done)
 			store.mu.Unlock()
+
+			if shouldNotify {
+				for _, fn := range listeners {
+					fn(agentName, cloneAntigravityQuotaStatus(notifyStatus))
+				}
+			}
 		}()
 	}
 	store.mu.Unlock()
@@ -176,6 +402,147 @@ func (p *Pool) AntigravityQuota(ctx context.Context, agentName string, forceRefr
 	case <-call.done:
 		return cloneAntigravityQuotaStatus(call.status), call.err
 	}
+}
+
+func (p *Pool) scheduleAntigravityQuotaRefreshLocked(
+	store *antigravityQuotaStore,
+	key, agentName string,
+	status AntigravityQuotaStatus,
+	now time.Time,
+	overdueAt int64,
+	countAttempt bool,
+	globalGen, keyGen uint64,
+) {
+	if !status.Available {
+		delete(store.overdue, key)
+		store.stopTimerLocked(key)
+		return
+	}
+	retryInterval := store.resetRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = antigravityQuotaResetRetryInterval
+	}
+	maxAttempts := store.resetRetryMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = antigravityQuotaResetRetryMaxAttempt
+	}
+	if overdueAt > 0 {
+		state := store.overdue[key]
+		if state == nil || state.boundary != overdueAt {
+			state = &antigravityQuotaOverdueState{boundary: overdueAt}
+			store.overdue[key] = state
+		}
+		if countAttempt {
+			state.attempts++
+		}
+		if state.attempts >= maxAttempts {
+			store.stopTimerLocked(key)
+			return
+		}
+		store.scheduleTimerLocked(key, retryInterval, func() {
+			p.runScheduledAntigravityQuotaRefresh(key, agentName, globalGen, keyGen)
+		})
+		return
+	}
+
+	delete(store.overdue, key)
+	nextFuture := earliestFutureAntigravityResetAt(status, now)
+	if nextFuture <= 0 {
+		store.stopTimerLocked(key)
+		return
+	}
+	grace := store.resetGrace
+	if grace < 0 {
+		grace = 0
+	}
+	delay := time.Unix(nextFuture, 0).Add(grace).Sub(now)
+	store.scheduleTimerLocked(key, delay, func() {
+		p.runScheduledAntigravityQuotaRefresh(key, agentName, globalGen, keyGen)
+	})
+}
+
+func (p *Pool) rescheduleOverdueOnErrorLocked(
+	store *antigravityQuotaStore,
+	key, agentName string,
+	globalGen, keyGen uint64,
+) {
+	state := store.overdue[key]
+	if state == nil {
+		return
+	}
+	retryInterval := store.resetRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = antigravityQuotaResetRetryInterval
+	}
+	maxAttempts := store.resetRetryMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = antigravityQuotaResetRetryMaxAttempt
+	}
+	state.attempts++
+	if state.attempts >= maxAttempts {
+		store.stopTimerLocked(key)
+		return
+	}
+	store.scheduleTimerLocked(key, retryInterval, func() {
+		p.runScheduledAntigravityQuotaRefresh(key, agentName, globalGen, keyGen)
+	})
+}
+
+func earliestOverdueAntigravityResetAt(status AntigravityQuotaStatus, now time.Time) int64 {
+	nowUnix := now.Unix()
+	var earliest int64
+	for _, group := range status.Groups {
+		for _, bucket := range group.Buckets {
+			if bucket.ResetsAt <= 0 || bucket.ResetsAt > nowUnix {
+				continue
+			}
+			if earliest == 0 || bucket.ResetsAt < earliest {
+				earliest = bucket.ResetsAt
+			}
+		}
+	}
+	return earliest
+}
+
+func earliestFutureAntigravityResetAt(status AntigravityQuotaStatus, now time.Time) int64 {
+	nowUnix := now.Unix()
+	var earliest int64
+	for _, group := range status.Groups {
+		for _, bucket := range group.Buckets {
+			if bucket.ResetsAt <= nowUnix {
+				continue
+			}
+			if earliest == 0 || bucket.ResetsAt < earliest {
+				earliest = bucket.ResetsAt
+			}
+		}
+	}
+	return earliest
+}
+
+func antigravityQuotaDataEqual(a, b AntigravityQuotaStatus) bool {
+	if a.Available != b.Available || a.Description != b.Description || len(a.Groups) != len(b.Groups) {
+		return false
+	}
+	for i := range a.Groups {
+		ga, gb := a.Groups[i], b.Groups[i]
+		if ga.Name != gb.Name || ga.Description != gb.Description || len(ga.Buckets) != len(gb.Buckets) {
+			return false
+		}
+		for j := range ga.Buckets {
+			ba, bb := ga.Buckets[j], gb.Buckets[j]
+			if ba.ID != bb.ID ||
+				ba.Name != bb.Name ||
+				ba.Description != bb.Description ||
+				ba.Window != bb.Window ||
+				ba.RemainingPercent != bb.RemainingPercent ||
+				ba.ResetTime != bb.ResetTime ||
+				ba.ResetsAt != bb.ResetsAt {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func fetchAntigravityQuotaWithRPC(

@@ -2047,8 +2047,7 @@ export function App({ onGoHome }: AppProps) {
       }
     >
   >({});
-  const [codexRateLimitsRefreshToken, setCodexRateLimitsRefreshToken] = useState(0);
-  const [antigravityQuotaRefreshToken, setAntigravityQuotaRefreshToken] = useState(0);
+  const [agentMemoryRefreshToken, setAgentMemoryRefreshToken] = useState(0);
   const [actionBarOverlayHeight, setActionBarOverlayHeight] = useState(20);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const { isMobile, isTablet } = useResponsive();
@@ -12179,8 +12178,7 @@ export function App({ onGoHome }: AppProps) {
             event.data?.tokenUsage,
           );
           tokenStationRefreshRef.current?.();
-          setCodexRateLimitsRefreshToken((value) => value + 1);
-          setAntigravityQuotaRefreshToken((value) => value + 1);
+          setAgentMemoryRefreshToken((value) => value + 1);
           break;
         }
         case "error":
@@ -18649,14 +18647,6 @@ export function App({ onGoHome }: AppProps) {
             currentRootIsSvnRepo={currentRootIsSvnRepo}
             projectTreeTabRequest={projectTreeTabRequest}
             agentConfigSwitchRequest={agentConfigSwitchRequest}
-            onAgentConfigSwitched={(agentName) => {
-              const normalized = agentName.trim().toLowerCase();
-              if (normalized === "codex") {
-                setCodexRateLimitsRefreshToken((value) => value + 1);
-              } else if (normalized === "antigravity") {
-                setAntigravityQuotaRefreshToken((value) => value + 1);
-              }
-            }}
             onProjectTreeTabChange={setProjectTreeTab}
             relayActionLabel={relayActionLabel}
             relayActionDisabled={relayActionDisabled}
@@ -18847,8 +18837,7 @@ export function App({ onGoHome }: AppProps) {
               }
               status={status}
               agentsVersion={agentsVersion}
-              codexRateLimitsRefreshToken={codexRateLimitsRefreshToken}
-              antigravityQuotaRefreshToken={antigravityQuotaRefreshToken}
+              agentMemoryRefreshToken={agentMemoryRefreshToken}
               onOverlayHeightChange={setActionBarOverlayHeight}
               currentRootId={currentRootId}
               currentRootIsGitRepo={managedRootByIdRef.current[currentRootId || ""]?.is_git_repo === true}

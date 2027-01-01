@@ -1,20 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
+import { protectedAPIReady } from "../services/api";
+import { bootstrapService } from "../services/bootstrap";
+import { sessionService } from "../services/session";
 import {
   consumeCodexRateLimitReset,
   fetchCodexRateLimits,
   type CodexRateLimitStatus,
 } from "../services/codexRateLimits";
 
-const FOCUS_REFRESH_MAX_AGE_MS = 30 * 60 * 1000;
-const RESET_REFRESH_GRACE_MS = 5_000;
-const MAX_TIMEOUT_DELAY_MS = 2_147_000_000;
-
 type Props = {
   agent: string;
-  refreshToken?: number;
-  onStatusChange?: (status: CodexRateLimitStatus | null) => void;
 };
 
 function remainingPercent(status: CodexRateLimitStatus | null): number | null {
@@ -35,7 +32,9 @@ function formatResetTime(unixSeconds: number | undefined): string {
 
 function formatResetCountdown(unixSeconds: number | undefined, nowMs: number): string {
   if (!unixSeconds) return "";
-  const remainingMinutes = Math.max(0, Math.ceil((unixSeconds * 1000 - nowMs) / 60_000));
+  const diffMs = unixSeconds * 1000 - nowMs;
+  if (diffMs <= 0) return "";
+  const remainingMinutes = Math.max(1, Math.ceil(diffMs / 60_000));
   const days = Math.floor(remainingMinutes / (24 * 60));
   const hours = Math.floor((remainingMinutes % (24 * 60)) / 60);
   const minutes = remainingMinutes % 60;
@@ -44,7 +43,7 @@ function formatResetCountdown(unixSeconds: number | undefined, nowMs: number): s
   return `${minutes}m`;
 }
 
-export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChange }: Props) {
+export function CodexRateLimitIndicator({ agent }: Props) {
   const { t } = useI18n();
   const [status, setStatus] = useState<CodexRateLimitStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -53,65 +52,66 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
   const [resetOutcome, setResetOutcome] = useState("");
   const [error, setError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [apiReady, setAPIReady] = useState(protectedAPIReady);
   const requestRef = useRef(0);
-  const activeRequestsRef = useRef(0);
-  const lastSuccessfulFetchAtRef = useRef(0);
   const idempotencyKeyRef = useRef("");
-  const lastTriggeredResetAtRef = useRef(0);
-  const pendingExpiryResetAtRef = useRef(0);
+
+  const normalizedAgent = agent.trim().toLowerCase();
+  const active = normalizedAgent === "codex";
 
   const refresh = async () => {
-    if (agent !== "codex") return;
+    if (!active || !apiReady) return;
     const request = ++requestRef.current;
-    activeRequestsRef.current += 1;
     setLoading(true);
     setError("");
     try {
       const next = await fetchCodexRateLimits(agent);
       if (request !== requestRef.current) return;
-      lastSuccessfulFetchAtRef.current = Date.now();
       setStatus(next);
-      onStatusChange?.(next);
+      setNowMs(Date.now());
     } catch (err) {
       if (request !== requestRef.current) return;
       setError(String((err as Error)?.message || t("codexLimit.loadFailed")));
       setStatus(null);
-      onStatusChange?.(null);
     } finally {
-      activeRequestsRef.current = Math.max(0, activeRequestsRef.current - 1);
       if (request === requestRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (agent !== "codex") {
+    return bootstrapService.subscribe(() => {
+      setAPIReady(protectedAPIReady());
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
       requestRef.current += 1;
-      lastSuccessfulFetchAtRef.current = 0;
-      lastTriggeredResetAtRef.current = 0;
-      pendingExpiryResetAtRef.current = 0;
+      setLoading(false);
       setStatus(null);
       setError("");
       setConfirmOpen(false);
-      onStatusChange?.(null);
       return;
     }
+    if (!apiReady) return;
     void refresh();
-    // Keep the message_done-triggered refresh in addition to focus-based staleness checks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent, refreshToken]);
+  }, [active, agent, apiReady]);
 
   useEffect(() => {
-    if (agent !== "codex") return;
-    const onFocus = () => {
-      const age = Date.now() - lastSuccessfulFetchAtRef.current;
-      if (age < FOCUS_REFRESH_MAX_AGE_MS || activeRequestsRef.current > 0) return;
-      void refresh();
-    };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-    // The listener is rebound when the selected agent changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent]);
+    if (!active || !apiReady) return;
+    return sessionService.subscribeEvents((event) => {
+      if (event.type !== "codex.rate_limits.updated") return;
+      const payload = event.payload as { agent?: unknown; status?: unknown } | undefined;
+      const eventAgent = typeof payload?.agent === "string" ? payload.agent.trim().toLowerCase() : "";
+      if (eventAgent && eventAgent !== normalizedAgent) return;
+      const next = payload?.status as CodexRateLimitStatus | undefined;
+      if (!next || typeof next !== "object") return;
+      setStatus(next);
+      setError("");
+      setNowMs(Date.now());
+    });
+  }, [active, apiReady, normalizedAgent]);
 
   useEffect(() => {
     if (!confirmOpen) return;
@@ -129,59 +129,6 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
     return () => window.clearInterval(timer);
   }, [status?.weekly?.resets_at]);
 
-  useEffect(() => {
-    const resetAt = status?.weekly?.resets_at || 0;
-    if (agent !== "codex" || !resetAt) return;
-    if (resetAt <= lastTriggeredResetAtRef.current) return;
-    const fetchedAtMs = lastSuccessfulFetchAtRef.current;
-    if (fetchedAtMs > 0 && resetAt * 1000 <= fetchedAtMs) return;
-
-    let timer: number | undefined;
-    const triggerRefresh = () => {
-      if (activeRequestsRef.current > 0) return;
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        pendingExpiryResetAtRef.current = resetAt;
-        return;
-      }
-      lastTriggeredResetAtRef.current = resetAt;
-      pendingExpiryResetAtRef.current = 0;
-      void refresh();
-    };
-
-    const schedule = () => {
-      const remainingMs = resetAt * 1000 + RESET_REFRESH_GRACE_MS - Date.now();
-      if (remainingMs <= 0) {
-        triggerRefresh();
-        return;
-      }
-      const delayMs = Math.min(remainingMs, MAX_TIMEOUT_DELAY_MS);
-      timer = window.setTimeout(() => {
-        if (Date.now() >= resetAt * 1000) {
-          triggerRefresh();
-        } else {
-          schedule();
-        }
-      }, delayMs);
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      const pending = pendingExpiryResetAtRef.current;
-      if (pending > lastTriggeredResetAtRef.current && Date.now() >= pending * 1000) {
-        triggerRefresh();
-      }
-    };
-
-    schedule();
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-    // Re-arm when the weekly reset timestamp changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent, status?.weekly?.resets_at]);
-
   const remaining = remainingPercent(status);
   const resetCount = Math.max(0, status?.reset_credits?.available_count ?? 0);
   const resetTime = formatResetTime(status?.weekly?.resets_at);
@@ -192,7 +139,7 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
     [status],
   );
 
-  if (agent !== "codex") return null;
+  if (!active || !apiReady) return null;
   if (!status?.uses_chatgpt_plan) return null;
 
   const handleReset = async () => {
@@ -208,7 +155,7 @@ export function CodexRateLimitIndicator({ agent, refreshToken = 0, onStatusChang
         agent,
       );
       setStatus(result.status);
-      onStatusChange?.(result.status);
+      setNowMs(Date.now());
       setResetOutcome(result.outcome);
       idempotencyKeyRef.current = "";
       if (result.outcome === "reset" || result.outcome === "alreadyRedeemed") {

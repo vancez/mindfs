@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mindfs/server/internal/agent"
+	"mindfs/server/internal/agent/codex"
 	agenttypes "mindfs/server/internal/agent/types"
 	"mindfs/server/internal/api/usecase"
 	"mindfs/server/internal/e2ee"
@@ -42,15 +43,17 @@ var upgrader = websocket.Upgrader{}
 
 // WSHandler manages JSON-RPC over WebSocket.
 type WSHandler struct {
-	AppContext      *AppContext
-	fileOnce        sync.Once
-	relatedFileOnce sync.Once
-	proberOnce      sync.Once
-	updateOnce      sync.Once
-	githubOnce      sync.Once
-	requestMu       sync.Mutex
-	requests        map[string]requestReservationEntry
-	requestToken    uint64
+	AppContext           *AppContext
+	fileOnce             sync.Once
+	relatedFileOnce      sync.Once
+	proberOnce           sync.Once
+	updateOnce           sync.Once
+	githubOnce           sync.Once
+	antigravityQuotaOnce sync.Once
+	codexRateLimitOnce   sync.Once
+	requestMu            sync.Mutex
+	requests             map[string]requestReservationEntry
+	requestToken         uint64
 }
 
 type requestReservation struct {
@@ -184,6 +187,16 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.AppContext.GetGitHubImportService().AddListener(h.broadcastGitHubImport)
 		}
 	})
+	h.antigravityQuotaOnce.Do(func() {
+		if h.AppContext != nil && h.AppContext.GetAgentPool() != nil {
+			h.AppContext.GetAgentPool().AddAntigravityQuotaListener(h.broadcastAntigravityQuota)
+		}
+	})
+	h.codexRateLimitOnce.Do(func() {
+		if h.AppContext != nil && h.AppContext.GetAgentPool() != nil {
+			h.AppContext.GetAgentPool().AddCodexRateLimitListener(h.broadcastCodexRateLimits)
+		}
+	})
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	if clientID == "" {
 		http.Error(w, "client_id required", http.StatusBadRequest)
@@ -212,6 +225,8 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.pushInitialAppUpdate(clientID)
 		h.pushInitialGitHubImports(clientID)
+		h.pushInitialAntigravityQuotas(clientID)
+		h.pushInitialCodexRateLimits(clientID)
 	}
 	defer func() {
 		if h.AppContext != nil {
@@ -526,6 +541,56 @@ func (h *WSHandler) pushInitialGitHubImports(clientID string) {
 		h.AppContext.GetSessionStreamHub().SendToClient(clientID, WSResponse{
 			Type:    "github.import",
 			Payload: map[string]any{"status": status},
+		})
+	}
+}
+
+func (h *WSHandler) broadcastAntigravityQuota(agentName string, status agent.AntigravityQuotaStatus) {
+	h.broadcastWS(WSResponse{
+		Type: "antigravity.quota.updated",
+		Payload: map[string]any{
+			"agent":  agentName,
+			"status": status,
+		},
+	})
+}
+
+func (h *WSHandler) pushInitialAntigravityQuotas(clientID string) {
+	if h.AppContext == nil || h.AppContext.GetAgentPool() == nil {
+		return
+	}
+	for agentName, status := range h.AppContext.GetAgentPool().CachedAntigravityQuotas() {
+		h.AppContext.GetSessionStreamHub().SendToClient(clientID, WSResponse{
+			Type: "antigravity.quota.updated",
+			Payload: map[string]any{
+				"agent":  agentName,
+				"status": status,
+			},
+		})
+	}
+}
+
+func (h *WSHandler) broadcastCodexRateLimits(agentName string, status codex.RateLimitStatus) {
+	h.broadcastWS(WSResponse{
+		Type: "codex.rate_limits.updated",
+		Payload: map[string]any{
+			"agent":  agentName,
+			"status": status,
+		},
+	})
+}
+
+func (h *WSHandler) pushInitialCodexRateLimits(clientID string) {
+	if h.AppContext == nil || h.AppContext.GetAgentPool() == nil {
+		return
+	}
+	for agentName, status := range h.AppContext.GetAgentPool().CachedCodexRateLimits() {
+		h.AppContext.GetSessionStreamHub().SendToClient(clientID, WSResponse{
+			Type: "codex.rate_limits.updated",
+			Payload: map[string]any{
+				"agent":  agentName,
+				"status": status,
+			},
 		})
 	}
 }
