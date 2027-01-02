@@ -317,7 +317,7 @@ func (o *outOfTurnObserver) processEvent(update agenttypes.Event) {
 		return
 	}
 	run := o.run
-	if run == nil && !o.deactivated && update.Type == agenttypes.EventTypeToolUpdate {
+	if run == nil && !o.deactivated && (update.Type == agenttypes.EventTypeToolUpdate || update.Type == agenttypes.EventTypeToolCall) {
 		o.mu.Unlock()
 		if o.applySilentToolUpdate(update) {
 			return
@@ -391,6 +391,7 @@ func (o *outOfTurnObserver) applySilentToolUpdate(update agenttypes.Event) bool 
 	}
 	if o.cfg.OnUpdate != nil {
 		silent := update
+		silent.Type = agenttypes.EventTypeToolUpdate
 		silent.Silent = true
 		o.cfg.OnUpdate(compactAgentUpdate(silent))
 	}
@@ -437,7 +438,7 @@ func mergeSilentToolCallUpdate(existing *agenttypes.ToolCall, incoming agenttype
 	if incoming.Kind != "" {
 		existing.Kind = incoming.Kind
 	}
-	if incoming.Title != "" {
+	if incoming.Title != "" && (existing.Title == "" || existing.Title == existing.RawType || incoming.Title != incoming.RawType) {
 		existing.Title = incoming.Title
 	}
 	if incoming.RawType != "" {
@@ -634,7 +635,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	// render a duplicate block for the same tool call.
 	foldedToolUpdate := false
 	toolCallSeenBefore := false
-	if update.Type == agenttypes.EventTypeToolUpdate {
+	if update.Type == agenttypes.EventTypeToolUpdate || update.Type == agenttypes.EventTypeToolCall {
 		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
 			callID := strings.TrimSpace(toolCall.CallID)
 			run.mu.Lock()
@@ -686,6 +687,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 				}
 				if update.Type == agenttypes.EventTypeToolUpdate || toolCall.Status == "complete" {
 					o.cfg.Watcher.RecordSessionFile(o.cfg.SessionKey, recordPath)
+					o.cfg.Watcher.NotifyFileChanged(recordPath)
 				}
 			}
 		}
@@ -770,8 +772,13 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	}
 	if update.Type == agenttypes.EventTypeMessageChunk {
 		if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
+			needSep := chunk.Content != "" && needsResponseParagraphSeparator(run.responseText, run.lastUpdateType)
 			run.responseText = appendResponseChunk(run.responseText, run.lastUpdateType, chunk.Content)
 			run.lastUpdateType = string(update.Type)
+			if needSep {
+				chunk.Content = "\n\n" + chunk.Content
+				clientUpdate.Data = chunk
+			}
 		}
 	} else if update.Type == agenttypes.EventTypeContextUpdate {
 		// Compaction refreshes arrive as context_update before the run's
@@ -793,6 +800,7 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	}
 	run.mu.Unlock()
 	if foldedToolUpdate {
+		clientUpdate.Type = agenttypes.EventTypeToolUpdate
 		clientUpdate.Silent = true
 	}
 	if o.cfg.Watcher != nil {

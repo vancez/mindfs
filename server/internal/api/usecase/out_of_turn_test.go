@@ -917,6 +917,99 @@ func TestBackgroundSubagentSurvivesParentTurnAndDoesNotReopenOnCompletedTaskUpda
 	}
 }
 
+func TestOutOfTurnFoldsReemittedToolCallIntoPersistedAux(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root-fold-tc", "root-fold-tc", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "antigravity",
+		Model: "gemini-4-neon",
+		Name:  "Fold re-emitted tool call",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "user", "run tests", "antigravity", "gemini-4-neon", "", ""); err != nil {
+		t.Fatalf("add user exchange: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "agent", "running in background", "antigravity", "gemini-4-neon", "", ""); err != nil {
+		t.Fatalf("add agent exchange: %v", err)
+	}
+	seedCall := agenttypes.ToolCall{
+		CallID:  "call-bg-1",
+		Title:   "run_command",
+		Status:  "in_progress",
+		Kind:    agenttypes.ToolKindExecute,
+		RawType: "run_command",
+	}
+	if err := manager.AddExchangeAux(ctx, created.Key, session.ExchangeAux{
+		Seq:      2,
+		Line:     0,
+		ToolCall: &seedCall,
+	}); err != nil {
+		t.Fatalf("seed aux: %v", err)
+	}
+
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-fold-1"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	var started int
+	var streamed []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnStart: func(OutOfTurnStart) {
+			started++
+		},
+		OnUpdate: func(ev agenttypes.Event) {
+			streamed = append(streamed, ev)
+		},
+	})
+	defer deactivateOutOfTurnObserver(ctx, created.Key)
+	obs.Start()
+
+	// Simulate Antigravity re-emitting the completed background run_command as
+	// EventTypeToolCall while idle (instead of EventTypeToolUpdate).
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:     "call-bg-1",
+			Title:      "go test ./...",
+			Status:     "completed",
+			Kind:       agenttypes.ToolKindExecute,
+			RawType:    "run_command",
+			DurationMs: 54000,
+		},
+	})
+
+	if started != 0 {
+		t.Fatalf("re-emitted background tool call must not start an out-of-turn run, started=%d", started)
+	}
+	if len(streamed) != 1 || streamed[0].Type != agenttypes.EventTypeToolUpdate || !streamed[0].Silent {
+		t.Fatalf("streamed = %#v, want 1 silent EventTypeToolUpdate", streamed)
+	}
+	loaded, err := manager.Get(ctx, created.Key, 0)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(loaded.Exchanges) != 2 {
+		t.Fatalf("exchanges = %d, want 2 (no phantom out-of-turn exchange)", len(loaded.Exchanges))
+	}
+	full, err := manager.GetFullToolCall(ctx, created.Key, "call-bg-1")
+	if err != nil {
+		t.Fatalf("get full tool call: %v", err)
+	}
+	if full.Title != "go test ./..." || full.Status != "completed" || full.DurationMs != 54000 {
+		t.Fatalf("folded tool call = %#v, want completed go test ./...", full)
+	}
+}
+
 func seedOutOfTurnRaceSession(t *testing.T, rootID string) (rootfs.RootInfo, *session.Manager, *session.Session) {
 	t.Helper()
 	ctx := context.Background()

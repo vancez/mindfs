@@ -319,9 +319,10 @@ export function GitStatusPanel({
 
   const items = status?.items || [];
   const hasStatusItems = items.length > 0;
+  const isInitialLoading = loading && !status;
   const headerMarginBottom = commitOpen
     ? "6px"
-    : expanded && (loading || hasStatusItems)
+    : expanded && (isInitialLoading || hasStatusItems)
       ? "10px"
       : 0;
 
@@ -515,7 +516,7 @@ export function GitStatusPanel({
             </>
           ) : null}
           <div style={{ fontSize: "11px", fontWeight: 700, color: "var(--text-secondary)" }}>
-            {loading ? "..." : items.length}
+            {isInitialLoading ? "..." : items.length}
           </div>
           {showExpandedToggle ? (
           <button
@@ -635,7 +636,7 @@ export function GitStatusPanel({
         </div>
       ) : null}
 
-      {!expanded ? null : loading ? (
+      {!expanded ? null : isInitialLoading ? (
         <div style={{ fontSize: "12px", color: "var(--text-secondary)", padding: "6px 10px" }}>{t("git.loadingChanges")}</div>
       ) : !hasStatusItems ? null : (
         <div style={{ display: "flex", flexDirection: "column", gap: "6px", paddingLeft: compact ? 0 : "14px", minWidth: 0 }}>

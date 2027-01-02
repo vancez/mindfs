@@ -90,11 +90,13 @@ type HistoryItem struct {
 }
 
 type HistoryResult struct {
-	Available     bool          `json:"available"`
-	Items         []HistoryItem `json:"items"`
-	HasMore       bool          `json:"has_more"`
-	CommitMissing bool          `json:"commit_missing,omitempty"`
-	RemoteHead    string        `json:"remote_head,omitempty"`
+	Available      bool          `json:"available"`
+	Items          []HistoryItem `json:"items"`
+	HasMore        bool          `json:"has_more"`
+	CommitMissing  bool          `json:"commit_missing,omitempty"`
+	RemoteHead     string        `json:"remote_head,omitempty"`
+	HeadCommit     string        `json:"head_commit,omitempty"`
+	RemovedCommits []string      `json:"removed_commits,omitempty"`
 }
 
 type CommitFilesResult struct {
@@ -591,10 +593,63 @@ func ListHistory(ctx context.Context, rootPath string, limit int, beforeCommit, 
 	}
 	remoteHead := repo.remoteHistoryHead(ctx)
 
-	args := []string{"log", "--format=%H%x00%s%x00%cI%x00", fmt.Sprintf("--max-count=%d", limit+1)}
 	if afterCommit != "" {
-		args = append(args, afterCommit+"..HEAD")
-	} else if beforeCommit != "" {
+		headCommit, err := repo.historyHeadCommit(ctx)
+		if err != nil {
+			return HistoryResult{Available: true, Items: []HistoryItem{}, CommitMissing: true, RemoteHead: remoteHead}, nil
+		}
+		if headCommit != "" && headCommit == afterCommit {
+			return HistoryResult{
+				Available:  true,
+				Items:      []HistoryItem{},
+				HasMore:    false,
+				RemoteHead: remoteHead,
+				HeadCommit: headCommit,
+			}, nil
+		}
+
+		addedArgs := []string{"log", "--format=%H%x00%s%x00%cI%x00", fmt.Sprintf("--max-count=%d", limit+1), afterCommit + "..HEAD"}
+		if repo.prefix != "" {
+			addedArgs = append(addedArgs, "--", repo.prefix)
+		}
+		addedOutput, err := runGit(ctx, repo.repoRoot, addedArgs...)
+		if err != nil {
+			return HistoryResult{}, err
+		}
+		added := parseHistoryItems(addedOutput)
+
+		removedArgs := []string{"log", "--format=%H", fmt.Sprintf("--max-count=%d", limit+1), "HEAD.." + afterCommit}
+		if repo.prefix != "" {
+			removedArgs = append(removedArgs, "--", repo.prefix)
+		}
+		removedOutput, err := runGit(ctx, repo.repoRoot, removedArgs...)
+		if err != nil {
+			return HistoryResult{}, err
+		}
+		removed := parseCommitHashes(removedOutput)
+
+		if len(added) > limit || len(removed) > limit {
+			return HistoryResult{
+				Available:     true,
+				Items:         []HistoryItem{},
+				CommitMissing: true,
+				RemoteHead:    remoteHead,
+				HeadCommit:    headCommit,
+			}, nil
+		}
+		repo.markRemoteHistoryItems(ctx, added)
+		return HistoryResult{
+			Available:      true,
+			Items:          added,
+			HasMore:        false,
+			RemoteHead:     remoteHead,
+			HeadCommit:     headCommit,
+			RemovedCommits: removed,
+		}, nil
+	}
+
+	args := []string{"log", "--format=%H%x00%s%x00%cI%x00", fmt.Sprintf("--max-count=%d", limit+1)}
+	if beforeCommit != "" {
 		parents, err := repo.commitParents(ctx, beforeCommit)
 		if err != nil {
 			return HistoryResult{}, err
@@ -617,7 +672,11 @@ func ListHistory(ctx context.Context, rootPath string, limit int, beforeCommit, 
 		items = items[:limit]
 	}
 	repo.markRemoteHistoryItems(ctx, items)
-	return HistoryResult{Available: true, Items: items, HasMore: hasMore, RemoteHead: remoteHead}, nil
+	headCommit := ""
+	if beforeCommit == "" && len(items) > 0 {
+		headCommit = items[0].Hash
+	}
+	return HistoryResult{Available: true, Items: items, HasMore: hasMore, RemoteHead: remoteHead, HeadCommit: headCommit}, nil
 }
 
 func ListCommitFiles(ctx context.Context, rootPath, commit string) (CommitFilesResult, error) {
@@ -966,6 +1025,30 @@ func (r repoContext) diffContent(ctx context.Context, item StatusItem) (string, 
 		parts = append(parts, strings.TrimRight(workingTree, "\n"))
 	}
 	return strings.Join(parts, "\n\n"), nil
+}
+
+func (r repoContext) historyHeadCommit(ctx context.Context) (string, error) {
+	args := []string{"log", "--format=%H", "--max-count=1", "HEAD"}
+	if r.prefix != "" {
+		args = append(args, "--", r.prefix)
+	}
+	output, err := runGit(ctx, r.repoRoot, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(output), nil
+}
+
+func parseCommitHashes(output string) []string {
+	lines := strings.Split(output, "\n")
+	hashes := make([]string, 0, len(lines))
+	for _, line := range lines {
+		hash := strings.TrimSpace(line)
+		if hash != "" {
+			hashes = append(hashes, hash)
+		}
+	}
+	return hashes
 }
 
 func (r repoContext) commitExists(ctx context.Context, commit string) bool {

@@ -2905,13 +2905,14 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			if claudeSubagents.Handle(context.Background(), update) {
 				return
 			}
-			// A tool update for a card persisted by an earlier turn (for
+			// A tool event for a card persisted by an earlier turn (for
 			// example an Antigravity background command cancelled or finished
-			// while the user sends another message) must update that card
+			// while the user sends another message, whether emitted as
+			// tool_update or re-emitted as tool_call) must update that card
 			// instead of appending a duplicate block to the current turn.
 			foldedToolUpdate := false
 			toolCallSeenBefore := false
-			if update.Type == agenttypes.EventTypeToolUpdate {
+			if update.Type == agenttypes.EventTypeToolUpdate || update.Type == agenttypes.EventTypeToolCall {
 				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
 					callID := strings.TrimSpace(toolCall.CallID)
 					turnAuxMu.Lock()
@@ -2961,6 +2962,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 						}
 						if update.Type == agenttypes.EventTypeToolUpdate || toolCall.Status == "complete" {
 							watcher.RecordSessionFile(current.Key, recordPath)
+							watcher.NotifyFileChanged(recordPath)
 						}
 					}
 				}
@@ -3043,8 +3045,13 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			if update.Type == agenttypes.EventTypeMessageChunk {
 				if chunk, ok := update.Data.(agenttypes.MessageChunk); ok {
 					sawAssistantChunk = true
+					needSep := chunk.Content != "" && needsResponseParagraphSeparator(responseText, lastResponseUpdateType)
 					responseText = appendResponseChunk(responseText, lastResponseUpdateType, chunk.Content)
 					lastResponseUpdateType = string(update.Type)
+					if needSep {
+						chunk.Content = "\n\n" + chunk.Content
+						clientUpdate.Data = chunk
+					}
 				}
 			} else if update.Type == agenttypes.EventTypeContextUpdate {
 				// Compaction refreshes arrive as context_update before the turn's
@@ -3065,6 +3072,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			}
 			turnAuxMu.Unlock()
 			if foldedToolUpdate {
+				clientUpdate.Type = agenttypes.EventTypeToolUpdate
 				clientUpdate.Silent = true
 			}
 			if watcher != nil {
@@ -5812,8 +5820,8 @@ func isResponseParagraphBoundary(update agenttypes.Event, foldedToolUpdate bool,
 	}
 }
 
-func appendResponseChunk(responseText, lastResponseUpdateType, chunk string) string {
-	if responseText != "" &&
+func needsResponseParagraphSeparator(responseText, lastResponseUpdateType string) bool {
+	return responseText != "" &&
 		(lastResponseUpdateType == string(agenttypes.EventTypeThoughtChunk) ||
 			lastResponseUpdateType == string(agenttypes.EventTypeToolCall) ||
 			lastResponseUpdateType == string(agenttypes.EventTypeToolUpdate) ||
@@ -5823,7 +5831,11 @@ func appendResponseChunk(responseText, lastResponseUpdateType, chunk string) str
 			lastResponseUpdateType == string(agenttypes.EventTypeCompact) ||
 			lastResponseUpdateType == string(agenttypes.EventTypeSteerUser)) &&
 		!strings.HasSuffix(responseText, "\n\n") &&
-		!strings.HasSuffix(responseText, "\n") {
+		!strings.HasSuffix(responseText, "\n")
+}
+
+func appendResponseChunk(responseText, lastResponseUpdateType, chunk string) string {
+	if needsResponseParagraphSeparator(responseText, lastResponseUpdateType) {
 		responseText += "\n\n"
 	}
 	return responseText + chunk

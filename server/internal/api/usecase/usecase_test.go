@@ -3271,6 +3271,12 @@ func TestIsResponseParagraphBoundary(t *testing.T) {
 	if !isResponseParagraphBoundary(compactBackfill, false, false) {
 		t.Fatal("first compact notice should remain a paragraph boundary")
 	}
+	if !needsResponseParagraphSeparator("First sentence.", string(agenttypes.EventTypeTaskUpdate)) {
+		t.Fatal("task_update boundary between two message chunks should emit paragraph separator")
+	}
+	if needsResponseParagraphSeparator("First sentence.\n", string(agenttypes.EventTypeTaskUpdate)) {
+		t.Fatal("trailing newline should not emit a duplicate paragraph separator")
+	}
 }
 
 func TestSendMessageUserTimestampUsesInputWhenPresent(t *testing.T) {

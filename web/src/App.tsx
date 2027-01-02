@@ -127,6 +127,8 @@ import {
   type FilePayload,
 } from "./services/file";
 import {
+  areGitHistoryPayloadsEqual,
+  areGitStatusPayloadsEqual,
   buildGitDiffCacheSignature,
   checkoutGitBranch,
   clearGitHistoryCache,
@@ -142,7 +144,6 @@ import {
   fetchGitStatusByPath,
   fetchGitWorktrees,
   getCachedGitHistory,
-  getCachedGitHistoryHead,
   pullGit,
   pushGit,
   removeGitWorktree,
@@ -235,7 +236,7 @@ import { FileViewer } from "./components/FileViewer";
 import { GitDiffViewer } from "./components/GitDiffViewer";
 import { isWorkspaceDiffLineSelectionAllowed } from "./components/gitDiffModel";
 import { SvnStatusPanel } from "./components/SvnStatusPanel";
-import { GitHistoryPanel } from "./components/GitHistoryPanel";
+import { GitHistoryPanel, GitScrollAnchor } from "./components/GitHistoryPanel";
 import { GitStatusPanel } from "./components/GitStatusPanel";
 import { SessionViewer } from "./components/SessionViewer";
 import { SessionStatusBadge } from "./components/SessionStatusBadge";
@@ -3213,6 +3214,22 @@ export function App({ onGoHome }: AppProps) {
   const [svnActionError, setSvnActionError] = useState("");
   const [svnActionOutput, setSvnActionOutput] = useState("");
   const svnStatusRequestSeqRef = useRef(0);
+  // Per-root request sequence so a slow, older status fetch cannot overwrite a
+  // newer snapshot after rapid watcher batches.
+  const gitStatusRequestSeqRef = useRef<Record<string, number>>({});
+  const gitHistoryRequestSeqRef = useRef<Record<string, number>>({});
+  const gitStatusByRootRef = useRef<Record<string, GitStatusPayload | null>>({});
+  useEffect(() => {
+    gitStatusByRootRef.current = gitStatusByRoot;
+  }, [gitStatusByRoot]);
+  const gitHistoryRef = useRef<GitHistoryPayload | null>(null);
+  useEffect(() => {
+    gitHistoryRef.current = gitHistory;
+  }, [gitHistory]);
+  const gitHistoryByRootRef = useRef<Record<string, GitHistoryPayload | null>>({});
+  useEffect(() => {
+    gitHistoryByRootRef.current = gitHistoryByRoot;
+  }, [gitHistoryByRoot]);
   const activeSvnDiffRequestRef = useRef<ActiveSvnDiffRequest | null>(null);
   // The websocket subscription closure is not re-created when gitDiff changes,
   // so watcher-driven refreshes read the displayed diff through a ref.
@@ -3220,6 +3237,10 @@ export function App({ onGoHome }: AppProps) {
   useEffect(() => {
     gitDiffRef.current = gitDiff;
   }, [gitDiff]);
+  const activeGitDiffOriginRef = useRef<{ rootId: string; repoPath: string } | null>(null);
+  useEffect(() => {
+    activeGitDiffOriginRef.current = activeGitDiffOrigin;
+  }, [activeGitDiffOrigin]);
   const [relatedSelectedFileKey, setRelatedSelectedFileKey] = useState("");
   const [treeSortMode, setTreeSortMode] = useState<DirectorySortMode>(() => {
     if (typeof window === "undefined") {
@@ -5153,6 +5174,7 @@ export function App({ onGoHome }: AppProps) {
           };
           return list;
         }
+        const initialContent = content.replace(/^\n+/, "") || content;
         list.push({
           role: "agent",
           agent: runtimeMeta.agent,
@@ -5160,7 +5182,7 @@ export function App({ onGoHome }: AppProps) {
 	          mode: runtimeMeta.mode,
 	          effort: runtimeMeta.effort,
 	          fast_service: runtimeMeta.fast_service,
-	          content,
+	          content: initialContent,
           timestamp: now,
         });
         return list;
@@ -6039,6 +6061,9 @@ export function App({ onGoHome }: AppProps) {
       return null;
     }
     const shouldApply = () => currentRootIdRef.current === rootID;
+    const requestID = (gitStatusRequestSeqRef.current[rootID] || 0) + 1;
+    gitStatusRequestSeqRef.current[rootID] = requestID;
+    const isLatest = () => gitStatusRequestSeqRef.current[rootID] === requestID;
     if (managedRootByIdRef.current[rootID]?.is_git_repo !== true) {
       const fallback = {
         available: false,
@@ -6053,15 +6078,22 @@ export function App({ onGoHome }: AppProps) {
       }
       return fallback;
     }
-    setGitStatusLoadingByRoot((prev) => ({ ...prev, [rootID]: true }));
-    if (shouldApply()) {
-      setGitStatusLoading(true);
+    const hasExistingStatus = Boolean(gitStatusByRootRef.current[rootID]);
+    if (!hasExistingStatus) {
+      setGitStatusLoadingByRoot((prev) => ({ ...prev, [rootID]: true }));
+      if (shouldApply()) {
+        setGitStatusLoading(true);
+      }
     }
     try {
       const next = await fetchGitStatus(rootID);
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: next }));
-      if (shouldApply()) {
-        setGitStatus(next);
+      if (isLatest()) {
+        setGitStatusByRoot((prev) => (
+          areGitStatusPayloadsEqual(prev[rootID], next) ? prev : { ...prev, [rootID]: next }
+        ));
+        if (shouldApply()) {
+          setGitStatus((prev) => (areGitStatusPayloadsEqual(prev, next) ? prev : next));
+        }
       }
       return next;
     } catch (err) {
@@ -6071,15 +6103,21 @@ export function App({ onGoHome }: AppProps) {
         dirty_count: 0,
         items: [],
       } as GitStatusPayload;
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: fallback }));
-      if (shouldApply()) {
-        setGitStatus(fallback);
+      if (isLatest()) {
+        setGitStatusByRoot((prev) => (
+          areGitStatusPayloadsEqual(prev[rootID], fallback) ? prev : { ...prev, [rootID]: fallback }
+        ));
+        if (shouldApply()) {
+          setGitStatus((prev) => (areGitStatusPayloadsEqual(prev, fallback) ? prev : fallback));
+        }
       }
       return fallback;
     } finally {
-      setGitStatusLoadingByRoot((prev) => ({ ...prev, [rootID]: false }));
-      if (shouldApply()) {
-        setGitStatusLoading(false);
+      if (isLatest()) {
+        setGitStatusLoadingByRoot((prev) => (prev[rootID] === false ? prev : { ...prev, [rootID]: false }));
+        if (shouldApply()) {
+          setGitStatusLoading(false);
+        }
       }
     }
   }, []);
@@ -6277,6 +6315,71 @@ export function App({ onGoHome }: AppProps) {
     [],
   );
 
+  const refreshOpenGitDiff = useCallback(
+    async (
+      rootID: string,
+      options?: { changedPaths?: string[]; onlyRootWorktree?: boolean },
+    ) => {
+      const next = await refreshGitStatus(rootID);
+      if (!next?.available) {
+        if (rootID === currentRootIdRef.current) {
+          setGitDiff(null);
+        }
+        return;
+      }
+      const changedPaths = options?.changedPaths;
+      const origin = activeGitDiffOriginRef.current;
+      // Linked-worktree diffs are fetched against repoPath; the root status
+      // cannot represent them, so the turn-end catch-all leaves them alone.
+      const rootWorktreeAllowed =
+        !options?.onlyRootWorktree ||
+        !origin ||
+        (origin.rootId === rootID && !origin.repoPath);
+      const activeDiff = gitDiffRef.current;
+      const changedDiffPath = activeDiff?.path || "";
+      // Commit and commit-range diffs are immutable snapshots; only the
+      // worktree diff of the displayed file may be refreshed in place.
+      const refreshableDiff =
+        activeDiff?.source !== "commit" && activeDiff?.source !== "commit_range";
+      if (
+        rootID !== currentRootIdRef.current ||
+        !changedDiffPath ||
+        !refreshableDiff ||
+        !rootWorktreeAllowed ||
+        (changedPaths && !changedPaths.includes(changedDiffPath))
+      ) {
+        return;
+      }
+      const target = next.items.find((item) => item.path === changedDiffPath);
+      if (!target) {
+        setGitDiff(null);
+        return;
+      }
+      const requestToken = fileOpenRequestRef.current;
+      try {
+        const diff = await fetchGitDiff(rootID, changedDiffPath, {
+          cacheSignature: buildGitDiffCacheSignature(target),
+          repoPath: origin?.repoPath || undefined,
+        });
+        if (
+          requestToken !== fileOpenRequestRef.current ||
+          currentRootIdRef.current !== rootID ||
+          gitDiffRef.current?.path !== changedDiffPath
+        ) {
+          return;
+        }
+        setGitDiff(diff);
+      } catch (err) {
+        console.error("[git.diff.refresh] failed", {
+          rootID,
+          changedPath: changedDiffPath,
+          err,
+        });
+      }
+    },
+    [refreshGitStatus],
+  );
+
   const refreshGitHistory = useCallback(async (
     rootID: string,
     options?: { force?: boolean; waitForIncremental?: boolean },
@@ -6286,36 +6389,94 @@ export function App({ onGoHome }: AppProps) {
       setGitHistoryLoading(false);
       return null;
     }
+    const requestID = (gitHistoryRequestSeqRef.current[rootID] || 0) + 1;
+    gitHistoryRequestSeqRef.current[rootID] = requestID;
+    const isLatest = () => gitHistoryRequestSeqRef.current[rootID] === requestID;
+    const readCurrentHistory = (): GitHistoryPayload | null => (
+      gitHistoryByRootRef.current[rootID] || null
+    );
+    const sliceHistoryWindow = (payload: GitHistoryPayload, count: number): GitHistoryPayload => {
+      const limit = Math.max(10, count);
+      return {
+        ...payload,
+        items: payload.items.slice(0, limit),
+        has_more: payload.items.length > limit || payload.has_more,
+      };
+    };
+    const commitHistoryState = (nextPayload: GitHistoryPayload) => {
+      if (!isLatest()) {
+        return;
+      }
+      setGitHistoryByRoot((prev) => (
+        areGitHistoryPayloadsEqual(prev[rootID], nextPayload)
+          ? prev
+          : { ...prev, [rootID]: nextPayload }
+      ));
+      if (currentRootIdRef.current === rootID) {
+        setGitHistory((prev) => (areGitHistoryPayloadsEqual(prev, nextPayload) ? prev : nextPayload));
+      }
+    };
+
+    const currentBefore = readCurrentHistory();
+    const initialVisibleCount = currentBefore?.items.length || 0;
+
     if (!options?.force) {
-      const cachedHead = getCachedGitHistoryHead(rootID);
-      if (cachedHead && cachedHead.items.length > 0) {
-        setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: cachedHead }));
-        if (currentRootIdRef.current === rootID) {
-          setGitHistory(cachedHead);
-        }
-        const newest = cachedHead.items[0]?.hash || "";
+      const cachedFull = getCachedGitHistory(rootID);
+      if (cachedFull && cachedFull.items.length > 0) {
+        const cachedWindow = sliceHistoryWindow(
+          cachedFull,
+          Math.max(10, initialVisibleCount),
+        );
+        commitHistoryState(cachedWindow);
+        const newest = cachedFull.items[0]?.hash || "";
         if (newest) {
           const refreshAfterNewest = async () => {
             try {
               const next = await fetchGitHistory(rootID, { afterCommit: newest });
-              if (next.commit_missing || (next.items || []).length > 0) {
+              if (!isLatest()) {
+                return readCurrentHistory() || cachedWindow;
+              }
+              const latestVisibleCount = readCurrentHistory()?.items.length || cachedWindow.items.length;
+              if (next.commit_missing) {
                 clearGitHistoryCache(rootID);
-                const fresh = await fetchGitHistory(rootID, { force: true });
-                setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-                if (currentRootIdRef.current === rootID) {
-                  setGitHistory(fresh);
-                }
+                const fresh = await fetchGitHistory(rootID, {
+                  force: true,
+                  limit: Math.min(100, Math.max(10, latestVisibleCount)),
+                });
+                commitHistoryState(fresh);
                 return fresh;
               }
-              const fresh = getCachedGitHistoryHead(rootID) || next;
-              setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-              if (currentRootIdRef.current === rootID) {
-                setGitHistory(fresh);
+              const removedHashes = next.removed_commits || [];
+              if (removedHashes.length > 0) {
+                const removedSet = new Set(removedHashes);
+                setGitHistoryExpandedByRoot((prev) => {
+                  const expanded = prev[rootID];
+                  if (!expanded) {
+                    return prev;
+                  }
+                  let changed = false;
+                  const nextExpanded: Record<string, boolean> = {};
+                  for (const [hash, isOpen] of Object.entries(expanded)) {
+                    if (removedSet.has(hash)) {
+                      changed = true;
+                    } else {
+                      nextExpanded[hash] = isOpen;
+                    }
+                  }
+                  return changed ? { ...prev, [rootID]: nextExpanded } : prev;
+                });
               }
+              const updatedCached = getCachedGitHistory(rootID);
+              const addedCount = (next.items || []).length;
+              const targetCount = Math.max(10, latestVisibleCount + addedCount - removedHashes.length);
+              const fresh = updatedCached
+                ? sliceHistoryWindow(updatedCached, targetCount)
+                : next;
+              commitHistoryState(fresh);
               return fresh;
             } catch (err) {
               console.error("[git.history.after] failed", { rootID, afterCommit: newest, err });
-              return cachedHead;
+              return readCurrentHistory() || cachedWindow;
             }
           };
           if (options?.waitForIncremental) {
@@ -6323,41 +6484,41 @@ export function App({ onGoHome }: AppProps) {
           }
           void refreshAfterNewest();
         }
-        return cachedHead;
+        return cachedWindow;
       }
     }
-    setGitHistoryLoadingByRoot((prev) => ({ ...prev, [rootID]: true }));
-    if (currentRootIdRef.current === rootID) {
-      setGitHistoryLoading(true);
+    const showLoadingPlaceholder = initialVisibleCount === 0;
+    if (showLoadingPlaceholder) {
+      setGitHistoryLoadingByRoot((prev) => ({ ...prev, [rootID]: true }));
+      if (currentRootIdRef.current === rootID) {
+        setGitHistoryLoading(true);
+      }
     }
     try {
-      const next = await fetchGitHistory(rootID, { force: options?.force });
+      const fetchLimit = initialVisibleCount > 10 ? Math.min(100, initialVisibleCount) : undefined;
+      const next = await fetchGitHistory(rootID, { force: options?.force, limit: fetchLimit });
+      if (!isLatest()) {
+        return readCurrentHistory() || next;
+      }
       if (next.commit_missing) {
         clearGitHistoryCache(rootID);
-        const fresh = await fetchGitHistory(rootID, { force: true });
-        setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fresh }));
-        if (currentRootIdRef.current === rootID) {
-          setGitHistory(fresh);
-        }
+        const fresh = await fetchGitHistory(rootID, { force: true, limit: fetchLimit });
+        commitHistoryState(fresh);
         return fresh;
       }
-      setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: next }));
-      if (currentRootIdRef.current === rootID) {
-        setGitHistory(next);
-      }
+      commitHistoryState(next);
       return next;
     } catch (err) {
       console.error("[git.history] failed", { rootID, err });
       const fallback = { available: false, items: [], has_more: false } as GitHistoryPayload;
-      setGitHistoryByRoot((prev) => ({ ...prev, [rootID]: fallback }));
-      if (currentRootIdRef.current === rootID) {
-        setGitHistory(fallback);
-      }
+      commitHistoryState(fallback);
       return fallback;
     } finally {
-      setGitHistoryLoadingByRoot((prev) => ({ ...prev, [rootID]: false }));
-      if (currentRootIdRef.current === rootID) {
-        setGitHistoryLoading(false);
+      if (isLatest()) {
+        setGitHistoryLoadingByRoot((prev) => (prev[rootID] === false ? prev : { ...prev, [rootID]: false }));
+        if (currentRootIdRef.current === rootID) {
+          setGitHistoryLoading(false);
+        }
       }
     }
   }, []);
@@ -6925,15 +7086,17 @@ export function App({ onGoHome }: AppProps) {
 
   const applyGitActionResult = useCallback(
     async (rootID: string, nextStatus: GitStatusPayload, options?: { refreshHistory?: boolean; clearDiff?: boolean }) => {
-      clearGitHistoryCache(rootID);
-      setGitStatusByRoot((prev) => ({ ...prev, [rootID]: nextStatus }));
+      gitStatusRequestSeqRef.current[rootID] = (gitStatusRequestSeqRef.current[rootID] || 0) + 1;
+      setGitStatusByRoot((prev) => (
+        areGitStatusPayloadsEqual(prev[rootID], nextStatus) ? prev : { ...prev, [rootID]: nextStatus }
+      ));
       if (options?.refreshHistory !== false) {
-        await refreshGitHistory(rootID, { force: true });
+        await refreshGitHistory(rootID, { waitForIncremental: true });
       }
       if (currentRootIdRef.current !== rootID) {
         return;
       }
-      setGitStatus(nextStatus);
+      setGitStatus((prev) => (areGitStatusPayloadsEqual(prev, nextStatus) ? prev : nextStatus));
       if (options?.clearDiff) {
         setGitDiff(null);
       }
@@ -12659,55 +12822,14 @@ export function App({ onGoHome }: AppProps) {
           }
         }
       } else {
-        void refreshGitStatus(rootID).then((next) => {
-          if (!next?.available) {
-            if (rootID === currentRootIdRef.current) {
-              setGitDiff(null);
-            }
-            return;
-          }
-          const activeDiff = gitDiffRef.current;
-          const changedDiffPath = activeDiff?.path || "";
-          // Commit and commit-range diffs are immutable snapshots; only the
-          // worktree diff of the displayed file may be refreshed in place.
-          const refreshableDiff =
-            activeDiff?.source !== "commit" && activeDiff?.source !== "commit_range";
-          if (
-            rootID === currentRootIdRef.current &&
-            changedDiffPath &&
-            refreshableDiff &&
-            paths.includes(changedDiffPath)
-          ) {
-            const target = next.items.find(
-              (item) => item.path === changedDiffPath,
-            );
-            if (!target) {
-              setGitDiff(null);
-              return;
-            }
-            const requestToken = fileOpenRequestRef.current;
-            void fetchGitDiff(rootID, changedDiffPath, {
-              cacheSignature: buildGitDiffCacheSignature(target),
-            })
-              .then((diff) => {
-                if (
-                  requestToken !== fileOpenRequestRef.current ||
-                  currentRootIdRef.current !== rootID ||
-                  gitDiffRef.current?.path !== changedDiffPath
-                ) {
-                  return;
-                }
-                setGitDiff(diff);
-              })
-              .catch((err) => {
-                console.error("[git.diff.refresh] failed", {
-                  rootID,
-                  changedPath: changedDiffPath,
-                  err,
-                });
-              });
-          }
-        });
+        if (rootMeta?.is_git_repo === true) {
+          // Commits pushed or created outside the app only touch .git, which
+          // fsnotify ignores; probe history alongside every file batch so the
+          // commit list's local/remote dots flip as soon as the working files
+          // settle.
+          void refreshGitHistory(rootID);
+        }
+        void refreshOpenGitDiff(rootID, { changedPaths: paths });
       }
 
       const currentDir = currentDirAPI(rootID);
@@ -13436,6 +13558,28 @@ export function App({ onGoHome }: AppProps) {
           // done again and creates an endless getSession + session-list loop.
           const replayedDone = payload?.replay === true;
           const silentDone = payload?.silent === true;
+          if (rootID && !replayedDone) {
+            // Agent edits can bypass fsnotify coverage (ignored directories,
+            // subtrees never watched, shell/tool writes) and commit/push only
+            // touch .git, so reconcile the VCS panels when a turn settles.
+            const rootMeta = managedRootByIdRef.current[rootID];
+            const rootIsSvn =
+              rootMeta?.is_svn_repo === true && rootMeta?.is_git_repo !== true;
+            if (rootIsSvn) {
+              if (rootID === currentRootIdRef.current) {
+                if (projectTreeTabRef.current === "svn") {
+                  void refreshSvnStatus(rootID);
+                }
+                const request = activeSvnDiffRequestRef.current;
+                if (request && request.rootID === rootID) {
+                  void refreshActiveSvnDiff(request);
+                }
+              }
+            } else if (rootMeta?.is_git_repo === true) {
+              void refreshGitHistory(rootID);
+              void refreshOpenGitDiff(rootID, { onlyRootWorktree: true });
+            }
+          }
           if (rootID && sessionKey) {
             const doneCacheKey = rootSessionKey(rootID, sessionKey);
             const cachedSession = sessionCacheRef.current[doneCacheKey] as any;
@@ -14233,6 +14377,8 @@ export function App({ onGoHome }: AppProps) {
     refreshTreeDir,
     refreshCurrentFileContent,
     refreshGitStatus,
+    refreshGitHistory,
+    refreshOpenGitDiff,
     refreshManagedRoots,
     refreshActiveSvnDiff,
     refreshSvnStatus,
@@ -16598,7 +16744,7 @@ export function App({ onGoHome }: AppProps) {
       );
     }
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: "14px", minWidth: 0 }}>
+      <GitScrollAnchor style={{ display: "flex", flexDirection: "column", gap: "14px", minWidth: 0 }}>
         {rootShouldRenderGitPanel ? (
           <GitStatusPanel
             rootId={root}
@@ -16706,7 +16852,7 @@ export function App({ onGoHome }: AppProps) {
             }}
           />
         ) : null}
-      </div>
+      </GitScrollAnchor>
     );
   };
   const isAllTaskTemplateFilter = taskTemplateFilter === TASK_TEMPLATE_ALL_FILTER;

@@ -191,6 +191,37 @@ func (sw *SharedFileWatcher) RecordPendingWrite(sessionKey, filePath string) {
 	}
 }
 
+// NotifyFileChanged queues a synthetic change notification for a file an agent
+// tool reports writing. fsnotify only covers directories that happen to be
+// watched (browsed, read, or reported before a write), so relying on it alone
+// leaves the Git/SVN panels stale after agent edits.
+func (sw *SharedFileWatcher) NotifyFileChanged(filePath string) {
+	if sw == nil {
+		return
+	}
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return
+	}
+	rel, err := sw.root.NormalizePath(filePath)
+	if err != nil {
+		return
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "" || rel == "." || rel == ".mindfs" || strings.HasPrefix(rel, ".mindfs/") {
+		return
+	}
+	if parent := parentDir(rel); parent != "" && parent != "." {
+		sw.enqueueWatchDir(parent)
+	}
+	sw.queueFileChangeBatch(FileChangeEvent{
+		RootID: sw.root.ID,
+		Path:   rel,
+		Op:     "WRITE",
+		IsDir:  false,
+	})
+}
+
 func (sw *SharedFileWatcher) RecordSessionFile(sessionKey, filePath string) {
 	if sw.sessionStore == nil || sessionKey == "" || filePath == "" {
 		return

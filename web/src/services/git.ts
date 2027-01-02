@@ -57,6 +57,8 @@ export type GitHistoryPayload = {
   has_more: boolean;
   commit_missing?: boolean;
   remote_head?: string;
+  head_commit?: string;
+  removed_commits?: string[];
 };
 
 export type GitCommitFilesPayload = {
@@ -117,6 +119,7 @@ export async function fetchGitStatusByPath(path: string): Promise<GitStatusPaylo
 }
 
 const DEFAULT_HISTORY_LIMIT = 10;
+const DEFAULT_HISTORY_DELTA_LIMIT = 50;
 const HISTORY_LIST_STORAGE_PREFIX = "mindfs.git.history.list:";
 const COMMIT_FILES_STORAGE_PREFIX = "mindfs.git.history.files.v2:";
 const COMMIT_DIFF_STORAGE_PREFIX = "mindfs.git.history.diff.v3:";
@@ -216,7 +219,153 @@ function normalizeGitHistoryPayload(payload: any): GitHistoryPayload {
     has_more: payload?.has_more === true,
     commit_missing: payload?.commit_missing === true,
     remote_head: typeof payload?.remote_head === "string" ? payload.remote_head : undefined,
+    head_commit: typeof payload?.head_commit === "string" ? payload.head_commit : undefined,
+    removed_commits: Array.isArray(payload?.removed_commits)
+      ? payload.removed_commits.filter((hash: unknown): hash is string => typeof hash === "string" && hash.length > 0)
+      : undefined,
   };
+}
+
+export function areGitStatusPayloadsEqual(
+  left: GitStatusPayload | null | undefined,
+  right: GitStatusPayload | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (
+    left.available !== right.available ||
+    (left.branch || "") !== (right.branch || "") ||
+    left.dirty_count !== right.dirty_count ||
+    left.items.length !== right.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < left.items.length; i += 1) {
+    const a = left.items[i];
+    const b = right.items[i];
+    if (
+      a.path !== b.path ||
+      (a.display_path || "") !== (b.display_path || "") ||
+      (a.old_path || "") !== (b.old_path || "") ||
+      a.status !== b.status ||
+      (a.staged === true) !== (b.staged === true) ||
+      a.additions !== b.additions ||
+      a.deletions !== b.deletions ||
+      (a.is_dir === true) !== (b.is_dir === true) ||
+      (a.mtime || 0) !== (b.mtime || 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areGitHistoryPayloadsEqual(
+  left: GitHistoryPayload | null | undefined,
+  right: GitHistoryPayload | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (
+    left.available !== right.available ||
+    left.has_more !== right.has_more ||
+    (left.remote_head || "") !== (right.remote_head || "") ||
+    left.items.length !== right.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < left.items.length; i += 1) {
+    const a = left.items[i];
+    const b = right.items[i];
+    if (
+      a.hash !== b.hash ||
+      a.message !== b.message ||
+      a.commit_time !== b.commit_time ||
+      (a.remote === true) !== (b.remote === true)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function purgeRemovedCommitCaches(rootId: string, hashes: string[]): void {
+  if (!hashes.length) return;
+  const prefix = `${rootId}:`;
+  for (const hash of hashes) {
+    const fileKey = `${prefix}${hash}`;
+    gitCommitFilesCache.delete(fileKey);
+    gitCommitFilesInflight.delete(fileKey);
+    if (canUseStorage()) {
+      window.localStorage.removeItem(commitFilesStorageKey(rootId, hash));
+    }
+    const diffPrefix = `${prefix}${hash}:`;
+    for (const key of Array.from(gitCommitDiffCache.keys())) {
+      if (key.startsWith(diffPrefix)) {
+        gitCommitDiffCache.delete(key);
+      }
+    }
+    for (const key of Array.from(gitCommitDiffInflight.keys())) {
+      if (key.startsWith(diffPrefix)) {
+        gitCommitDiffInflight.delete(key);
+      }
+    }
+    removeStorageByPrefix(
+      `${COMMIT_DIFF_STORAGE_PREFIX}${encodeURIComponent(rootId)}:${encodeURIComponent(hash)}:`,
+    );
+  }
+}
+
+function applyGitHistoryDelta(
+  existing: GitHistoryCacheEntry,
+  delta: GitHistoryPayload,
+): { entry: GitHistoryCacheEntry; changed: boolean; valid: boolean } {
+  const removedHashes = delta.removed_commits || [];
+  const removedSet = new Set(removedHashes);
+  const addedItems = delta.items || [];
+  const addedHashes = new Set(addedItems.map((item) => item.hash));
+
+  const remaining = removedSet.size > 0
+    ? existing.items.filter((item) => !removedSet.has(item.hash))
+    : existing.items.slice();
+  const merged = addedItems.length > 0
+    ? [...addedItems, ...remaining.filter((item) => !addedHashes.has(item.hash))]
+    : remaining;
+
+  const remoteHead = delta.remote_head || existing.remoteHead;
+  const nextItems = applyRemoteHead(merged, remoteHead);
+
+  if (typeof delta.head_commit === "string") {
+    const expectedHead = delta.head_commit;
+    if (expectedHead === "") {
+      if (nextItems.length !== 0) {
+        return { entry: existing, changed: false, valid: false };
+      }
+    } else if (nextItems.length === 0 || nextItems[0].hash !== expectedHead) {
+      return { entry: existing, changed: false, valid: false };
+    }
+  }
+
+  const nextEntry: GitHistoryCacheEntry = {
+    items: nextItems,
+    hasMore: existing.hasMore,
+    remoteHead,
+  };
+  const changed = !areGitHistoryPayloadsEqual(
+    {
+      available: true,
+      items: existing.items,
+      has_more: existing.hasMore,
+      remote_head: existing.remoteHead,
+    },
+    {
+      available: true,
+      items: nextEntry.items,
+      has_more: nextEntry.hasMore,
+      remote_head: nextEntry.remoteHead,
+    },
+  );
+  return { entry: nextEntry, changed, valid: true };
 }
 
 function applyRemoteHead(items: GitHistoryItem[], remoteHead?: string): GitHistoryItem[] {
@@ -302,9 +451,9 @@ export async function fetchGitHistory(
   rootId: string,
   options?: { beforeCommit?: string; afterCommit?: string; limit?: number; force?: boolean },
 ): Promise<GitHistoryPayload> {
-  const limit = options?.limit || DEFAULT_HISTORY_LIMIT;
   const beforeCommit = options?.beforeCommit || "";
   const afterCommit = options?.afterCommit || "";
+  const limit = options?.limit || (afterCommit ? DEFAULT_HISTORY_DELTA_LIMIT : DEFAULT_HISTORY_LIMIT);
   const cached = getHistoryCacheEntry(rootId);
   if (!options?.force && !beforeCommit && !afterCommit && cached) {
     return {
@@ -364,9 +513,27 @@ export async function fetchGitHistory(
         remoteHead,
       });
     } else if (afterCommit) {
-      // afterCommit is a change probe. A reset/rebase can leave afterCommit as an
-      // existing object that is no longer in the current HEAD history, so blindly
-      // prepending new commits to the cached list can show stale commits.
+      // afterCommit returns both newly added commits (afterCommit..HEAD) and
+      // rolled-back/rewritten commits (HEAD..afterCommit) along with head_commit
+      // and remote_head. Apply the incremental/decremental delta in place so
+      // loaded older history and scroll position stay intact.
+      if (existing) {
+        const applied = applyGitHistoryDelta(existing, normalized);
+        if (!applied.valid) {
+          clearGitHistoryCache(rootId);
+          return {
+            ...normalized,
+            commit_missing: true,
+            items: [],
+          };
+        }
+        if (applied.changed) {
+          setHistoryCacheEntry(rootId, applied.entry);
+        }
+        if (normalized.removed_commits && normalized.removed_commits.length > 0) {
+          purgeRemovedCommitCaches(rootId, normalized.removed_commits);
+        }
+      }
     }
     return {
       ...normalized,

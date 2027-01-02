@@ -276,6 +276,85 @@ func TestListCommitFilesAndDiffForMergeAndRootCommits(t *testing.T) {
 	}
 }
 
+func TestListHistoryAfterCommitSupportsIncrementalAndDecrementalSync(t *testing.T) {
+	root := initTestRepo(t)
+	commitFile := func(name, content, msg string) string {
+		writeTestFile(t, root, name, content)
+		runTestGit(t, root, "add", name)
+		runTestGit(t, root, "commit", "-m", msg)
+		return strings.TrimSpace(runTestGit(t, root, "rev-parse", "HEAD"))
+	}
+
+	c1 := commitFile("a.txt", "1\n", "commit 1")
+	c2 := commitFile("a.txt", "2\n", "commit 2")
+	c3 := commitFile("a.txt", "3\n", "commit 3")
+
+	// 1. No-op when HEAD == afterCommit.
+	noop, err := ListHistory(context.Background(), root, 10, "", c3)
+	if err != nil {
+		t.Fatalf("ListHistory(noop): %v", err)
+	}
+	if noop.CommitMissing || noop.HeadCommit != c3 || len(noop.Items) != 0 || len(noop.RemovedCommits) != 0 {
+		t.Fatalf("noop = %+v, want head=%s empty delta", noop, c3)
+	}
+
+	// 2. Incremental addition: c3 -> c4 -> c5.
+	c4 := commitFile("a.txt", "4\n", "commit 4")
+	c5 := commitFile("a.txt", "5\n", "commit 5")
+	added, err := ListHistory(context.Background(), root, 10, "", c3)
+	if err != nil {
+		t.Fatalf("ListHistory(added): %v", err)
+	}
+	if added.CommitMissing || added.HeadCommit != c5 || len(added.RemovedCommits) != 0 {
+		t.Fatalf("added = %+v, want head=%s no removed", added, c5)
+	}
+	if len(added.Items) != 2 || added.Items[0].Hash != c5 || added.Items[1].Hash != c4 {
+		t.Fatalf("added items = %+v, want [%s, %s]", added.Items, c5, c4)
+	}
+
+	// 3. Decremental rollback: git reset --hard c2 (c5/c4/c3 still exist as dangling objects).
+	runTestGit(t, root, "reset", "--hard", c2)
+	rolledBack, err := ListHistory(context.Background(), root, 10, "", c5)
+	if err != nil {
+		t.Fatalf("ListHistory(rollback): %v", err)
+	}
+	if rolledBack.CommitMissing || rolledBack.HeadCommit != c2 || len(rolledBack.Items) != 0 {
+		t.Fatalf("rolledBack = %+v, want head=%s no added", rolledBack, c2)
+	}
+	if len(rolledBack.RemovedCommits) != 3 || rolledBack.RemovedCommits[0] != c5 || rolledBack.RemovedCommits[1] != c4 || rolledBack.RemovedCommits[2] != c3 {
+		t.Fatalf("removed = %v, want [%s %s %s]", rolledBack.RemovedCommits, c5, c4, c3)
+	}
+
+	// 4. Amend (simultaneous add + remove): c2 -> c2'.
+	writeTestFile(t, root, "a.txt", "2-amended\n")
+	runTestGit(t, root, "add", "a.txt")
+	runTestGit(t, root, "commit", "--amend", "-m", "commit 2 amended")
+	c2Amended := strings.TrimSpace(runTestGit(t, root, "rev-parse", "HEAD"))
+	amended, err := ListHistory(context.Background(), root, 10, "", c2)
+	if err != nil {
+		t.Fatalf("ListHistory(amend): %v", err)
+	}
+	if amended.CommitMissing || amended.HeadCommit != c2Amended {
+		t.Fatalf("amended = %+v, want head=%s", amended, c2Amended)
+	}
+	if len(amended.Items) != 1 || amended.Items[0].Hash != c2Amended {
+		t.Fatalf("amended items = %+v, want [%s]", amended.Items, c2Amended)
+	}
+	if len(amended.RemovedCommits) != 1 || amended.RemovedCommits[0] != c2 {
+		t.Fatalf("amended removed = %v, want [%s]", amended.RemovedCommits, c2)
+	}
+
+	// 5. Overflow (> limit) falls back to CommitMissing=true.
+	runTestGit(t, root, "reset", "--hard", c1)
+	overflow, err := ListHistory(context.Background(), root, 2, "", c5)
+	if err != nil {
+		t.Fatalf("ListHistory(overflow): %v", err)
+	}
+	if !overflow.CommitMissing || overflow.HeadCommit != c1 {
+		t.Fatalf("overflow = %+v, want CommitMissing=true head=%s", overflow, c1)
+	}
+}
+
 func initTestRepo(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {

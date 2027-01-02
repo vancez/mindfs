@@ -560,6 +560,40 @@ func TestSharedFileWatcherWatchesOnlyRequestedDirectory(t *testing.T) {
 	assertWatched(filepath.Join(rootDir, "a", "b", "c"), false)
 }
 
+func TestSharedFileWatcherNotifyFileChangedEmitsBatch(t *testing.T) {
+	rootDir := t.TempDir()
+	root := NewRootInfo("mindfs", "mindfs", rootDir)
+	watcher, err := NewSharedFileWatcher(root, nil)
+	if err != nil {
+		t.Fatalf("NewSharedFileWatcher returned error: %v", err)
+	}
+	defer watcher.Close()
+
+	var batches []FileChangeBatchEvent
+	watcher.SetOnFileChangeBatch(func(batch FileChangeBatchEvent) {
+		batches = append(batches, batch)
+	})
+	// Paths under ignored directories and absolute paths must still notify,
+	// because agent edits there never produce fsnotify events.
+	watcher.NotifyFileChanged("dist/app.js")
+	watcher.NotifyFileChanged(filepath.Join(rootDir, "src", "main.go"))
+	watcher.NotifyFileChanged(".mindfs/session.json")
+	watcher.flushFileChangeBatch(0)
+
+	if len(batches) != 1 {
+		t.Fatalf("batches = %d, want 1", len(batches))
+	}
+	want := []string{"dist/app.js", "src/main.go"}
+	if len(batches[0].Paths) != len(want) {
+		t.Fatalf("batch paths = %v, want %v", batches[0].Paths, want)
+	}
+	for i, path := range want {
+		if batches[0].Paths[i] != path {
+			t.Fatalf("batch paths = %v, want %v", batches[0].Paths, want)
+		}
+	}
+}
+
 func TestSharedFileWatcherConcurrentWatchDirAndEvents(t *testing.T) {
 	rootDir := t.TempDir()
 	root := NewRootInfo("mindfs", "mindfs", rootDir)

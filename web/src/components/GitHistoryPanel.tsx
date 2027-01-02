@@ -59,6 +59,100 @@ function formatCommitTime(value: string, justNow: string): string {
   return `${date.getFullYear() % 100}/${date.getMonth() + 1}`;
 }
 
+type GitScrollAnchorProps = {
+  children: React.ReactNode;
+  style?: React.CSSProperties;
+};
+
+type GitScrollSnapshot = {
+  scroller: HTMLElement;
+  hash: string;
+  offsetTop: number;
+};
+
+function findScrollableAncestor(element: HTMLElement | null): HTMLElement | null {
+  let node = element?.parentElement || null;
+  while (node) {
+    const style = window.getComputedStyle(node);
+    const overflowY = style.overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+      node.scrollHeight > node.clientHeight + 1
+    ) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
+export class GitScrollAnchor extends React.Component<GitScrollAnchorProps> {
+  private containerRef = React.createRef<HTMLDivElement>();
+
+  getSnapshotBeforeUpdate(): GitScrollSnapshot | null {
+    const container = this.containerRef.current;
+    if (!container || typeof window === "undefined") {
+      return null;
+    }
+    const scroller = findScrollableAncestor(container);
+    if (!scroller || scroller.scrollTop <= 0) {
+      return null;
+    }
+    const scrollerRect = scroller.getBoundingClientRect();
+    const rows = container.querySelectorAll<HTMLElement>("[data-git-history-commit]");
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > scrollerRect.top + 1 && rect.top < scrollerRect.bottom) {
+        const hash = row.dataset.gitHistoryCommit || "";
+        if (hash) {
+          return {
+            scroller,
+            hash,
+            offsetTop: rect.top - scrollerRect.top,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  componentDidUpdate(_prevProps: GitScrollAnchorProps, _prevState: unknown, snapshot: GitScrollSnapshot | null): void {
+    if (!snapshot) {
+      return;
+    }
+    const container = this.containerRef.current;
+    if (!container || !snapshot.scroller.isConnected) {
+      return;
+    }
+    const rows = container.querySelectorAll<HTMLElement>("[data-git-history-commit]");
+    let matched: HTMLElement | null = null;
+    for (let i = 0; i < rows.length; i += 1) {
+      if (rows[i].dataset.gitHistoryCommit === snapshot.hash) {
+        matched = rows[i];
+        break;
+      }
+    }
+    if (!matched) {
+      return;
+    }
+    const scrollerRect = snapshot.scroller.getBoundingClientRect();
+    const nextOffsetTop = matched.getBoundingClientRect().top - scrollerRect.top;
+    const delta = nextOffsetTop - snapshot.offsetTop;
+    if (Math.abs(delta) > 0.5) {
+      snapshot.scroller.scrollTop += delta;
+    }
+  }
+
+  render() {
+    return (
+      <div ref={this.containerRef} style={this.props.style}>
+        {this.props.children}
+      </div>
+    );
+  }
+}
+
 export function GitHistoryPanel({
   rootId,
   items,
@@ -114,7 +208,7 @@ export function GitHistoryPanel({
 
   return (
     <section style={{ padding: 0, flexShrink: 0, minWidth: 0 }}>
-      {loading ? (
+      {loading && items.length === 0 ? (
         <div style={{ fontSize: "12px", color: "var(--text-secondary)", padding: "6px 10px 6px 14px" }}>{t("git.historyLoading")}</div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "2px", paddingLeft: compact ? 0 : "4px", minWidth: 0 }}>
@@ -123,7 +217,11 @@ export function GitHistoryPanel({
             const files = filesByCommit[commit.hash] || [];
             const dotColor = commit.remote === true ? "#7c3aed" : "#2563eb";
             return (
-              <div key={commit.hash} style={{ display: "grid", gridTemplateColumns: "8px minmax(0, 1fr)", columnGap: "2px", position: "relative" }}>
+              <div
+                key={commit.hash}
+                data-git-history-commit={commit.hash}
+                style={{ display: "grid", gridTemplateColumns: "8px minmax(0, 1fr)", columnGap: "2px", position: "relative" }}
+              >
                 {index < items.length - 1 || hasMore ? (
                   <span
                     aria-hidden="true"
