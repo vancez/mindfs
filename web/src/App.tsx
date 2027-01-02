@@ -63,6 +63,7 @@ import {
   setCachedSessionRelatedFiles,
   syncSession,
   truncateSessionHistory,
+  updateCachedSessionToolCall,
   type MultiRootSessionGroup,
   type SyncSessionResult,
   type BackgroundTask,
@@ -5335,10 +5336,76 @@ export function App({ onGoHome }: AppProps) {
       const now = new Date().toISOString();
       const cacheKey = rootSessionKey(rootID, sessionKey);
       const mergeToolCall = mergeToolCallForSession;
+      const callId =
+        toolCall.callId || toolCall.toolCallId || toolCall.tool_call_id || "";
+      const cached = sessionCacheRef.current[cacheKey];
+      const base =
+        cached ||
+        ({
+          key: sessionKey,
+          type: "chat",
+          agent: "",
+          name: "",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          exchanges: [],
+        } as any);
+      const prevExchanges = ((base as any).exchanges || []) as Exchange[];
+      const hasInExchanges = Boolean(
+        callId &&
+          prevExchanges.some(
+            (ex) =>
+              ex?.role === "tool" &&
+              (ex?.toolCall?.callId === callId ||
+                ex?.toolCall?.toolCallId === callId ||
+                ex?.toolCall?.tool_call_id === callId),
+          ),
+      );
+      if (callId && !hasInExchanges) {
+        const auxMap =
+          (base as any)?.exchange_aux && typeof (base as any).exchange_aux === "object"
+            ? ((base as any).exchange_aux as Record<string, any>)
+            : null;
+        if (auxMap) {
+          let auxChanged = false;
+          const updatedAux: Record<string, any> = {};
+          for (const [seq, items] of Object.entries(auxMap)) {
+            if (!Array.isArray(items)) {
+              updatedAux[seq] = items;
+              continue;
+            }
+            let seqChanged = false;
+            const nextItems = items.map((aux: any) => {
+              const tc = aux?.toolcall;
+              if (!tc) return aux;
+              const tcId = tc.callId || tc.toolCallId || tc.tool_call_id || "";
+              if (tcId !== callId) return aux;
+              seqChanged = true;
+              return { ...aux, toolcall: mergeToolCall(tc, toolCall) };
+            });
+            if (seqChanged) {
+              auxChanged = true;
+              updatedAux[seq] = nextItems;
+            } else {
+              updatedAux[seq] = items;
+            }
+          }
+          if (auxChanged) {
+            sessionCacheRef.current[cacheKey] = {
+              ...(base as any),
+              exchange_aux: updatedAux,
+              updated_at: now,
+            } as Session;
+            bumpCacheVersion();
+            void updateCachedSessionToolCall(rootID, sessionKey, callId, (existing) =>
+              mergeToolCall(existing, toolCall),
+            );
+            return;
+          }
+        }
+      }
       const updateList = (prevList: Exchange[]) => {
         const list = [...(prevList || [])];
-        const callId =
-          toolCall.callId || toolCall.toolCallId || toolCall.tool_call_id || "";
         const incomingStart = positiveTimingMs(toolCall.startedAt);
         const shouldFreezeThought =
           !update || isTerminalToolStatus(toolCall.status);
@@ -5377,25 +5444,11 @@ export function App({ onGoHome }: AppProps) {
         list.push({ role: "tool", content: "", timestamp: now, toolCall: nextToolCall });
         return list;
       };
-      const cached = sessionCacheRef.current[cacheKey];
-      const base =
-        cached ||
-        ({
-          key: sessionKey,
-          type: "chat",
-          agent: "",
-          name: "",
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          exchanges: [],
-        } as any);
-      const nextList = updateList(
-        ((base as any).exchanges || []) as Exchange[],
-      );
+      const nextList = updateList(prevExchanges);
       sessionCacheRef.current[cacheKey] = {
         ...(base as any),
         exchanges: nextList,
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       } as Session;
       bumpCacheVersion();
     },
@@ -9215,6 +9268,9 @@ export function App({ onGoHome }: AppProps) {
           setDrawerSessionForRoot(rootID, next as Session);
         }
       }
+      void updateCachedSessionToolCall(rootID, sessionKey, callId, (existing) =>
+        mergeToolCallForSession(existing, toolCall),
+      );
     },
     [rootSessionKey, bumpCacheVersion, setDrawerSessionForRoot],
   );

@@ -1054,6 +1054,12 @@ func (s *AppContext) BroadcastSessionUserMessageAt(rootID, sessionKey, sessionTy
 }
 
 func (s *AppContext) BroadcastSessionUpdate(rootID, sessionKey string, update agenttypes.Event) {
+	if update.Silent && update.Type == agenttypes.EventTypeToolUpdate {
+		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+			s.BroadcastSessionToolCallUpdated(rootID, sessionKey, toolCall)
+			return
+		}
+	}
 	event := updateToEvent(update)
 	if event == nil {
 		return

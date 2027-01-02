@@ -1418,3 +1418,115 @@ func TestOutOfTurnSilentContextUpdatePreservesBreakdownOnPostReplyIncrement(t *t
 		t.Fatalf("forwarded silent ContextUpdate lost Breakdown: %#v", gotCW)
 	}
 }
+
+func TestFoldPersistedToolUpdateReturnsDerivedDurationInSilentEvent(t *testing.T) {
+	ctx := context.Background()
+	root := rootfs.NewRootInfo("root", "root", t.TempDir())
+	manager := session.NewManager(root)
+	created, err := manager.Create(ctx, session.CreateInput{
+		Type:  session.TypeChat,
+		Agent: "antigravity",
+		Name:  "bg-duration",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "user", "提交推送", "antigravity", "gemini-4-neon", "", ""); err != nil {
+		t.Fatalf("add user: %v", err)
+	}
+	if err := manager.AddExchangeForAgent(ctx, created, "agent", "已提交，正在推送。", "antigravity", "gemini-4-neon", "", ""); err != nil {
+		t.Fatalf("add agent: %v", err)
+	}
+	startedAt := time.Now().Add(-15 * time.Second).UnixMilli()
+	if err := manager.AddExchangeAux(ctx, created.Key, session.ExchangeAux{
+		Seq:  2,
+		Line: 0,
+		ToolCall: &agenttypes.ToolCall{
+			CallID:    "call-bg-dur-1",
+			Title:     "Stage, commit, and push hardening changes",
+			Status:    "running",
+			Kind:      agenttypes.ToolKindExecute,
+			RawType:   "run_command",
+			StartedAt: startedAt,
+		},
+	}); err != nil {
+		t.Fatalf("seed aux: %v", err)
+	}
+
+	// Simulate an active follow-up turn receiving the background command's completion
+	// without native DurationMs: foldPersistedToolUpdate must return the merged
+	// ToolCall carrying both preserved StartedAt and derived DurationMs.
+	merged, folded := foldPersistedToolUpdate(ctx, manager, created.Key, agenttypes.ToolCall{
+		CallID:  "call-bg-dur-1",
+		Title:   "Stage, commit, and push hardening changes",
+		Status:  "completed",
+		Kind:    agenttypes.ToolKindExecute,
+		RawType: "run_command",
+	})
+	if !folded {
+		t.Fatal("foldPersistedToolUpdate = false, want true")
+	}
+	if merged.StartedAt != startedAt {
+		t.Fatalf("merged.StartedAt = %d, want %d", merged.StartedAt, startedAt)
+	}
+	if merged.DurationMs < 10_000 {
+		t.Fatalf("merged.DurationMs = %d, want >= 10000ms derived from StartedAt", merged.DurationMs)
+	}
+
+	// Also verify the idle observer path forwards the merged StartedAt & DurationMs.
+	startedAt2 := time.Now().Add(-12 * time.Second).UnixMilli()
+	if err := manager.AddExchangeAux(ctx, created.Key, session.ExchangeAux{
+		Seq:  2,
+		Line: 0,
+		ToolCall: &agenttypes.ToolCall{
+			CallID:    "call-bg-dur-2",
+			Title:     "go test ./...",
+			Status:    "running",
+			Kind:      agenttypes.ToolKindExecute,
+			RawType:   "run_command",
+			StartedAt: startedAt2,
+		},
+	}); err != nil {
+		t.Fatalf("seed second aux: %v", err)
+	}
+	runtimeSess := &fakeUsecaseAgentSession{id: "agy-bg-dur"}
+	svc := &Service{Registry: uploadTestRegistry{root: root}}
+	var streamed []agenttypes.Event
+	obs := svc.attachOutOfTurnObserver(outOfTurnConfig{
+		RootID:         root.ID,
+		SessionKey:     created.Key,
+		Agent:          "antigravity",
+		RootAbs:        root.RootPath,
+		ManagedRootAbs: root.RootPath,
+		Root:           root,
+		Manager:        manager,
+		Runtime:        runtimeSess,
+		OnUpdate: func(ev agenttypes.Event) {
+			streamed = append(streamed, ev)
+		},
+	})
+	defer deactivateOutOfTurnObserver(ctx, created.Key)
+	obs.Start()
+
+	runtimeSess.onUpdate(agenttypes.Event{
+		Type: agenttypes.EventTypeToolCall,
+		Data: agenttypes.ToolCall{
+			CallID:  "call-bg-dur-2",
+			Title:   "go test ./...",
+			Status:  "completed",
+			Kind:    agenttypes.ToolKindExecute,
+			RawType: "run_command",
+		},
+	})
+
+	if len(streamed) != 1 || !streamed[0].Silent || streamed[0].Type != agenttypes.EventTypeToolUpdate {
+		t.Fatalf("streamed = %#v, want 1 silent EventTypeToolUpdate", streamed)
+	}
+	gotTool, ok := streamed[0].Data.(agenttypes.ToolCall)
+	if !ok {
+		t.Fatalf("streamed[0].Data = %T, want agenttypes.ToolCall", streamed[0].Data)
+	}
+	if gotTool.StartedAt != startedAt2 || gotTool.DurationMs < 8_000 {
+		t.Fatalf("forwarded silent tool call = %+v, want StartedAt=%d and derived DurationMs>=8000", gotTool, startedAt2)
+	}
+}

@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,8 @@ import (
 	"mindfs/server/internal/fs"
 	"mindfs/server/internal/kanban"
 	"mindfs/server/internal/session"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestNextSessionWorktreeNameUsesDateAndNextSequence(t *testing.T) {
@@ -320,5 +325,78 @@ func TestKanbanTaskStoreMissingRootDoesNotDeadlock(t *testing.T) {
 
 	if roots := registry.List(); len(roots) != 0 {
 		t.Fatalf("registry still has %d roots, want 0", len(roots))
+	}
+}
+
+func TestBroadcastSessionUpdateRoutesSilentToolUpdateOutOfBand(t *testing.T) {
+	app := &AppContext{}
+	hub := app.GetSessionStreamHub()
+
+	registered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		hub.RegisterClient("client-1", conn)
+		hub.BindSessionClient("sess-1", "client-1")
+		defer hub.UnregisterClient("client-1", conn)
+		close(registered)
+		<-release
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer func() {
+		close(release)
+		_ = clientConn.Close()
+	}()
+	<-registered
+
+	// Simulate an active turn forwarding a folded background command completion
+	// from an earlier turn via BroadcastSessionUpdate.
+	app.BroadcastSessionUpdate("root-1", "sess-1", agenttypes.Event{
+		Type:   agenttypes.EventTypeToolUpdate,
+		Silent: true,
+		Data: agenttypes.ToolCall{
+			CallID:     "call-bg-1",
+			Title:      "Stage, commit, and push hardening changes",
+			Status:     "completed",
+			Kind:       agenttypes.ToolKindExecute,
+			StartedAt:  1700000000000,
+			DurationMs: 34615,
+		},
+	})
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := clientConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read ws message: %v", err)
+	}
+	var msg struct {
+		Type    string `json:"type"`
+		Payload struct {
+			RootID     string              `json:"root_id"`
+			SessionKey string              `json:"session_key"`
+			ToolCall   agenttypes.ToolCall `json:"tool_call"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal ws message: %v", err)
+	}
+	if msg.Type != "session.tool_call.updated" {
+		t.Fatalf("ws type = %q, want session.tool_call.updated (raw=%s)", msg.Type, string(raw))
+	}
+	if msg.Payload.ToolCall.CallID != "call-bg-1" || msg.Payload.ToolCall.DurationMs != 34615 || msg.Payload.ToolCall.StartedAt != 1700000000000 {
+		t.Fatalf("tool_call = %+v, want call-bg-1 with durationMs=34615 and startedAt=1700000000000", msg.Payload.ToolCall)
+	}
+	if hub.SessionPending("sess-1") {
+		t.Fatal("silent tool update must not mark session pending or append to stream buffer")
 	}
 }

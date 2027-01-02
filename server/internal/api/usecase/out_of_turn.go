@@ -383,7 +383,8 @@ func (o *outOfTurnObserver) applySilentContextUpdate(update agenttypes.Event) {
 // clients without opening an out-of-turn run. Returns false when no persisted
 // call matches, so genuine out-of-turn tool updates still start a turn.
 func (o *outOfTurnObserver) applySilentToolUpdate(update agenttypes.Event) bool {
-	if !o.foldToolUpdateIntoPersistedAux(update) {
+	merged, folded := o.foldToolUpdateIntoPersistedAux(update)
+	if !folded {
 		return false
 	}
 	if o.cfg.Watcher != nil {
@@ -392,6 +393,7 @@ func (o *outOfTurnObserver) applySilentToolUpdate(update agenttypes.Event) bool 
 	if o.cfg.OnUpdate != nil {
 		silent := update
 		silent.Type = agenttypes.EventTypeToolUpdate
+		silent.Data = merged
 		silent.Silent = true
 		o.cfg.OnUpdate(compactAgentUpdate(silent))
 	}
@@ -401,32 +403,39 @@ func (o *outOfTurnObserver) applySilentToolUpdate(update agenttypes.Event) bool 
 // foldToolUpdateIntoPersistedAux applies a tool update that belongs to a card
 // persisted by an earlier turn (for example a completed subagent or background
 // command) to its existing aux entry, so a continuation turn updates the
-// original card instead of rendering a duplicate block. Returns false when no
-// persisted call matches.
-func (o *outOfTurnObserver) foldToolUpdateIntoPersistedAux(update agenttypes.Event) bool {
+// original card instead of rendering a duplicate block. Returns the merged
+// tool call (including derived duration/timing) and true when a persisted call
+// matched.
+func (o *outOfTurnObserver) foldToolUpdateIntoPersistedAux(update agenttypes.Event) (agenttypes.ToolCall, bool) {
 	if o.cfg.Manager == nil {
-		return false
+		return agenttypes.ToolCall{}, false
 	}
 	toolCall, ok := update.Data.(agenttypes.ToolCall)
 	if !ok || strings.TrimSpace(toolCall.CallID) == "" {
-		return false
+		return agenttypes.ToolCall{}, false
 	}
 	return foldPersistedToolUpdate(context.Background(), o.cfg.Manager, o.cfg.SessionKey, toolCall)
 }
 
 // foldPersistedToolUpdate applies a tool state update onto an existing
-// persisted aux card for callID. Returns false when the call has no persisted
-// aux entry yet, so callers can append it as a new card instead.
-func foldPersistedToolUpdate(ctx context.Context, manager *session.Manager, sessionKey string, toolCall agenttypes.ToolCall) bool {
+// persisted aux card for callID and returns the merged tool call. Returns
+// false when the call has no persisted aux entry yet, so callers can append
+// it as a new card instead.
+func foldPersistedToolUpdate(ctx context.Context, manager *session.Manager, sessionKey string, toolCall agenttypes.ToolCall) (agenttypes.ToolCall, bool) {
 	if manager == nil || strings.TrimSpace(toolCall.CallID) == "" {
-		return false
+		return agenttypes.ToolCall{}, false
 	}
+	var merged agenttypes.ToolCall
 	found := false
 	err := manager.UpdateExchangeAuxToolCall(ctx, sessionKey, toolCall.CallID, func(existing *agenttypes.ToolCall) {
 		found = true
 		mergeSilentToolCallUpdate(existing, toolCall)
+		merged = *existing
 	})
-	return err == nil && found
+	if err != nil || !found {
+		return agenttypes.ToolCall{}, false
+	}
+	return merged, true
 }
 
 // mergeSilentToolCallUpdate applies a settled tool call state onto the
@@ -643,7 +652,10 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			run.mu.Unlock()
 			toolCallSeenBefore = seen
 			if callID != "" && !seen {
-				foldedToolUpdate = o.foldToolUpdateIntoPersistedAux(update)
+				if merged, ok := o.foldToolUpdateIntoPersistedAux(update); ok {
+					foldedToolUpdate = true
+					update.Data = merged
+				}
 			}
 		}
 	}

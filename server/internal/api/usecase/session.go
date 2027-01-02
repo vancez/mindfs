@@ -2920,7 +2920,10 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					turnAuxMu.Unlock()
 					toolCallSeenBefore = seen
 					if callID != "" && !seen {
-						foldedToolUpdate = foldPersistedToolUpdate(context.Background(), manager, current.Key, toolCall)
+						if merged, ok := foldPersistedToolUpdate(context.Background(), manager, current.Key, toolCall); ok {
+							foldedToolUpdate = true
+							update.Data = merged
+						}
 					}
 				}
 			}

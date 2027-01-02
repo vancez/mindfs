@@ -4437,10 +4437,10 @@ func TestFoldPersistedToolUpdateUpdatesExistingAuxCard(t *testing.T) {
 		Kind:    agenttypes.ToolKindExecute,
 		RawType: "run_command",
 	}
-	if !foldPersistedToolUpdate(ctx, manager, created.Key, updated) {
-		t.Fatal("expected persisted card to be folded")
+	if merged, ok := foldPersistedToolUpdate(ctx, manager, created.Key, updated); !ok || merged.Status != "cancelled" || merged.Title != "Start-Sleep -Seconds 60" {
+		t.Fatalf("expected persisted card to be folded, got ok=%v merged=%#v", ok, merged)
 	}
-	if foldPersistedToolUpdate(ctx, manager, created.Key, agenttypes.ToolCall{CallID: "call-unknown", Status: "complete"}) {
+	if _, ok := foldPersistedToolUpdate(ctx, manager, created.Key, agenttypes.ToolCall{CallID: "call-unknown", Status: "complete"}); ok {
 		t.Fatal("unknown call id must not report folded")
 	}
 	auxBySeq, err := manager.GetExchangeAux(ctx, created.Key, 0)

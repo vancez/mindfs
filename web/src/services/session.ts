@@ -2313,10 +2313,9 @@ type CachedSessionListRecord<T> = {
 const SESSION_CACHE_DB = "mindfs-session-cache";
 const SESSION_CACHE_STORE = "sessions";
 const SESSION_LIST_CACHE_STORE = "session-lists";
-// v5 drops cached sessions once so they are re-fetched with the unified
-// summary-style tool titles (older caches kept pre-backfill titles such as
-// "Read <name>" or raw command lines).
-const SESSION_CACHE_VERSION = 5;
+// v6 drops cached sessions once so settled background tool calls (which missed
+// out-of-band updates and durationMs in older caches) are re-fetched cleanly.
+const SESSION_CACHE_VERSION = 6;
 const MULTI_ROOT_SESSION_LIST_CACHE_KEY = "multi-root";
 let sessionDBPromise: Promise<IDBDatabase> | null = null;
 
@@ -2822,6 +2821,55 @@ export async function setCachedSessionRelatedFiles(
   const next: Session = {
     ...cached,
     related_files: Array.isArray(relatedFiles) ? [...relatedFiles] : [],
+  };
+  await saveCachedSession(rootId, next);
+  return cloneSession(next);
+}
+
+export async function updateCachedSessionToolCall(
+  rootId: string,
+  sessionKey: string,
+  callId: string,
+  merge: (existing: ToolCall) => ToolCall,
+): Promise<Session | null> {
+  const trimmedCallId = String(callId || "").trim();
+  if (!trimmedCallId) {
+    return null;
+  }
+  const cached = await loadCachedSession(rootId, sessionKey);
+  if (!cached || !cached.exchange_aux || typeof cached.exchange_aux !== "object") {
+    return null;
+  }
+  let changed = false;
+  const nextAux: Record<string, ExchangeAux[]> = {};
+  for (const [seq, list] of Object.entries(cached.exchange_aux)) {
+    if (!Array.isArray(list)) {
+      nextAux[seq] = list;
+      continue;
+    }
+    let listChanged = false;
+    const updatedList = list.map((aux) => {
+      const tc = aux?.toolcall as (ToolCall & { toolCallId?: string; tool_call_id?: string }) | undefined;
+      if (!tc) return aux;
+      const tcId = tc.callId || tc.toolCallId || tc.tool_call_id || "";
+      if (tcId !== trimmedCallId) return aux;
+      listChanged = true;
+      return { ...aux, toolcall: merge(tc) };
+    });
+    if (listChanged) {
+      changed = true;
+      nextAux[seq] = updatedList;
+    } else {
+      nextAux[seq] = list;
+    }
+  }
+  if (!changed) {
+    return null;
+  }
+  const next: Session = {
+    ...cached,
+    exchange_aux: nextAux,
+    updated_at: new Date().toISOString(),
   };
   await saveCachedSession(rootId, next);
   return cloneSession(next);
