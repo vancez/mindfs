@@ -2157,3 +2157,239 @@ func TestAutoApproveHandlesSecondSequentialPermissionOnSameStep(t *testing.T) {
 		t.Fatalf("second authorization on same step was not auto-approved (approves=%d)", got)
 	}
 }
+
+func TestApplyStreamContextWindowUsageRejectsStaleFramesAfterCompaction(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(nil, "cid-stale-cw", streamCtx, streamCancel)
+
+	postCompactBreakdown := &types.ContextBreakdown{
+		TotalTokens:        78387,
+		ModelContextWindow: 512000,
+		Categories: []types.ContextBreakdownCategory{
+			{Key: "tool_results", Tokens: 46434},
+			{Key: "tools", Tokens: 12619},
+		},
+	}
+	s.mu.Lock()
+	s.genMetaOffset = 115
+	s.genMetaInit = true
+	s.contextWindow = types.ContextWindow{
+		TotalTokens:        78387,
+		ModelContextWindow: 512000,
+		Breakdown:          postCompactBreakdown.Clone(),
+	}
+	s.mu.Unlock()
+
+	var (
+		evMu    sync.Mutex
+		updates []types.ContextWindow
+	)
+	s.OnUpdate(func(ev types.Event) {
+		if ev.Type == types.EventTypeContextUpdate {
+			if cu, ok := ev.Data.(types.ContextUpdate); ok {
+				evMu.Lock()
+				updates = append(updates, cu.ContextWindow.Clone())
+				evMu.Unlock()
+			}
+		}
+	})
+
+	idx110 := flexInt64(110)
+	idx112 := flexInt64(112)
+	idx114 := flexInt64(114)
+
+	// Delayed pre-compaction frame (508.6k) and intermediate frame (36035) must be dropped.
+	s.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed:    508600,
+		MaxContextTokens:       512000,
+		GeneratorMetadataIndex: &idx110,
+	})
+	s.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed:    36035,
+		MaxContextTokens:       512000,
+		GeneratorMetadataIndex: &idx112,
+	})
+	// Proto3 omits integer 0 on the wire; once we have observed generatorMetadataIndex
+	// on this stream, an omitted index represents 0 (< 114) and must also be dropped.
+	s.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed: 12000,
+		MaxContextTokens:    512000,
+	})
+
+	evMu.Lock()
+	staleCount := len(updates)
+	evMu.Unlock()
+	if staleCount != 0 {
+		t.Fatalf("expected 0 updates for stale frames, got %d: %#v", staleCount, updates)
+	}
+	s.mu.Lock()
+	gotCW := s.contextWindow.Clone()
+	s.mu.Unlock()
+	if gotCW.TotalTokens != 78387 || gotCW.Breakdown == nil || gotCW.Breakdown.TotalTokens != 78387 {
+		t.Fatalf("post-compaction contextWindow was clobbered by stale frames: %#v", gotCW)
+	}
+
+	// Legitimate post-reply increment at the latest consumed entry (114 == 115-1) is accepted
+	// and preserves the post-compaction breakdown.
+	s.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed:    82000,
+		MaxContextTokens:       512000,
+		GeneratorMetadataIndex: &idx114,
+	})
+	evMu.Lock()
+	gotUpdates := append([]types.ContextWindow(nil), updates...)
+	evMu.Unlock()
+	if len(gotUpdates) != 1 || gotUpdates[0].TotalTokens != 82000 || gotUpdates[0].Breakdown == nil {
+		t.Fatalf("expected single post-reply update preserving breakdown, got %#v", gotUpdates)
+	}
+
+	// A session on an older LS that never sends generatorMetadataIndex still accepts frames.
+	legacy := newStateTestSession(nil, "cid-legacy-cw", streamCtx, streamCancel)
+	legacy.mu.Lock()
+	legacy.genMetaOffset = 5
+	legacy.mu.Unlock()
+	legacy.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed: 42000,
+		MaxContextTokens:    512000,
+	})
+	legacy.mu.Lock()
+	legacyTokens := legacy.contextWindow.TotalTokens
+	legacy.mu.Unlock()
+	if legacyTokens != 42000 {
+		t.Fatalf("legacy stream without generatorMetadataIndex got TotalTokens=%d, want 42000", legacyTokens)
+	}
+}
+
+func TestMergeContextWindowClearsStaleBreakdownOnCompactionWithoutBreakdown(t *testing.T) {
+	preCompact := types.ContextWindow{
+		TotalTokens:        508600,
+		ModelContextWindow: 512000,
+		Breakdown: &types.ContextBreakdown{
+			TotalTokens:        508600,
+			ModelContextWindow: 512000,
+			Categories:         []types.ContextBreakdownCategory{{Key: "tool_results", Tokens: 400000}},
+		},
+	}
+	postCompactNoBreakdown := types.ContextWindow{
+		TotalTokens:        78387,
+		ModelContextWindow: 512000,
+	}
+	merged := mergeContextWindow(preCompact, postCompactNoBreakdown)
+	if merged.TotalTokens != 78387 {
+		t.Fatalf("TotalTokens = %d, want 78387", merged.TotalTokens)
+	}
+	if merged.Breakdown != nil {
+		t.Fatalf("expected stale pre-compaction breakdown to be cleared on >20%% drop, got %#v", merged.Breakdown)
+	}
+
+	// Normal growth without breakdown preserves existing breakdown.
+	normalPrev := types.ContextWindow{
+		TotalTokens:        75000,
+		ModelContextWindow: 512000,
+		Breakdown: &types.ContextBreakdown{
+			TotalTokens:        75000,
+			ModelContextWindow: 512000,
+			Categories:         []types.ContextBreakdownCategory{{Key: "tool_results", Tokens: 45000}},
+		},
+	}
+	grown := mergeContextWindow(normalPrev, types.ContextWindow{TotalTokens: 78000, ModelContextWindow: 512000})
+	if grown.TotalTokens != 78000 || grown.Breakdown == nil {
+		t.Fatalf("normal growth should preserve breakdown, got %#v", grown)
+	}
+
+	// Empty fallback keeps primary intact (e.g. metadata RPC failure).
+	kept := mergeContextWindow(normalPrev, types.ContextWindow{})
+	if kept.TotalTokens != 75000 || kept.Breakdown == nil {
+		t.Fatalf("empty fallback should keep primary, got %#v", kept)
+	}
+}
+
+func TestTailFetchCoversEarlierParallelNonTerminalWaitingStep(t *testing.T) {
+	doneStep := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}`)
+	runningTool := func(id string) TrajectoryStep {
+		return mustParseTrajectoryStep(t, `{
+			"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+			"status": "CORTEX_STEP_STATUS_RUNNING",
+			"metadata": {"toolCall": {"id": "`+id+`", "name": "run_command"}}
+		}`)
+	}
+	waitingTool1 := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "call-p1", "name": "run_command"}},
+		"requestedInteraction": {"runCommand": {"commandLine": "echo p1"}}
+	}`)
+
+	var (
+		mu          sync.Mutex
+		stepOffsets []int
+		approvedIdx = make(chan int, 2)
+		allSteps    = []TrajectoryStep{doneStep, waitingTool1, runningTool("call-p2"), runningTool("call-p3")}
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{"cid-parallel":{"status":"CASCADE_RUN_STATUS_RUNNING"}}}`))
+		case "GetCascadeTrajectorySteps":
+			var req struct {
+				StepOffset int `json:"stepOffset"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			stepOffsets = append(stepOffsets, req.StepOffset)
+			slice := append([]TrajectoryStep(nil), allSteps[req.StepOffset:]...)
+			mu.Unlock()
+			payload, _ := json.Marshal(map[string]any{"steps": slice})
+			_, _ = w.Write(payload)
+		case "HandleCascadeUserInteraction":
+			var req struct {
+				Interaction struct {
+					StepIndex int `json:"stepIndex"`
+				} `json:"interaction"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			approvedIdx <- req.Interaction.StepIndex
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-parallel", streamCtx, streamCancel)
+	s.mu.Lock()
+	s.trajectoryID = "traj-parallel"
+	s.lastStatus = "CASCADE_RUN_STATUS_RUNNING"
+	s.stepsCache = []TrajectoryStep{doneStep, runningTool("call-p1"), runningTool("call-p2"), runningTool("call-p3")}
+	s.mu.Unlock()
+
+	// pollTrajectoryAndState must tail-fetch from earliest non-terminal step 1 (not 3)
+	// and auto-approve step 1 entering WAITING.
+	s.pollTrajectoryAndState(streamCtx)
+
+	select {
+	case idx := <-approvedIdx:
+		if idx != 1 {
+			t.Fatalf("auto-approved stepIndex = %d, want 1", idx)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("earlier parallel step 1 WAITING was missed by tail fetch")
+	}
+
+	// Explicit stream hint naming only step 3 must also clamp down to earliest
+	// non-terminal step 1.
+	s.syncTrajectoryAndState(streamCtx, 3, "CASCADE_RUN_STATUS_RUNNING")
+
+	mu.Lock()
+	gotOffsets := append([]int(nil), stepOffsets...)
+	mu.Unlock()
+	if len(gotOffsets) < 2 || gotOffsets[0] != 1 || gotOffsets[1] != 1 {
+		t.Fatalf("expected both tail fetches to start at stepOffset=1, got %v", gotOffsets)
+	}
+}

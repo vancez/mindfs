@@ -3203,6 +3203,76 @@ func TestAppendResponseChunk(t *testing.T) {
 	}
 }
 
+func TestIsResponseParagraphBoundary(t *testing.T) {
+	foldedPriorTool := agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{CallID: "bg-prev", Status: "complete", Title: "npm build"},
+	}
+	if isResponseParagraphBoundary(foldedPriorTool, true, false) {
+		t.Fatal("folded tool update from a prior turn must not split streaming response text")
+	}
+
+	inProgressSeenTool := agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{CallID: "bg-cur", Status: "running", Title: "npm build"},
+	}
+	if isResponseParagraphBoundary(inProgressSeenTool, false, true) {
+		t.Fatal("in-progress update for an already-seen tool must not split streaming response text")
+	}
+
+	heartbeatUpdate := agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{
+			CallID:  "hb-1",
+			Status:  "running",
+			RawType: "claude_task",
+			Meta:    map[string]any{"subtype": "task_progress"},
+		},
+	}
+	if isResponseParagraphBoundary(heartbeatUpdate, false, false) {
+		t.Fatal("non-persisted heartbeat tool update must not split streaming response text")
+	}
+
+	completedSeenTool := agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{CallID: "call-1", Status: "complete", Title: "go test"},
+	}
+	if isResponseParagraphBoundary(completedSeenTool, false, true) {
+		t.Fatal("completion update for an already-seen background tool arriving mid-stream must not split streaming response text")
+	}
+
+	firstSeenToolUpdate := agenttypes.Event{
+		Type: agenttypes.EventTypeToolUpdate,
+		Data: agenttypes.ToolCall{CallID: "call-new", Status: "running", Title: "read_file"},
+	}
+	if !isResponseParagraphBoundary(firstSeenToolUpdate, false, false) {
+		t.Fatal("first visible tool update should remain a paragraph boundary")
+	}
+
+	if isResponseParagraphBoundary(agenttypes.Event{Type: agenttypes.EventTypeThoughtChunk, Data: agenttypes.ThoughtChunk{Content: ""}}, false, false) {
+		t.Fatal("empty thought chunk must not split streaming response text")
+	}
+	if isResponseParagraphBoundary(agenttypes.Event{Type: agenttypes.EventTypePlanUpdate, Data: agenttypes.PlanUpdate{Content: "   "}}, false, false) {
+		t.Fatal("empty plan update must not split streaming response text")
+	}
+	if isResponseParagraphBoundary(agenttypes.Event{Type: agenttypes.EventTypeTodoUpdate, Data: agenttypes.TodoUpdate{}}, false, false) {
+		t.Fatal("empty todo update must not split streaming response text")
+	}
+	if isResponseParagraphBoundary(agenttypes.Event{Type: agenttypes.EventTypeTaskUpdate, Data: agenttypes.TaskListUpdate{}}, false, false) {
+		t.Fatal("empty task update must not split streaming response text")
+	}
+	compactBackfill := agenttypes.Event{
+		Type: agenttypes.EventTypeCompact,
+		Data: agenttypes.CompactNotice{ID: "checkpoint-387", Status: "completed", PostTokens: 27183},
+	}
+	if isResponseParagraphBoundary(compactBackfill, false, true) {
+		t.Fatal("backfill compact update for an already-seen compact ID must not split streaming response text")
+	}
+	if !isResponseParagraphBoundary(compactBackfill, false, false) {
+		t.Fatal("first compact notice should remain a paragraph boundary")
+	}
+}
+
 func TestSendMessageUserTimestampUsesInputWhenPresent(t *testing.T) {
 	fallback := time.Date(2026, 7, 29, 10, 0, 30, 0, time.UTC)
 	actual := time.Date(2026, 7, 29, 10, 0, 0, int(123*time.Millisecond), time.FixedZone("CST", 8*60*60))

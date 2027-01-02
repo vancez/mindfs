@@ -2802,6 +2802,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 	var thoughtBuffer strings.Builder
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
+	seenCompactIDs := make(map[string]bool)
 	var blockTiming blockTimingTracker
 	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
@@ -2909,12 +2910,14 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 			// while the user sends another message) must update that card
 			// instead of appending a duplicate block to the current turn.
 			foldedToolUpdate := false
+			toolCallSeenBefore := false
 			if update.Type == agenttypes.EventTypeToolUpdate {
 				if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
 					callID := strings.TrimSpace(toolCall.CallID)
 					turnAuxMu.Lock()
 					seen := seenToolCalls[callID]
 					turnAuxMu.Unlock()
+					toolCallSeenBefore = seen
 					if callID != "" && !seen {
 						foldedToolUpdate = foldPersistedToolUpdate(context.Background(), manager, current.Key, toolCall)
 					}
@@ -2934,7 +2937,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					thoughtBuffer.WriteString(chunk.Content)
 				}
 			default:
-				if isThoughtBoundary(update, seenToolCalls) {
+				if !foldedToolUpdate && isThoughtBoundary(update, seenToolCalls) {
 					flushThoughtLocked()
 				}
 			}
@@ -3021,8 +3024,14 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					})
 				}
 			}
+			compactSeenBefore := false
 			if update.Type == agenttypes.EventTypeCompact {
 				if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
+					cid := strings.TrimSpace(compact.ID)
+					if cid != "" {
+						compactSeenBefore = seenCompactIDs[cid]
+						seenCompactIDs[cid] = true
+					}
 					compactCopy := compact
 					auxBuffer = append(auxBuffer, session.ExchangeAux{
 						Seq:     plannedAssistantSeq,
@@ -3051,16 +3060,13 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) error {
 					}
 					turnTokenUsage = done.TokenUsage
 				}
-			} else if update.Type == agenttypes.EventTypeThoughtChunk ||
-				update.Type == agenttypes.EventTypeToolCall ||
-				update.Type == agenttypes.EventTypeToolUpdate ||
-				update.Type == agenttypes.EventTypeTodoUpdate ||
-				update.Type == agenttypes.EventTypeTaskUpdate ||
-				update.Type == agenttypes.EventTypePlanUpdate ||
-				update.Type == agenttypes.EventTypeCompact {
+			} else if isResponseParagraphBoundary(update, foldedToolUpdate, toolCallSeenBefore || compactSeenBefore) {
 				lastResponseUpdateType = string(update.Type)
 			}
 			turnAuxMu.Unlock()
+			if foldedToolUpdate {
+				clientUpdate.Silent = true
+			}
 			if watcher != nil {
 				watcher.MarkSessionActive(current.Key)
 			}
@@ -4484,6 +4490,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 	}
 	currentThoughtID := ""
 	seenToolCalls := make(map[string]bool)
+	seenCompactIDs := make(map[string]bool)
 	var blockTiming blockTimingTracker
 	flushThoughtLocked := func() {
 		thought := thoughtBuffer.String()
@@ -4523,6 +4530,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 		lastResponseUpdateType = ""
 		currentThoughtID = ""
 		seenToolCalls = make(map[string]bool)
+		seenCompactIDs = make(map[string]bool)
 		blockTiming.ResetAll()
 		contextWindow, tokenUsage := consumeUsageLocked()
 		mu.Unlock()
@@ -4605,6 +4613,12 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 			return
 		}
 		now := time.Now()
+		toolCallSeenBefore := false
+		if update.Type == agenttypes.EventTypeToolUpdate {
+			if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
+				toolCallSeenBefore = seenToolCalls[strings.TrimSpace(toolCall.CallID)]
+			}
+		}
 		switch update.Type {
 		case agenttypes.EventTypeThoughtChunk:
 			if chunk, ok := update.Data.(agenttypes.ThoughtChunk); ok && chunk.Content != "" {
@@ -4689,8 +4703,14 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 				})
 			}
 		}
+		compactSeenBefore := false
 		if update.Type == agenttypes.EventTypeCompact {
 			if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
+				cid := strings.TrimSpace(compact.ID)
+				if cid != "" {
+					compactSeenBefore = seenCompactIDs[cid]
+					seenCompactIDs[cid] = true
+				}
 				compactCopy := compact
 				auxBuffer = append(auxBuffer, session.ExchangeAux{
 					Seq:     plannedAssistantSeq,
@@ -4704,13 +4724,7 @@ func attachBackgroundSessionUpdates(ctx context.Context, in subagentSessionInput
 				responseText = appendResponseChunk(responseText, lastResponseUpdateType, chunk.Content)
 				lastResponseUpdateType = string(update.Type)
 			}
-		} else if update.Type == agenttypes.EventTypeThoughtChunk ||
-			update.Type == agenttypes.EventTypeToolCall ||
-			update.Type == agenttypes.EventTypeToolUpdate ||
-			update.Type == agenttypes.EventTypeTodoUpdate ||
-			update.Type == agenttypes.EventTypeTaskUpdate ||
-			update.Type == agenttypes.EventTypePlanUpdate ||
-			update.Type == agenttypes.EventTypeCompact {
+		} else if isResponseParagraphBoundary(update, false, toolCallSeenBefore || compactSeenBefore) {
 			lastResponseUpdateType = string(update.Type)
 		}
 		mu.Unlock()
@@ -5744,6 +5758,58 @@ func mergeBufferedToolCall(base, next agenttypes.ToolCall) agenttypes.ToolCall {
 		}
 	}
 	return merged
+}
+
+// isResponseParagraphBoundary reports whether an auxiliary event represents a
+// visible block boundary between assistant text chunks so appendResponseChunk
+// should insert a blank line before subsequent text. Folded updates for a prior
+// turn's tool card, non-persisted heartbeats (e.g. task_progress), empty
+// thought/todo/task/plan payloads, updates for an already-emitted tool card,
+// and post-token backfills for an already-emitted compact notice must not split
+// a streaming sentence or Markdown link.
+func isResponseParagraphBoundary(update agenttypes.Event, foldedToolUpdate bool, seenBefore bool) bool {
+	if foldedToolUpdate {
+		return false
+	}
+	switch update.Type {
+	case agenttypes.EventTypeThoughtChunk:
+		chunk, ok := update.Data.(agenttypes.ThoughtChunk)
+		return ok && chunk.Content != ""
+	case agenttypes.EventTypeToolCall:
+		return true
+	case agenttypes.EventTypeTodoUpdate:
+		todo, ok := update.Data.(agenttypes.TodoUpdate)
+		return ok && len(todo.Items) > 0
+	case agenttypes.EventTypeTaskUpdate:
+		tasks, ok := update.Data.(agenttypes.TaskListUpdate)
+		return ok && len(tasks.Items) > 0
+	case agenttypes.EventTypePlanUpdate:
+		plan, ok := update.Data.(agenttypes.PlanUpdate)
+		return ok && strings.TrimSpace(plan.Content) != ""
+	case agenttypes.EventTypeCompact:
+		compact, ok := update.Data.(agenttypes.CompactNotice)
+		if !ok {
+			return true
+		}
+		// A second EventTypeCompact with the same ID (e.g. async PostTokens
+		// backfill from stream contextWindowUsage) updates the existing compact
+		// card in place and must not split streaming text.
+		return !seenBefore || strings.EqualFold(compact.Status, "running")
+	case agenttypes.EventTypeToolUpdate:
+		toolCall, ok := update.Data.(agenttypes.ToolCall)
+		if !ok {
+			return true
+		}
+		if !shouldPersistToolCallAux(toolCall) {
+			return false
+		}
+		// An already-seen tool already established a paragraph boundary on its
+		// initial ToolCall/ToolUpdate; subsequent async or background updates
+		// arriving mid-sentence must not break streaming text.
+		return !seenBefore
+	default:
+		return false
+	}
 }
 
 func appendResponseChunk(responseText, lastResponseUpdateType, chunk string) string {

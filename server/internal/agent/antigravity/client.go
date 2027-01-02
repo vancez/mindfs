@@ -491,6 +491,21 @@ func (c *Client) GetAllCascadeTrajectories(ctx context.Context) (map[string]Casc
 	return resp.TrajectorySummaries, nil
 }
 
+// GetCascadeTrajectoryStatus reads the lightweight summary status for a single
+// cascade so active turn polling can avoid downloading the full trajectory JSON
+// when the cascade status has not changed.
+func (c *Client) GetCascadeTrajectoryStatus(ctx context.Context, cascadeID string) (string, bool, error) {
+	summaries, err := c.GetAllCascadeTrajectories(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	summary, ok := summaries[strings.TrimSpace(cascadeID)]
+	if !ok {
+		return "", false, nil
+	}
+	return strings.TrimSpace(summary.Status), true, nil
+}
+
 // ListBackgroundTasks returns currently active background tasks reported by the local language_server.
 func (c *Client) ListBackgroundTasks(ctx context.Context) ([]UpstreamBackgroundTask, error) {
 	var resp UpstreamListBackgroundTasksResp

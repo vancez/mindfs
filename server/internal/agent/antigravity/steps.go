@@ -16,6 +16,12 @@ import (
 	types "mindfs/server/internal/agent/types"
 )
 
+type UpstreamContextWindowUsage struct {
+	EstimatedTokensUsed    flexInt64  `json:"estimatedTokensUsed"`
+	MaxContextTokens       flexInt64  `json:"maxContextTokens"`
+	GeneratorMetadataIndex *flexInt64 `json:"generatorMetadataIndex,omitempty"`
+}
+
 type UpstreamAgentStateUpdate struct {
 	Update struct {
 		ConversationID       string `json:"conversationId"`
@@ -27,10 +33,7 @@ type UpstreamAgentStateUpdate struct {
 				TotalLength uint32   `json:"totalLength"`
 			} `json:"stepsUpdate"`
 		} `json:"mainTrajectoryUpdate"`
-		ContextWindowUsage *struct {
-			EstimatedTokensUsed flexInt64 `json:"estimatedTokensUsed"`
-			MaxContextTokens    flexInt64 `json:"maxContextTokens"`
-		} `json:"contextWindowUsage"`
+		ContextWindowUsage *UpstreamContextWindowUsage `json:"contextWindowUsage"`
 	} `json:"update"`
 }
 
@@ -1652,6 +1655,16 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 	}
 	latestTaskIdx := -1
 	var latestTaskItems []types.TaskItem
+	if t.attr.ParentToolUseID == "" {
+		for idx := start; idx < len(steps); idx++ {
+			if idx >= t.lastTaskStepIdx && extractStepToolName(steps[idx]) == "update_steps" {
+				if items := parseUpdateStepsItems(steps[idx]); len(items) > 0 {
+					latestTaskIdx = idx
+					latestTaskItems = items
+				}
+			}
+		}
+	}
 	for idx := start; idx < len(steps); idx++ {
 		step := steps[idx]
 		cur := t.cursor(idx)
@@ -1852,13 +1865,22 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 			continue
 		}
 
-		// 6. update_steps -> TaskListUpdate (only for root session, and only from
-		// the latest update_steps step so historical steps never flip-flop back).
+		// 6. update_steps -> TaskListUpdate (only for root session, emitted in
+		// chronological step order at the latest update_steps index so it never
+		// lands after a later PLANNER_RESPONSE chunk and splits streaming text).
 		if extractStepToolName(step) == "update_steps" {
-			if t.attr.ParentToolUseID == "" && idx >= t.lastTaskStepIdx {
-				if items := parseUpdateStepsItems(step); len(items) > 0 {
-					latestTaskIdx = idx
-					latestTaskItems = items
+			if idx == latestTaskIdx && len(latestTaskItems) > 0 {
+				sig := taskListSignature(latestTaskItems)
+				if latestTaskIdx > t.lastTaskStepIdx || sig != t.lastTaskListSig {
+					t.lastTaskStepIdx = latestTaskIdx
+					if sig != t.lastTaskListSig {
+						t.lastTaskListSig = sig
+						res.Events = append(res.Events, types.Event{
+							Type:      types.EventTypeTaskUpdate,
+							SessionID: t.sessionID,
+							Data:      types.TaskListUpdate{Items: latestTaskItems},
+						})
+					}
 				}
 			}
 			continue
@@ -2038,20 +2060,6 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 						ID:      fmt.Sprintf("plan-%d", idx),
 						Content: summary,
 					},
-				})
-			}
-		}
-	}
-	if latestTaskIdx >= 0 && len(latestTaskItems) > 0 {
-		sig := taskListSignature(latestTaskItems)
-		if latestTaskIdx > t.lastTaskStepIdx || sig != t.lastTaskListSig {
-			t.lastTaskStepIdx = latestTaskIdx
-			if sig != t.lastTaskListSig {
-				t.lastTaskListSig = sig
-				res.Events = append(res.Events, types.Event{
-					Type:      types.EventTypeTaskUpdate,
-					SessionID: t.sessionID,
-					Data:      types.TaskListUpdate{Items: latestTaskItems},
 				})
 			}
 		}

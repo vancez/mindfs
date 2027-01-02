@@ -20,6 +20,11 @@ const (
 	turnPollInterval     = 1200 * time.Millisecond
 	bgTaskPollInterval   = 2500 * time.Millisecond
 	subagentPollInterval = 1000 * time.Millisecond
+	// refreshActiveStepsOffset (used as dirtyIdx) requests a tail fetch starting
+	// at the earliest non-terminal cached step (falling back to the last step
+	// when all steps are terminal) so parallel tool calls and background tasks
+	// never miss WAITING or completion transitions while avoiding full 20MB+ fetches.
+	refreshActiveStepsOffset = -2
 )
 
 var (
@@ -141,6 +146,7 @@ type session struct {
 	genMetaOffset      int
 	genMetaInit        bool
 	genMetaUnsupported bool
+	sawGenMetaIndex    bool
 	subagentGenOffsets map[string]int
 	subagentTrackers   map[string]*stepTracker
 	activeSubagents    map[string]types.BackgroundTask
@@ -788,7 +794,7 @@ func (s *session) SendMessage(ctx context.Context, content string) error {
 		case <-s.streamCtx.Done():
 			return errors.New("antigravity session closed")
 		case <-pollTicker.C:
-			s.syncTrajectoryAndState(turnCtx, -1, "")
+			s.pollTrajectoryAndState(turnCtx)
 		}
 	}
 }
@@ -1256,7 +1262,7 @@ func (s *session) runStreamLoop() {
 				s.mu.Unlock()
 				if checkTrajectory {
 					// Catch out-of-turn continuations and completion promptly even if stream reconnects.
-					s.syncTrajectoryAndState(s.streamCtx, -1, "")
+					s.pollTrajectoryAndState(s.streamCtx)
 				}
 			}
 		}
@@ -1290,6 +1296,124 @@ func (s *session) runStreamLoop() {
 	}
 }
 
+// earliestActiveStepOffset returns the smallest step index >= baseIdx in steps
+// that is not yet in a terminal status, falling back to len(steps)-1 when every
+// step from baseIdx onward is terminal. This guarantees incremental tail fetches
+// always cover earlier parallel tool calls or background commands that may enter
+// WAITING or finish after later steps have already been appended.
+func earliestActiveStepOffset(steps []TrajectoryStep, baseIdx int) int {
+	if len(steps) == 0 {
+		return -1
+	}
+	if baseIdx < 0 {
+		baseIdx = 0
+	}
+	if baseIdx >= len(steps) {
+		return len(steps) - 1
+	}
+	for i := baseIdx; i < len(steps); i++ {
+		if !isTerminalStepStatus(steps[i].Status) {
+			return i
+		}
+	}
+	return len(steps) - 1
+}
+
+// isStaleContextUsageIndex reports whether a live stream contextWindowUsage
+// frame belongs to a generator metadata entry older than the latest already
+// consumed from GetCascadeTrajectoryGeneratorMetadata (consumedOffset is
+// exclusive, so the latest consumed 0-based index is consumedOffset-1).
+// When sawIndex is true, an omitted generatorMetadataIndex represents proto3
+// zero (index 0), which is stale once consumedOffset >= 2.
+func isStaleContextUsageIndex(cwu *UpstreamContextWindowUsage, consumedOffset int, sawIndex bool) bool {
+	if cwu == nil || consumedOffset <= 0 {
+		return false
+	}
+	if cwu.GeneratorMetadataIndex != nil {
+		return int(*cwu.GeneratorMetadataIndex) < consumedOffset-1
+	}
+	return sawIndex && consumedOffset >= 2
+}
+
+// applyStreamContextWindowUsage applies a live StreamAgentStateUpdates
+// contextWindowUsage frame atomically with s.eventQueue ordering: staleness
+// checks, s.contextWindow updates, and event enqueueing all happen under s.mu
+// so a delayed stream frame can never be delivered after MessageDone.
+func (s *session) applyStreamContextWindowUsage(cwu *UpstreamContextWindowUsage) {
+	if cwu == nil {
+		return
+	}
+	cw := types.ContextWindow{
+		TotalTokens:        int(cwu.EstimatedTokensUsed),
+		ModelContextWindow: int(cwu.MaxContextTokens),
+	}
+	if cw.TotalTokens <= 0 && cw.ModelContextWindow <= 0 {
+		return
+	}
+	var enqueued bool
+	s.mu.Lock()
+	if cwu.GeneratorMetadataIndex != nil {
+		s.sawGenMetaIndex = true
+	}
+	if isStaleContextUsageIndex(cwu, s.genMetaOffset, s.sawGenMetaIndex) {
+		s.mu.Unlock()
+		return
+	}
+	var compactBackfill *types.CompactNotice
+	prevTokens := s.contextWindow.TotalTokens
+	cw = cw.PreserveBreakdownFrom(s.contextWindow)
+	changed := !cw.Equal(s.contextWindow)
+	s.contextWindow = cw.Clone()
+	if cw.TotalTokens > 0 && prevTokens > 0 && cw.TotalTokens < prevTokens {
+		if s.activeCompact != nil && s.activeCompact.PostTokens == 0 {
+			if s.activeCompact.PreTokens == 0 {
+				s.activeCompact.PreTokens = prevTokens
+			}
+			s.activeCompact.PostTokens = cw.TotalTokens
+			if s.activeCompact.Status != "running" {
+				noticeCopy := *s.activeCompact
+				compactBackfill = &noticeCopy
+			}
+		} else if s.activeCompact == nil {
+			s.lastDropPreTokens = prevTokens
+			s.lastDropPostTokens = cw.TotalTokens
+		}
+	} else if cw.TotalTokens > 0 && s.lastDropPreTokens > 0 && cw.TotalTokens > s.lastDropPostTokens {
+		// Context grew again without a checkpoint consuming the
+		// earlier drop; clear it so estimation jitter cannot be
+		// misattributed to a later checkpoint.
+		s.lastDropPreTokens = 0
+		s.lastDropPostTokens = 0
+	}
+	if compactBackfill != nil {
+		s.enqueueEvent(types.Event{
+			Type:      types.EventTypeCompact,
+			SessionID: s.cascadeID,
+			Data:      *compactBackfill,
+		})
+		enqueued = true
+	}
+	if changed {
+		s.enqueueEvent(types.Event{
+			Type:      types.EventTypeContextUpdate,
+			SessionID: s.cascadeID,
+			Data: types.ContextUpdate{
+				ContextWindow: cw,
+			},
+		})
+		enqueued = true
+	}
+	s.mu.Unlock()
+	if enqueued {
+		s.drainEvents()
+	}
+}
+
+type streamSyncHint struct {
+	dirtyIdx   int
+	liveStatus string
+}
+
 func (s *session) consumeStateStreamOnce() int {
 	subID := fmt.Sprintf("mindfs-%s-%d", s.sessionKey, time.Now().UnixNano())
 	resp, err := s.inst.client.StreamAgentStateUpdates(s.streamCtx, s.cascadeID, subID)
@@ -1298,89 +1422,148 @@ func (s *session) consumeStateStreamOnce() int {
 	}
 	defer resp.Body.Close()
 
-	frames := 0
-	for {
-		flag, body, err := readConnectEnvelope(resp.Body)
-		if err != nil {
-			return frames
-		}
-		if flag&0x02 != 0 {
-			return frames
-		}
-		var state UpstreamAgentStateUpdate
-		if err := json.Unmarshal(body, &state); err != nil {
-			continue
-		}
-		frames++
+	var frames atomic.Int64
+	var (
+		pendingMu  sync.Mutex
+		pending    streamSyncHint
+		hasPending bool
+	)
+	wake := make(chan struct{}, 1)
+	readerDone := make(chan struct{})
 
-		if cwu := state.Update.ContextWindowUsage; cwu != nil {
-			cw := types.ContextWindow{
-				TotalTokens:        int(cwu.EstimatedTokensUsed),
-				ModelContextWindow: int(cwu.MaxContextTokens),
+	enqueueHint := func(hint streamSyncHint) {
+		pendingMu.Lock()
+		if !hasPending {
+			pending = hint
+			hasPending = true
+		} else {
+			// Coalesce while a sync is in flight: keep the earliest non-negative
+			// dirty step index (or full refresh -1 if explicitly requested) and
+			// the latest non-empty status hint.
+			if hint.dirtyIdx == -1 || pending.dirtyIdx == -1 {
+				pending.dirtyIdx = -1
+			} else if hint.dirtyIdx >= 0 && (pending.dirtyIdx < 0 || hint.dirtyIdx < pending.dirtyIdx) {
+				pending.dirtyIdx = hint.dirtyIdx
 			}
-			if cw.TotalTokens > 0 || cw.ModelContextWindow > 0 {
-				var compactBackfill *types.CompactNotice
-				s.mu.Lock()
-				prevTokens := s.contextWindow.TotalTokens
-				cw = cw.PreserveBreakdownFrom(s.contextWindow)
-				changed := !cw.Equal(s.contextWindow)
-				s.contextWindow = cw.Clone()
-				if cw.TotalTokens > 0 && prevTokens > 0 && cw.TotalTokens < prevTokens {
-					if s.activeCompact != nil && s.activeCompact.PostTokens == 0 {
-						if s.activeCompact.PreTokens == 0 {
-							s.activeCompact.PreTokens = prevTokens
-						}
-						s.activeCompact.PostTokens = cw.TotalTokens
-						if s.activeCompact.Status != "running" {
-							noticeCopy := *s.activeCompact
-							compactBackfill = &noticeCopy
-						}
-					} else if s.activeCompact == nil {
-						s.lastDropPreTokens = prevTokens
-						s.lastDropPostTokens = cw.TotalTokens
-					}
-				} else if cw.TotalTokens > 0 && s.lastDropPreTokens > 0 && cw.TotalTokens > s.lastDropPostTokens {
-					// Context grew again without a checkpoint consuming the
-					// earlier drop; clear it so estimation jitter cannot be
-					// misattributed to a later checkpoint.
-					s.lastDropPreTokens = 0
-					s.lastDropPostTokens = 0
-				}
-				s.mu.Unlock()
-				if compactBackfill != nil {
-					s.emit(types.Event{
-						Type:      types.EventTypeCompact,
-						SessionID: s.cascadeID,
-						Data:      *compactBackfill,
-					})
-				}
-				if changed {
-					s.emit(types.Event{
-						Type:      types.EventTypeContextUpdate,
-						SessionID: s.cascadeID,
-						Data: types.ContextUpdate{
-							ContextWindow: cw,
-						},
-					})
-				}
+			if hint.liveStatus != "" {
+				pending.liveStatus = hint.liveStatus
 			}
 		}
-
-		liveStatus := strings.TrimSpace(state.Update.Status)
-		dirtyIdx := -1
-		if mtu := state.Update.MainTrajectoryUpdate; mtu != nil && mtu.StepsUpdate != nil {
-			for _, idx := range mtu.StepsUpdate.Indices {
-				iv := int(idx)
-				if dirtyIdx < 0 || iv < dirtyIdx {
-					dirtyIdx = iv
-				}
-			}
-		}
-
-		if frames > 1 || liveStatus != "" {
-			s.syncTrajectoryAndState(s.streamCtx, dirtyIdx, liveStatus)
+		pendingMu.Unlock()
+		select {
+		case wake <- struct{}{}:
+		default:
 		}
 	}
+	takePending := func() (streamSyncHint, bool) {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		if !hasPending {
+			return streamSyncHint{}, false
+		}
+		hint := pending
+		pending = streamSyncHint{}
+		hasPending = false
+		return hint, true
+	}
+
+	// Read frames on a dedicated goroutine so live context-window updates are
+	// consumed promptly without queuing behind slow trajectory RPCs. The sync
+	// worker below coalesces hints into at most one follow-up sync.
+	go func() {
+		defer close(readerDone)
+		for {
+			flag, body, err := readConnectEnvelope(resp.Body)
+			if err != nil {
+				return
+			}
+			if flag&0x02 != 0 {
+				return
+			}
+			var state UpstreamAgentStateUpdate
+			if err := json.Unmarshal(body, &state); err != nil {
+				continue
+			}
+			frame := frames.Add(1)
+
+			if cwu := state.Update.ContextWindowUsage; cwu != nil {
+				s.applyStreamContextWindowUsage(cwu)
+			}
+
+			liveStatus := strings.TrimSpace(state.Update.Status)
+			dirtyIdx := -1
+			if mtu := state.Update.MainTrajectoryUpdate; mtu != nil && mtu.StepsUpdate != nil {
+				for _, idx := range mtu.StepsUpdate.Indices {
+					iv := int(idx)
+					if dirtyIdx < 0 || iv < dirtyIdx {
+						dirtyIdx = iv
+					}
+				}
+			}
+			if dirtyIdx < 0 {
+				dirtyIdx = refreshActiveStepsOffset
+			}
+			if frame > 1 || liveStatus != "" {
+				enqueueHint(streamSyncHint{dirtyIdx: dirtyIdx, liveStatus: liveStatus})
+			}
+		}
+	}()
+
+	drainPending := func() {
+		for {
+			hint, ok := takePending()
+			if !ok || s.streamCtx.Err() != nil {
+				return
+			}
+			s.syncTrajectoryAndState(s.streamCtx, hint.dirtyIdx, hint.liveStatus)
+		}
+	}
+
+	for {
+		select {
+		case <-wake:
+			drainPending()
+		case <-readerDone:
+			drainPending()
+			return int(frames.Load())
+		case <-s.streamCtx.Done():
+			_ = resp.Body.Close()
+			<-readerDone
+			return int(frames.Load())
+		}
+	}
+}
+
+// pollTrajectoryAndState refreshes trajectory state using the lightweight
+// summary status check. While the cascade status is unchanged it fetches only
+// from the earliest non-terminal step instead of downloading the whole
+// trajectory every tick; status transitions (or unsupported status RPCs) fall
+// back to a full GetCascadeTrajectory fetch.
+func (s *session) pollTrajectoryAndState(ctx context.Context) {
+	if s == nil || s.inst == nil || s.inst.client == nil {
+		s.syncTrajectoryAndState(ctx, -1, "")
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	cachedLen := len(s.stepsCache)
+	cachedTrajID := s.trajectoryID
+	prevStatus := s.lastStatus
+	s.mu.Unlock()
+
+	statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	status, ok, err := s.inst.client.GetCascadeTrajectoryStatus(statusCtx, s.cascadeID)
+	cancel()
+	if err == nil && ok && status != "" && status == prevStatus && cachedLen > 0 && cachedTrajID != "" {
+		s.syncTrajectoryAndState(ctx, refreshActiveStepsOffset, status)
+		return
+	}
+	if err != nil {
+		status = ""
+	}
+	s.syncTrajectoryAndState(ctx, -1, status)
 }
 
 func (s *session) syncTrajectoryAndState(ctx context.Context, dirtyIdx int, hintedStatus string) {
@@ -1413,6 +1596,11 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	prevStatus := s.lastStatus
 	fetchCancelGen := s.cancelGen
 	fetchTurnGen := s.turnGen
+	baseIdx := 0
+	if s.tracker != nil {
+		baseIdx = s.tracker.baseStepIdx
+	}
+	activeOffset := earliestActiveStepOffset(s.stepsCache, baseIdx)
 	s.mu.Unlock()
 	s.syncMu.Unlock()
 
@@ -1426,9 +1614,18 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		tailSteps      []TrajectoryStep
 	)
 
+	fetchDirtyIdx := dirtyIdx
+	if fetchDirtyIdx == refreshActiveStepsOffset {
+		fetchDirtyIdx = activeOffset
+	} else if fetchDirtyIdx >= 0 && activeOffset >= 0 && activeOffset < fetchDirtyIdx {
+		// Never skip an earlier non-terminal step (e.g. an earlier parallel
+		// tool call that just entered WAITING or finished).
+		fetchDirtyIdx = activeOffset
+	}
+
 	// Fast incremental tail fetch when we already have a cached trajectory and status didn't change.
-	if dirtyIdx >= 0 && dirtyIdx <= cachedLen && cachedLen > 0 && (hintedStatus == "" || hintedStatus == prevStatus) {
-		tail, err := s.inst.client.GetCascadeTrajectorySteps(fetchCtx, s.cascadeID, dirtyIdx)
+	if fetchDirtyIdx >= 0 && fetchDirtyIdx <= cachedLen && cachedLen > 0 && (hintedStatus == "" || hintedStatus == prevStatus) {
+		tail, err := s.inst.client.GetCascadeTrajectorySteps(fetchCtx, s.cascadeID, fetchDirtyIdx)
 		if err == nil {
 			fromTail = true
 			tailSteps = tail
@@ -1485,13 +1682,13 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	s.mu.Unlock()
 
 	if fromTail {
-		if curTrajID != cachedTrajID || dirtyIdx > len(curSteps) {
+		if curTrajID != cachedTrajID || fetchDirtyIdx > len(curSteps) {
 			s.syncMu.Unlock()
 			return
 		}
-		merged := make([]TrajectoryStep, dirtyIdx+len(tailSteps))
-		copy(merged, curSteps[:dirtyIdx])
-		copy(merged[dirtyIdx:], tailSteps)
+		merged := make([]TrajectoryStep, fetchDirtyIdx+len(tailSteps))
+		copy(merged, curSteps[:fetchDirtyIdx])
+		copy(merged[fetchDirtyIdx:], tailSteps)
 		steps = merged
 		trajectoryID = curTrajID
 		if status == "" {
@@ -1628,7 +1825,6 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		s.outOfTurnSawContent = true
 	}
 	outOfTurn := s.outOfTurnActive
-	cw := s.contextWindow
 
 	emitBatch := make([]types.Event, 0, len(supersededEvents)+len(diffEvents)+2)
 	emitBatch = append(emitBatch, supersededEvents...)
@@ -1668,7 +1864,6 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	)
 	completionKind := completionNone
 	var completionWaiter *turnWaiter
-	completionCW := cw
 	completionCancelGen := fetchCancelGen
 	completionTurnGen := fetchTurnGen
 	sawContentForCompletion := false
@@ -1744,9 +1939,13 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	case completionKindWaiter:
 		s.refreshBackgroundTasks(fetchCtx)
 		tokenUsage, metaCW, genEntries := s.consumeTurnTokenUsageWithEntries(fetchCtx)
-		doneCW := mergeContextWindow(completionCW, metaCW)
 		s.syncMu.Lock()
 		s.mu.Lock()
+		// Merge against the current s.contextWindow under lock (not the
+		// pre-RPC snapshot) so a failed/empty metadata fetch never rolls back
+		// newer live context updates, and enqueue MessageDone under s.mu so no
+		// stale stream context_update can interleave behind it.
+		doneCW := mergeContextWindow(s.contextWindow, metaCW)
 		if doneCW.TotalTokens > 0 || doneCW.ModelContextWindow > 0 {
 			s.contextWindow = doneCW.Clone()
 		}
@@ -1787,21 +1986,21 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		if sawContentForCompletion {
 			tokenUsage, metaCW, genEntries = s.consumeTurnTokenUsageWithEntries(fetchCtx)
 		}
-		doneCW := mergeContextWindow(completionCW, metaCW)
+		s.syncMu.Lock()
 		s.mu.Lock()
+		doneCW := mergeContextWindow(s.contextWindow, metaCW)
 		if doneCW.TotalTokens > 0 || doneCW.ModelContextWindow > 0 {
 			s.contextWindow = doneCW.Clone()
 		}
 		compactFinal := s.finalizeActiveCompactLocked(genEntries, doneCW)
-		s.mu.Unlock()
 		if compactFinal != nil {
-			s.emit(types.Event{
+			s.enqueueEvent(types.Event{
 				Type:      types.EventTypeCompact,
 				SessionID: s.cascadeID,
 				Data:      *compactFinal,
 			})
 		}
-		s.emit(types.Event{
+		s.enqueueEvent(types.Event{
 			Type:      types.EventTypeMessageDone,
 			SessionID: s.cascadeID,
 			Data: types.MessageDone{
@@ -1809,6 +2008,9 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 				TokenUsage:    tokenUsage,
 			},
 		})
+		s.mu.Unlock()
+		s.syncMu.Unlock()
+		s.drainEvents()
 	}
 }
 
@@ -2032,21 +2234,24 @@ func askToolEventCallID(ev types.Event) (string, bool) {
 }
 
 func mergeContextWindow(primary, fallback types.ContextWindow) types.ContextWindow {
-	out := primary.Clone()
-	if out.TotalTokens <= 0 && fallback.TotalTokens > 0 {
-		out.TotalTokens = fallback.TotalTokens
+	if fallback.TotalTokens <= 0 && fallback.ModelContextWindow <= 0 && fallback.Breakdown == nil {
+		return primary.Clone()
 	}
-	if out.ModelContextWindow <= 0 && fallback.ModelContextWindow > 0 {
-		out.ModelContextWindow = fallback.ModelContextWindow
+	// Generator-metadata snapshots (fallback) are authoritative at turn
+	// completion: prefer their totals/breakdown and use PreserveBreakdownFrom
+	// when fallback carries updated totals without a breakdown so post-compact
+	// totals clear stale pre-compact breakdowns instead of mismatching them.
+	out := fallback.Clone()
+	if out.TotalTokens <= 0 && primary.TotalTokens > 0 {
+		out.TotalTokens = primary.TotalTokens
 	}
-	if fallback.Breakdown != nil {
-		out.Breakdown = fallback.Breakdown.Clone()
-		if fallback.TotalTokens > 0 {
-			out.TotalTokens = fallback.TotalTokens
-		}
-		if fallback.ModelContextWindow > 0 {
-			out.ModelContextWindow = fallback.ModelContextWindow
-		}
+	if out.ModelContextWindow <= 0 && primary.ModelContextWindow > 0 {
+		out.ModelContextWindow = primary.ModelContextWindow
+	}
+	if out.Breakdown == nil {
+		out = out.PreserveBreakdownFrom(primary)
+	}
+	if out.Breakdown != nil {
 		if out.Breakdown.ModelContextWindow <= 0 && out.ModelContextWindow > 0 {
 			out.Breakdown.ModelContextWindow = out.ModelContextWindow
 		}
@@ -2927,6 +3132,7 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 			return
 		}
 		defer resp.Body.Close()
+		sawSubGenMetaIndex := false
 		for {
 			flag, body, err := readConnectEnvelope(resp.Body)
 			if err != nil || flag&0x02 != 0 {
@@ -2935,29 +3141,37 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 			var state UpstreamAgentStateUpdate
 			if json.Unmarshal(body, &state) == nil {
 				if cwu := state.Update.ContextWindowUsage; cwu != nil {
-					nextCW := types.ContextWindow{
-						TotalTokens:        int(cwu.EstimatedTokensUsed),
-						ModelContextWindow: int(cwu.MaxContextTokens),
+					if cwu.GeneratorMetadataIndex != nil {
+						sawSubGenMetaIndex = true
 					}
-					cwMu.Lock()
-					nextCW = nextCW.PreserveBreakdownFrom(cw)
-					changed := !nextCW.Equal(cw) && (nextCW.TotalTokens > 0 || nextCW.ModelContextWindow > 0)
-					if changed {
-						cw = nextCW.Clone()
-					}
-					cwMu.Unlock()
-					if changed {
-						s.emit(types.Event{
-							Type:      types.EventTypeContextUpdate,
-							SessionID: s.cascadeID,
-							Data: types.ContextUpdate{
-								ContextWindow:   nextCW,
-								ParentToolUseID: attr.ParentToolUseID,
-								TaskID:          attr.TaskID,
-								SubagentType:    attr.SubagentType,
-								TaskDescription: attr.TaskDescription,
-							},
-						})
+					s.mu.Lock()
+					consumed := s.subagentGenOffsets[sub.ConversationID]
+					s.mu.Unlock()
+					if !isStaleContextUsageIndex(cwu, consumed, sawSubGenMetaIndex) {
+						nextCW := types.ContextWindow{
+							TotalTokens:        int(cwu.EstimatedTokensUsed),
+							ModelContextWindow: int(cwu.MaxContextTokens),
+						}
+						cwMu.Lock()
+						nextCW = nextCW.PreserveBreakdownFrom(cw)
+						changed := !nextCW.Equal(cw) && (nextCW.TotalTokens > 0 || nextCW.ModelContextWindow > 0)
+						if changed {
+							cw = nextCW.Clone()
+						}
+						cwMu.Unlock()
+						if changed {
+							s.emit(types.Event{
+								Type:      types.EventTypeContextUpdate,
+								SessionID: s.cascadeID,
+								Data: types.ContextUpdate{
+									ContextWindow:   nextCW,
+									ParentToolUseID: attr.ParentToolUseID,
+									TaskID:          attr.TaskID,
+									SubagentType:    attr.SubagentType,
+									TaskDescription: attr.TaskDescription,
+								},
+							})
+						}
 					}
 				}
 			}

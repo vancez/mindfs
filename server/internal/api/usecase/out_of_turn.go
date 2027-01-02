@@ -64,6 +64,7 @@ type outOfTurnRun struct {
 	thoughtBuffer         strings.Builder
 	currentThoughtID      string
 	seenToolCalls         map[string]bool
+	seenCompactIDs        map[string]bool
 	blockTiming           blockTimingTracker
 	lastUpdateType        string
 	lastContextWindow     agenttypes.ContextWindow
@@ -632,12 +633,14 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	// and forward it as a silent update so the continuation turn does not
 	// render a duplicate block for the same tool call.
 	foldedToolUpdate := false
+	toolCallSeenBefore := false
 	if update.Type == agenttypes.EventTypeToolUpdate {
 		if toolCall, ok := update.Data.(agenttypes.ToolCall); ok {
 			callID := strings.TrimSpace(toolCall.CallID)
 			run.mu.Lock()
 			seen := run.seenToolCalls[callID]
 			run.mu.Unlock()
+			toolCallSeenBefore = seen
 			if callID != "" && !seen {
 				foldedToolUpdate = o.foldToolUpdateIntoPersistedAux(update)
 			}
@@ -746,8 +749,17 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 			})
 		}
 	}
+	compactSeenBefore := false
 	if update.Type == agenttypes.EventTypeCompact {
 		if compact, ok := update.Data.(agenttypes.CompactNotice); ok {
+			cid := strings.TrimSpace(compact.ID)
+			if cid != "" {
+				if run.seenCompactIDs == nil {
+					run.seenCompactIDs = make(map[string]bool)
+				}
+				compactSeenBefore = run.seenCompactIDs[cid]
+				run.seenCompactIDs[cid] = true
+			}
 			compactCopy := compact
 			run.auxBuffer = append(run.auxBuffer, session.ExchangeAux{
 				Seq:     run.plannedAssistantSeq,
@@ -764,25 +776,19 @@ func (o *outOfTurnObserver) processRunEvent(run *outOfTurnRun, update agenttypes
 	} else if update.Type == agenttypes.EventTypeContextUpdate {
 		// Compaction refreshes arrive as context_update before the run's
 		// message_done; keep the latest value so the persisted context window
-		// reflects the post-compact size.
+		// reflects the post-compact size while preserving breakdown across
+		// normal token growth.
 		if contextUpdate, ok := update.Data.(agenttypes.ContextUpdate); ok && contextUpdate.ContextWindow.TotalTokens > 0 {
-			run.lastContextWindow = contextUpdate.ContextWindow
+			run.lastContextWindow = contextUpdate.ContextWindow.PreserveBreakdownFrom(run.lastContextWindow)
 		}
 	} else if update.Type == agenttypes.EventTypeMessageDone {
 		if done, ok := update.Data.(agenttypes.MessageDone); ok {
 			if done.ContextWindow.TotalTokens > 0 {
-				run.lastContextWindow = done.ContextWindow
+				run.lastContextWindow = done.ContextWindow.PreserveBreakdownFrom(run.lastContextWindow)
 			}
 			run.turnTokenUsage = done.TokenUsage
 		}
-	} else if !foldedToolUpdate &&
-		(update.Type == agenttypes.EventTypeThoughtChunk ||
-			update.Type == agenttypes.EventTypeToolCall ||
-			update.Type == agenttypes.EventTypeToolUpdate ||
-			update.Type == agenttypes.EventTypeTodoUpdate ||
-			update.Type == agenttypes.EventTypeTaskUpdate ||
-			update.Type == agenttypes.EventTypePlanUpdate ||
-			update.Type == agenttypes.EventTypeCompact) {
+	} else if isResponseParagraphBoundary(update, foldedToolUpdate, toolCallSeenBefore || compactSeenBefore) {
 		run.lastUpdateType = string(update.Type)
 	}
 	run.mu.Unlock()
