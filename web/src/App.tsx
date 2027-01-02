@@ -550,9 +550,18 @@ type TaskInlineEditState = {
   attachments: TaskInlineAttachment[];
 };
 
+function pickNonEmptyText(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) {
+      return value;
+    }
+  }
+  return "";
+}
+
 function latestExchangeText(
   exchanges: unknown,
-  field: "agent" | "mode" | "effort" | "fast_service",
+  field: "agent" | "model" | "mode" | "effort" | "fast_service",
 ): string {
   if (!Array.isArray(exchanges)) {
     return "";
@@ -620,7 +629,10 @@ function toSessionItem(
       typeof session?.agent === "string" && session.agent.trim()
         ? session.agent
         : latestExchangeText(session?.exchanges, "agent"),
-    model: typeof session?.model === "string" ? session.model : "",
+    model:
+      typeof session?.model === "string" && session.model.trim()
+        ? session.model
+        : latestExchangeText(session?.exchanges, "model"),
     shell: typeof session?.shell === "string" ? session.shell : "",
     mode:
       typeof session?.mode === "string" && session.mode.trim()
@@ -1005,6 +1017,7 @@ const LAST_ROOT_STORAGE_KEY = "mindfs-last-root-id";
 const GIT_STATUS_EXPANDED_STORAGE_KEY = "mindfs-git-status-expanded";
 const GIT_HISTORY_EXPANDED_STORAGE_KEY = "mindfs-git-history-expanded";
 const TASK_TEMPLATE_SELECTION_STORAGE_KEY = "mindfs-task-template-selection";
+const TASK_TEMPLATES_CACHE_STORAGE_KEY = "mindfs-task-templates-cache";
 const TASK_TEMPLATE_ALL_FILTER = "__all__";
 const CANDIDATE_FETCH_DEBOUNCE_MS = 512;
 const FILE_TOKEN_PATTERN = /\[(?:read file|file):\s*[^\]]+\]/i;
@@ -1543,6 +1556,34 @@ function loadLastRootId(): string {
   return window.localStorage.getItem(LAST_ROOT_STORAGE_KEY) || "";
 }
 
+function loadCachedTaskTemplates(): TaskTemplate[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(TASK_TEMPLATES_CACHE_STORAGE_KEY) || "[]",
+    ) as unknown;
+    return Array.isArray(parsed) ? (parsed as TaskTemplate[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistCachedTaskTemplates(templates: TaskTemplate[]): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      TASK_TEMPLATES_CACHE_STORAGE_KEY,
+      JSON.stringify(templates),
+    );
+  } catch {
+    // Ignore quota/storage errors.
+  }
+}
+
 function loadBooleanRecord(key: string): Record<string, boolean> {
   if (typeof window === "undefined") {
     return {};
@@ -1934,7 +1975,7 @@ export function App({ onGoHome }: AppProps) {
     setScheduledAgentSession({ ...session, root_id: session.root_id || currentRootId || undefined });
     setScheduledAgentDialogOpen(true);
   };
-  const [taskTemplates, setTaskTemplates] = useState<TaskTemplate[]>([]);
+  const [taskTemplates, setTaskTemplates] = useState<TaskTemplate[]>(() => loadCachedTaskTemplates());
   const [taskTemplateDialogOpen, setTaskTemplateDialogOpen] = useState(false);
   const [taskTemplateDialogTemplate, setTaskTemplateDialogTemplate] = useState<TaskTemplate | null>(null);
 	  const [kanbanTasks, setKanbanTasks] = useState<KanbanTask[]>([]);
@@ -2070,13 +2111,18 @@ export function App({ onGoHome }: AppProps) {
   const onboardingAutoStartRef = useRef(false);
   const [currentRootId, setCurrentRootId] = useState<string | null>(null);
   const currentRootIdRef = useRef<string | null>(null);
+  const [prehydratedKanbanRootId, setPrehydratedKanbanRootId] = useState<string | null>(null);
+  const prehydratedKanbanRootIdRef = useRef<string | null>(null);
+  const effectiveKanbanRootId = currentRootId || prehydratedKanbanRootId;
 
   const loadTaskTemplates = useCallback(async () => {
     if (!protectedAPIReady()) {
       return;
     }
     try {
-      setTaskTemplates(await fetchTaskTemplates());
+      const next = await fetchTaskTemplates();
+      setTaskTemplates(next);
+      persistCachedTaskTemplates(next);
     } catch (err) {
       reportError("file.write_failed", String((err as Error)?.message || t("taskTemplate.loadFailed")));
     }
@@ -2092,9 +2138,8 @@ export function App({ onGoHome }: AppProps) {
       const id = template.id || "";
       if (!id) return prev;
       const index = prev.findIndex((item) => item.id === id);
-      if (index < 0) return [template, ...prev];
-      const next = [...prev];
-      next[index] = template;
+      const next = index < 0 ? [template, ...prev] : prev.map((item, i) => (i === index ? template : item));
+      persistCachedTaskTemplates(next);
       return next;
     });
     setTaskTemplateDialogTemplate(template);
@@ -2106,7 +2151,11 @@ export function App({ onGoHome }: AppProps) {
     if (!window.confirm(t("taskTemplate.deleteConfirm", { name: template.name || id }))) return;
     try {
       await deleteTaskTemplate(id);
-      setTaskTemplates((prev) => prev.filter((item) => item.id !== id));
+      setTaskTemplates((prev) => {
+        const next = prev.filter((item) => item.id !== id);
+        persistCachedTaskTemplates(next);
+        return next;
+      });
       setTaskTemplateDialogTemplate((prev) => prev?.id === id ? null : prev);
       setTaskTemplateFilter((prev) => prev === id ? "" : prev);
     } catch (err) {
@@ -2135,7 +2184,7 @@ export function App({ onGoHome }: AppProps) {
   }, [loadTaskTemplates]);
 
   useEffect(() => {
-    if (!currentRootId) {
+    if (!effectiveKanbanRootId) {
       if (taskTemplateFilter) setTaskTemplateFilter("");
       return;
     }
@@ -2145,7 +2194,7 @@ export function App({ onGoHome }: AppProps) {
     let remembered = "";
     try {
       const parsed = JSON.parse(window.localStorage.getItem(TASK_TEMPLATE_SELECTION_STORAGE_KEY) || "{}") as Record<string, unknown>;
-      const value = parsed[currentRootId];
+      const value = parsed[effectiveKanbanRootId];
       remembered = typeof value === "string" ? value : "";
     } catch {
       remembered = "";
@@ -2155,7 +2204,7 @@ export function App({ onGoHome }: AppProps) {
     if (next && next !== taskTemplateFilter) {
       setTaskTemplateFilter(next);
     }
-  }, [currentRootId, taskTemplateFilter, taskTemplates]);
+  }, [effectiveKanbanRootId, taskTemplateFilter, taskTemplates]);
 
   useEffect(() => {
     if (!currentRootId || !taskTemplateFilter) return;
@@ -2313,6 +2362,9 @@ export function App({ onGoHome }: AppProps) {
     }
     const targetRoot = rootId || currentRootIdRef.current;
     if (!targetRoot) {
+      if (prehydratedKanbanRootIdRef.current) {
+        return;
+      }
       setKanbanTasks([]);
       setKanbanTaskCountItems([]);
       setTaskDetailsById({});
@@ -2320,7 +2372,12 @@ export function App({ onGoHome }: AppProps) {
       setTaskSessionKeysById({});
       return;
     }
-    setKanbanTasksLoading(true);
+    const alreadyHydrated = Object.values(taskDetailsByIdRef.current).some(
+      (detail) => detail.task.root_id === targetRoot,
+    );
+    if (!alreadyHydrated) {
+      setKanbanTasksLoading(true);
+    }
     try {
       const cached = await getCachedTaskDetails(targetRoot);
       if (cached.length > 0) {
@@ -2350,13 +2407,73 @@ export function App({ onGoHome }: AppProps) {
   const kanbanRefreshSpin = useRefreshSpin(() => loadKanbanTasks(currentRootId));
 
 	  useEffect(() => {
+	    if (typeof window === "undefined") {
+	      return;
+	    }
+	    if (isRelayPWAContext() && !isRelayNodePage()) {
+	      return;
+	    }
+	    if (bootstrapService.snapshot().phase === "needs_pairing") {
+	      return;
+	    }
+	    const urlState = readURLState();
+	    if (urlState.session || urlState.file || (urlState.dir && urlState.dir !== ".")) {
+	      return;
+	    }
+	    const candidateRoot = urlState.root || loadLastRootId();
+	    if (!candidateRoot) {
+	      return;
+	    }
+	    let cancelled = false;
+	    void (async () => {
+	      try {
+	        const [cached, meta] = await Promise.all([
+	          getCachedTaskDetails(candidateRoot),
+	          getCachedTaskMeta(candidateRoot),
+	        ]);
+	        if (
+	          cancelled ||
+	          currentRootIdRef.current ||
+	          bootstrapService.snapshot().phase === "needs_pairing"
+	        ) {
+	          return;
+	        }
+	        if (cached.length > 0 || meta !== null) {
+	          if (cached.length > 0) {
+	            applyTaskDetails(candidateRoot, cached, false);
+	          }
+	          prehydratedKanbanRootIdRef.current = candidateRoot;
+	          setPrehydratedKanbanRootId(candidateRoot);
+	        }
+	      } catch {
+	        // IndexedDB cache is best-effort only.
+	      }
+	    })();
+	    return () => {
+	      cancelled = true;
+	    };
+	  }, [applyTaskDetails]);
+
+	  useEffect(() => {
+	    return bootstrapService.subscribe((state) => {
+	      if (state.phase === "needs_pairing" && prehydratedKanbanRootIdRef.current) {
+	        prehydratedKanbanRootIdRef.current = null;
+	        setPrehydratedKanbanRootId(null);
+	        setKanbanTasks([]);
+	        setKanbanTaskCountItems([]);
+	        setTaskDetailsById({});
+	      }
+	    });
+	  }, []);
+
+	  useEffect(() => {
 	    void loadKanbanTasks(currentRootId);
 	  }, [currentRootId, loadKanbanTasks]);
 
 	  useEffect(() => {
 	    const allTasks = Object.values(taskDetailsById)
 	      .map((detail) => detail.task)
-	      .filter((task) => !currentRootId || task.root_id === currentRootId)
+	      .filter((task) => !effectiveKanbanRootId || task.root_id === effectiveKanbanRootId)
 	      .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
 	    const selectedTemplateId = taskTemplateFilter || "";
 	    const allTemplatesSelected = selectedTemplateId === TASK_TEMPLATE_ALL_FILTER;
@@ -2365,7 +2482,7 @@ export function App({ onGoHome }: AppProps) {
 	      : allTasks;
 	    setKanbanTaskCountItems(allTasks);
 	    setKanbanTasks(allTemplatesSelected ? filtered : filtered.filter(isUnfinishedKanbanTask));
-	  }, [currentRootId, taskDetailsById, taskTemplateFilter]);
+	  }, [effectiveKanbanRootId, taskDetailsById, taskTemplateFilter]);
 
 	  useEffect(() => {
 	    if (!selectedKanbanTaskId) return;
@@ -2922,6 +3039,7 @@ export function App({ onGoHome }: AppProps) {
   }, [gitDiffSideBySide]);
 
   const [managedRootIds, setManagedRootIds] = useState<string[]>([]);
+  const [rootsLoaded, setRootsLoaded] = useState(false);
   const managedRootByIdRef = useRef<Record<string, ManagedRootPayload>>({});
   const [rootEntries, setRootEntries] = useState<FileEntry[]>([]);
   const currentRootIsSvnRepo = useMemo(() => {
@@ -4128,15 +4246,67 @@ export function App({ onGoHome }: AppProps) {
             : typeof (cached as any)?.pending === "boolean"
               ? !!(cached as any).pending
               : undefined;
+      const drawerMatch = drawerSession?.key === key ? (drawerSession as any) : null;
+      const listMatch = (sessionsRef.current || []).find(
+        (item) =>
+          (item.key || item.session_key) === key &&
+          (!item.root_id || item.root_id === rootId),
+      );
       const relatedWorktree =
-        (drawerSession?.key === key ? (drawerSession as any)?.related_worktree : undefined) ??
+        (drawerMatch?.related_worktree) ??
         (cached as any)?.related_worktree ??
         (session as any)?.related_worktree;
+      const resolvedAgent = pickNonEmptyText(
+        drawerMatch?.agent,
+        (cached as any)?.agent,
+        (session as any)?.agent,
+        listMatch?.agent,
+        latestExchangeText(exchanges, "agent"),
+      );
+      const resolvedModel = pickNonEmptyText(
+        drawerMatch?.model,
+        (cached as any)?.model,
+        (session as any)?.model,
+        listMatch?.model,
+        latestExchangeText(exchanges, "model"),
+      );
+      const resolvedMode = pickNonEmptyText(
+        drawerMatch?.mode,
+        (cached as any)?.mode,
+        (session as any)?.mode,
+        listMatch?.mode,
+        latestExchangeText(exchanges, "mode"),
+      );
+      const resolvedEffort = pickNonEmptyText(
+        drawerMatch?.effort,
+        (cached as any)?.effort,
+        (session as any)?.effort,
+        listMatch?.effort,
+        latestExchangeText(exchanges, "effort"),
+      );
+      const resolvedFastService =
+        normalizeFastService(drawerMatch?.fast_service) ||
+        normalizeFastService((cached as any)?.fast_service) ||
+        normalizeFastService((session as any)?.fast_service) ||
+        normalizeFastService(listMatch?.fast_service) ||
+        normalizeFastService(latestExchangeText(exchanges, "fast_service"));
+      const resolvedShell = pickNonEmptyText(
+        drawerMatch?.shell,
+        (cached as any)?.shell,
+        (session as any)?.shell,
+        listMatch?.shell,
+      );
       return {
         ...(session as any),
         ...(cached as any),
-        ...(drawerSession?.key === key ? (drawerSession as any) : null),
+        ...(drawerMatch || null),
         key,
+        agent: resolvedAgent,
+        model: resolvedModel,
+        mode: resolvedMode,
+        effort: resolvedEffort,
+        fast_service: resolvedFastService,
+        shell: resolvedShell,
         ...(relatedWorktree !== undefined ? { related_worktree: relatedWorktree } : {}),
         search_seq: (session as any).search_seq,
         search_target_id: (session as any).search_target_id,
@@ -6973,10 +7143,21 @@ export function App({ onGoHome }: AppProps) {
         hasSessionExchanges(cached);
       const shouldSyncHistory = wasStale || !hadInMemoryState;
       const persistedPromise = cached ? null : getCachedSession(targetRoot, key);
+      const listFallback = (sessionsRef.current || []).find(
+        (item) =>
+          (item.key || item.session_key) === key &&
+          (!item.root_id || item.root_id === targetRoot),
+      );
       setSelectedSessionLoading(!hadInMemoryState);
       setSelectedSession(
         toSessionItem(targetRoot, {
+          ...(listFallback as any),
           ...(session as any),
+          agent: pickNonEmptyText((session as any)?.agent, listFallback?.agent, (cached as any)?.agent),
+          model: pickNonEmptyText((session as any)?.model, listFallback?.model, (cached as any)?.model),
+          mode: pickNonEmptyText((session as any)?.mode, listFallback?.mode, (cached as any)?.mode),
+          effort: pickNonEmptyText((session as any)?.effort, listFallback?.effort, (cached as any)?.effort),
+          shell: pickNonEmptyText((session as any)?.shell, listFallback?.shell, (cached as any)?.shell),
           pending: preservePending,
           search_target_id: searchTargetId || session?.search_target_id,
         }),
@@ -7020,6 +7201,11 @@ export function App({ onGoHome }: AppProps) {
           return toSessionItem(targetRoot, {
             ...(prev as any),
             ...(normalized as any),
+            agent: pickNonEmptyText((normalized as any)?.agent, prev?.agent),
+            model: pickNonEmptyText((normalized as any)?.model, prev?.model),
+            mode: pickNonEmptyText((normalized as any)?.mode, prev?.mode),
+            effort: pickNonEmptyText((normalized as any)?.effort, prev?.effort),
+            shell: pickNonEmptyText((normalized as any)?.shell, prev?.shell),
             key,
             session_key: key,
             root_id: targetRoot,
@@ -14118,9 +14304,19 @@ export function App({ onGoHome }: AppProps) {
         if (!dirs) {
           return;
         }
-        if (cancelled || !dirs.length) {
+        if (cancelled) {
           return;
         }
+        if (!dirs.length) {
+          prehydratedKanbanRootIdRef.current = null;
+          setPrehydratedKanbanRootId(null);
+          setKanbanTasks([]);
+          setKanbanTaskCountItems([]);
+          setTaskDetailsById({});
+          setRootsLoaded(true);
+          return;
+        }
+        setRootsLoaded(true);
         const nextDirs = dirs as ManagedRootPayload[];
         syncRelayNodesToNative(nextDirs);
         const ids = nextDirs.map((d) => d.id);
@@ -14138,6 +14334,13 @@ export function App({ onGoHome }: AppProps) {
             : lastRoot && ids.includes(lastRoot)
               ? lastRoot
               : ids[0];
+        if (prehydratedKanbanRootIdRef.current && prehydratedKanbanRootIdRef.current !== preferredRoot) {
+          setKanbanTasks([]);
+          setKanbanTaskCountItems([]);
+          setTaskDetailsById({});
+        }
+        prehydratedKanbanRootIdRef.current = null;
+        setPrehydratedKanbanRootId(null);
         setCurrentRootId(preferredRoot);
         setPluginQuery(urlState.pluginQuery);
         if (urlState.session) {
@@ -16975,7 +17178,7 @@ export function App({ onGoHome }: AppProps) {
 	                    );
 
   };
-	  const kanbanTaskPanel = currentRootId ? (
+	  const kanbanTaskPanel = effectiveKanbanRootId ? (
 	    <div
 	      data-onboarding="task-board"
 	      style={{
@@ -17615,10 +17818,11 @@ export function App({ onGoHome }: AppProps) {
           }}
         >
           <div
+            className="mindfs-topbar"
             style={{
-              height: "36px",
+              height: "var(--mindfs-header-height, 44px)",
               borderBottom: "1px solid var(--border-color)",
-              padding: activeReturnTarget ? "0 12px 0 8px" : "0 12px",
+              padding: activeReturnTarget ? "0 12px 0 8px" : "0 14px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -17818,7 +18022,7 @@ export function App({ onGoHome }: AppProps) {
   } else {
     workspaceView = (
       <DefaultListView
-        root={currentRootId || undefined}
+        root={effectiveKanbanRootId || undefined}
         rootPath={managedRootByIdRef.current[currentRootId || ""]?.root_path}
         onBackToSession={activeReturnTarget ? handleReturnToSession : undefined}
         backToSessionName={activeReturnTarget?.sessionName}
@@ -17874,6 +18078,8 @@ export function App({ onGoHome }: AppProps) {
           setScheduledAgentSession(null);
           setScheduledAgentDialogOpen(true);
         }}
+        onOpenProjectAdd={handleOpenProjectAdd}
+        showEmptyWorkspaceState={rootsLoaded}
         menuOverlay={
           projectAddMode === "worktree_location"
             ? projectAddOverlay
@@ -18425,17 +18631,15 @@ export function App({ onGoHome }: AppProps) {
         style={{
           position: "relative",
           width: "100%",
-          height: 36,
+          height: 32,
           display: "flex",
           alignItems: "center",
           gap: 6,
-          border: "1px solid var(--panel-border)",
+          border: "1px solid var(--border-color)",
           background: "var(--panel-bg)",
-          backdropFilter: "blur(14px)",
-          boxShadow: "var(--panel-shadow)",
-          borderRadius: 8,
+          borderRadius: 9,
           boxSizing: "border-box",
-          padding: "0 5px 0 8px",
+          padding: "0 4px 0 8px",
           color: "var(--text-primary)",
         }}
       >
@@ -18749,7 +18953,8 @@ export function App({ onGoHome }: AppProps) {
               display: "flex",
               flexDirection: "column",
               alignItems: "stretch",
-              background: "var(--content-bg)",
+              background: "transparent",
+              pointerEvents: "none",
             }}
           >
             {currentRootSlashCommandResult ? (
@@ -18758,6 +18963,7 @@ export function App({ onGoHome }: AppProps) {
                   width: "100%",
                   boxSizing: "border-box",
                   padding: isMobile ? "0 0 6px" : "0 16px 8px",
+                  pointerEvents: "auto",
                 }}
               >
                 {renderRootSlashCommandResult(currentRootSlashCommandResult)}

@@ -35,7 +35,7 @@ export function BottomSheet({
     width: "100%",
     height: "75vh",
     maxHeight: "100%",
-    borderRadius: "16px 16px 0 0",
+    borderRadius: "18px 18px 0 0",
     opacity: isOpen ? 1 : 0,
     pointerEvents: isOpen ? "auto" : "none",
     transform: isOpen ? "translateY(0)" : "translateY(20px)",
@@ -52,9 +52,9 @@ export function BottomSheet({
     // Cap the original height to its available space when the IME shrinks it.
     maxHeight: "100%",
     // Keep the last row of content clear of the system navigation bar.
-    paddingBottom: "var(--mindfs-safe-area-bottom, 0px)",
-    borderTopLeftRadius: "20px",
-    borderTopRightRadius: "20px",
+    paddingBottom: "var(--mindfs-safe-area-bottom, env(safe-area-inset-bottom, 0px))",
+    borderTopLeftRadius: "22px",
+    borderTopRightRadius: "22px",
     transform: isOpen ? "translateY(0)" : "translateY(100%)",
   };
 
@@ -65,10 +65,12 @@ export function BottomSheet({
         style={{
           position: "fixed",
           inset: 0,
-          background: isMobile ? "rgba(0,0,0,0.3)" : "transparent",
+          background: isMobile ? "rgba(15, 23, 42, 0.38)" : "transparent",
+          backdropFilter: isMobile ? "blur(4px)" : undefined,
+          WebkitBackdropFilter: isMobile ? "blur(4px)" : undefined,
           zIndex: 1000,
           opacity: isOpen ? 1 : 0,
-          transition: "opacity 0.3s ease-out",
+          transition: "opacity 220ms cubic-bezier(0.22, 1, 0.36, 1)",
           pointerEvents: isOpen ? "auto" : "none",
         }}
         onClick={onClose}
@@ -79,34 +81,41 @@ export function BottomSheet({
         style={{
           background: "var(--panel-bg, #ffffff)",
           color: "var(--text-primary)",
-          boxShadow: "0 -4px 24px rgba(0,0,0,0.08)",
-          borderTop: "1px solid rgba(148, 163, 184, 0.22)",
+          boxShadow: "0 -10px 36px rgba(15, 23, 42, 0.14)",
+          borderTop: "1px solid var(--panel-border)",
           zIndex: 1001,
           display: "flex",
           flexDirection: "column",
-          transition: "all 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
+          transition: "transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms cubic-bezier(0.22, 1, 0.36, 1)",
           overflow: "hidden",
-          border: "none",
           ...(isMobile ? mobileStyles : pcStyles),
         }}
         onTransitionEnd={() => {
           if (!isOpen) setIsAnimating(false);
         }}
       >
-        {/* Handle Area (Compressed) */}
+        {/* Handle Area */}
         <div
           style={{
             width: "100%",
-            height: "8px",
+            height: isMobile ? "22px" : "16px",
             display: "flex",
             justifyContent: "center",
             alignItems: "center",
             cursor: "ns-resize",
             flexShrink: 0,
+            touchAction: "none",
           }}
           onClick={onExpand}
         >
-          <div style={{ width: "64px", height: "3px", background: "#2563eb", borderRadius: "999px" }} />
+          <div
+            style={{
+              width: "40px",
+              height: "4px",
+              background: "var(--border-strong, rgba(148, 163, 184, 0.45))",
+              borderRadius: "999px",
+            }}
+          />
         </div>
 
         {/* Content */}

@@ -7,53 +7,68 @@
   /* Native shells override these via inline styles on <html>; web/PWA uses env() */
   --mindfs-safe-area-top: env(safe-area-inset-top, 0px);
   --mindfs-safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --mindfs-safe-area-left: env(safe-area-inset-left, 0px);
+  --mindfs-safe-area-right: env(safe-area-inset-right, 0px);
   --mindfs-ime-bottom: 0px;
   --mindfs-viewport-height: 100dvh;
   --mindfs-viewport-offset-top: 0px;
-  --mindfs-system-bar-bg: #ffffff;
+  --mindfs-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --mindfs-header-height: 44px;
+  --mindfs-system-bar-bg: #fafbfc;
   --mindfs-topbar-bg: #ffffff;
-  --mindfs-launcher-bg: radial-gradient(circle at top left, rgba(91, 125, 184, 0.07), transparent 22%), radial-gradient(circle at right 18%, rgba(148, 163, 184, 0.18), transparent 24%), linear-gradient(180deg, #f8fafc 0%, #edf2f7 100%);
-  --mindfs-launcher-surface: rgba(255, 255, 255, 0.82);
-  --mindfs-launcher-surface-strong: rgba(255, 255, 255, 0.94);
-  --mindfs-launcher-surface-soft: rgba(255, 255, 255, 0.46);
-  --mindfs-launcher-border: rgba(148, 163, 184, 0.2);
-  --mindfs-launcher-border-strong: rgba(100, 116, 139, 0.34);
-  --mindfs-launcher-modal-border: rgba(255, 255, 255, 0.66);
-  --mindfs-launcher-input-bg: rgba(255, 255, 255, 0.74);
-  --mindfs-launcher-text: #172033;
-  --mindfs-launcher-muted: #5f6f86;
-  --mindfs-launcher-accent: #5b7db8;
-  --mindfs-launcher-shadow: 0 16px 44px rgba(15, 23, 42, 0.08);
+  --mindfs-sidebar-topbar-bg: #fafbfc;
+  --mindfs-launcher-bg: radial-gradient(circle at 12% 10%, rgba(43, 92, 230, 0.08), transparent 32%), radial-gradient(circle at 88% 16%, rgba(148, 163, 184, 0.16), transparent 30%), linear-gradient(180deg, #f8f9fb 0%, #eef1f6 100%);
+  --mindfs-launcher-surface: rgba(255, 255, 255, 0.86);
+  --mindfs-launcher-surface-strong: rgba(255, 255, 255, 0.96);
+  --mindfs-launcher-surface-soft: rgba(255, 255, 255, 0.56);
+  --mindfs-launcher-border: rgba(15, 23, 42, 0.09);
+  --mindfs-launcher-border-strong: rgba(15, 23, 42, 0.18);
+  --mindfs-launcher-modal-border: rgba(255, 255, 255, 0.78);
+  --mindfs-launcher-input-bg: rgba(248, 250, 252, 0.9);
+  --mindfs-launcher-text: #111827;
+  --mindfs-launcher-muted: #526071;
+  --mindfs-launcher-accent: #2b5ce6;
+  --mindfs-launcher-shadow: 0 2px 8px rgba(15, 23, 42, 0.04), 0 18px 44px rgba(15, 23, 42, 0.07);
   --mindfs-launcher-error-bg: #fef2f2;
   --mindfs-launcher-error-text: #c2410c;
-  --bg-gradient-start: #f3f4f6;
-  --bg-gradient-end: #e5e7eb;
-  --text-primary: #0F172A; /* Better contrast */
-  --text-secondary: #475569; /* Better contrast */
-  --border-color: rgba(0, 0, 0, 0.06);
-  --sidebar-bg: rgba(255, 255, 255, 0.65);
-  --mobile-sidebar-bg: #ffffff;
-  --content-bg: rgba(255, 255, 255, 0.85);
+  --bg-gradient-start: #fafbfc;
+  --bg-gradient-end: #f4f6f9;
+  --bg-primary: #ffffff;
+  --surface-subtle: #f8f9fb;
+  --surface-hover: rgba(15, 23, 42, 0.04);
+  --surface-active: rgba(15, 23, 42, 0.075);
+  --text-primary: #111827;
+  --text-secondary: #526071;
+  --text-tertiary: #7b8798;
+  --border-color: rgba(15, 23, 42, 0.07);
+  --border-strong: rgba(15, 23, 42, 0.13);
+  --sidebar-bg: #fafbfc;
+  --mobile-sidebar-bg: #fafbfc;
+  --content-bg: #ffffff;
   --mobile-overlay-bg: #ffffff;
   --panel-bg: #ffffff;
-  --panel-border: rgba(15, 23, 42, 0.15);
-  --panel-shadow: 0 4px 12px rgba(0, 0, 0, 0.02);
-  --panel-focus-shadow: 0 4px 24px rgba(37, 99, 235, 0.1);
-  --mindfs-code-bg: #f8fafc;
-  --mindfs-code-text: #0f172a;
-  --mindfs-code-border: rgba(15, 23, 42, 0.12);
+  --panel-border: rgba(15, 23, 42, 0.1);
+  --panel-shadow: 0 1px 2px rgba(15, 23, 42, 0.035), 0 6px 20px rgba(15, 23, 42, 0.045);
+  --panel-focus-shadow: 0 0 0 3px rgba(43, 92, 230, 0.14), 0 8px 26px rgba(43, 92, 230, 0.09);
+  --menu-shadow: 0 4px 12px rgba(15, 23, 42, 0.06), 0 16px 40px rgba(15, 23, 42, 0.11);
+  --user-bubble-bg: #f7f9fc;
+  --user-bubble-border: rgba(15, 23, 42, 0.06);
+  --mindfs-code-bg: #fafbfd;
+  --mindfs-code-text: #111827;
+  --mindfs-code-border: rgba(15, 23, 42, 0.07);
   --menu-bg: #ffffff;
-  --menu-border: rgba(15, 23, 42, 0.08);
+  --menu-border: rgba(15, 23, 42, 0.09);
   --menu-divider: rgba(15, 23, 42, 0.06);
-  --menu-active-bg: rgba(59, 130, 246, 0.08);
-  --accent-color: #2563eb;
-  --accent-hover: #1d4ed8;
-  --selection-bg: rgba(37, 99, 235, 0.1);
-  --root-badge-bg: rgba(99, 102, 241, 0.14);
-  --root-badge-border: rgba(99, 102, 241, 0.24);
-  --root-badge-text: #4f46e5;
-  --worktree-badge-bg: rgba(16, 185, 129, 0.12);
-  --worktree-badge-border: rgba(16, 185, 129, 0.28);
+  --menu-active-bg: rgba(43, 92, 230, 0.08);
+  --accent-color: #2b5ce6;
+  --accent-hover: #1e4bd1;
+  --accent-soft: rgba(43, 92, 230, 0.1);
+  --selection-bg: rgba(43, 92, 230, 0.1);
+  --root-badge-bg: rgba(43, 92, 230, 0.1);
+  --root-badge-border: rgba(43, 92, 230, 0.22);
+  --root-badge-text: #224cc7;
+  --worktree-badge-bg: rgba(16, 185, 129, 0.11);
+  --worktree-badge-border: rgba(16, 185, 129, 0.25);
   --worktree-badge-text: #047857;
 }
 
@@ -319,50 +334,61 @@ html {
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
     color-scheme: dark;
-    --mindfs-system-bar-bg: #020617;
-    --mindfs-topbar-bg: #020617;
-    --mindfs-launcher-bg: radial-gradient(circle at top left, rgba(59, 130, 246, 0.10), transparent 22%), radial-gradient(circle at right 18%, rgba(15, 23, 42, 0.72), transparent 24%), linear-gradient(180deg, #020617 0%, #0f172a 100%);
-    --mindfs-launcher-surface: rgba(15, 23, 42, 0.82);
-    --mindfs-launcher-surface-strong: rgba(15, 23, 42, 0.94);
-    --mindfs-launcher-surface-soft: rgba(15, 23, 42, 0.56);
-    --mindfs-launcher-border: rgba(148, 163, 184, 0.18);
-    --mindfs-launcher-border-strong: rgba(148, 163, 184, 0.34);
-    --mindfs-launcher-modal-border: rgba(148, 163, 184, 0.26);
-    --mindfs-launcher-input-bg: rgba(2, 6, 23, 0.72);
-    --mindfs-launcher-text: #f8fafc;
-    --mindfs-launcher-muted: #94a3b8;
-    --mindfs-launcher-accent: #60a5fa;
-    --mindfs-launcher-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+    --mindfs-system-bar-bg: #11151d;
+    --mindfs-topbar-bg: #0c0f15;
+    --mindfs-sidebar-topbar-bg: #11151d;
+    --mindfs-launcher-bg: radial-gradient(circle at 12% 10%, rgba(82, 139, 255, 0.13), transparent 30%), radial-gradient(circle at 86% 18%, rgba(30, 41, 59, 0.55), transparent 28%), linear-gradient(180deg, #0b0e14 0%, #121722 100%);
+    --mindfs-launcher-surface: rgba(20, 25, 36, 0.86);
+    --mindfs-launcher-surface-strong: rgba(22, 28, 40, 0.96);
+    --mindfs-launcher-surface-soft: rgba(22, 28, 40, 0.52);
+    --mindfs-launcher-border: rgba(255, 255, 255, 0.09);
+    --mindfs-launcher-border-strong: rgba(255, 255, 255, 0.17);
+    --mindfs-launcher-modal-border: rgba(255, 255, 255, 0.14);
+    --mindfs-launcher-input-bg: rgba(11, 14, 20, 0.78);
+    --mindfs-launcher-text: #f1f5f9;
+    --mindfs-launcher-muted: #8d9bb0;
+    --mindfs-launcher-accent: #528bff;
+    --mindfs-launcher-shadow: 0 2px 10px rgba(0, 0, 0, 0.3), 0 20px 52px rgba(0, 0, 0, 0.5);
     --mindfs-launcher-error-bg: rgba(127, 29, 29, 0.35);
     --mindfs-launcher-error-text: #fecaca;
-    --bg-gradient-start: #0F172A;
-    --bg-gradient-end: #020617;
-    --text-primary: #F8FAFC;
-    --text-secondary: #94A3B8;
+    --bg-gradient-start: #11151d;
+    --bg-gradient-end: #0c0f15;
+    --bg-primary: #0c0f15;
+    --surface-subtle: #161b26;
+    --surface-hover: rgba(255, 255, 255, 0.06);
+    --surface-active: rgba(255, 255, 255, 0.1);
+    --text-primary: #f1f5f9;
+    --text-secondary: #8d9bb0;
+    --text-tertiary: #64748b;
     --border-color: rgba(255, 255, 255, 0.08);
-    --sidebar-bg: #0f172a;
-    --mobile-sidebar-bg: #0f172a;
-    --content-bg: #020617;
-    --mobile-overlay-bg: #020617;
-    --panel-bg: #0f172a;
-    --panel-border: rgba(148, 163, 184, 0.2);
-    --panel-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-    --panel-focus-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
-    --mindfs-code-bg: #0f172a;
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --sidebar-bg: #11151d;
+    --mobile-sidebar-bg: #11151d;
+    --content-bg: #0c0f15;
+    --mobile-overlay-bg: #0c0f15;
+    --panel-bg: #161b26;
+    --panel-border: rgba(255, 255, 255, 0.11);
+    --panel-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), 0 10px 28px rgba(0, 0, 0, 0.34);
+    --panel-focus-shadow: 0 0 0 3px rgba(82, 139, 255, 0.2), 0 10px 30px rgba(0, 0, 0, 0.42);
+    --menu-shadow: 0 6px 18px rgba(0, 0, 0, 0.38), 0 22px 48px rgba(0, 0, 0, 0.52);
+    --user-bubble-bg: #171d29;
+    --user-bubble-border: rgba(255, 255, 255, 0.08);
+    --mindfs-code-bg: #131823;
     --mindfs-code-text: #e2e8f0;
-    --mindfs-code-border: rgba(255, 255, 255, 0.1);
-    --menu-bg: #0f172a;
-    --menu-border: rgba(148, 163, 184, 0.18);
-    --menu-divider: rgba(148, 163, 184, 0.1);
-    --menu-active-bg: rgba(59, 130, 246, 0.16);
-    --accent-color: #3b82f6;
-    --accent-hover: #60a5fa;
-    --selection-bg: rgba(59, 130, 246, 0.2);
-    --root-badge-bg: rgba(129, 140, 248, 0.22);
-    --root-badge-border: rgba(165, 180, 252, 0.34);
+    --mindfs-code-border: rgba(255, 255, 255, 0.09);
+    --menu-bg: #161b26;
+    --menu-border: rgba(255, 255, 255, 0.11);
+    --menu-divider: rgba(255, 255, 255, 0.07);
+    --menu-active-bg: rgba(82, 139, 255, 0.16);
+    --accent-color: #528bff;
+    --accent-hover: #6ea0ff;
+    --accent-soft: rgba(82, 139, 255, 0.16);
+    --selection-bg: rgba(82, 139, 255, 0.18);
+    --root-badge-bg: rgba(129, 140, 248, 0.2);
+    --root-badge-border: rgba(165, 180, 252, 0.3);
     --root-badge-text: #c7d2fe;
-    --worktree-badge-bg: rgba(52, 211, 153, 0.16);
-    --worktree-badge-border: rgba(52, 211, 153, 0.32);
+    --worktree-badge-bg: rgba(52, 211, 153, 0.15);
+    --worktree-badge-border: rgba(52, 211, 153, 0.3);
     --worktree-badge-text: #6ee7b7;
   }
 
@@ -384,50 +410,61 @@ html {
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --mindfs-system-bar-bg: #020617;
-  --mindfs-topbar-bg: #020617;
-  --mindfs-launcher-bg: radial-gradient(circle at top left, rgba(59, 130, 246, 0.10), transparent 22%), radial-gradient(circle at right 18%, rgba(15, 23, 42, 0.72), transparent 24%), linear-gradient(180deg, #020617 0%, #0f172a 100%);
-  --mindfs-launcher-surface: rgba(15, 23, 42, 0.82);
-  --mindfs-launcher-surface-strong: rgba(15, 23, 42, 0.94);
-  --mindfs-launcher-surface-soft: rgba(15, 23, 42, 0.56);
-  --mindfs-launcher-border: rgba(148, 163, 184, 0.18);
-  --mindfs-launcher-border-strong: rgba(148, 163, 184, 0.34);
-  --mindfs-launcher-modal-border: rgba(148, 163, 184, 0.26);
-  --mindfs-launcher-input-bg: rgba(2, 6, 23, 0.72);
-  --mindfs-launcher-text: #f8fafc;
-  --mindfs-launcher-muted: #94a3b8;
-  --mindfs-launcher-accent: #60a5fa;
-  --mindfs-launcher-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+  --mindfs-system-bar-bg: #11151d;
+  --mindfs-topbar-bg: #0c0f15;
+  --mindfs-sidebar-topbar-bg: #11151d;
+  --mindfs-launcher-bg: radial-gradient(circle at 12% 10%, rgba(82, 139, 255, 0.13), transparent 30%), radial-gradient(circle at 86% 18%, rgba(30, 41, 59, 0.55), transparent 28%), linear-gradient(180deg, #0b0e14 0%, #121722 100%);
+  --mindfs-launcher-surface: rgba(20, 25, 36, 0.86);
+  --mindfs-launcher-surface-strong: rgba(22, 28, 40, 0.96);
+  --mindfs-launcher-surface-soft: rgba(22, 28, 40, 0.52);
+  --mindfs-launcher-border: rgba(255, 255, 255, 0.09);
+  --mindfs-launcher-border-strong: rgba(255, 255, 255, 0.17);
+  --mindfs-launcher-modal-border: rgba(255, 255, 255, 0.14);
+  --mindfs-launcher-input-bg: rgba(11, 14, 20, 0.78);
+  --mindfs-launcher-text: #f1f5f9;
+  --mindfs-launcher-muted: #8d9bb0;
+  --mindfs-launcher-accent: #528bff;
+  --mindfs-launcher-shadow: 0 2px 10px rgba(0, 0, 0, 0.3), 0 20px 52px rgba(0, 0, 0, 0.5);
   --mindfs-launcher-error-bg: rgba(127, 29, 29, 0.35);
   --mindfs-launcher-error-text: #fecaca;
-  --bg-gradient-start: #0F172A;
-  --bg-gradient-end: #020617;
-  --text-primary: #F8FAFC;
-  --text-secondary: #94A3B8;
+  --bg-gradient-start: #11151d;
+  --bg-gradient-end: #0c0f15;
+  --bg-primary: #0c0f15;
+  --surface-subtle: #161b26;
+  --surface-hover: rgba(255, 255, 255, 0.06);
+  --surface-active: rgba(255, 255, 255, 0.1);
+  --text-primary: #f1f5f9;
+  --text-secondary: #8d9bb0;
+  --text-tertiary: #64748b;
   --border-color: rgba(255, 255, 255, 0.08);
-  --sidebar-bg: #0f172a;
-  --mobile-sidebar-bg: #0f172a;
-  --content-bg: #020617;
-  --mobile-overlay-bg: #020617;
-  --panel-bg: #0f172a;
-  --panel-border: rgba(148, 163, 184, 0.2);
-  --panel-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-  --panel-focus-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
-  --mindfs-code-bg: #0f172a;
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --sidebar-bg: #11151d;
+  --mobile-sidebar-bg: #11151d;
+  --content-bg: #0c0f15;
+  --mobile-overlay-bg: #0c0f15;
+  --panel-bg: #161b26;
+  --panel-border: rgba(255, 255, 255, 0.11);
+  --panel-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), 0 10px 28px rgba(0, 0, 0, 0.34);
+  --panel-focus-shadow: 0 0 0 3px rgba(82, 139, 255, 0.2), 0 10px 30px rgba(0, 0, 0, 0.42);
+  --menu-shadow: 0 6px 18px rgba(0, 0, 0, 0.38), 0 22px 48px rgba(0, 0, 0, 0.52);
+  --user-bubble-bg: #171d29;
+  --user-bubble-border: rgba(255, 255, 255, 0.08);
+  --mindfs-code-bg: #131823;
   --mindfs-code-text: #e2e8f0;
-  --mindfs-code-border: rgba(255, 255, 255, 0.1);
-  --menu-bg: #0f172a;
-  --menu-border: rgba(148, 163, 184, 0.18);
-  --menu-divider: rgba(148, 163, 184, 0.1);
-  --menu-active-bg: rgba(59, 130, 246, 0.16);
-  --accent-color: #3b82f6;
-  --accent-hover: #60a5fa;
-  --selection-bg: rgba(59, 130, 246, 0.2);
-  --root-badge-bg: rgba(129, 140, 248, 0.22);
-  --root-badge-border: rgba(165, 180, 252, 0.34);
+  --mindfs-code-border: rgba(255, 255, 255, 0.09);
+  --menu-bg: #161b26;
+  --menu-border: rgba(255, 255, 255, 0.11);
+  --menu-divider: rgba(255, 255, 255, 0.07);
+  --menu-active-bg: rgba(82, 139, 255, 0.16);
+  --accent-color: #528bff;
+  --accent-hover: #6ea0ff;
+  --accent-soft: rgba(82, 139, 255, 0.16);
+  --selection-bg: rgba(82, 139, 255, 0.18);
+  --root-badge-bg: rgba(129, 140, 248, 0.2);
+  --root-badge-border: rgba(165, 180, 252, 0.3);
   --root-badge-text: #c7d2fe;
-  --worktree-badge-bg: rgba(52, 211, 153, 0.16);
-  --worktree-badge-border: rgba(52, 211, 153, 0.32);
+  --worktree-badge-bg: rgba(52, 211, 153, 0.15);
+  --worktree-badge-border: rgba(52, 211, 153, 0.3);
   --worktree-badge-text: #6ee7b7;
 }
 
@@ -482,6 +519,17 @@ html {
   --mindfs-launcher-error-text: #d54e4e;
   --bg-gradient-start: #f4efe6;
   --bg-gradient-end: #efe5d3;
+  --bg-primary: #fffaf1;
+  --mindfs-sidebar-topbar-bg: rgba(255, 250, 241, 0.88);
+  --surface-subtle: rgba(25, 48, 51, 0.05);
+  --surface-hover: rgba(25, 48, 51, 0.055);
+  --surface-active: rgba(25, 48, 51, 0.09);
+  --border-strong: rgba(25, 48, 51, 0.2);
+  --text-tertiary: #84928d;
+  --menu-shadow: 0 6px 20px rgba(63, 54, 33, 0.10), 0 20px 48px rgba(63, 54, 33, 0.14);
+  --user-bubble-bg: rgba(45, 90, 50, 0.075);
+  --user-bubble-border: rgba(45, 90, 50, 0.12);
+  --accent-soft: rgba(45, 90, 50, 0.12);
   --bg-gradient-composite:
     radial-gradient(circle at top left, rgba(198, 151, 56, 0.18), transparent 34%),
     radial-gradient(circle at top right, rgba(40, 80, 45, 0.22), transparent 30%),
@@ -587,6 +635,17 @@ html {
   --mindfs-launcher-error-text: #a13a34;
   --bg-gradient-start: #dfe5d4;
   --bg-gradient-end: #cfd8c4;
+  --bg-primary: #eef1e7;
+  --mindfs-sidebar-topbar-bg: rgba(224, 229, 210, 0.86);
+  --surface-subtle: rgba(55, 75, 50, 0.06);
+  --surface-hover: rgba(55, 75, 50, 0.07);
+  --surface-active: rgba(55, 75, 50, 0.11);
+  --border-strong: rgba(55, 75, 50, 0.2);
+  --text-tertiary: #6d7c6b;
+  --menu-shadow: 0 6px 20px rgba(39, 51, 36, 0.09), 0 20px 48px rgba(39, 51, 36, 0.13);
+  --user-bubble-bg: rgba(65, 91, 63, 0.085);
+  --user-bubble-border: rgba(65, 91, 63, 0.14);
+  --accent-soft: rgba(65, 91, 63, 0.12);
   --bg-gradient-composite:
     radial-gradient(circle at top left, rgba(116, 133, 91, 0.20), transparent 36%),
     radial-gradient(circle at top right, rgba(65, 91, 63, 0.20), transparent 34%),
@@ -732,35 +791,44 @@ html {
 .mindfs-sidebar-resize-rail::before {
   content: "";
   position: absolute;
-  top: 8px;
-  bottom: 8px;
+  top: 10px;
+  bottom: 10px;
   left: 50%;
-  width: 4px;
+  width: 3px;
   border-radius: 999px;
   background:
     linear-gradient(
       180deg,
       transparent 0%,
-      rgba(148, 163, 184, 0.22) 12%,
-      rgba(148, 163, 184, 0.72) 50%,
-      rgba(148, 163, 184, 0.22) 88%,
+      rgba(148, 163, 184, 0.16) 16%,
+      rgba(148, 163, 184, 0.52) 50%,
+      rgba(148, 163, 184, 0.16) 84%,
       transparent 100%
     );
-  box-shadow: 0 0 10px rgba(148, 163, 184, 0.08);
-  opacity: 0.72;
-  transform: translateX(-50%) scaleY(0.88);
+  opacity: 0.58;
+  transform: translateX(-50%) scaleY(0.84);
   transition:
-    opacity 0.16s ease,
-    transform 0.16s ease,
-    box-shadow 0.16s ease;
+    opacity 160ms var(--mindfs-ease-out),
+    transform 160ms var(--mindfs-ease-out),
+    background 160ms var(--mindfs-ease-out),
+    box-shadow 160ms var(--mindfs-ease-out);
 }
 
 .mindfs-sidebar-resize-rail:hover::before,
 .mindfs-sidebar-resize-rail:focus-visible::before {
   opacity: 1;
-  width: 5px;
-  transform: translateX(-50%) scaleY(1.06);
-  box-shadow: 0 0 16px rgba(148, 163, 184, 0.22);
+  width: 4px;
+  background:
+    linear-gradient(
+      180deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent-color) 25%, transparent) 12%,
+      var(--accent-color) 50%,
+      color-mix(in srgb, var(--accent-color) 25%, transparent) 88%,
+      transparent 100%
+    );
+  transform: translateX(-50%) scaleY(1.04);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent-color) 28%, transparent);
 }
 
 .mindfs-sidebar-resize-rail--left.is-open::before {
@@ -789,7 +857,7 @@ html {
 
 body {
   margin: 0;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background: linear-gradient(135deg, var(--bg-gradient-start), var(--bg-gradient-end));
@@ -1586,4 +1654,300 @@ body[data-plugin-theme="1"] [data-slot="drawer-content"] {
 
 :root[data-theme="dark"] .mindfs-session-search-scrollbar-tick.mindfs-session-search-scrollbar-tick-active {
   --mindfs-search-tick-active-bg: #fb923c;
+}
+
+/* ===== Modern UI Interactive System & iOS PWA Ergonomics ===== */
+@media (max-width: 767px) {
+  :root {
+    --mindfs-header-height: 46px;
+  }
+}
+
+button,
+[role="button"],
+[role="tab"] {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.mindfs-icon-btn {
+  transition:
+    background-color 150ms var(--mindfs-ease-out),
+    color 150ms var(--mindfs-ease-out),
+    transform 130ms var(--mindfs-ease-out),
+    opacity 150ms var(--mindfs-ease-out);
+}
+
+.mindfs-icon-btn:not(:disabled):hover {
+  background-color: var(--surface-hover) !important;
+  color: var(--text-primary) !important;
+}
+
+.mindfs-icon-btn:not(:disabled):active {
+  background-color: var(--surface-active) !important;
+  transform: scale(0.94);
+}
+
+.mindfs-icon-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.mindfs-menu-item {
+  transition:
+    background-color 140ms var(--mindfs-ease-out),
+    color 140ms var(--mindfs-ease-out);
+}
+
+.mindfs-menu-item:not(:disabled):hover {
+  background-color: var(--surface-hover) !important;
+}
+
+.mindfs-menu-item:not(:disabled):active {
+  background-color: var(--surface-active) !important;
+}
+
+.mindfs-menu-item:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 50%, transparent);
+  outline-offset: -2px;
+}
+
+.mindfs-popover {
+  box-shadow: var(--menu-shadow);
+  animation: mindfs-popover-in 150ms var(--mindfs-ease-out);
+}
+
+@keyframes mindfs-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.mindfs-popover-up {
+  box-shadow: var(--menu-shadow);
+  animation: mindfs-popover-up-in 150ms var(--mindfs-ease-out);
+}
+
+@keyframes mindfs-popover-up-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.mindfs-segmented-control {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-color);
+}
+
+.mindfs-segmented-tab {
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+  transition:
+    background-color 160ms var(--mindfs-ease-out),
+    color 160ms var(--mindfs-ease-out),
+    box-shadow 160ms var(--mindfs-ease-out),
+    transform 120ms var(--mindfs-ease-out);
+}
+
+.mindfs-segmented-tab:hover:not([aria-selected="true"]) {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+
+.mindfs-segmented-tab[aria-selected="true"] {
+  background: var(--panel-bg);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1), 0 0 0 1px var(--border-color);
+}
+
+.mindfs-segmented-tab:active {
+  transform: scale(0.97);
+}
+
+.mindfs-segmented-tab:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 55%, transparent);
+  outline-offset: -1px;
+}
+
+.mindfs-footer-btn {
+  transition:
+    background-color 160ms var(--mindfs-ease-out),
+    border-color 160ms var(--mindfs-ease-out),
+    color 160ms var(--mindfs-ease-out),
+    transform 130ms var(--mindfs-ease-out),
+    box-shadow 160ms var(--mindfs-ease-out);
+}
+
+.mindfs-footer-btn:not(:disabled):hover {
+  border-color: var(--border-strong) !important;
+  filter: brightness(0.98);
+}
+
+.mindfs-footer-btn:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+.mindfs-footer-btn--primary:not(:disabled):hover {
+  background-color: var(--accent-hover) !important;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-color) 28%, transparent);
+}
+
+.mindfs-composer-box {
+  transition:
+    border-color 180ms var(--mindfs-ease-out),
+    box-shadow 200ms var(--mindfs-ease-out),
+    background-color 180ms var(--mindfs-ease-out);
+}
+
+.mindfs-shell-footer {
+  pointer-events: none;
+}
+
+.mindfs-shell-footer > * {
+  pointer-events: auto;
+}
+
+.mindfs-mobile-drawer-btn {
+  transition:
+    background-color 150ms var(--mindfs-ease-out),
+    color 150ms var(--mindfs-ease-out),
+    transform 130ms var(--mindfs-ease-out);
+}
+
+.mindfs-mobile-drawer-btn:active {
+  background-color: var(--surface-active) !important;
+  color: var(--text-primary) !important;
+  transform: scale(0.92);
+}
+
+.mindfs-topbar {
+  background-clip: padding-box;
+}
+
+.mindfs-session-row {
+  transition:
+    background-color 140ms var(--mindfs-ease-out),
+    border-color 140ms var(--mindfs-ease-out);
+}
+
+.mindfs-session-row:hover {
+  background-color: var(--surface-hover);
+}
+
+.mindfs-session-row[data-selected="1"] {
+  background-color: var(--selection-bg);
+}
+
+.mindfs-launcher-card {
+  transition:
+    transform 180ms var(--mindfs-ease-out),
+    box-shadow 180ms var(--mindfs-ease-out),
+    border-color 180ms var(--mindfs-ease-out),
+    background-color 180ms var(--mindfs-ease-out);
+}
+
+.mindfs-launcher-card:hover {
+  border-color: var(--mindfs-launcher-border-strong) !important;
+  transform: translateY(-1px);
+}
+
+.mindfs-launcher-card:active {
+  transform: translateY(0) scale(0.99);
+}
+
+.mindfs-thinking-card {
+  transition:
+    border-color 160ms var(--mindfs-ease-out),
+    background-color 160ms var(--mindfs-ease-out);
+}
+
+.mindfs-thinking-card:hover {
+  border-color: var(--border-strong) !important;
+}
+
+.mindfs-empty-cta {
+  transition:
+    background-color 160ms var(--mindfs-ease-out),
+    border-color 160ms var(--mindfs-ease-out),
+    color 160ms var(--mindfs-ease-out),
+    transform 130ms var(--mindfs-ease-out),
+    box-shadow 160ms var(--mindfs-ease-out);
+}
+
+.mindfs-empty-cta:hover {
+  background-color: var(--accent-hover) !important;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-color) 28%, transparent);
+}
+
+.mindfs-empty-cta:active {
+  transform: scale(0.97);
+}
+
+/* Markdown reading polish */
+.markdown-viewer {
+  line-height: 1.65;
+  letter-spacing: -0.005em;
+}
+
+.markdown-viewer blockquote {
+  border-left: 3px solid color-mix(in srgb, var(--accent-color) 50%, var(--border-color));
+  padding: 2px 0 2px 14px;
+  margin: 0.9em 0;
+  color: var(--text-secondary);
+}
+
+.markdown-viewer hr {
+  border: none;
+  border-top: 1px solid var(--border-color);
+  margin: 1.4em 0;
+}
+
+.markdown-viewer table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.9em 0;
+}
+
+.markdown-viewer th,
+.markdown-viewer td {
+  border: 1px solid var(--border-color);
+  padding: 7px 11px;
+}
+
+.markdown-viewer th {
+  background: var(--surface-subtle);
+  font-weight: 600;
+}
+
+/* Reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

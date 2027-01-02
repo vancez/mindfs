@@ -10,27 +10,26 @@ export function RightSidebar({ children }: RightSidebarProps) {
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
       <div
+        className="mindfs-topbar"
         style={{
-          height: "36px",
+          height: "var(--mindfs-header-height, 44px)",
           padding: "0 16px",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           borderBottom: "1px solid var(--border-color)",
-          background: "var(--mindfs-topbar-bg, transparent)",
+          background: "var(--mindfs-sidebar-topbar-bg, var(--sidebar-bg))",
           position: "sticky",
           top: 0,
           zIndex: 2,
-          backdropFilter: "blur(8px)",
           boxSizing: "border-box",
         }}
       >
         <div
           style={{
-            fontSize: "11px",
+            fontSize: "12px",
             fontWeight: 600,
             color: "var(--text-secondary)",
-            textTransform: "uppercase",
           }}
         >
           {t("sidebar.session")}

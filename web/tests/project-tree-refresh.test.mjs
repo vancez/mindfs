@@ -19,18 +19,18 @@ assert.match(
 );
 assert.match(
   fileTree,
-  /flexShrink: 0, gap: 0, overflow: "visible"[\s\S]*?maxWidth: "calc\(100% - 78px\)", marginRight: "4px"/,
-  "refresh should keep a 4px tab gap while reserving width for header action buttons",
+  /flexShrink: 0, gap: "2px", overflow: "visible"[\s\S]*?flex: "1 1 auto", marginRight: "2px"[\s\S]*?className="mindfs-segmented-control"/,
+  "refresh header should keep a compact segmented tab control while reserving space for action buttons",
 );
 assert.match(
   fileTree,
-  /data-onboarding="sidebar-refresh"[\s\S]*?width: "22px"[\s\S]*?justifyContent: "flex-end"/,
-  "refresh hit area should shrink without moving its right edge",
+  /data-onboarding="sidebar-refresh"[\s\S]*?width: "24px"[\s\S]*?justifyContent: "center"/,
+  "refresh hit area should stay compact and centered",
 );
 assert.match(
   fileTree,
-  /data-refresh-visual[\s\S]*?width: "18px"[\s\S]*?background: treePressed \|\| treeRefreshing[\s\S]*?justifyContent: "center"/,
-  "refresh feedback background should center tightly around the icon",
+  /data-refresh-visual[\s\S]*?width: "24px"[\s\S]*?background: treePressed \|\| treeRefreshing[\s\S]*?justifyContent: "center"/,
+  "refresh feedback background should center around the icon",
 );
 
 assert.match(

@@ -684,18 +684,21 @@ export function GitStatusPanel({
                   alignItems: "center",
                   gap: compact ? "6px" : "10px",
                   width: "100%",
-                  border: "none",
+                  border: isSelected
+                    ? "1px solid color-mix(in srgb, var(--accent-color) 24%, transparent)"
+                    : "1px solid transparent",
                   background: isSelected
-                    ? "linear-gradient(180deg, rgba(59, 130, 246, 0.14), rgba(59, 130, 246, 0.06))"
+                    ? "var(--selection-bg)"
                     : isHovered
-                      ? "linear-gradient(180deg, rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.05))"
-                      : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))",
-                  padding: compact ? "6px 7px" : "6px 10px",
+                      ? "var(--surface-hover)"
+                      : "transparent",
+                  padding: compact ? "5px 7px" : "6px 10px",
                   cursor: item.is_dir === true ? "default" : "pointer",
                   textAlign: "left",
                   borderRadius: "8px",
-                  transition: "background 0.15s",
+                  transition: "background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1)",
                   opacity: item.is_dir === true ? 0.72 : 1,
+                  boxSizing: "border-box",
                 }}
                 onMouseEnter={() => {
                   setHoveredActionPath(actionKey);

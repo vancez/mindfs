@@ -96,10 +96,11 @@ export const ThinkingBlock = memo(function ThinkingBlock({
 
   return (
     <div
+      className="mindfs-thinking-card"
       style={{
-        borderRadius: "8px",
+        borderRadius: "10px",
         border: "1px solid var(--border-color)",
-        background: "var(--content-bg)",
+        background: "var(--surface-subtle, var(--content-bg))",
         overflow: "hidden",
       }}
     >
@@ -113,14 +114,14 @@ export const ThinkingBlock = memo(function ThinkingBlock({
           width: "100%",
           display: "flex",
           alignItems: "center",
-          gap: "5px",
+          gap: "6px",
           justifyContent: "space-between",
-          padding: "6px 8px",
+          padding: "7px 10px",
           background: "none",
           border: "none",
           cursor: "pointer",
           fontSize: "12px",
-          color: "#8b5cf6",
+          color: "#7c3aed",
           fontWeight: 500,
           whiteSpace: "nowrap",
           overflow: "hidden",

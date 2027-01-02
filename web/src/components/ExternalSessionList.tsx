@@ -77,15 +77,16 @@ export function ExternalSessionList({
       }}
     >
       <div
+        className="mindfs-topbar"
         data-onboarding="session-actions"
         style={{
-          height: "36px",
+          height: "var(--mindfs-header-height, 44px)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: "0 10px 0 4px",
+          padding: "0 10px 0 8px",
           borderBottom: "1px solid var(--border-color)",
-          background: "var(--mindfs-topbar-bg, transparent)",
+          background: "var(--mindfs-sidebar-topbar-bg, var(--sidebar-bg))",
           flexShrink: 0,
           boxSizing: "border-box",
         }}

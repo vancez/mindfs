@@ -492,15 +492,16 @@ export function SessionList({
     >
       {/* 统一的 Header 边栏 */}
       <div
+        className="mindfs-topbar"
         data-onboarding="session-actions"
         style={{
-          height: "36px",
+          height: "var(--mindfs-header-height, 44px)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: searchResultsMode ? "0 10px 0 4px" : "0 10px 0 2px",
+          padding: "0 10px 0 8px",
           borderBottom: "1px solid var(--border-color)",
-          background: "var(--mindfs-topbar-bg, transparent)",
+          background: "var(--mindfs-sidebar-topbar-bg, var(--sidebar-bg))",
           flexShrink: 0,
           boxSizing: "border-box",
         }}
@@ -508,6 +509,7 @@ export function SessionList({
         {searchResultsMode ? (
           <button
             type="button"
+            className="mindfs-icon-btn"
             onClick={onSearchBack}
             aria-label={t("sessionList.back")}
             style={iconButtonStyle(false)}
@@ -519,27 +521,28 @@ export function SessionList({
             {onSearchToggle ? (
               <button
                 type="button"
+                className="mindfs-icon-btn"
                 aria-label={searchOpen ? t("sessionList.closeSearch") : t("sessionList.search")}
                 title={searchOpen ? t("sessionList.closeSearch") : t("sessionList.search")}
                 onClick={onSearchToggle}
                 style={{
-                  width: "34px",
-                  height: "34px",
-                  minWidth: "34px",
+                  width: "30px",
+                  height: "30px",
+                  minWidth: "30px",
                   border: "none",
                   borderRadius: "8px",
                   padding: 0,
-                  background: "transparent",
+                  background: searchOpen ? "var(--accent-soft)" : "transparent",
                   color: searchOpen ? "var(--accent-color)" : "var(--text-secondary)",
                   display: "inline-flex",
                   alignItems: "center",
                   justifyContent: "center",
                   cursor: "pointer",
-                  transition: "all 0.15s ease",
                 }}
               >
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5A6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5S14 7.01 14 9.5S11.99 14 9.5 14" />
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.2-3.2" />
                 </svg>
               </button>
             ) : null}
@@ -555,10 +558,10 @@ export function SessionList({
       {searchOpen ? (
         <div
           style={{
-            padding: "10px 12px",
+            padding: "8px 10px",
             borderBottom: "1px solid var(--border-color)",
             flexShrink: 0,
-            background: "var(--mindfs-topbar-bg, transparent)",
+            background: "var(--mindfs-sidebar-topbar-bg, transparent)",
           }}
         >
           <div
@@ -566,11 +569,11 @@ export function SessionList({
             display: "flex",
             alignItems: "center",
             gap: "8px",
-            border: "1px solid rgba(148,163,184,0.22)",
+            border: "1px solid var(--border-strong)",
             borderRadius: "10px",
             padding: "0 10px",
             height: "34px",
-            background: "transparent",
+            background: "var(--panel-bg)",
           }}
         >
             {searchLoading ? (
@@ -672,18 +675,38 @@ export function SessionList({
           emptyText ? (
             <div
               style={{
-                fontSize: "12px",
+                fontSize: "13px",
                 color: "var(--text-secondary)",
                 minHeight: "100%",
-                padding: "12px 18px",
+                padding: "20px 18px",
                 display: "flex",
+                flexDirection: "column",
                 alignItems: "center",
                 justifyContent: "center",
+                gap: "12px",
                 textAlign: "center",
                 lineHeight: 1.6,
               }}
             >
-              {effectiveEmptyText}
+              <div
+                aria-hidden="true"
+                style={{
+                  width: "38px",
+                  height: "38px",
+                  borderRadius: "12px",
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--border-color)",
+                  color: "var(--text-secondary)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+              </div>
+              <div style={{ maxWidth: "220px" }}>{effectiveEmptyText}</div>
             </div>
           ) : null
         ) : (
@@ -1051,15 +1074,16 @@ export function MultiProjectSessionList({
   return (
     <div style={{ flex: 1, width: "100%", minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", background: "transparent" }}>
       <div
+        className="mindfs-topbar"
         data-onboarding="session-actions"
         style={{
-          height: "36px",
+          height: "var(--mindfs-header-height, 44px)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: "0 10px 0 2px",
+          padding: "0 10px 0 8px",
           borderBottom: "1px solid var(--border-color)",
-          background: "var(--mindfs-topbar-bg, transparent)",
+          background: "var(--mindfs-sidebar-topbar-bg, var(--sidebar-bg))",
           flexShrink: 0,
           boxSizing: "border-box",
         }}
@@ -1068,13 +1092,14 @@ export function MultiProjectSessionList({
           {onSearchToggle ? (
             <button
               type="button"
+              className="mindfs-icon-btn"
               aria-label={t("sessionList.searchCurrentProject")}
               title={t("sessionList.searchCurrentProject")}
               onClick={onSearchToggle}
               style={{
-                width: "34px",
-                height: "34px",
-                minWidth: "34px",
+                width: "30px",
+                height: "30px",
+                minWidth: "30px",
                 border: "none",
                 borderRadius: "8px",
                 padding: 0,
@@ -1084,11 +1109,11 @@ export function MultiProjectSessionList({
                 alignItems: "center",
                 justifyContent: "center",
                 cursor: "pointer",
-                transition: "all 0.15s ease",
               }}
             >
-              <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
-                <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5A6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5S14 7.01 14 9.5S11.99 14 9.5 14" />
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.2-3.2" />
               </svg>
             </button>
           ) : null}
@@ -1509,22 +1534,23 @@ function SessionCard({
       }}
     >
       <div
+        className="mindfs-session-row"
+        data-selected={selected ? "1" : undefined}
         style={{
           textAlign: "left" as const,
           padding: editing
-            ? "7px 0 7px 2px"
+            ? "7px 2px 7px 6px"
             : worktreeBadge
-              ? "4px 4px 4px 2px"
-              : "7px 4px 7px 2px",
-          borderRadius: "8px",
-          border: "1px solid transparent",
+              ? "5px 6px 5px 6px"
+              : "8px 6px 8px 6px",
+          borderRadius: "10px",
+          border: selected ? "1px solid color-mix(in srgb, var(--accent-color) 20%, transparent)" : "1px solid transparent",
           background: rowBackground,
           flex: 1,
           minWidth: 0,
           display: "flex",
           alignItems: "center",
-          gap: isSubagent ? "3px" : "6px",
-          transition: "all 0.15s ease",
+          gap: isSubagent ? "4px" : "8px",
         }}
       >
         {!isSearchResult ? (

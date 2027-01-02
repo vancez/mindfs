@@ -3340,25 +3340,21 @@ export function FileTree({
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-      <div style={{ position: "relative", height: "36px", padding: "0 3px", borderBottom: "1px solid var(--border-color)", display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", flexShrink: 0, gap: 0, overflow: "visible" }}>
-        <div style={{ display: "flex", alignItems: "center", minWidth: 0, flex: "1 1 auto", maxWidth: "calc(100% - 78px)", marginRight: "4px" }}>
+      <div className="mindfs-topbar" style={{ position: "relative", height: "var(--mindfs-header-height, 44px)", padding: "0 6px", borderBottom: "1px solid var(--border-color)", display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--mindfs-sidebar-topbar-bg, var(--sidebar-bg))", boxSizing: "border-box", flexShrink: 0, gap: "2px", overflow: "visible" }}>
+        <div style={{ display: "flex", alignItems: "center", minWidth: 0, flex: "1 1 auto", marginRight: "2px" }}>
           <div
+            className="mindfs-segmented-control"
             role="tablist"
             data-onboarding="project-tabs"
             aria-label={t("fileTree.projectTabs")}
             style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 0,
-              padding: "2px",
-              borderRadius: "8px",
-              border: "1px solid rgba(100, 116, 139, 0.36)",
-              background: "rgba(148, 163, 184, 0.10)",
               minWidth: 0,
               width: "100%",
+              gap: "1px",
+              padding: "2px",
             }}
           >
-            {availableProjectTreeTabs.map((value, index) => {
+            {availableProjectTreeTabs.map((value) => {
               const label =
                 value === "files"
                   ? t("fileTree.files")
@@ -3370,51 +3366,32 @@ export function FileTree({
                         ? t("fileTree.worktrees")
                         : t("fileTree.relatedFiles");
               const active = projectTreeTab === value;
-              const flexGrow = value === "related" ? 1.45 : value === "worktrees" ? 1.15 : 0.85;
+              const flexGrow = value === "related" ? 1.5 : value === "worktrees" ? 1.15 : 0.8;
               return (
-                <React.Fragment key={value}>
-                  {index > 0 ? (
-                    <span
-                      aria-hidden="true"
-                      style={{
-                        width: "1px",
-                        height: "16px",
-                        background: "rgba(100, 116, 139, 0.32)",
-                        margin: "0 1px",
-                        flexShrink: 0,
-                      }}
-                    />
-                  ) : null}
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setProjectTreeTab(value)}
-                    style={{
-                      border: "none",
-                      borderRadius: "6px",
-                      background: active ? "var(--accent-color)" : "transparent",
-                      color: active ? "#fff" : "var(--text-secondary)",
-                      padding: "3px 5px",
-                      fontSize: "11px",
-                      fontWeight: 700,
-                      lineHeight: "14px",
-                      cursor: "pointer",
-                      whiteSpace: "nowrap",
-                      minWidth: 0,
-                      flex: `${flexGrow} 1 auto`,
-                      boxShadow: active ? "0 1px 3px rgba(37, 99, 235, 0.28)" : "none",
-                    }}
-                  >
-                    {label}
-                  </button>
-                </React.Fragment>
+                <button
+                  key={value}
+                  type="button"
+                  role="tab"
+                  className="mindfs-segmented-tab"
+                  aria-selected={active}
+                  onClick={() => setProjectTreeTab(value)}
+                  style={{
+                    padding: "4px 4px",
+                    fontSize: "11px",
+                    fontWeight: active ? 600 : 500,
+                    lineHeight: "15px",
+                    flex: `${flexGrow} 0 auto`,
+                  }}
+                >
+                  {label}
+                </button>
               );
             })}
           </div>
         </div>
         <button
           type="button"
+          className="mindfs-icon-btn"
           data-project-search-toggle
           onClick={() => {
             setProjectSearchOpen((open) => {
@@ -3428,11 +3405,11 @@ export function FileTree({
           aria-label={projectSearchOpen ? t("fileTree.closeSearchProjects") : t("fileTree.searchProjects")}
           title={projectSearchOpen ? t("fileTree.closeSearchProjects") : t("fileTree.searchProjects")}
           style={{
-            width: "22px",
+            width: "24px",
             height: "28px",
-            borderRadius: "8px",
+            borderRadius: "7px",
             border: "none",
-            background: projectSearchOpen ? "rgba(59, 130, 246, 0.12)" : "transparent",
+            background: projectSearchOpen ? "var(--accent-soft)" : "transparent",
             color: projectSearchOpen ? "var(--accent-color)" : "var(--text-secondary)",
             display: "inline-flex",
             alignItems: "center",
@@ -3443,12 +3420,14 @@ export function FileTree({
             padding: 0,
           }}
         >
-          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
-            <path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5A6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5S14 7.01 14 9.5S11.99 14 9.5 14" />
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.2-3.2" />
           </svg>
         </button>
         <button
           type="button"
+          className="mindfs-icon-btn"
           data-onboarding="sidebar-refresh"
           onClick={() => void handleRefreshClick()}
           onMouseDown={() => setTreePressed(true)}
@@ -3457,15 +3436,15 @@ export function FileTree({
           aria-label={t("common.refresh")}
           title={t("common.refresh")}
           style={{
-            width: "22px",
+            width: "24px",
             height: "28px",
-            borderRadius: "8px",
+            borderRadius: "7px",
             border: "none",
             background: "transparent",
             color: "var(--text-secondary)",
             display: "inline-flex",
             alignItems: "center",
-            justifyContent: "flex-end",
+            justifyContent: "center",
             cursor: "pointer",
             outline: "none",
             flexShrink: 0,
@@ -3475,33 +3454,36 @@ export function FileTree({
           <span
             data-refresh-visual
             style={{
-              width: "18px",
+              width: "24px",
               height: "28px",
-              borderRadius: "8px",
-              background: treePressed || treeRefreshing ? "rgba(0, 0, 0, 0.06)" : "transparent",
+              borderRadius: "7px",
+              background: treePressed || treeRefreshing ? "var(--surface-active)" : "transparent",
               display: "inline-flex",
               alignItems: "center",
               justifyContent: "center",
             }}
           >
             <svg
-              xmlns="http://www.w3.org/2000/svg"
               width="13"
               height="13"
               viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
               aria-hidden="true"
               style={treeRefreshing ? { animation: "mindfs-update-spin 0.8s linear infinite" } : undefined}
             >
-              <path
-                fill="currentColor"
-                d="M19.91 15.51h-4.53a1 1 0 0 0 0 2h2.4A8 8 0 0 1 4 12a1 1 0 0 0-2 0a10 10 0 0 0 16.88 7.23V21a1 1 0 0 0 2 0v-4.5a1 1 0 0 0-.97-.99M12 2a10 10 0 0 0-6.88 2.77V3a1 1 0 0 0-2 0v4.5a1 1 0 0 0 1 1h4.5a1 1 0 0 0 0-2h-2.4A8 8 0 0 1 20 12a1 1 0 0 0 2 0A10 10 0 0 0 12 2"
-              />
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
             </svg>
           </span>
         </button>
         <div ref={menuRef} style={{ position: "relative", flexShrink: 0 }}>
           <button
             type="button"
+            className="mindfs-icon-btn"
             data-onboarding="sidebar-menu"
             onClick={() => {
               setIsMenuOpen((open) => {
@@ -3520,12 +3502,12 @@ export function FileTree({
             }}
             aria-label={t("fileTree.menu.open")}
             style={{
-              width: "28px",
+              width: "26px",
               height: "28px",
-              borderRadius: "8px",
+              borderRadius: "7px",
               border: "none",
-              background: isMenuOpen ? "rgba(0, 0, 0, 0.06)" : "transparent",
-              color: "var(--text-secondary)",
+              background: isMenuOpen ? "var(--surface-active)" : "transparent",
+              color: isMenuOpen ? "var(--text-primary)" : "var(--text-secondary)",
               display: "inline-flex",
               alignItems: "center",
               justifyContent: "center",
@@ -5291,17 +5273,38 @@ export function FileTree({
               flex: 1,
               minHeight: 0,
               display: "flex",
+              flexDirection: "column",
               alignItems: "center",
               justifyContent: "center",
-              padding: "20px",
+              gap: "12px",
+              padding: "24px 20px",
               textAlign: "center",
               color: "var(--text-secondary)",
-              fontSize: "13px",
-              fontWeight: 800,
-              lineHeight: 1.5,
             }}
           >
-            {t("fileTree.emptyProjectHint")}
+            <div
+              aria-hidden="true"
+              style={{
+                width: "40px",
+                height: "40px",
+                borderRadius: "12px",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border-color)",
+                color: "var(--text-secondary)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
+                <line x1="12" y1="10" x2="12" y2="16" />
+                <line x1="9" y1="13" x2="15" y2="13" />
+              </svg>
+            </div>
+            <div style={{ fontSize: "13px", fontWeight: 500, lineHeight: 1.55, maxWidth: "210px" }}>
+              {t("fileTree.emptyProjectHint")}
+            </div>
           </div>
         ) : (
           renderEntries(entries, 0, rootId || "")
@@ -5310,11 +5313,11 @@ export function FileTree({
       <div
         data-mindfs-filetree-footer="1"
         style={{
-          padding: hasFooterContent ? "10px 12px 12px" : "0",
+          padding: hasFooterContent ? "8px 10px 10px" : "0",
           borderTop: hasFooterContent ? "1px solid var(--border-color)" : "none",
           display: hideSidebarFooter ? "none" : "flex",
           flexDirection: "column",
-          gap: "6px",
+          gap: "5px",
           flexShrink: 0,
         }}
       >
@@ -5578,106 +5581,103 @@ export function FileTree({
         {footerTopContent ? (
           <div style={{ width: "100%" }}>{footerTopContent}</div>
         ) : null}
-        {shouldShowInstallButton ? (
-          relayActionLabel ? (
-            <button
-              type="button"
-              disabled={relayActionDisabled}
-              onClick={() => onRelayAction?.()}
-              style={{
-                width: "100%",
-                border: "1px solid var(--border-color)",
-                background: relayActionDisabled ? "rgba(148, 163, 184, 0.2)" : "var(--accent-color)",
-                color: relayActionDisabled ? "var(--text-secondary)" : "#fff",
-                borderRadius: "10px",
-                padding: "10px 12px",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: "8px",
-                cursor: relayActionDisabled ? "not-allowed" : "pointer",
-                fontSize: "12px",
-                fontWeight: 600,
-              }}
-            >
-              <span>{relayActionLabel}</span>
-            </button>
-          ) : null
-        ) : relayActionLabel ? (
-          <button
-            type="button"
-            disabled={relayActionDisabled}
-            onClick={() => onRelayAction?.()}
+        {relayActionLabel || onGoHome ? (
+          <div
             style={{
+              display: "grid",
+              gridTemplateColumns: relayActionLabel && onGoHome ? "1fr 1fr" : "1fr",
+              gap: "5px",
               width: "100%",
-              border: "1px solid var(--border-color)",
-              background: relayActionDisabled ? "rgba(148, 163, 184, 0.2)" : "var(--accent-color)",
-              color: relayActionDisabled ? "var(--text-secondary)" : "#fff",
-              borderRadius: "10px",
-              padding: "10px 12px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "8px",
-              cursor: relayActionDisabled ? "not-allowed" : "pointer",
-              fontSize: "12px",
-              fontWeight: 600,
             }}
           >
-            <span>{relayActionLabel}</span>
-          </button>
+            {relayActionLabel ? (
+              <button
+                type="button"
+                className="mindfs-footer-btn"
+                disabled={relayActionDisabled}
+                onClick={() => onRelayAction?.()}
+                style={{
+                  width: "100%",
+                  height: "30px",
+                  border: "1px solid var(--border-color)",
+                  background: relayActionDisabled ? "var(--surface-subtle)" : "var(--panel-bg)",
+                  color: relayActionDisabled ? "var(--text-secondary)" : "var(--text-primary)",
+                  borderRadius: "9px",
+                  padding: "0 8px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "5px",
+                  cursor: relayActionDisabled ? "not-allowed" : "pointer",
+                  fontSize: "11.5px",
+                  fontWeight: 500,
+                  minWidth: 0,
+                  overflow: "hidden",
+                }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{relayActionLabel}</span>
+              </button>
+            ) : null}
+            {onGoHome ? (
+              <button
+                type="button"
+                className="mindfs-footer-btn"
+                onClick={() => onGoHome()}
+                style={{
+                  width: "100%",
+                  height: "30px",
+                  border: "1px solid var(--border-color)",
+                  background: "var(--panel-bg)",
+                  color: "var(--text-primary)",
+                  borderRadius: "9px",
+                  padding: "0 8px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "4px",
+                  cursor: "pointer",
+                  fontSize: "11.5px",
+                  fontWeight: 500,
+                  minWidth: 0,
+                  overflow: "hidden",
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ opacity: 0.72, flexShrink: 0 }}>
+                  <path d="M15 18l-6-6 6-6" />
+                </svg>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t("fileTree.goHome")}</span>
+              </button>
+            ) : null}
+          </div>
         ) : null}
         {relayActionHelp ? (
-          <div style={{ fontSize: "11px", color: "var(--text-secondary)", lineHeight: 1.5, textAlign: "center" }}>
+          <div style={{ fontSize: "11px", color: "var(--text-secondary)", lineHeight: 1.4, textAlign: "center" }}>
             {relayActionHelp}
           </div>
         ) : null}
-        {onGoHome ? (
-          <button
-            type="button"
-            onClick={() => onGoHome()}
-            style={{
-              width: "100%",
-              border: "1px solid var(--border-color)",
-              background: "var(--text-primary)",
-              color: "var(--sidebar-bg)",
-              borderRadius: "10px",
-              padding: "10px 12px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "8px",
-              cursor: "pointer",
-              fontSize: "12px",
-              fontWeight: 600,
-            }}
-          >
-            <span>{t("fileTree.goHome")}</span>
-          </button>
-        ) : null}
         {shouldShowInstallButton ? (
           <button
             type="button"
+            className="mindfs-footer-btn mindfs-footer-btn--primary"
             onClick={() => { void handleInstall(); }}
             style={{
               width: "100%",
-              border:
-                "1px solid color-mix(in srgb, var(--accent-color) 72%, var(--border-color))",
+              height: "32px",
+              border: "1px solid color-mix(in srgb, var(--accent-color) 72%, var(--border-color))",
               background: "var(--accent-color)",
               color: "#fff",
-              borderRadius: "10px",
-              padding: "10px 12px",
+              borderRadius: "9px",
+              padding: "0 10px",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              gap: "8px",
+              gap: "6px",
               cursor: "pointer",
               fontSize: "12px",
               fontWeight: 600,
-              transition: "all 0.15s ease",
             }}
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M12 16V4" />
               <path d="m7 9 5-5 5 5" />
               <path d="M20 16.5v1.5A2 2 0 0 1 18 20H6a2 2 0 0 1-2-2v-1.5" />

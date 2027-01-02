@@ -66,16 +66,18 @@ export function ToastContainer(): React.ReactElement {
     <div
       style={{
         position: "fixed",
-        bottom: "calc(24px + var(--mindfs-safe-area-bottom, 0px))",
+        bottom: "calc(74px + var(--mindfs-safe-area-bottom, 0px))",
         left: "50%",
         transform: "translateX(-50%)",
         display: "flex",
         flexDirection: "column",
         gap: "8px",
-        zIndex: 1000,
-        maxWidth: "640px",
+        zIndex: 10200,
+        maxWidth: "520px",
         width: "100%",
         padding: "0 16px",
+        boxSizing: "border-box",
+        pointerEvents: "none",
       }}
     >
       {toasts.map((toast) => (
@@ -98,27 +100,32 @@ type ToastProps = {
 
 function Toast({ error, onClose, onRetry }: ToastProps): React.ReactElement {
   const { t } = useI18n();
-  const bgColor =
+  const tone =
     error.severity === "error"
-      ? "rgba(239, 68, 68, 0.95)"
+      ? { bg: "rgba(185, 28, 28, 0.94)", border: "rgba(252, 165, 165, 0.28)" }
       : error.severity === "warning"
-      ? "rgba(245, 158, 11, 0.95)"
-      : "rgba(59, 130, 246, 0.95)";
+      ? { bg: "rgba(180, 83, 9, 0.94)", border: "rgba(253, 224, 71, 0.28)" }
+      : { bg: "rgba(23, 37, 84, 0.94)", border: "rgba(147, 197, 253, 0.28)" };
 
   const message = error.usesDefaultMessage && error.messageKey ? t(error.messageKey) : error.message;
 
   return (
     <div
+      role="status"
       style={{
         display: "flex",
         alignItems: "center",
-        gap: "12px",
-        padding: "12px 16px",
-        background: bgColor,
-        borderRadius: "10px",
-        boxShadow: "0 4px 12px rgba(0,0,0,0.15)",
+        gap: "10px",
+        padding: "11px 14px",
+        background: tone.bg,
+        border: `1px solid ${tone.border}`,
+        backdropFilter: "saturate(180%) blur(16px)",
+        WebkitBackdropFilter: "saturate(180%) blur(16px)",
+        borderRadius: "14px",
+        boxShadow: "0 8px 28px rgba(15, 23, 42, 0.26)",
         color: "#fff",
-        animation: "toastSlideIn 0.2s ease-out",
+        animation: "toastSlideIn 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+        pointerEvents: "auto",
       }}
     >
       <style>
@@ -126,19 +133,37 @@ function Toast({ error, onClose, onRetry }: ToastProps): React.ReactElement {
           @keyframes toastSlideIn {
             from {
               opacity: 0;
-              transform: translateY(20px);
+              transform: translateY(12px) scale(0.98);
             }
             to {
               opacity: 1;
-              transform: translateY(0);
+              transform: translateY(0) scale(1);
             }
           }
         `}
       </style>
 
       {/* Icon */}
-      <span style={{ fontSize: "18px" }}>
-        {error.severity === "error" ? "❌" : error.severity === "warning" ? "⚠️" : "ℹ️"}
+      <span aria-hidden="true" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0, opacity: 0.95 }}>
+        {error.severity === "error" ? (
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="m15 9-6 6" />
+            <path d="m9 9 6 6" />
+          </svg>
+        ) : error.severity === "warning" ? (
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <path d="m10.29 3.86-8.47 14.6A2 2 0 0 0 3.55 21h16.9a2 2 0 0 0 1.73-2.54l-8.47-14.6a2 2 0 0 0-3.42 0Z" />
+            <line x1="12" y1="9" x2="12" y2="13" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+        ) : (
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <line x1="12" y1="16" x2="12" y2="12" />
+            <line x1="12" y1="8" x2="12.01" y2="8" />
+          </svg>
+        )}
       </span>
 
       {/* Message */}
@@ -156,23 +181,24 @@ function Toast({ error, onClose, onRetry }: ToastProps): React.ReactElement {
           {message}
         </div>
         {error.code && (
-          <div style={{ fontSize: "11px", opacity: 0.8 }}>{error.code}</div>
+          <div style={{ fontSize: "11px", opacity: 0.78, marginTop: "1px", fontVariantNumeric: "tabular-nums" }}>{error.code}</div>
         )}
       </div>
 
       {/* Actions */}
-      <div style={{ display: "flex", gap: "8px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
         {onRetry && (
           <button
             type="button"
             onClick={onRetry}
             style={{
-              padding: "4px 10px",
-              borderRadius: "6px",
-              border: "1px solid rgba(255,255,255,0.3)",
-              background: "rgba(255,255,255,0.1)",
+              padding: "5px 10px",
+              borderRadius: "8px",
+              border: "1px solid rgba(255,255,255,0.28)",
+              background: "rgba(255,255,255,0.12)",
               color: "#fff",
               fontSize: "12px",
+              fontWeight: 600,
               cursor: "pointer",
             }}
           >
@@ -182,18 +208,25 @@ function Toast({ error, onClose, onRetry }: ToastProps): React.ReactElement {
         <button
           type="button"
           onClick={onClose}
+          aria-label={t("common.close")}
           style={{
-            padding: "4px 8px",
-            borderRadius: "6px",
+            width: "26px",
+            height: "26px",
+            borderRadius: "8px",
             border: "none",
-            background: "transparent",
+            background: "rgba(255,255,255,0.08)",
             color: "#fff",
-            fontSize: "14px",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
             cursor: "pointer",
-            opacity: 0.8,
+            opacity: 0.88,
           }}
         >
-          ✕
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
         </button>
       </div>
     </div>

@@ -78,6 +78,8 @@ type DefaultListViewProps = {
   onOpenScheduledAgentTasks?: () => void;
   currentViewMode?: MainContentViewMode;
   onViewModeChange?: (mode: MainContentViewMode) => void;
+  onOpenProjectAdd?: () => void;
+  showEmptyWorkspaceState?: boolean;
   menuOverlay?: React.ReactNode;
 };
 
@@ -453,6 +455,8 @@ export function DefaultListView({
   onOpenScheduledAgentTasks,
   currentViewMode = "task-kanban",
   onViewModeChange,
+  onOpenProjectAdd,
+  showEmptyWorkspaceState = false,
   menuOverlay = null,
 }: DefaultListViewProps) {
   const { t } = useI18n();
@@ -560,9 +564,10 @@ export function DefaultListView({
       }}
     >
       <header
+        className="mindfs-topbar"
         style={{
-          height: "36px",
-          padding: onBackToSession ? "0 3px 0 8px" : "0 3px 0 16px",
+          height: "var(--mindfs-header-height, 44px)",
+          padding: onBackToSession ? "0 8px 0 8px" : "0 8px 0 16px",
           borderBottom: "1px solid var(--border-color)",
           display: "flex",
           alignItems: "center",
@@ -1211,16 +1216,86 @@ export function DefaultListView({
         </div>
       </header>
 
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+      <div style={{ flex: 1, minHeight: 0, overflow: "auto", display: "flex", flexDirection: "column" }}>
         {showTaskKanban && topContent ? (
-          <div style={{ padding: "8px 16px 24px" }}>{topContent}</div>
+          <div style={{ padding: "8px 16px calc(24px + var(--mindfs-floating-composer-height, 0px))" }}>{topContent}</div>
         ) : null}
-        {showFileBrowser ? (
-          <div style={{ padding: "24px 16px" }}>
+        {showEmptyWorkspaceState && !root && !errorMessage && !topContent && sortedEntries.length === 0 ? (
+          <div
+            style={{
+              flex: 1,
+              minHeight: "260px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: "32px 24px",
+              textAlign: "center",
+              gap: "14px",
+            }}
+          >
+            <div
+              aria-hidden="true"
+              style={{
+                width: "48px",
+                height: "48px",
+                borderRadius: "14px",
+                background: "var(--accent-soft)",
+                border: "1px solid color-mix(in srgb, var(--accent-color) 20%, transparent)",
+                color: "var(--accent-color)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
+                <path d="M12 10v6" />
+                <path d="M9 13h6" />
+              </svg>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxWidth: "320px" }}>
+              <div style={{ fontSize: "17px", fontWeight: 650, letterSpacing: "-0.02em", color: "var(--text-primary)" }}>
+                MindFS
+              </div>
+              <div style={{ fontSize: "13px", lineHeight: 1.6, color: "var(--text-secondary)" }}>
+                {t("fileTree.emptyProjectHint")}
+              </div>
+            </div>
+            {onOpenProjectAdd ? (
+              <button
+                type="button"
+                className="mindfs-empty-cta"
+                onClick={onOpenProjectAdd}
+                style={{
+                  border: "none",
+                  borderRadius: "11px",
+                  background: "var(--accent-color)",
+                  color: "#fff",
+                  padding: "9px 18px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  marginTop: "2px",
+                }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
+                </svg>
+                <span>{t("fileTree.addProject")}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : showFileBrowser ? (
+          <div style={{ padding: "16px 16px calc(24px + var(--mindfs-floating-composer-height, 0px))" }}>
             {errorMessage ? (
               <div
                 style={{
-                  padding: "18px 16px",
+                  padding: "16px",
                   borderRadius: "12px",
                   border: "1px solid rgba(245, 158, 11, 0.28)",
                   background: "rgba(245, 158, 11, 0.08)",
@@ -1251,32 +1326,24 @@ export function DefaultListView({
               style={{
                 display: "flex",
                 flexDirection: "column",
-                gap: "4px",
+                gap: "2px",
                 width: "100%",
               }}
             >
               {sortedEntries.map((entry) => (
                 <div
                   key={entry.path}
+                  className="mindfs-menu-item"
                   onClick={() => onItemClick?.(entry)}
                   style={{
                     background: "transparent",
                     border: "1px solid transparent",
-                    borderRadius: "8px",
-                    padding: "6px 10px",
+                    borderRadius: "10px",
+                    padding: "8px 12px",
                     display: "flex",
                     alignItems: "center",
-                    gap: "8px",
-                    transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)",
+                    gap: "10px",
                     cursor: "pointer",
-                    transform: "translateZ(0)",
-                    willChange: "background-color",
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = "rgba(0, 0, 0, 0.03)";
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = "transparent";
                   }}
                 >
                   <FileEntryIcon entry={entry} />

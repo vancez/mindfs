@@ -91,12 +91,12 @@ export const moreMenuPopoverStyle: React.CSSProperties = {
   position: "absolute",
   top: "calc(100% + 6px)",
   right: 0,
-  minWidth: "176px",
+  minWidth: "184px",
   padding: "6px",
-  borderRadius: "10px",
-  border: "1px solid var(--border-color)",
+  borderRadius: "14px",
+  border: "1px solid var(--menu-border)",
   background: "var(--menu-bg)",
-  boxShadow: "0 12px 30px rgba(15, 23, 42, 0.14)",
+  boxShadow: "var(--menu-shadow)",
   zIndex: 20,
 };
 
@@ -108,22 +108,23 @@ export function MoreMenuButton({ open, label, onClick, onboarding }: {
 }) {
   return <button
     type="button"
+    className="mindfs-icon-btn"
     data-onboarding={onboarding}
     onClick={onClick}
     aria-label={label}
     aria-haspopup="menu"
     aria-expanded={open}
     style={{
-      width: "28px", height: "28px", borderRadius: "8px", border: "none",
-      background: open ? "rgba(0, 0, 0, 0.06)" : "transparent",
-      color: "var(--text-secondary)", display: "inline-flex", alignItems: "center",
+      width: "30px", height: "30px", borderRadius: "9px", border: "none",
+      background: open ? "var(--surface-active)" : "transparent",
+      color: open ? "var(--text-primary)" : "var(--text-secondary)", display: "inline-flex", alignItems: "center",
       justifyContent: "center", cursor: "pointer", outline: "none",
     }}
   >
     <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <circle cx="12" cy="5" r="1.8" />
-      <circle cx="12" cy="12" r="1.8" />
-      <circle cx="12" cy="19" r="1.8" />
+      <circle cx="12" cy="5" r="1.7" />
+      <circle cx="12" cy="12" r="1.7" />
+      <circle cx="12" cy="19" r="1.7" />
     </svg>
   </button>;
 }

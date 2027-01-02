@@ -67,7 +67,7 @@ const sidebarStyle: React.CSSProperties = {
   gridArea: "sidebar",
   borderRight: "1px solid var(--border-color)",
   overflow: "auto",
-  background: "var(--mindfs-topbar-bg, var(--sidebar-bg))",
+  background: "var(--sidebar-bg)",
   display: "flex",
   flexDirection: "column",
   position: "relative",
@@ -79,7 +79,7 @@ const mainStyle: React.CSSProperties = {
   gridArea: "main",
   overflow: "hidden",
   padding: "0",
-  background: "var(--mindfs-topbar-bg, var(--mobile-overlay-bg, var(--content-bg)))",
+  background: "var(--content-bg)",
   display: "flex",
   flexDirection: "column",
   minHeight: 0,
@@ -92,7 +92,7 @@ const rightStyle: React.CSSProperties = {
   gridArea: "right",
   borderLeft: "1px solid var(--border-color)",
   overflow: "auto",
-  background: "var(--mindfs-topbar-bg, var(--sidebar-bg))",
+  background: "var(--sidebar-bg)",
   display: "flex",
   flexDirection: "column",
   position: "relative",
@@ -101,13 +101,16 @@ const rightStyle: React.CSSProperties = {
 };
 
 const footerStyle: React.CSSProperties = {
-  gridArea: "footer",
+  gridArea: "main",
+  alignSelf: "end",
+  justifySelf: "stretch",
   borderTop: "none",
   padding: "0",
   display: "flex",
   alignItems: "flex-end",
   justifyContent: "center",
-  background: "var(--mindfs-topbar-bg, var(--mobile-overlay-bg, var(--content-bg)))",
+  background: "transparent",
+  pointerEvents: "none",
   zIndex: 100,
   minWidth: 0,
 };
@@ -501,25 +504,27 @@ export function AppShell({
     display: isMobile ? "flex" : "grid",
     flexDirection: isMobile ? "column" : undefined,
     gridTemplateColumns: isMobile ? undefined : `${physicalLeftOpen ? physicalLeftWidthPx : "0px"} 1fr ${physicalRightOpen ? physicalRightWidthPx : "0px"}`,
-    gridTemplateRows: isMobile ? undefined : "1fr auto",
-    gridTemplateAreas: isMobile ? undefined : `"sidebar main right" "sidebar footer right"`,
+    gridTemplateRows: isMobile ? undefined : "1fr",
+    gridTemplateAreas: isMobile ? undefined : `"sidebar main right"`,
     minHeight: 0,
     height: viewportHeight,
     maxHeight: "100%",
     background: isMobile
-      ? "var(--mindfs-topbar-bg, var(--mindfs-system-bar-bg, var(--mobile-overlay-bg, var(--content-bg))))"
-      : "var(--bg-gradient-composite, var(--bg-gradient-start, #f3f4f6))",
+      ? "var(--content-bg)"
+      : "var(--bg-gradient-composite, var(--bg-gradient-start, #f7f8fa))",
     color: "var(--text-primary)",
     position: "relative",
     width: isMobile ? "100%" : undefined,
     maxWidth: isMobile ? "100%" : undefined,
     paddingTop: isMobile ? "var(--mindfs-safe-area-top, env(safe-area-inset-top, 0px))" : undefined,
+    paddingLeft: isMobile ? "var(--mindfs-safe-area-left, env(safe-area-inset-left, 0px))" : undefined,
+    paddingRight: isMobile ? "var(--mindfs-safe-area-right, env(safe-area-inset-right, 0px))" : undefined,
     overflow: "hidden",
     isolation: "isolate",
     boxSizing: "border-box",
-    transition: resizingSide ? "none" : "grid-template-columns 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
-    "--mindfs-actionbar-bottom-padding": "calc(var(--mindfs-safe-area-bottom) + 12px)",
-    "--mindfs-file-menu-width": isMobile ? "min(240px, calc(100vw - 16px))" : "220px",
+    transition: resizingSide ? "none" : "grid-template-columns 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+    "--mindfs-actionbar-bottom-padding": "max(10px, calc(var(--mindfs-safe-area-bottom, 0px) + 6px))",
+    "--mindfs-file-menu-width": isMobile ? "min(256px, calc(100vw - 16px))" : "232px",
   };
 
   const mobileSidebarStyle = (side: SidebarSide): React.CSSProperties => {
@@ -532,18 +537,24 @@ export function AppShell({
       [side]: 0,
       width: MOBILE_SIDEBAR_WIDTH,
       zIndex: 2000,
-      background: "var(--mindfs-topbar-bg, var(--mobile-sidebar-bg, var(--sidebar-bg)))",
-      boxShadow: side === "left" ? "4px 0 24px rgba(0,0,0,0.15)" : "-4px 0 24px rgba(0,0,0,0.15)",
+      background: "var(--mobile-sidebar-bg, var(--sidebar-bg))",
+      borderRight: side === "left" ? "1px solid var(--border-color)" : undefined,
+      borderLeft: side === "right" ? "1px solid var(--border-color)" : undefined,
+      boxShadow: side === "left" ? "8px 0 32px rgba(15, 23, 42, 0.16)" : "-8px 0 32px rgba(15, 23, 42, 0.16)",
+      paddingBottom: "var(--mindfs-safe-area-bottom, env(safe-area-inset-bottom, 0px))",
+      paddingLeft: side === "left" ? "var(--mindfs-safe-area-left, env(safe-area-inset-left, 0px))" : undefined,
+      paddingRight: side === "right" ? "var(--mindfs-safe-area-right, env(safe-area-inset-right, 0px))" : undefined,
+      boxSizing: "border-box",
       transition: dragging
         ? "none"
-        : "transform 0.28s cubic-bezier(0.32, 0.72, 0, 1), visibility 0.28s linear",
+        : "transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 280ms linear",
       display: "flex",
       flexDirection: "column",
       overflow: "hidden",
-      borderTopRightRadius: side === "left" ? "14px" : undefined,
-      borderBottomRightRadius: side === "left" ? "14px" : undefined,
-      borderTopLeftRadius: side === "right" ? "14px" : undefined,
-      borderBottomLeftRadius: side === "right" ? "14px" : undefined,
+      borderTopRightRadius: side === "left" ? "18px" : undefined,
+      borderBottomRightRadius: side === "left" ? "18px" : undefined,
+      borderTopLeftRadius: side === "right" ? "18px" : undefined,
+      borderBottomLeftRadius: side === "right" ? "18px" : undefined,
       willChange: "transform",
       backfaceVisibility: "hidden",
       transform: drawerTransform(side),
@@ -563,11 +574,13 @@ export function AppShell({
   const overlayStyle: React.CSSProperties = {
     position: "fixed",
     inset: 0,
-    background: "rgba(0,0,0,0.3)",
+    background: "rgba(15, 23, 42, 0.36)",
+    backdropFilter: "blur(3px)",
+    WebkitBackdropFilter: "blur(3px)",
     zIndex: 1500,
     opacity: clamp01(overlayProgress),
     pointerEvents: !overlayDragging && overlayProgress > 0.02 ? "auto" : "none",
-    transition: overlayDragging ? "none" : "opacity 0.18s ease",
+    transition: overlayDragging ? "none" : "opacity 200ms cubic-bezier(0.22, 1, 0.36, 1)",
     willChange: "opacity",
     backfaceVisibility: "hidden",
     transform: "translateZ(0)",
@@ -902,8 +915,19 @@ export function AppShell({
   };
 
   const mobileFooterStyle: React.CSSProperties = {
-    ...footerStyle,
-    flexShrink: 0,
+    position: "absolute",
+    left: "var(--mindfs-safe-area-left, env(safe-area-inset-left, 0px))",
+    right: "var(--mindfs-safe-area-right, env(safe-area-inset-right, 0px))",
+    bottom: 0,
+    borderTop: "none",
+    padding: "0",
+    display: "flex",
+    alignItems: "flex-end",
+    justifyContent: "center",
+    background: "transparent",
+    pointerEvents: "none",
+    zIndex: 100,
+    minWidth: 0,
   };
 
   // move/up/cancel 挂在 window 上：capture 未接管前 touch 隐式捕获把事件发到
@@ -1156,7 +1180,7 @@ export function AppShell({
       ) : null}
 
       <footer
-        className="mindfs-font-scale-region"
+        className="mindfs-font-scale-region mindfs-shell-footer"
         data-mindfs-font-scale-region="main"
         data-mindfs-focus-region="main"
         style={

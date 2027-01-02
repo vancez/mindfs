@@ -619,7 +619,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
           {downloadToast.msg}
         </div>
       )}
-      <header style={{ height: "36px", padding: onBackToSession ? "0 3px 0 8px" : "0 3px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
+      <header className="mindfs-topbar" style={{ height: "var(--mindfs-header-height, 44px)", padding: onBackToSession ? "0 8px 0 8px" : "0 8px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
         <div style={{ display: "flex", alignItems: "center", overflow: "hidden", flex: 1, minWidth: 0 }}>
           {onBackToSession ? (
             <BackToSessionButton
@@ -716,7 +716,7 @@ export function FileViewer({ rootPath, onFileOperationComplete, editStore, onFil
       )}
 
       {editSession ? <FileEditor key={editKey} actionsTarget={editorActions} store={editStore} editKey={editKey} session={editSession} isVisible={isVisible} onFileUpdated={onFileUpdated} onFileSaved={onFileSaved} onExitError={(error) => showToast(error, false)} /> : <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflow: fillsViewport ? "hidden" : "auto", position: "relative", WebkitOverflowScrolling: "touch" }}>
-        <div style={{ minWidth: "100%", height: fillsViewport ? "100%" : undefined, display: isImage ? "flex" : "block", flexDirection: isImage ? "column" : undefined, background: "transparent" }}>
+        <div style={{ minWidth: "100%", height: fillsViewport ? "100%" : undefined, paddingBottom: fillsViewport ? undefined : "var(--mindfs-floating-composer-height, 0px)", boxSizing: "border-box", display: isImage ? "flex" : "block", flexDirection: isImage ? "column" : undefined, background: "transparent" }}>
           {isVideo && file.root ? (
             <VideoViewer key={`${file.root}:${file.path}`} root={file.root} path={file.path} />
           ) : documentPreviewKind ? (

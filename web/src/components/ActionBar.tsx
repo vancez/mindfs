@@ -521,24 +521,6 @@ export function ActionBar({
   const overlayQuotaRef = useRef<HTMLDivElement | null>(null);
   const lastOverlayHeightRef = useRef(-1);
   const [overlayQuotaFirst, setOverlayQuotaFirst] = useState(false);
-
-  useLayoutEffect(() => {
-    if (!onOverlayHeightChange) return;
-    const node = overlayBarRef.current;
-    if (!node) return;
-    const report = () => {
-      const next = Math.max(0, Math.ceil(node.getBoundingClientRect().height));
-      if (next !== lastOverlayHeightRef.current) {
-        lastOverlayHeightRef.current = next;
-        onOverlayHeightChange(next);
-      }
-    };
-    report();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(report);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [onOverlayHeightChange]);
   const [mode, setMode] = useState<SessionMode>("chat");
   const [agent, setAgent] = useState("");
   const [model, setModel] = useState("");
@@ -599,6 +581,32 @@ export function ActionBar({
   const inputHistoryDraftRef = useRef("");
   const applyingInputHistoryRef = useRef(false);
   const { isMobile } = useResponsive();
+  useLayoutEffect(() => {
+    const node = actionBarRootRef.current;
+    const report = () => {
+      const clearance = actionBarRootRef.current
+        ? Math.max(0, Math.ceil(actionBarRootRef.current.getBoundingClientRect().height))
+        : 0;
+      if (typeof document !== "undefined") {
+        document.documentElement.style.setProperty(
+          "--mindfs-floating-composer-height",
+          `${clearance}px`,
+        );
+      }
+      if (!onOverlayHeightChange) return;
+      if (clearance !== lastOverlayHeightRef.current) {
+        lastOverlayHeightRef.current = clearance;
+        onOverlayHeightChange(clearance);
+      }
+    };
+    report();
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(report);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+    };
+  }, [onOverlayHeightChange, isMobile]);
   useLayoutEffect(() => {
     if (!isMobile) {
       setOverlayQuotaFirst(false);
@@ -1972,32 +1980,71 @@ export function ActionBar({
     ? 14
     : Math.ceil(Math.max(singleLineRightInset, inputControlsWidth + inputControlsRightOffset + 8));
   const editorBottomInset = isMultiLine ? 44 : 12;
-  const editorMinHeight = 44;
+  const editorMinHeight = isMobile ? 46 : 48;
   const mobileFileSidebarButton = isMobile ? (
     <button
       type="button"
+      className="mindfs-mobile-drawer-btn"
       onClick={onToggleLeftSidebar}
-      style={{ width: "30px", height: "44px", borderRadius: "0", border: "none", background: "transparent", color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", opacity: 0.86, outline: "none", boxShadow: "none", WebkitTapHighlightColor: "transparent" as any, overflow: "hidden" }}
+      style={{
+        width: "26px",
+        height: "44px",
+        borderRadius: "9px",
+        border: "none",
+        background: "transparent",
+        color: "var(--text-secondary)",
+        opacity: 0.74,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: "pointer",
+        padding: 0,
+        outline: "none",
+        boxShadow: "none",
+        WebkitTapHighlightColor: "transparent" as any,
+        overflow: "hidden",
+      }}
       aria-label={t("sidebar.openFile")}
       title={t("sidebar.file")}
     >
-      <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 24 24" fill="none">
-        <path fill="currentColor" d="M3 3h6v4H3zm12 7h6v4h-6zm0 7h6v4h-6zm-2-4H7v5h6v2H5V9h2v2h6z" style={{ transform: "scale(1.28)", transformOrigin: "12px 12px" }} />
+      <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="3" />
+        <line x1="9" y1="4" x2="9" y2="20" />
+        <line x1="13" y1="9" x2="17" y2="9" />
+        <line x1="13" y1="13" x2="16" y2="13" />
       </svg>
     </button>
   ) : null;
   const mobileSessionSidebarButton = isMobile ? (
     <button
       type="button"
+      className="mindfs-mobile-drawer-btn"
       onClick={onToggleRightSidebar}
-      style={{ width: "30px", height: "44px", borderRadius: "0", border: "none", background: "transparent", color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", opacity: 0.86, outline: "none", boxShadow: "none", WebkitTapHighlightColor: "transparent" as any, overflow: "hidden" }}
+      style={{
+        width: "26px",
+        height: "44px",
+        borderRadius: "9px",
+        border: "none",
+        background: "transparent",
+        color: "var(--text-secondary)",
+        opacity: 0.74,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: "pointer",
+        padding: 0,
+        outline: "none",
+        boxShadow: "none",
+        WebkitTapHighlightColor: "transparent" as any,
+        overflow: "hidden",
+      }}
       aria-label={t("sidebar.openSession")}
       title={t("sidebar.session")}
     >
-      <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.8" strokeLinecap="round">
-        <line x1="6" y1="4" x2="18" y2="4" />
-        <line x1="6" y1="12" x2="18" y2="12" />
-        <line x1="6" y1="20" x2="18" y2="20" />
+      <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <line x1="4" y1="7" x2="20" y2="7" />
+        <line x1="4" y1="12" x2="16" y2="12" />
+        <line x1="4" y1="17" x2="20" y2="17" />
       </svg>
     </button>
   ) : null;
@@ -2017,25 +2064,35 @@ export function ActionBar({
       onDragOver={handleComposerDragOver}
       onDragLeave={handleComposerDragLeave}
       onDrop={handleComposerDrop}
-      style={{ width: "100%", minWidth: 0, padding: isMobile ? "0 0 var(--mindfs-actionbar-bottom-padding, 12px)" : "0 16px 12px", display: "flex", justifyContent: "center", boxSizing: "border-box", background: "var(--content-bg)" }}
+      style={{
+        width: "100%",
+        minWidth: 0,
+        padding: isMobile
+          ? "16px 0 var(--mindfs-actionbar-bottom-padding, 10px)"
+          : "14px 16px 12px",
+        display: "flex",
+        justifyContent: "center",
+        boxSizing: "border-box",
+        background: isMobile
+          ? "linear-gradient(to top, var(--content-bg) 36%, color-mix(in srgb, var(--content-bg) 82%, transparent) 64%, color-mix(in srgb, var(--content-bg) 34%, transparent) 84%, transparent 100%)"
+          : "linear-gradient(to top, var(--content-bg) 44%, color-mix(in srgb, var(--content-bg) 78%, transparent) 76%, transparent 100%)",
+        pointerEvents: "none",
+      }}
     >
-      <div style={{ position: "relative", width: "100%", minWidth: 0, display: "flex", flexDirection: "column", gap: 0 }}>
+      <div style={{ position: "relative", width: "100%", minWidth: 0, display: "flex", flexDirection: "column", gap: 0, pointerEvents: "none" }}>
         <div
             ref={overlayBarRef}
             data-actionbar-overlay="1"
             style={{
-              position: "absolute",
-              left: isMobile ? "8px" : "2px",
-              right: "8px",
-              bottom: "100%",
-              paddingBottom: "5px",
+              position: "relative",
+              padding: isMobile ? "0 10px 6px" : "0 6px 6px",
               zIndex: 7,
               minWidth: 0,
               display: "flex",
-              alignItems: "flex-end",
+              alignItems: "center",
               justifyContent: "flex-end",
               flexWrap: "wrap-reverse",
-              gap: "4px 6px",
+              gap: isMobile ? "4px 5px" : "4px 6px",
               pointerEvents: "none",
             }}
           >
@@ -2070,7 +2127,7 @@ export function ActionBar({
                     display: "inline-flex",
                     alignItems: "center",
                     gap: "5px",
-                    height: "22px",
+                    height: "20px",
                     padding: "0 6px 0 8px",
                     borderRadius: "999px",
                     border: "1px solid rgba(124, 58, 237, 0.24)",
@@ -2120,7 +2177,7 @@ export function ActionBar({
               ) : null}
               {mode !== "command" && !currentSession && currentRootIsGitRepo ? (
                 <>
-                  <button type="button" className="mindfs-overlay-pill-btn" data-pill-tone={createWorktree ? undefined : "neutral"} onClick={() => setCreateWorktree((value) => !value)} disabled={sending} aria-label={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} title={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} style={{ ...(createWorktree ? ({ "--pill-color": "#15803d", "--pill-tint": "#16a34a" } as React.CSSProperties) : undefined), height: "24px", borderRadius: "6px", padding: createWorktree ? "0 8px" : "0 8px 0 5px", fontSize: "11px", fontWeight: 800, cursor: sending ? "not-allowed" : "pointer", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "3px" }}>
+                  <button type="button" className="mindfs-overlay-pill-btn" data-pill-tone={createWorktree ? undefined : "neutral"} onClick={() => setCreateWorktree((value) => !value)} disabled={sending} aria-label={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} title={createWorktree ? t("task.worktreeTitle") : t("task.noWorktreeTitle")} style={{ ...(createWorktree ? ({ "--pill-color": "#15803d", "--pill-tint": "#16a34a" } as React.CSSProperties) : undefined), height: "20px", borderRadius: "999px", padding: createWorktree ? "0 8px" : "0 8px 0 6px", fontSize: "11px", fontWeight: 700, lineHeight: 1, cursor: sending ? "not-allowed" : "pointer", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "3px" }}>
                     {createWorktree ? "worktree" : <><NoWorktreeIcon size={12} />worktree</>}
                   </button>
                   {createWorktree ? <><WorktreeBranchSelector branchMode={worktreeBranchMode} branch={worktreeBranch} branches={worktreeBranches.branches} disabled={sending} maxWidth={isMobile ? 150 : 240} menuAlign={isMobile ? "left" : "right"} menuPlacement="top" onChange={(nextMode, nextBranch) => { setWorktreeBranchMode(nextMode); setWorktreeBranch(nextBranch); }} />{worktreeBranchesLoading ? <span style={{ fontSize: "11px", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>{t("common.loading")}</span> : worktreeBranchError ? <span title={worktreeBranchError} style={{ fontSize: "11px", color: "#b45309", whiteSpace: "nowrap" }}>{t("common.loadingFailed")}</span> : null}</> : null}
@@ -2170,10 +2227,11 @@ export function ActionBar({
               display: "flex",
               flexDirection: "column",
               gap: "3px",
-              padding: isMobile ? "0 31px 4px" : "0 0 4px",
+              padding: isMobile ? "0 12px 6px" : "0 0 4px",
               maxHeight: isMobile ? "116px" : "144px",
               overflowY: "auto",
               scrollbarWidth: "thin",
+              pointerEvents: "auto",
             }}
           >
             {queuedMessages.map((item) => (
@@ -2363,7 +2421,7 @@ export function ActionBar({
             ))}
           </div>
         ) : null}
-        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "30px minmax(0, 1fr) 30px" : "1fr", alignItems: isMobile ? "end" : "center", gap: isMobile ? "1px" : 0, padding: isMobile ? "0 1px" : 0, minWidth: 0, maxWidth: "100%" }}>
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "26px minmax(0, 1fr) 26px" : "1fr", alignItems: isMobile ? "end" : "center", gap: isMobile ? "4px" : 0, padding: isMobile ? "0 6px" : 0, minWidth: 0, maxWidth: "100%", pointerEvents: "auto" }}>
           {sidebarsSwapped ? mobileSessionSidebarButton : mobileFileSidebarButton}
 
           <div
@@ -2377,6 +2435,7 @@ export function ActionBar({
           >
             <div
               ref={composerInputBoxRef}
+              className="mindfs-composer-box"
               data-mindfs-command-input-width="1"
               data-onboarding="message-input"
               data-file-drag-over={isFileDragOver ? "1" : undefined}
@@ -2391,16 +2450,15 @@ export function ActionBar({
                     : isFocused
                       ? "1px solid var(--accent-color)"
                       : "1px solid var(--panel-border)",
-                borderRadius: isMobile ? "10px" : "12px",
+                borderRadius: isMobile ? "16px" : "18px",
                 boxShadow: isFileDragOver
                   ? "0 0 0 3px color-mix(in srgb, var(--accent-color) 16%, transparent)"
                   : isMobile
-                    ? "none"
-                    : (isFocused ? "var(--panel-focus-shadow)" : "var(--panel-shadow)"),
+                    ? (isFocused ? "0 0 0 2px color-mix(in srgb, var(--accent-color) 18%, transparent), 0 4px 16px rgba(15, 23, 42, 0.08)" : "0 2px 8px rgba(15, 23, 42, 0.06), 0 6px 20px rgba(15, 23, 42, 0.06)")
+                    : (isFocused ? "var(--panel-focus-shadow)" : "0 2px 8px rgba(15, 23, 42, 0.05), 0 12px 32px rgba(15, 23, 42, 0.08)"),
                 display: "flex",
                 alignItems: "center",
                 position: "relative",
-                transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)",
                 minHeight: `${editorMinHeight}px`,
                 minWidth: 0,
                 width: "100%",
@@ -2475,16 +2533,16 @@ export function ActionBar({
 
             {activeToken && candidateMenuOpen ? (
               <div
+                className="mindfs-popover-up"
                 data-candidate-menu="1"
                 style={{
                   position: "absolute",
-                  left: "8px",
-                  right: "8px",
+                  left: "6px",
+                  right: "6px",
                   bottom: "calc(100% + 8px)",
                   background: "var(--menu-bg)",
                   border: "1px solid var(--menu-border)",
-                  borderRadius: "12px",
-                  boxShadow: "0 12px 32px rgba(0,0,0,0.16)",
+                  borderRadius: "14px",
                   overflowX: "hidden",
                   overflowY: "auto",
                   maxHeight: candidateMenuMaxHeight !== null
@@ -2790,19 +2848,19 @@ export function ActionBar({
               title={connectionMeta.label}
               style={{
                 position: "absolute",
-                left: "5px",
-                bottom: "4px",
+                left: "7px",
+                bottom: "6px",
                 width: "6px",
                 height: "6px",
                 borderRadius: "50%",
                 background: connectionMeta.color,
-                boxShadow: connectionMeta.shadow,
+                boxShadow: status === "connected" ? "0 0 0 2px color-mix(in srgb, #22c55e 18%, transparent)" : connectionMeta.shadow,
                 pointerEvents: "auto",
                 zIndex: 6,
               }}
             />
 
-            <div ref={inputControlsRef} data-onboarding="input-controls" style={{ position: "absolute", right: `${inputControlsRightOffset}px`, bottom: isMultiLine ? "6px" : "50%", transform: isMultiLine ? "none" : "translateY(50%)", display: "flex", alignItems: "center", gap: isMobile ? "3px" : "4px", zIndex: 5, transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)" }}>
+            <div ref={inputControlsRef} data-onboarding="input-controls" style={{ position: "absolute", right: `${inputControlsRightOffset}px`, bottom: isMultiLine ? "7px" : "50%", transform: isMultiLine ? "none" : "translateY(50%)", display: "flex", alignItems: "center", gap: isMobile ? "3px" : "4px", zIndex: 5, transition: "bottom 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1)" }}>
               <SessionQuickActions currentRootId={currentRootId} currentSessionKey={currentSession?.key || currentSession?.session_key} currentDirPath={currentDirPath} gestureConfig={blueRingGestures} roots={roots} onNewSession={() => { resetForNewSession(); onNewSession(); }} onSelectProject={onSelectProject} onSelectSession={onSelectSession} onToggleFileSidebar={onToggleLeftSidebar} onToggleSessionSidebar={onToggleRightSidebar} onOpenModelSelector={() => setModelSelectorSignal((value) => value + 1)} onToggleRecentAgent={toggleRecentAgent} onPickAgent={pickAgent} onOpenRecentDirectory={onOpenRecentDirectory} onToggleMultiProjectSessions={onToggleMultiProjectSessions} onToggleEnterKeySends={onToggleEnterKeySends} onCycleMainFontScale={onCycleMainFontScale} onToggleMainContentView={onToggleMainContentView} onCycleKanbanTemplate={onCycleKanbanTemplate} onCreateTask={onCreateTask} onOpenScheduledTasks={onOpenScheduledTasks} />
               <>
                 <ModeSelector mode={mode} onModeChange={setMode} compact={true} disabled={isModeLocked} onboardingId="mode-selector" viewportMenu />
@@ -2856,17 +2914,18 @@ export function ActionBar({
 
               <>
                 <button
+                className="mindfs-icon-btn"
                 data-onboarding="attachment-action"
                 type="button"
                 onClick={() => attachmentInputRef.current?.click()}
                 disabled={!currentRootId || sending}
                 style={{
-                  width: "28px",
-                  height: "28px",
-                  borderRadius: "8px",
+                  width: "30px",
+                  height: "30px",
+                  borderRadius: "9px",
                   border: "none",
                   background: pendingAttachments.length > 0
-                    ? "rgba(59,130,246,0.14)"
+                    ? "var(--accent-soft)"
                     : "transparent",
                   color: pendingAttachments.length > 0
                     ? "var(--accent-color)"
@@ -2880,7 +2939,7 @@ export function ActionBar({
                 title={t("action.addAttachment")}
                 aria-label={t("action.addAttachment")}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
                   <path d="M12 5v14" />
                   <path d="M5 12h14" />
                 </svg>
@@ -2921,9 +2980,9 @@ export function ActionBar({
                 }
                 disabled={showSendQueueHead ? false : !canSend}
                 style={{
-                  width: "28px",
-                  height: "28px",
-                  borderRadius: "8px",
+                  width: "30px",
+                  height: "30px",
+                  borderRadius: "10px",
                   border: "none",
                   background: showSendQueueHead
                     ? "color-mix(in srgb, var(--accent-color) 16%, transparent)"
@@ -2931,20 +2990,20 @@ export function ActionBar({
                       ? isBTWModeActive
                         ? "#7c3aed"
                         : "var(--accent-color)"
-                      : "transparent",
+                      : "var(--surface-subtle)",
                   color: showSendQueueHead
                     ? "var(--accent-color)"
                     : canSend
                       ? "#fff"
-                      : "var(--text-secondary)",
+                      : "var(--text-tertiary)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
                   cursor: showSendQueueHead || canSend
                     ? "pointer"
                     : "not-allowed",
-                  transition: "all 0.2s",
-                  opacity: showSendQueueHead ? 1 : canSend ? 1 : 0.3,
+                  transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 130ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  opacity: showSendQueueHead ? 1 : canSend ? 1 : 0.65,
                 }}
               >
                 {sending || cancelling ? (
@@ -3172,6 +3231,9 @@ export function ActionBar({
         [data-actionbar-overlay-status="1"]:empty,
         [data-actionbar-overlay-quota="1"]:empty {
           display: none;
+        }
+        [data-actionbar-overlay="1"]:not(:has(> *:not(:empty))) {
+          display: none !important;
         }
       `}</style>
     </div>

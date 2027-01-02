@@ -289,7 +289,7 @@ export function SessionQuickActions({
         ? hintReady ? "action.releaseNewSession" : "action.swipeNewSession"
         : hintReady ? "action.releaseQuickSwitch" : "action.swipeQuickSwitch"))
     : "";
-  const rowStyle: React.CSSProperties = { display: "block", width: "100%", border: 0, background: "transparent", color: "var(--text-primary)", textAlign: "left", padding: "4px 6px", borderRadius: 6, cursor: "pointer", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13, lineHeight: "18px" };
+  const rowStyle: React.CSSProperties = { display: "block", width: "100%", border: 0, background: "transparent", color: "var(--text-primary)", textAlign: "left", padding: "6px 8px", borderRadius: 8, cursor: "pointer", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13, lineHeight: "18px" };
   return <>
     <button ref={buttonRef} type="button" aria-label={gesturesEnabled ? t("action.ringHint.custom") : t("action.ringHint")} title={gesturesEnabled ? t("action.ringHint.custom") : t("action.ringHint")} aria-expanded={open} aria-haspopup="dialog"
       onPointerDown={(event) => {
@@ -353,13 +353,13 @@ export function SessionQuickActions({
           runAction(actions.tap, "tap");
         }
       }}
-      style={{ width: 32, height: 32, marginRight: -4, flexShrink: 0, border: 0, background: "transparent", display: "flex", alignItems: "center", justifyContent: "center", cursor: "grab", touchAction: "none", transform: `translate(${Math.max(-64, Math.min(64, offset.x))}px, ${Math.max(-64, Math.min(0, offset.y))}px)`, transition: drag.current ? "none" : "transform 0.2s", position: "relative", zIndex: 10 }}>
-      <span style={{ width: 14, height: 14, border: "2px solid #2563eb", borderRadius: "50%", boxShadow: "0 0 0 1px rgba(37,99,235,0.08)", pointerEvents: "none" }} />
-      {hintText ? <span style={{ position: "absolute", right: "100%", top: "50%", transform: "translateY(-50%)", marginRight: 8, fontSize: 10, fontWeight: 600, color: hint?.ready ? "var(--accent-color)" : "var(--text-secondary)", background: "var(--panel-bg)", borderRadius: 4, padding: "2px 4px", whiteSpace: "nowrap", pointerEvents: "none" }}>
+      style={{ width: 30, height: 30, marginRight: -2, flexShrink: 0, border: 0, borderRadius: 9, background: open ? "var(--surface-hover)" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", cursor: "grab", touchAction: "none", transform: `translate(${Math.max(-64, Math.min(64, offset.x))}px, ${Math.max(-64, Math.min(0, offset.y))}px)`, transition: drag.current ? "none" : "transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms cubic-bezier(0.22, 1, 0.36, 1)", position: "relative", zIndex: 10 }}>
+      <span style={{ width: 14, height: 14, border: "2px solid var(--accent-color)", borderRadius: "50%", boxShadow: "0 0 0 2px color-mix(in srgb, var(--accent-color) 12%, transparent)", pointerEvents: "none" }} />
+      {hintText ? <span style={{ position: "absolute", right: "100%", top: "50%", transform: "translateY(-50%)", marginRight: 8, fontSize: 11, fontWeight: 600, color: hint?.ready ? "var(--accent-color)" : "var(--text-secondary)", background: "var(--panel-bg)", border: "1px solid var(--border-color)", boxShadow: "var(--panel-shadow)", borderRadius: 7, padding: "3px 7px", whiteSpace: "nowrap", pointerEvents: "none" }}>
         {hintText}
       </span> : null}
     </button>
-    {open && createPortal(<div ref={panelRef} role="dialog" aria-label={t("action.quickSwitch")} tabIndex={-1} style={{ position: "fixed", ...position, boxSizing: "border-box", zIndex: 1200, overflowY: "auto", padding: "6px 4px", background: "var(--menu-bg)", border: "1px solid var(--menu-border)", borderTop: 0, borderRadius: 12, boxShadow: "0 8px 32px rgba(0,0,0,0.18)" }}>
+    {open && createPortal(<div ref={panelRef} className="mindfs-popover-up" role="dialog" aria-label={t("action.quickSwitch")} tabIndex={-1} style={{ position: "fixed", ...position, boxSizing: "border-box", zIndex: 1200, overflowY: "auto", padding: "6px", background: "var(--menu-bg)", border: "1px solid var(--menu-border)", borderRadius: 14 }}>
       {loading ? <div role="status" style={{ padding: "8px 6px" }}>{t("common.loading")}</div> : groups.length === 0 ? <div style={{ padding: "8px 6px", color: "var(--text-secondary)" }}>{t("action.quickSwitchEmpty")}</div> : groups.map((group, index) => <div key={group.rootId} style={{ padding: "2px 0", borderTop: index === 0 ? 0 : "1px solid var(--menu-border)" }}>
         <button className="quick-switch-row" type="button" title={group.rootName || group.rootId} style={{ ...rowStyle, fontWeight: 600, color: group.rootId === currentRootId ? "var(--accent-color)" : "var(--text-primary)" }} onClick={() => { setOpen(false); onSelectProject(group.rootId); }}>{group.rootName || group.rootId}</button>
         {group.items.map((session) => {

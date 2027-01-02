@@ -538,7 +538,7 @@ function AnsiOutput({
         marginTop: "10px",
         padding: "8px",
         borderRadius: "8px",
-        background: "rgba(148, 163, 184, 0.12)",
+        background: "rgba(148, 163, 184, 0.07)",
         border: "1px solid rgba(148, 163, 184, 0.28)",
         overflowX: "auto",
         overflowY: "hidden",
@@ -1349,15 +1349,17 @@ export const ToolCallCard = memo(function ToolCallCard({
   return (
     <>
     <div
+      className="mindfs-thinking-card"
       style={{
         width: "100%",
         minWidth: 0,
-        borderRadius: "10px",
-        border: isFileChange ? "1px solid rgba(59, 130, 246, 0.22)" : "1px solid var(--border-color)",
+        borderRadius: "11px",
+        border: isFileChange
+          ? "1px solid color-mix(in srgb, var(--accent-color) 24%, var(--border-color))"
+          : "1px solid var(--border-color)",
         background: isFileChange
-          ? "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))"
-          : "var(--content-bg)",
-        boxShadow: isFileChange ? "inset 0 1px 0 rgba(255,255,255,0.35)" : "none",
+          ? "color-mix(in srgb, var(--accent-color) 3.5%, var(--panel-bg))"
+          : "var(--surface-subtle, var(--content-bg))",
         overflow: "hidden",
       }}
     >
@@ -1384,12 +1386,12 @@ export const ToolCallCard = memo(function ToolCallCard({
           display: "flex",
           alignItems: "center",
           justifyContent: "flex-start",
-          padding: "6px 8px",
-          background: isFileChange ? "rgba(59, 130, 246, 0.04)" : "none",
+          padding: "7px 10px",
+          background: "transparent",
           border: "none",
           cursor: hasDetails ? "pointer" : "default",
           fontSize: "12px",
-          gap: "6px",
+          gap: "7px",
           minWidth: 0,
         }}
       >

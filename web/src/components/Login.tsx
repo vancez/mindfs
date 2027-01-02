@@ -450,20 +450,22 @@ export function Login({ onOpenNode, repository }: LoginProps): ReactElement {
         {!repository ? (
         <button
           type="button"
+          className="mindfs-launcher-card"
           onClick={() => onOpenNode(RELAY_URL)}
           style={{
             width: "100%",
             textAlign: "left",
             border: `1px solid ${BORDER}`,
-            borderRadius: "20px",
+            borderRadius: "18px",
             background: SURFACE_STRONG,
-            padding: "18px",
-            fontSize: "18px",
-            fontWeight: 500,
+            padding: "16px 18px",
+            fontSize: "17px",
+            fontWeight: 600,
             color: TEXT,
             cursor: "pointer",
             boxShadow: SHADOW,
-            backdropFilter: "blur(20px)",
+            backdropFilter: "saturate(180%) blur(20px)",
+            WebkitBackdropFilter: "saturate(180%) blur(20px)",
           }}
         >
           <div style={{ minWidth: 0, display: "grid", gap: "4px" }}>
@@ -494,9 +496,10 @@ export function Login({ onOpenNode, repository }: LoginProps): ReactElement {
         {nodes.map((node) => (
           <div
             key={node.id}
+            className="mindfs-launcher-card"
             style={{
               width: "100%",
-              borderRadius: "20px",
+              borderRadius: "18px",
               border: `1px solid ${BORDER}`,
               background: SURFACE,
               display: "flex",
@@ -504,7 +507,8 @@ export function Login({ onOpenNode, repository }: LoginProps): ReactElement {
               alignItems: "center",
               gap: "16px",
               boxShadow: SHADOW,
-              backdropFilter: "blur(20px)",
+              backdropFilter: "saturate(180%) blur(20px)",
+              WebkitBackdropFilter: "saturate(180%) blur(20px)",
             }}
           >
             <div
@@ -785,6 +789,7 @@ export function Login({ onOpenNode, repository }: LoginProps): ReactElement {
 
         <button
           type="button"
+          className="mindfs-launcher-card"
           onClick={() => {
             setComposerOpen(true);
             setFormError("");
@@ -793,15 +798,16 @@ export function Login({ onOpenNode, repository }: LoginProps): ReactElement {
             width: "100%",
             textAlign: "center",
             border: `1px dashed ${BORDER_STRONG}`,
-            borderRadius: "20px",
+            borderRadius: "18px",
             background: "var(--mindfs-launcher-surface-soft)",
-            padding: "18px",
-            fontSize: "24px",
+            padding: "16px",
+            fontSize: "22px",
             fontWeight: 500,
             color: MUTED,
             cursor: "pointer",
             boxShadow: SHADOW,
-            backdropFilter: "blur(20px)",
+            backdropFilter: "saturate(180%) blur(20px)",
+            WebkitBackdropFilter: "saturate(180%) blur(20px)",
             marginTop: showAppUpdate ? 0 : "auto",
           }}
         >

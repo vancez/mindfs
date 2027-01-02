@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <!--APP_SHELL_PWA_LINKS-->
-    <meta name="theme-color" content="#f3f4f6" />
+    <meta name="theme-color" content="#fafbfc" />
     <script>
       (function () {
         var key = "mindfs-appearance-mode";
@@ -23,13 +23,22 @@
           document.documentElement.removeAttribute("data-theme");
         }
 
+        try {
+          var standalone =
+            (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+            window.navigator.standalone === true;
+          if (standalone) {
+            document.documentElement.setAttribute("data-pwa-standalone", "1");
+          }
+        } catch (_) {}
+
         var effective = mode;
         if (effective !== "dark" && effective !== "light" && effective !== "meadow" && effective !== "moss") {
           effective = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
             ? "dark"
             : "light";
         }
-        var color = effective === "dark" ? "#0f172a" : effective === "meadow" ? "#f4efe6" : effective === "moss" ? "#dfe5d4" : "#f3f4f6";
+        var color = effective === "dark" ? "#11151d" : effective === "meadow" ? "#f4efe6" : effective === "moss" ? "#dfe5d4" : "#fafbfc";
         var metas = document.querySelectorAll('meta[name="theme-color"]');
         for (var i = 0; i < metas.length; i += 1) {
           metas[i].setAttribute("content", color);

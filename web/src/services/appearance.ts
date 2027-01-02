@@ -5,9 +5,9 @@ export const APPEARANCE_CHANGE_EVENT = "mindfs:appearance-changed";
 
 const appearanceModes = new Set<AppearanceMode>(["dark", "light", "system", "meadow", "moss"]);
 const themeColors: Record<AppearanceMode, string> = {
-  dark: "#0f172a",
-  light: "#f3f4f6",
-  system: "#f3f4f6",
+  dark: "#11151d",
+  light: "#fafbfc",
+  system: "#fafbfc",
   meadow: "#f4efe6",
   moss: "#dfe5d4",
 };

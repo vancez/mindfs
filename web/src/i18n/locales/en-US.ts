@@ -263,7 +263,7 @@ export const enUS = {
   "fileTree.relatedFiles": "Related files",
   "fileTree.searchProjects": "Search files in current project",
   "fileTree.closeSearchProjects": "Close file search",
-  "fileTree.searchProjectsPlaceholder": "Search project files (fzf-style)",
+  "fileTree.searchProjectsPlaceholder": "Search project files",
   "fileTree.noMatchingProjects": "No matching files",
   "fileTree.clearProjectSearch": "Clear search",
   "fileTree.searchingFiles": "Searching files...",

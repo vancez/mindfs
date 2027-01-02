@@ -747,7 +747,7 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <header style={{ height: "36px", padding: onBackToSession ? "0 16px 0 8px" : "0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", flexShrink: 0 }}>
+      <header className="mindfs-topbar" style={{ height: "var(--mindfs-header-height, 44px)", padding: onBackToSession ? "0 16px 0 8px" : "0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: "10px", background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", flexShrink: 0 }}>
         <div style={{ display: "flex", alignItems: "center", overflow: "hidden", flex: 1, minWidth: 0 }}>
           {onBackToSession ? (
             <BackToSessionButton
@@ -859,7 +859,7 @@ export const GitDiffViewer = React.memo(function GitDiffViewer({ diff, root, sid
           }}
         >
           <div ref={contentRootRef} style={{ position: "relative" }}>
-            <div style={{ padding: "24px 8px 24px 4px" }}>
+            <div style={{ padding: "20px 8px calc(24px + var(--mindfs-floating-composer-height, 0px)) 4px" }}>
               <div style={{ color: "var(--text-primary)", minWidth: sideBySide ? "960px" : 0 }}>
                 {sideBySide ? (
                   sideBySideRows.map((row, index) => {

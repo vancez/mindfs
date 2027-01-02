@@ -261,7 +261,7 @@ export const zhCN = {
   "fileTree.relatedFiles": "关联文件",
   "fileTree.searchProjects": "搜索当前项目文件",
   "fileTree.closeSearchProjects": "关闭文件搜索",
-  "fileTree.searchProjectsPlaceholder": "搜索当前项目文件（支持 fzf 匹配）",
+  "fileTree.searchProjectsPlaceholder": "搜索当前项目文件",
   "fileTree.noMatchingProjects": "未找到匹配的文件",
   "fileTree.clearProjectSearch": "清除搜索",
   "fileTree.searchingFiles": "正在搜索文件...",

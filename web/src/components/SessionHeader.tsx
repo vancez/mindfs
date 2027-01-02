@@ -94,8 +94,8 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ba
   const run = (action: () => void) => { setOpen(false); action(); };
   const icon = (paths: React.ReactNode) => <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>{paths}</svg>;
 
-  return <header style={{ height: 36, padding: "0 3px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: 8, background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
-    <h1 style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, margin: 0, minWidth: 0, flex: "1 1 auto" }}>
+  return <header className="mindfs-topbar" style={{ height: "var(--mindfs-header-height, 44px)", padding: "0 8px 0 16px", borderBottom: "1px solid var(--border-color)", display: "flex", alignItems: "center", gap: 8, background: "var(--mindfs-topbar-bg, transparent)", boxSizing: "border-box", zIndex: 10, flexShrink: 0 }}>
+    <h1 style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, letterSpacing: "-0.01em", margin: 0, minWidth: 0, flex: "1 1 auto" }}>
       {rootId ? <button type="button" onClick={() => onRootClick?.(rootId)} style={{ ...rootBadgeButtonStyle, flexShrink: 0, cursor: onRootClick ? "pointer" : "default" }}>{rootId}</button> : null}
       {worktree ? <WorktreeBadge badge={worktree} variant="header" onClick={onWorktreeClick ? () => onWorktreeClick(worktree.path) : undefined} /> : null}
       {renaming ? <input ref={input} aria-label={t("sessionList.rename")} value={draft} disabled={saving} onChange={(event) => setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
@@ -104,7 +104,7 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ba
           if (event.key === "Enter") { event.preventDefault(); void submitRename(); }
           if (event.key === "Escape") { event.preventDefault(); cancelRename(); }
         }} onBlur={() => { void submitRename(); }}
-        style={{ minWidth: 0, width: "100%", font: "inherit", padding: "2px 6px", border: "1px solid var(--accent-color, #3b82f6)", borderRadius: 4, background: "var(--content-bg)", color: "var(--text-primary)" }} />
+        style={{ minWidth: 0, width: "100%", font: "inherit", padding: "3px 8px", border: "1px solid var(--accent-color)", borderRadius: 7, background: "var(--panel-bg)", color: "var(--text-primary)", outline: "none" }} />
         : <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</span>}
       {!pending && Array.isArray(backgroundTasks) && backgroundTasks.length > 0 ? (() => {
         const descriptions = backgroundTasks.map((item) => (item?.description || "").trim()).filter(Boolean);
@@ -121,14 +121,14 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ba
               alignItems: "center",
               gap: 5,
               flexShrink: 0,
-              padding: "1px 7px",
+              padding: "1px 8px",
               borderRadius: 999,
               fontSize: 11,
-              fontWeight: 500,
+              fontWeight: 600,
               lineHeight: "18px",
               color: "#b45309",
               background: "rgba(245, 158, 11, 0.14)",
-              border: "1px solid rgba(217, 119, 6, 0.3)",
+              border: "1px solid rgba(217, 119, 6, 0.28)",
               whiteSpace: "nowrap",
             }}
           >
@@ -149,17 +149,18 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ba
     </h1>
     {onSearchToggle ? <button
       type="button"
+      className="mindfs-icon-btn"
       data-mindfs-session-search-toggle="1"
       onClick={onSearchToggle}
       aria-label={t(searchOpen ? "session.closeSearch" : "session.search")}
       title={t(searchOpen ? "session.closeSearch" : "session.search")}
       aria-expanded={searchOpen}
       style={{
-        width: "28px",
-        height: "28px",
-        borderRadius: "8px",
+        width: "30px",
+        height: "30px",
+        borderRadius: "9px",
         border: "none",
-        background: searchOpen ? "rgba(0, 0, 0, 0.06)" : "transparent",
+        background: searchOpen ? "var(--accent-soft)" : "transparent",
         color: searchOpen ? "var(--accent-color)" : "var(--text-secondary)",
         display: "inline-flex",
         alignItems: "center",
@@ -176,15 +177,15 @@ export function SessionHeader({ title, sessionKey, rootId, worktree, pending, ba
     </button> : null}
     <div ref={menu} style={{ position: "relative", flexShrink: 0, display: "flex", alignItems: "center" }}>
       <MoreMenuButton open={open} label={t("sessionList.menu")} onClick={() => setOpen(!open)} />
-      {copied ? <span role="status" style={{ position: "absolute", right: 0, top: "100%", whiteSpace: "nowrap", padding: "4px 8px", borderRadius: 6, background: "var(--menu-bg)", color: "var(--text-primary)", fontSize: 12 }}>{t("session.copied")}</span> : null}
-      {open ? <div style={{ position: "absolute", top: "calc(100% + 6px)", right: 0, minWidth: 170, padding: 6, borderRadius: 10, border: "1px solid var(--border-color)", background: "var(--menu-bg)", boxShadow: "0 12px 30px rgba(15, 23, 42, 0.14)", zIndex: 20 }}>
-        {onRenameSession ? <button type="button" style={itemStyle} onClick={() => { setOpen(false); closingRename.current = false; composing.current = false; setDraft(title); setRenaming(true); }}>{icon(<><path d="M12 20h9" /><path d="m16.5 3.5 3 3L7 19l-4 1 1-4z" /></>)}{t("sessionList.rename")}</button> : null}
-        <button type="button" style={itemStyle} onClick={() => void copy(sessionKey)}>{icon(<><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>)}{t("sessionList.copyId")}</button>
-        <button type="button" disabled={copyingPath || !rootId || pending} style={{ ...itemStyle, opacity: copyingPath || !rootId || pending ? 0.55 : 1 }} onClick={() => void copyPath()}>{icon(<><path d="M14 2H6v20h14V8zM14 2v6h6M8 13h8M8 17h8" /></>)}{t("sessionList.copyPath")}</button>
-        {onHandoffPack ? <button type="button" disabled={!rootId || pending} style={{ ...itemStyle, opacity: !rootId || pending ? 0.55 : 1 }} onClick={() => run(onHandoffPack)}>{icon(<><path d="M15 3h6v18h-6M10 17l5-5-5-5M15 12H3" /></>)}{t("sessionList.handoffPack")}</button> : null}
-        {onScheduledTask && chat && !pending ? <button type="button" style={itemStyle} onClick={() => run(onScheduledTask)}>{icon(<><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>)}{t("scheduled.title")}</button> : null}
-        {onDetachSession ? <button type="button" style={itemStyle} onClick={() => run(onDetachSession)}>{icon(<path d="M14 3h7v7M21 3l-9 9M10 3H3v18h18v-7" />)}{t("session.detach")}</button> : null}
-        {onDeleteSession ? <button type="button" style={{ ...itemStyle, color: "#dc2626" }} onClick={() => run(onDeleteSession)}>{icon(<><path d="M3 6h18M19 6l-1 14H6L5 6M9 6V4h6v2M10 11v6M14 11v6" /></>)}{t("common.delete")}</button> : null}
+      {copied ? <span role="status" style={{ position: "absolute", right: 0, top: "calc(100% + 4px)", whiteSpace: "nowrap", padding: "5px 9px", borderRadius: 8, border: "1px solid var(--menu-border)", background: "var(--menu-bg)", boxShadow: "var(--menu-shadow)", color: "var(--text-primary)", fontSize: 12, fontWeight: 500 }}>{t("session.copied")}</span> : null}
+      {open ? <div className="mindfs-popover" style={{ position: "absolute", top: "calc(100% + 6px)", right: 0, minWidth: 180, padding: 6, borderRadius: 14, border: "1px solid var(--menu-border)", background: "var(--menu-bg)", zIndex: 20 }}>
+        {onRenameSession ? <button type="button" className="mindfs-menu-item" style={itemStyle} onClick={() => { setOpen(false); closingRename.current = false; composing.current = false; setDraft(title); setRenaming(true); }}>{icon(<><path d="M12 20h9" /><path d="m16.5 3.5 3 3L7 19l-4 1 1-4z" /></>)}{t("sessionList.rename")}</button> : null}
+        <button type="button" className="mindfs-menu-item" style={itemStyle} onClick={() => void copy(sessionKey)}>{icon(<><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>)}{t("sessionList.copyId")}</button>
+        <button type="button" className="mindfs-menu-item" disabled={copyingPath || !rootId || pending} style={{ ...itemStyle, opacity: copyingPath || !rootId || pending ? 0.55 : 1 }} onClick={() => void copyPath()}>{icon(<><path d="M14 2H6v20h14V8zM14 2v6h6M8 13h8M8 17h8" /></>)}{t("sessionList.copyPath")}</button>
+        {onHandoffPack ? <button type="button" className="mindfs-menu-item" disabled={!rootId || pending} style={{ ...itemStyle, opacity: !rootId || pending ? 0.55 : 1 }} onClick={() => run(onHandoffPack)}>{icon(<><path d="M15 3h6v18h-6M10 17l5-5-5-5M15 12H3" /></>)}{t("sessionList.handoffPack")}</button> : null}
+        {onScheduledTask && chat && !pending ? <button type="button" className="mindfs-menu-item" style={itemStyle} onClick={() => run(onScheduledTask)}>{icon(<><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>)}{t("scheduled.title")}</button> : null}
+        {onDetachSession ? <button type="button" className="mindfs-menu-item" style={itemStyle} onClick={() => run(onDetachSession)}>{icon(<path d="M14 3h7v7M21 3l-9 9M10 3H3v18h18v-7" />)}{t("session.detach")}</button> : null}
+        {onDeleteSession ? <button type="button" className="mindfs-menu-item" style={{ ...itemStyle, color: "#dc2626" }} onClick={() => run(onDeleteSession)}>{icon(<><path d="M3 6h18M19 6l-1 14H6L5 6M9 6V4h6v2M10 11v6M14 11v6" /></>)}{t("common.delete")}</button> : null}
       </div> : null}
     </div>
   </header>;
