@@ -2698,3 +2698,103 @@ func TestCompactCachedTrajectoryStepsPreservesBreakdownAndStripsPayloads(t *test
 		t.Fatalf("stepCallID/toolName broken after compaction: id=%q name=%q", stepCallID(compacted[2], 2), extractStepToolName(compacted[2]))
 	}
 }
+
+func TestCompactionPreservesToolCallTitleAndSkipsSpuriousUpdates(t *testing.T) {
+	const attachCommand = `playwright-cli attach --cdp="extension://chrome/Default" --session=read-test`
+	runStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-run-1", "name": "run_command", "argumentsJson": "{\"CommandLine\":\"playwright-cli attach --cdp=\\\"extension://chrome/Default\\\" --session=read-test\",\"toolSummary\":\"Attach to Chrome via Playwright Extension\"}"}},
+		"content": "Duration: 15s\nCommand exited with code 0."
+	}`)
+	readStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-read-1", "name": "read_file", "argumentsJson": "{\"Path\":\"C:/Users/Vance/AppData/Roaming/authToken.js\"}"}},
+		"generic": {"result": {"stepRenderInfo": {"titlePrefix": "Read", "title": "authToken.js", "markdown": "file body"}}}
+	}`)
+	hiddenStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-hidden-1", "name": "manage_task", "argumentsJson": "{\"Action\":\"status\"}"}},
+		"generic": {"result": {"stepRenderInfo": {"hidden": true}}}
+	}`)
+
+	rawSteps := []TrajectoryStep{runStep, readStep, hiddenStep}
+	tracker := newStepTracker("sess-compact", 0, subagentAttribution{})
+	live := tracker.processSteps("traj-compact", rawSteps)
+	liveTitles := map[string]string{}
+	for _, ev := range live.Events {
+		tc, ok := ev.Data.(types.ToolCall)
+		if !ok {
+			continue
+		}
+		liveTitles[tc.CallID] = tc.Title
+	}
+	if liveTitles["call-run-1"] != "Attach to Chrome via Playwright Extension" {
+		t.Fatalf("live run_command title = %q, want toolSummary", liveTitles["call-run-1"])
+	}
+	if liveTitles["call-read-1"] != "authToken.js" {
+		t.Fatalf("live read title = %q, want %q", liveTitles["call-read-1"], "authToken.js")
+	}
+	if len(liveTitles) != 2 {
+		t.Fatalf("expected 2 live tool calls (hidden step skipped), got %#v", liveTitles)
+	}
+
+	compacted := compactCachedTrajectorySteps(append([]TrajectoryStep(nil), rawSteps...), 0, 0, 0)
+	if compacted[0].Metadata.ToolCall.ArgumentsJson != "" || compacted[0].Content != "" {
+		t.Fatalf("expected run_command payload stripped, got %#v", compacted[0])
+	}
+	if compacted[0].Metadata.ToolSummary != "Attach to Chrome via Playwright Extension" {
+		t.Fatalf("breakdown label changed: %q", compacted[0].Metadata.ToolSummary)
+	}
+	runTC, ok := buildToolCallFromStep(compacted[0], 0)
+	if !ok || runTC.Title != "Attach to Chrome via Playwright Extension" {
+		t.Fatalf("compacted run_command title = %#v, want toolSummary", runTC)
+	}
+	readTC, ok := buildToolCallFromStep(compacted[1], 1)
+	if !ok || readTC.Title != "authToken.js" {
+		t.Fatalf("compacted read title = %#v, want %q", readTC, "authToken.js")
+	}
+	if _, ok := buildToolCallFromStep(compacted[2], 2); ok {
+		t.Fatalf("hidden step must stay hidden after compaction: %#v", compacted[2])
+	}
+
+	// Re-processing the compacted cache must not emit updates just because
+	// payloads were stripped, and it must not overwrite the cursor's original
+	// output/meta signature with stripped values: a later full trajectory
+	// refetch restores uncompacted steps and must not re-emit every history
+	// card as a ToolUpdate.
+	if diff := tracker.processSteps("traj-compact", compacted); len(diff.Events) != 0 {
+		t.Fatalf("compaction emitted spurious events: %#v", diff.Events)
+	}
+	if diff := tracker.processSteps("traj-compact", rawSteps); len(diff.Events) != 0 {
+		t.Fatalf("full refetch after compaction re-emitted history updates: %#v", diff.Events)
+	}
+}
+
+func TestCompactedRunningStepStillEmitsStatusTransitionWithPreservedTitle(t *testing.T) {
+	const summary = "Run server tests"
+	running := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "call-bg-1", "name": "run_command", "argumentsJson": "{\"CommandLine\":\"go test ./server/...\",\"toolSummary\":\"Run server tests\"}"}},
+		"content": "running output"
+	}`)
+	compactedRunning := compactCachedTrajectoryStep(running)
+	compactedRunning.Status = "CORTEX_STEP_STATUS_DONE"
+
+	tracker := newStepTracker("sess-compact-bg", 0, subagentAttribution{})
+	first := tracker.processSteps("traj-bg", []TrajectoryStep{running})
+	if len(first.Events) != 1 {
+		t.Fatalf("expected initial ToolCall event, got %#v", first.Events)
+	}
+	done := tracker.processSteps("traj-bg", []TrajectoryStep{compactedRunning})
+	if len(done.Events) != 1 {
+		t.Fatalf("expected status transition ToolUpdate, got %#v", done.Events)
+	}
+	tc, ok := done.Events[0].Data.(types.ToolCall)
+	if !ok || done.Events[0].Type != types.EventTypeToolUpdate || tc.Status != "completed" || tc.Title != summary {
+		t.Fatalf("transition update = %#v, want completed %q", done.Events[0], summary)
+	}
+}

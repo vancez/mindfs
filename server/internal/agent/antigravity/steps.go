@@ -1243,6 +1243,12 @@ type TrajectoryStep struct {
 	Content   string                     `json:"content,omitempty"`
 	Extra     map[string]json.RawMessage `json:"-"`
 	compacted bool
+	// preservedTitle and preservedHidden capture what deriving a tool call from
+	// the full step decided before compaction stripped its payloads, so a
+	// compacted cached step re-derives the exact same card (title and
+	// visibility) as the live emission did.
+	preservedTitle  string
+	preservedHidden bool
 }
 
 const (
@@ -1263,6 +1269,7 @@ func compactCachedTrajectoryStep(step TrajectoryStep) TrajectoryStep {
 		Status:    step.Status,
 		compacted: true,
 	}
+	slim.preservedTitle, slim.preservedHidden = resolveCompactedStepToolMeta(step)
 	slim.Metadata.CreatedAt = step.Metadata.CreatedAt
 	slim.Metadata.StartedAt = step.Metadata.StartedAt
 	slim.Metadata.CompletedAt = step.Metadata.CompletedAt
@@ -1402,6 +1409,32 @@ func compactCachedTrajectoryStep(step TrajectoryStep) TrajectoryStep {
 		}
 	}
 	return slim
+}
+
+// resolveCompactedStepToolMeta captures what deriving a tool call from the
+// full step decided right before compaction strips its payloads: the card
+// title and whether the step was hidden. Re-deriving a compacted step uses
+// these so an already-emitted card keeps its live title and visibility instead
+// of switching to the summary label baked into Metadata.ToolSummary.
+func resolveCompactedStepToolMeta(step TrajectoryStep) (title string, hidden bool) {
+	if tc, ok := buildToolCallFromStep(step, -1); ok {
+		return strings.TrimSpace(tc.Title), false
+	}
+	if step.Generic == nil || step.Generic.Result == nil || step.Generic.Result.StepRenderInfo == nil || !step.Generic.Result.StepRenderInfo.Hidden {
+		return "", false
+	}
+	unhidden := step
+	genericCopy := *step.Generic
+	resultCopy := *step.Generic.Result
+	infoCopy := *step.Generic.Result.StepRenderInfo
+	infoCopy.Hidden = false
+	resultCopy.StepRenderInfo = &infoCopy
+	genericCopy.Result = &resultCopy
+	unhidden.Generic = &genericCopy
+	if tc, ok := buildToolCallFromStep(unhidden, -1); ok {
+		return strings.TrimSpace(tc.Title), true
+	}
+	return "", true
 }
 
 // compactCachedTrajectorySteps compacts settled historical steps in place so
@@ -2202,7 +2235,7 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 					toolName := extractStepToolName(step)
 					doneTC := types.ToolCall{
 						CallID:  stepCallID(step, idx),
-						Title:   firstNonEmpty(step.Metadata.ToolSummary, toolName),
+						Title:   firstNonEmpty(step.preservedTitle, step.Metadata.ToolSummary, toolName),
 						Status:  termStatus,
 						Kind:    inferToolKindFromName(toolName),
 						RawType: toolName,
@@ -2253,6 +2286,22 @@ func (t *stepTracker) processSteps(trajectoryID string, steps []TrajectoryStep) 
 				SessionID: t.sessionID,
 				Data:      tc,
 			})
+		} else if step.compacted {
+			// A compacted step is a cache-slimmed copy of an already emitted
+			// tool call. Its stripped output/meta must not look like a tool
+			// change and emit a ToolUpdate; only a real status transition
+			// (e.g. a stale background step settling) still emits one. Keep the
+			// cursor's original output/meta signature: a full trajectory refetch
+			// may restore uncompacted copies of these steps later, and comparing
+			// against stripped values would re-emit updates for all history.
+			if tc.Status != cur.toolLastStatus {
+				cur.toolLastStatus = tc.Status
+				res.Events = append(res.Events, types.Event{
+					Type:      types.EventTypeToolUpdate,
+					SessionID: t.sessionID,
+					Data:      tc,
+				})
+			}
 		} else if tc.Status != cur.toolLastStatus || outLen != cur.toolLastOutputLen || metaSig != cur.toolLastMetaSig {
 			cur.toolLastStatus = tc.Status
 			cur.toolLastOutputLen = outLen
@@ -2390,7 +2439,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		// must not be emitted as a second stuck in-progress card.
 		return types.ToolCall{}, false
 	}
-	if step.Generic != nil && step.Generic.Result != nil && step.Generic.Result.StepRenderInfo != nil && step.Generic.Result.StepRenderInfo.Hidden {
+	if step.preservedHidden || (step.Generic != nil && step.Generic.Result != nil && step.Generic.Result.StepRenderInfo != nil && step.Generic.Result.StepRenderInfo.Hidden) {
 		return types.ToolCall{}, false
 	}
 
@@ -2403,7 +2452,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		Status:  mapStepStatus(step.Status),
 		Kind:    types.ToolKindOther,
 		RawType: toolName,
-		Title:   firstNonEmpty(step.Metadata.ToolSummary, toolCallSummary, toolName),
+		Title:   firstNonEmpty(step.preservedTitle, step.Metadata.ToolSummary, toolCallSummary, toolName),
 	}
 
 	switch {
@@ -2421,19 +2470,21 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 
 	case step.RunCommand != nil || step.Type == "CORTEX_STEP_TYPE_RUN_COMMAND":
 		tc.Kind = types.ToolKindExecute
+		argsMap := extractGenericArgsMap(step)
 		cmdLine := ""
 		if step.RunCommand != nil {
 			cmdLine = firstNonEmpty(step.RunCommand.CommandLine, step.RunCommand.ProposedCommandLine)
 		}
 		if cmdLine == "" {
-			argsMap := extractGenericArgsMap(step)
 			cmdLine = firstNonEmpty(
 				argStringValue(argsMap, "CommandLine"),
 				argStringValue(argsMap, "commandLine"),
 				argStringValue(argsMap, "command"),
 			)
 		}
-		if cmdLine != "" && tc.Title == toolName {
+		if summary := firstNonEmpty(argStringValue(argsMap, "toolSummary"), argStringValue(argsMap, "ToolSummary")); summary != "" {
+			tc.Title = summary
+		} else if cmdLine != "" && tc.Title == toolName {
 			tc.Title = cmdLine
 		}
 		if step.RunCommand != nil {
@@ -2478,8 +2529,8 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 					loc.Line = &line
 				}
 				tc.Locations = append(tc.Locations, loc)
-				if tc.Title == toolName {
-					tc.Title = "Read " + filepath.Base(filePath)
+				if base := summaryPathTitle(map[string]any{"Path": filePath}); base != "" {
+					tc.Title = base
 				}
 			}
 			if vf.MediaData != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(vf.MediaData.MimeType)), "image/") {
@@ -2512,8 +2563,8 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 			if rawPath := firstNonEmpty(argStringValue(argsMap, "Path"), argStringValue(argsMap, "path")); rawPath != "" {
 				p := FileURIToPath(rawPath)
 				tc.Locations = append(tc.Locations, types.ToolCallLocation{Path: p})
-				if tc.Title == toolName {
-					tc.Title = "Read " + filepath.Base(p)
+				if base := summaryPathTitle(map[string]any{"Path": p}); base != "" {
+					tc.Title = base
 				}
 			}
 		}
@@ -2563,7 +2614,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		switch {
 		case step.GrepSearch != nil:
 			if step.GrepSearch.Query != "" {
-				tc.Title = "Search " + step.GrepSearch.Query
+				tc.Title = step.GrepSearch.Query
 			}
 			if out := formatGrepSearchOutput(step); out != "" {
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
@@ -2573,7 +2624,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 			}
 		case step.CodeSearch != nil:
 			if step.CodeSearch.Query != "" {
-				tc.Title = "Search " + step.CodeSearch.Query
+				tc.Title = step.CodeSearch.Query
 			}
 			if out := formatCodeSearchOutput(step); out != "" {
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
@@ -2583,7 +2634,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 			}
 		case step.Find != nil:
 			if step.Find.Pattern != "" {
-				tc.Title = "Find " + step.Find.Pattern
+				tc.Title = step.Find.Pattern
 			}
 			if out := formatFindOutput(step); out != "" {
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
@@ -2595,7 +2646,9 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 			if step.ListDirectory.DirectoryPathURI != "" {
 				p := FileURIToPath(step.ListDirectory.DirectoryPathURI)
 				tc.Locations = append(tc.Locations, types.ToolCallLocation{Path: p})
-				tc.Title = "List " + filepath.Base(p)
+				if base := summaryPathTitle(map[string]any{"Path": p}); base != "" {
+					tc.Title = base
+				}
 			}
 			if out := formatListDirectoryOutput(step); out != "" {
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
@@ -2609,7 +2662,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		tc.Kind = types.ToolKindWebSearch
 		if step.SearchWeb != nil {
 			if step.SearchWeb.Query != "" {
-				tc.Title = "Search Web: " + step.SearchWeb.Query
+				tc.Title = step.SearchWeb.Query
 			}
 			if out := formatSearchWebOutput(step); out != "" {
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
@@ -2623,7 +2676,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		tc.Kind = types.ToolKindFetch
 		if step.ReadURLContent != nil {
 			if step.ReadURLContent.URL != "" {
-				tc.Title = "Fetch " + step.ReadURLContent.URL
+				tc.Title = step.ReadURLContent.URL
 			}
 			if out := formatReadURLContentOutput(step); out != "" {
 				tc.Content = append(tc.Content, types.ToolCallContentItem{
@@ -2708,22 +2761,7 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		}
 
 		argsMap := extractGenericArgsMap(step)
-		if tc.Title == toolName {
-			if tc.Kind == types.ToolKindExecute {
-				if cmdLine := firstNonEmpty(
-					argStringValue(argsMap, "CommandLine"),
-					argStringValue(argsMap, "commandLine"),
-					argStringValue(argsMap, "command"),
-				); cmdLine != "" {
-					tc.Title = cmdLine
-				}
-			}
-			if tc.Title == toolName {
-				if action := extractGenericTitleHint(argsMap); action != "" {
-					tc.Title = toolName + " (" + action + ")"
-				}
-			}
-		}
+		applySummaryToolTitle(&tc, toolName, argsMap)
 		if argsJSON := formatGenericArgsJSON(argsMap); argsJSON != "" {
 			setToolCallMetaInput(&tc, argsJSON)
 		}
@@ -3289,6 +3327,122 @@ func extractGenericTitleHint(args map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// summaryPathTitle returns the file basename of a path-like tool argument for
+// summary-style card titles (matching Claude's path tools).
+func summaryPathTitle(args map[string]any) string {
+	raw := firstNonEmpty(
+		argStringValue(args, "Path"),
+		argStringValue(args, "path"),
+		argStringValue(args, "file_path"),
+		argStringValue(args, "FilePath"),
+		argStringValue(args, "TargetFile"),
+	)
+	if raw == "" {
+		return ""
+	}
+	p := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(FileURIToPath(raw)), "\\", "/"), "/")
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		p = p[idx+1:]
+	}
+	p = strings.TrimSpace(p)
+	if p == "" || p == "." {
+		return ""
+	}
+	return p
+}
+
+// summaryExecuteTitle prefers the model's toolSummary description over the
+// raw command line so command cards render a short summary (like Claude's
+// Bash description); it falls back to the command when no summary exists.
+func summaryExecuteTitle(args map[string]any, current string) string {
+	if summary := firstNonEmpty(
+		argStringValue(args, "toolSummary"),
+		argStringValue(args, "ToolSummary"),
+	); summary != "" {
+		return summary
+	}
+	if cmdLine := firstNonEmpty(
+		argStringValue(args, "CommandLine"),
+		argStringValue(args, "commandLine"),
+		argStringValue(args, "command"),
+	); cmdLine != "" {
+		return cmdLine
+	}
+	return current
+}
+
+// summarySearchTitle returns the bare query/pattern/url for search-style
+// cards without the "Search "/"Find "/"Search Web: " prefixes.
+func summarySearchTitle(args map[string]any) string {
+	return firstNonEmpty(
+		argStringValue(args, "query"),
+		argStringValue(args, "Query"),
+		argStringValue(args, "pattern"),
+		argStringValue(args, "Pattern"),
+	)
+}
+
+func summaryWebSearchTitle(args map[string]any) string {
+	return firstNonEmpty(
+		argStringValue(args, "query"),
+		argStringValue(args, "Query"),
+		argStringValue(args, "q"),
+	)
+}
+
+func summaryFetchTitle(args map[string]any) string {
+	return firstNonEmpty(
+		argStringValue(args, "url"),
+		argStringValue(args, "Url"),
+		argStringValue(args, "URL"),
+	)
+}
+
+// applySummaryToolTitle rewrites generic-step titles into summary style: file
+// basename for read/edit, toolSummary (or command) for execute, bare query for
+// searches. The same shape is used by live emission and by compacted cached
+// steps, so a card title never changes when a step is compacted.
+func applySummaryToolTitle(tc *types.ToolCall, toolName string, args map[string]any) {
+	if tc == nil {
+		return
+	}
+	switch tc.Kind {
+	case types.ToolKindExecute:
+		tc.Title = summaryExecuteTitle(args, tc.Title)
+	case types.ToolKindRead:
+		if base := summaryPathTitle(args); base != "" {
+			tc.Title = base
+		} else if trimmed := strings.TrimSpace(strings.TrimPrefix(tc.Title, "Read ")); trimmed != "" {
+			tc.Title = trimmed
+		}
+	case types.ToolKindEdit, types.ToolKindDelete:
+		if base := summaryPathTitle(args); base != "" {
+			tc.Title = base
+		} else if strings.HasPrefix(tc.Title, "Edit ") {
+			tc.Title = strings.TrimSpace(strings.TrimPrefix(tc.Title, "Edit "))
+		}
+	case types.ToolKindWebSearch:
+		if query := summaryWebSearchTitle(args); query != "" {
+			tc.Title = query
+		} else {
+			tc.Title = strings.TrimSpace(strings.TrimPrefix(tc.Title, "Search Web:"))
+		}
+	case types.ToolKindSearch:
+		if query := summarySearchTitle(args); query != "" {
+			tc.Title = query
+		}
+	case types.ToolKindFetch:
+		if url := summaryFetchTitle(args); url != "" {
+			tc.Title = url
+		}
+	}
+	if tc.Title == toolName {
+		if action := extractGenericTitleHint(args); action != "" {
+			tc.Title = toolName + " (" + action + ")"
+		}
+	}
 }
 
 func formatGenericArgsJSON(args map[string]any) string {

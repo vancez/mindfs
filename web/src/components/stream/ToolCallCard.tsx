@@ -71,6 +71,7 @@ export type DetailSection =
       markdown: string;
       isVerbatimCode: boolean;
       contentFieldIndex: number;
+      displayPath?: string;
     }
   | {
       type: "image";
@@ -1624,6 +1625,19 @@ export const ToolCallCard = memo(function ToolCallCard({
                         );
                 return (
                   <div key={`${section.type}-${index}`} style={{ minWidth: 0 }}>
+                    {section.displayPath ? (
+                      <div
+                        style={{
+                          marginBottom: "6px",
+                          fontSize: "12px",
+                          fontWeight: 600,
+                          color: "var(--text-primary)",
+                          wordBreak: "break-all",
+                        }}
+                      >
+                        {section.displayPath}
+                      </div>
+                    ) : null}
                     <MarkdownViewer
                       content={section.markdown}
                       root={rootId || undefined}
@@ -1976,11 +1990,14 @@ export function buildDetailSections(
         // underlines. Show it verbatim in a fenced code block (highlighted by
         // file extension for read).
         const sourcePath = kind === "read" ? item.path || locations?.[locationIndex]?.path : undefined;
+        const displayPath =
+          kind === "read" && sourcePath ? normalizeDisplayPath(sourcePath, rootPath) : "";
         sections.push({
           type: "text",
           markdown: renderVerbatimCode(item.text, sourcePath),
           isVerbatimCode: true,
           contentFieldIndex,
+          ...(displayPath && displayPath !== "(unknown)" ? { displayPath } : {}),
         });
         locationIndex += 1;
         continue;

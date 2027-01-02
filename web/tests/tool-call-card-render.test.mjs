@@ -381,3 +381,41 @@ test("sessionSearch aligns with image content and output-before-input fallback",
     ],
   );
 });
+
+test("read sections show the relative file path above the code block", () => {
+  const text = "Showing lines 1-2 of 2\n1: const a = 1;\n2: const b = 2;";
+  const sections = buildDetailSections(
+    [{ type: "text", text }],
+    [{ path: "D:\\mindfs\\web\\src\\App.tsx" }],
+    "D:\\mindfs",
+    "read",
+  );
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].type, "text");
+  assert.equal(sections[0].displayPath, "web/src/App.tsx");
+
+  const html = renderToolCard({
+    kind: "read",
+    title: "App.tsx",
+    content: [{ type: "text", text }],
+    locations: [{ path: "D:\\mindfs\\web\\src\\App.tsx" }],
+    rootPath: "D:\\mindfs",
+  });
+  assert.match(html, /web\/src\/App\.tsx/);
+
+  const searchSections = buildDetailSections(
+    [{ type: "text", text: "foo.ts:1:match" }],
+    [{ path: "D:\\mindfs\\foo.ts" }],
+    "D:\\mindfs",
+    "search",
+  );
+  assert.equal(searchSections[0].displayPath, undefined);
+
+  const noLocation = buildDetailSections(
+    [{ type: "text", text }],
+    [],
+    "D:\\mindfs",
+    "read",
+  );
+  assert.equal(noLocation[0].displayPath, undefined);
+});

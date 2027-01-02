@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-// Cached sessions created before persisted thinking aux was returned must be
-// re-fetched once; otherwise completed turns keep their old aux and the
-// thinking cards stay missing until the cache is cleared manually.
+// Cached sessions created before the summary-style tool title backfill must be
+// re-fetched once; otherwise completed turns keep their old aux titles in the
+// browser cache and cards appear to change title when expanded.
 const service = readFileSync(
   new URL("../src/services/session.ts", import.meta.url),
   "utf8",
@@ -11,13 +11,13 @@ const service = readFileSync(
 
 assert.match(
   service,
-  /const SESSION_CACHE_VERSION = 4;/,
-  "the session cache version should invalidate pre-thinking caches",
+  /const SESSION_CACHE_VERSION = 5;/,
+  "the session cache version should invalidate pre-summary-title caches",
 );
 assert.match(
   service,
-  /oldVersion < 4[\s\S]*?deleteObjectStore\(SESSION_CACHE_STORE\)/,
-  "upgrading to v4 should drop the stale session store",
+  /oldVersion < SESSION_CACHE_VERSION[\s\S]*?deleteObjectStore\(SESSION_CACHE_STORE\)/,
+  "upgrading the session cache version should drop the stale session store",
 );
 
 console.log("session cache migration guard passed");

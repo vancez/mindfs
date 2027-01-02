@@ -2313,9 +2313,10 @@ type CachedSessionListRecord<T> = {
 const SESSION_CACHE_DB = "mindfs-session-cache";
 const SESSION_CACHE_STORE = "sessions";
 const SESSION_LIST_CACHE_STORE = "session-lists";
-// v4 drops cached sessions once so they are re-fetched with persisted
-// thinking aux (the server used to filter thought-only aux from responses).
-const SESSION_CACHE_VERSION = 4;
+// v5 drops cached sessions once so they are re-fetched with the unified
+// summary-style tool titles (older caches kept pre-backfill titles such as
+// "Read <name>" or raw command lines).
+const SESSION_CACHE_VERSION = 5;
 const MULTI_ROOT_SESSION_LIST_CACHE_KEY = "multi-root";
 let sessionDBPromise: Promise<IDBDatabase> | null = null;
 
@@ -2340,7 +2341,7 @@ function openSessionDB(): Promise<IDBDatabase> {
     request.onupgradeneeded = (event) => {
       const db = request.result;
       if (
-        (event as IDBVersionChangeEvent).oldVersion < 4 &&
+        (event as IDBVersionChangeEvent).oldVersion < SESSION_CACHE_VERSION &&
         db.objectStoreNames.contains(SESSION_CACHE_STORE)
       ) {
         db.deleteObjectStore(SESSION_CACHE_STORE);

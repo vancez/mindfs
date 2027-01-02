@@ -43,8 +43,8 @@ func TestBuildToolCallFromStepViewFileTextAndLineOffset(t *testing.T) {
 		if tc.Kind != types.ToolKindRead {
 			t.Fatalf("Kind = %q, want %q", tc.Kind, types.ToolKindRead)
 		}
-		if tc.Title != "Read session.go" {
-			t.Fatalf("Title = %q, want %q", tc.Title, "Read session.go")
+		if tc.Title != "session.go" {
+			t.Fatalf("Title = %q, want %q", tc.Title, "session.go")
 		}
 		wantPath := FileURIToPath("file:///D:/mindfs/.worktree/task-12/server/internal/api/usecase/session.go")
 		if len(tc.Locations) != 1 || tc.Locations[0].Path != wantPath {
@@ -163,8 +163,8 @@ func TestBuildToolCallFromStepViewFileImageMediaData(t *testing.T) {
 		if !ok {
 			t.Fatal("expected buildToolCallFromStep ok=true")
 		}
-		if tc.Kind != types.ToolKindRead || tc.Title != "Read image.png" {
-			t.Fatalf("got kind=%q title=%q, want read / Read image.png", tc.Kind, tc.Title)
+		if tc.Kind != types.ToolKindRead || tc.Title != "image.png" {
+			t.Fatalf("got kind=%q title=%q, want read / image.png", tc.Kind, tc.Title)
 		}
 		wantPath := FileURIToPath("file:///D:/mindfs/.mindfs/upload/2026-12-26/image.png")
 		if len(tc.Locations) != 1 || tc.Locations[0].Path != wantPath {
@@ -211,8 +211,8 @@ func TestBuildToolCallFromStepViewFileImageMediaData(t *testing.T) {
 			t.Fatal("expected buildToolCallFromStep ok=true")
 		}
 		wantPath := FileURIToPath("file:///D:/mindfs/.mindfs/upload/2026-12-26/shot.webp")
-		if tc.Title != "Read shot.webp" {
-			t.Fatalf("Title = %q, want %q", tc.Title, "Read shot.webp")
+		if tc.Title != "shot.webp" {
+			t.Fatalf("Title = %q, want %q", tc.Title, "shot.webp")
 		}
 		if len(tc.Locations) != 1 || tc.Locations[0].Path != wantPath {
 			t.Fatalf("Locations = %#v, want %q", tc.Locations, wantPath)
@@ -269,8 +269,8 @@ func TestBuildToolCallFromStepSearchWebSummaryAndSources(t *testing.T) {
 		if tc.Kind != types.ToolKindWebSearch {
 			t.Fatalf("Kind = %q, want %q", tc.Kind, types.ToolKindWebSearch)
 		}
-		if tc.Title != "Search Web: AGY_CLI_AUTO_COMPACT_OVERRIDE" {
-			t.Fatalf("Title = %q, want %q", tc.Title, "Search Web: AGY_CLI_AUTO_COMPACT_OVERRIDE")
+		if tc.Title != "AGY_CLI_AUTO_COMPACT_OVERRIDE" {
+			t.Fatalf("Title = %q, want %q", tc.Title, "AGY_CLI_AUTO_COMPACT_OVERRIDE")
 		}
 		want := "### Summary\n\n`AGY_CLI_AUTO_COMPACT_OVERRIDE` overrides auto-compaction thresholds.\n\n" +
 			"- [Antigravity CLI Reference](https://antigravity.google/docs/cli)\n" +
@@ -390,7 +390,7 @@ func TestBuildToolCallFromStepSearchFetchAndRunCommandOutputs(t *testing.T) {
 		if !ok {
 			t.Fatal("expected ok=true")
 		}
-		if tc.Kind != types.ToolKindSearch || tc.Title != "List server" {
+		if tc.Kind != types.ToolKindSearch || tc.Title != "server" {
 			t.Fatalf("got kind=%q title=%q", tc.Kind, tc.Title)
 		}
 		want := "cmd/\ninternal/\ngo.mod"
