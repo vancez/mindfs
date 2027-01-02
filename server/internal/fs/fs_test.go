@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -679,5 +680,31 @@ func TestRootInfoReadFileFullRejectsFilesLargerThanLimit(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("ReadFile error = %v, want too large", err)
+	}
+}
+
+func TestRegistryRemoveMatchesCaseInsensitivePathOnWindows(t *testing.T) {
+	registry := NewRegistry(filepath.Join(t.TempDir(), "registry.json"))
+	projectDir := filepath.Join(t.TempDir(), "BCD-Games")
+	if err := os.Mkdir(projectDir, 0o755); err != nil {
+		t.Fatalf("Mkdir project returned error: %v", err)
+	}
+	if _, err := registry.Upsert(projectDir); err != nil {
+		t.Fatalf("Upsert returned error: %v", err)
+	}
+
+	removePath := projectDir
+	if runtime.GOOS == "windows" {
+		removePath = strings.ToLower(projectDir)
+	}
+	removed, err := registry.Remove(removePath)
+	if err != nil {
+		t.Fatalf("Remove(%q) returned error: %v", removePath, err)
+	}
+	if removed.ID != "BCD-Games" {
+		t.Fatalf("removed.ID = %q, want %q", removed.ID, "BCD-Games")
+	}
+	if len(registry.List()) != 0 {
+		t.Fatalf("registry still has %d entries after Remove", len(registry.List()))
 	}
 }

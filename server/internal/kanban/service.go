@@ -36,6 +36,9 @@ type Service struct {
 	executionCancels map[string]context.CancelFunc
 	mu               sync.Mutex
 	stores           map[string]*TaskStore
+	rootEpoch        map[string]uint64
+	openingStores    map[string]int
+	openCond         *sync.Cond
 	scheduleRun      map[string]bool
 	schedulePend     map[string]bool
 }
@@ -1328,32 +1331,100 @@ func (s *Service) taskStore(rootID string) (*TaskStore, error) {
 		return nil, errors.New("root_id required")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, errors.New("task service is closed")
 	}
 	if s.stores == nil {
 		s.stores = map[string]*TaskStore{}
 	}
 	if store := s.stores[rootID]; store != nil {
+		s.mu.Unlock()
 		return store, nil
 	}
-	if s.Roots == nil {
+	epoch := s.rootEpoch[rootID]
+	roots := s.Roots
+	s.mu.Unlock()
+
+	if roots == nil {
 		return nil, errors.New("root provider not configured")
 	}
-	root, err := s.Roots.GetRoot(rootID)
+	root, err := roots.GetRoot(rootID)
 	if err != nil {
 		return nil, err
 	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errors.New("task service is closed")
+	}
+	if s.rootEpoch[rootID] != epoch {
+		s.mu.Unlock()
+		return nil, errors.New("root not found")
+	}
+	if store := s.stores[rootID]; store != nil {
+		s.mu.Unlock()
+		return store, nil
+	}
+	if s.openingStores == nil {
+		s.openingStores = map[string]int{}
+	}
+	s.openingStores[rootID]++
+	s.mu.Unlock()
+
+	finishOpening := func() {
+		s.mu.Lock()
+		s.openingStores[rootID]--
+		if s.openingStores[rootID] <= 0 {
+			delete(s.openingStores, rootID)
+		}
+		if s.openCond != nil {
+			s.openCond.Broadcast()
+		}
+		s.mu.Unlock()
+	}
+
 	store, err := NewTaskStore(root)
 	if err != nil {
+		finishOpening()
 		return nil, err
 	}
 	if err := store.recoverManaged(); err != nil {
-		store.Close()
+		_ = store.Close()
+		finishOpening()
 		return nil, err
 	}
+
+	s.mu.Lock()
+	if s.closed || s.rootEpoch[rootID] != epoch {
+		closed := s.closed
+		s.mu.Unlock()
+		_ = store.Close()
+		finishOpening()
+		if closed {
+			return nil, errors.New("task service is closed")
+		}
+		return nil, errors.New("root not found")
+	}
+	if existing := s.stores[rootID]; existing != nil {
+		s.mu.Unlock()
+		_ = store.Close()
+		finishOpening()
+		return existing, nil
+	}
+	if s.stores == nil {
+		s.stores = map[string]*TaskStore{}
+	}
 	s.stores[rootID] = store
+	s.openingStores[rootID]--
+	if s.openingStores[rootID] <= 0 {
+		delete(s.openingStores, rootID)
+	}
+	if s.openCond != nil {
+		s.openCond.Broadcast()
+	}
+	s.mu.Unlock()
 	return store, nil
 }
 
@@ -1400,6 +1471,13 @@ func (s *Service) CloseRoot(rootID string) {
 		s.mu.Unlock()
 		return
 	}
+	if s.rootEpoch == nil {
+		s.rootEpoch = map[string]uint64{}
+	}
+	s.rootEpoch[rootID]++
+	if s.openCond == nil {
+		s.openCond = sync.NewCond(&s.mu)
+	}
 	for key, cancel := range s.executionCancels {
 		if !executionKeyBelongsToRoot(key, rootID) {
 			continue
@@ -1412,6 +1490,9 @@ func (s *Service) CloseRoot(rootID string) {
 	delete(s.schedulePend, rootID)
 	store := s.stores[rootID]
 	delete(s.stores, rootID)
+	for s.openingStores[rootID] > 0 {
+		s.openCond.Wait()
+	}
 	s.mu.Unlock()
 	if store != nil {
 		_ = store.Close()
@@ -1430,14 +1511,27 @@ func (s *Service) Close() {
 		return
 	}
 	s.closed = true
+	if s.openCond == nil {
+		s.openCond = sync.NewCond(&s.mu)
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.mu.Unlock()
 	s.workers.Wait()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, store := range s.stores {
+	for len(s.openingStores) > 0 {
+		s.openCond.Wait()
+	}
+	stores := make([]*TaskStore, 0, len(s.stores))
+	for id, store := range s.stores {
+		if store != nil {
+			stores = append(stores, store)
+		}
+		delete(s.stores, id)
+	}
+	s.mu.Unlock()
+	for _, store := range stores {
 		_ = store.Close()
 	}
 }

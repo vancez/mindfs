@@ -124,9 +124,12 @@ var openSQLiteDB = func(path string) (*sql.DB, error) {
 
 var mindFSConfigDir = configpkg.MindFSConfigDir
 
+var ErrManagerClosed = errors.New("session manager closed")
+
 type Manager struct {
 	root             fs.RootInfo
 	mu               sync.Mutex
+	closed           bool
 	db               *sql.DB
 	sessions         map[string]*Session
 	pendingToolCalls map[string]map[string]agenttypes.ToolCall
@@ -1596,6 +1599,7 @@ func (m *Manager) deleteSessionUnsafe(key string) error {
 func (m *Manager) Shutdown() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
 	if m.db == nil {
 		return nil
 	}
@@ -2257,6 +2261,9 @@ func (m *Manager) auxPath(key string) (string, error) {
 }
 
 func (m *Manager) ensureSessionMetaDBUnsafe() (*sql.DB, error) {
+	if m.closed {
+		return nil, ErrManagerClosed
+	}
 	if m.db != nil {
 		return m.db, nil
 	}

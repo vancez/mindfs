@@ -36,6 +36,7 @@ type RootContext struct {
 	Root    fs.RootInfo
 	Session *session.Manager
 	Watcher *fs.SharedFileWatcher
+	closed  bool
 }
 
 type AppContext struct {
@@ -92,7 +93,7 @@ func (s *AppContext) GetRootContext(rootID string) (*RootContext, error) {
 	}
 
 	s.mu.RLock()
-	if ctx, ok := s.roots[root.ID]; ok {
+	if ctx, ok := s.roots[root.ID]; ok && !ctx.closed && ctx.Root.RootPath == root.RootPath {
 		s.mu.RUnlock()
 		return ctx, nil
 	}
@@ -100,14 +101,18 @@ func (s *AppContext) GetRootContext(rootID string) (*RootContext, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	current, ok := s.Dirs.Get(root.ID)
+	if !ok || current.RootPath != root.RootPath {
+		return nil, errors.New("root not found")
+	}
 	if s.roots == nil {
 		s.roots = make(map[string]*RootContext)
 	}
-	if ctx, ok := s.roots[root.ID]; ok {
+	if ctx, ok := s.roots[current.ID]; ok && !ctx.closed && ctx.Root.RootPath == current.RootPath {
 		return ctx, nil
 	}
-	ctx := &RootContext{Root: root}
-	s.roots[root.ID] = ctx
+	ctx := &RootContext{Root: current}
+	s.roots[current.ID] = ctx
 	return ctx, nil
 }
 
@@ -127,6 +132,9 @@ func (s *AppContext) GetSessionManager(rootID string) (*session.Manager, error) 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rootCtx.closed || s.roots[rootCtx.Root.ID] != rootCtx {
+		return nil, errors.New("root not found")
+	}
 	if rootCtx.Session != nil {
 		return rootCtx.Session, nil
 	}
@@ -509,6 +517,9 @@ func (s *AppContext) GetFileWatcher(rootID string, manager *session.Manager) (*f
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rootCtx.closed || s.roots[rootCtx.Root.ID] != rootCtx {
+		return nil, errors.New("root not found")
+	}
 	if rootCtx.Watcher != nil {
 		return rootCtx.Watcher, nil
 	}
@@ -747,6 +758,9 @@ func (s *AppContext) RemoveRoot(path string) (fs.RootInfo, error) {
 	}
 	s.mu.Lock()
 	rootCtx := s.roots[dir.ID]
+	if rootCtx != nil {
+		rootCtx.closed = true
+	}
 	delete(s.roots, dir.ID)
 	s.mu.Unlock()
 	if s.Kanban != nil {
@@ -771,6 +785,9 @@ func (s *AppContext) ReleaseRootResources(rootID string) {
 	}
 	s.mu.Lock()
 	rootCtx := s.roots[rootID]
+	if rootCtx != nil {
+		rootCtx.closed = true
+	}
 	delete(s.roots, rootID)
 	s.mu.Unlock()
 	if s.Kanban != nil {

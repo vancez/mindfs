@@ -3,7 +3,10 @@ package kanban
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
+
+	"mindfs/server/internal/fs"
 )
 
 func TestCloseRootReleasesTaskDatabase(t *testing.T) {
@@ -62,5 +65,58 @@ func TestCloseRootCancelsOnlyMatchingExecutions(t *testing.T) {
 	}
 	if !s.running["root-2/task-1"] {
 		t.Fatal("running state for another root was dropped")
+	}
+}
+
+type blockingRoots struct {
+	root    fs.RootInfo
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingRoots) GetRoot(rootID string) (fs.RootInfo, error) {
+	close(r.entered)
+	<-r.release
+	return r.root, nil
+}
+
+func (r *blockingRoots) ListRoots() []fs.RootInfo {
+	return []fs.RootInfo{r.root}
+}
+
+func TestCloseRootPreventsConcurrentTaskStoreLeak(t *testing.T) {
+	projectPath := filepath.Join(t.TempDir(), "project")
+	if err := os.Mkdir(projectPath, 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+	roots := &blockingRoots{
+		root:    fs.NewRootInfo("project", "project", projectPath),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	s := NewService(nil, roots)
+	defer s.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := s.taskStore("project")
+		errCh <- err
+	}()
+
+	<-roots.entered
+	s.CloseRoot("project")
+	close(roots.release)
+
+	if err := <-errCh; err == nil {
+		t.Fatal("taskStore succeeded after concurrent CloseRoot, want error")
+	}
+	s.mu.Lock()
+	_, cached := s.stores["project"]
+	s.mu.Unlock()
+	if cached {
+		t.Fatal("task store cached after concurrent CloseRoot")
+	}
+	if err := os.RemoveAll(projectPath); err != nil {
+		t.Fatalf("remove project directory after concurrent CloseRoot: %v", err)
 	}
 }

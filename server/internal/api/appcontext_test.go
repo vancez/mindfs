@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	agenttypes "mindfs/server/internal/agent/types"
 	"mindfs/server/internal/fs"
 	"mindfs/server/internal/kanban"
+	"mindfs/server/internal/session"
 )
 
 func TestNextSessionWorktreeNameUsesDateAndNextSequence(t *testing.T) {
@@ -230,5 +232,93 @@ func TestEnsureAgentSessionRecordsTaskWorktree(t *testing.T) {
 	}
 	if sess.RelatedWorktree.Branch != "feat/task-7" {
 		t.Fatalf("RelatedWorktree.Branch = %q, want %q", sess.RelatedWorktree.Branch, "feat/task-7")
+	}
+}
+
+func TestRemoveRootReleasesDBsAndBlocksStaleManagerReopen(t *testing.T) {
+	parent := t.TempDir()
+	registry := fs.NewRegistry(filepath.Join(parent, "registry.json"))
+	projectPath := filepath.Join(parent, "project")
+	if err := os.Mkdir(projectPath, 0o755); err != nil {
+		t.Fatalf("Mkdir project: %v", err)
+	}
+	dir, err := registry.Upsert(projectPath)
+	if err != nil {
+		t.Fatalf("Upsert project: %v", err)
+	}
+
+	app := &AppContext{Dirs: registry}
+	app.Kanban = kanban.NewService(kanban.NewTemplateStoreAt(t.TempDir()), app)
+	t.Cleanup(func() { app.Kanban.Close() })
+
+	ctx := context.Background()
+	manager, err := app.GetSessionManager(dir.ID)
+	if err != nil {
+		t.Fatalf("GetSessionManager: %v", err)
+	}
+	if _, err := manager.Create(ctx, session.CreateInput{Type: session.TypeChat, Name: "Hello"}); err != nil {
+		t.Fatalf("manager.Create: %v", err)
+	}
+	if _, err := app.Kanban.ListTasks(ctx, dir.ID, kanban.ListTasksOptions{}); err != nil {
+		t.Fatalf("Kanban.ListTasks: %v", err)
+	}
+
+	if _, err := app.RemoveRoot(projectPath); err != nil {
+		t.Fatalf("RemoveRoot: %v", err)
+	}
+
+	// Previously fetched session manager must refuse to re-open session-list.db.
+	if _, err := manager.Count(ctx, session.ListOptions{}); !errors.Is(err, session.ErrManagerClosed) {
+		t.Fatalf("stale manager.Count err = %v, want ErrManagerClosed", err)
+	}
+	if _, err := app.GetSessionManager(dir.ID); err == nil {
+		t.Fatal("GetSessionManager succeeded after RemoveRoot")
+	}
+	if _, err := app.Kanban.ListTasks(ctx, dir.ID, kanban.ListTasksOptions{}); err == nil {
+		t.Fatal("Kanban.ListTasks succeeded after RemoveRoot")
+	}
+
+	// On Windows, RemoveAll fails if either session-list.db or task-kanban.db is still open.
+	if err := os.RemoveAll(projectPath); err != nil {
+		t.Fatalf("RemoveAll project after RemoveRoot: %v", err)
+	}
+}
+
+func TestKanbanTaskStoreMissingRootDoesNotDeadlock(t *testing.T) {
+	parent := t.TempDir()
+	registry := fs.NewRegistry(filepath.Join(parent, "registry.json"))
+	projectPath := filepath.Join(parent, "project")
+	if err := os.Mkdir(projectPath, 0o755); err != nil {
+		t.Fatalf("Mkdir project: %v", err)
+	}
+	dir, err := registry.Upsert(projectPath)
+	if err != nil {
+		t.Fatalf("Upsert project: %v", err)
+	}
+	if err := os.RemoveAll(projectPath); err != nil {
+		t.Fatalf("RemoveAll project: %v", err)
+	}
+
+	app := &AppContext{Dirs: registry}
+	app.Kanban = kanban.NewService(kanban.NewTemplateStoreAt(t.TempDir()), app)
+	t.Cleanup(func() { app.Kanban.Close() })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.Kanban.ListTasks(context.Background(), dir.ID, kanban.ListTasksOptions{})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("ListTasks succeeded for missing root, want error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Kanban.ListTasks deadlocked while auto-removing missing root")
+	}
+
+	if roots := registry.List(); len(roots) != 0 {
+		t.Fatalf("registry still has %d roots, want 0", len(roots))
 	}
 }

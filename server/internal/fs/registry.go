@@ -188,17 +188,32 @@ func (r *Registry) Remove(root string) (RootInfo, error) {
 	if name == "" || name == "." || name == string(filepath.Separator) {
 		return RootInfo{}, errors.New("invalid directory name")
 	}
-	dir, ok := r.dirs[name]
+	var (
+		targetID string
+		dir      RootInfo
+		ok       bool
+	)
+	if candidate, exists := r.dirs[name]; exists && sameRegistryPath(candidate.RootPath, cleaned) {
+		targetID = name
+		dir = candidate
+		ok = true
+	} else {
+		for id, candidate := range r.dirs {
+			if sameRegistryPath(candidate.RootPath, cleaned) {
+				targetID = id
+				dir = candidate
+				ok = true
+				break
+			}
+		}
+	}
 	if !ok {
 		return RootInfo{}, errors.New("root not found")
 	}
-	if filepath.Clean(dir.RootPath) != cleaned {
-		return RootInfo{}, errors.New("root not found")
-	}
-	delete(r.dirs, name)
+	delete(r.dirs, targetID)
 	nextOrder := make([]string, 0, len(r.order))
 	for _, id := range r.order {
-		if id != name {
+		if id != targetID {
 			nextOrder = append(nextOrder, id)
 		}
 	}

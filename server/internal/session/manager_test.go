@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1257,5 +1258,37 @@ func TestManagerGetSnapshotWithAuxAtomic(t *testing.T) {
 	}
 	if len(auxBySeq[agentSeq]) != 1 || auxBySeq[agentSeq][0].Thought != "checking files" {
 		t.Fatalf("unexpected auxBySeq: %+v", auxBySeq)
+	}
+}
+
+func TestManagerShutdownPreventsReopeningDB(t *testing.T) {
+	ctx := context.Background()
+	rootDir := filepath.Join(t.TempDir(), "project")
+	if err := os.Mkdir(rootDir, 0o755); err != nil {
+		t.Fatalf("mkdir root: %v", err)
+	}
+	root := rootfs.NewRootInfo("project", "project", rootDir)
+	m := NewManager(root)
+
+	if _, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "Initial"}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := m.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	if _, err := m.Count(ctx, ListOptions{}); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("Count after Shutdown err = %v, want ErrManagerClosed", err)
+	}
+	if _, err := m.List(ctx, ListOptions{}); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("List after Shutdown err = %v, want ErrManagerClosed", err)
+	}
+	if _, err := m.Create(ctx, CreateInput{Type: TypeChat, Name: "AfterShutdown"}); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("Create after Shutdown err = %v, want ErrManagerClosed", err)
+	}
+
+	// On Windows, removing the directory fails if Shutdown or subsequent calls left session-list.db open.
+	if err := os.RemoveAll(rootDir); err != nil {
+		t.Fatalf("remove project dir after Shutdown: %v", err)
 	}
 }
