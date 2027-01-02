@@ -125,6 +125,52 @@ function collectToolFields(
   }
 }
 
+export function normalizeCompactSummary(summary?: string): string {
+  const trimmed = `${summary || ""}`.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replace(/^<summary>\s*/i, "")
+    .replace(/\s*<\/summary>$/i, "")
+    .trim();
+}
+
+export function parseLegacyCompactSummary(summary: string): {
+  trigger?: string;
+  preTokens?: number;
+  isLegacyOnly: boolean;
+} {
+  const lines = summary
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || lines.length > 2) {
+    return { isLegacyOnly: false };
+  }
+  let trigger: string | undefined;
+  let preTokens: number | undefined;
+  for (const line of lines) {
+    const triggerMatch = /^trigger:\s*(.+)$/i.exec(line);
+    if (triggerMatch) {
+      trigger = triggerMatch[1].trim().toLowerCase();
+      continue;
+    }
+    const tokensMatch = /^tokens before compact:\s*(\d+)$/i.exec(line);
+    if (tokensMatch) {
+      const parsed = Number(tokensMatch[1]);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        preTokens = parsed;
+        continue;
+      }
+    }
+    return { isLegacyOnly: false };
+  }
+  return {
+    trigger,
+    preTokens,
+    isLegacyOnly: Boolean(trigger || preTokens),
+  };
+}
+
 export function collectSessionSearchFields(
   item: TimelineItem,
 ): SearchableField[] {
@@ -189,6 +235,32 @@ export function collectSessionSearchFields(
         const activeForm = `${task?.activeForm || ""}`.trim();
         const label = running && activeForm ? activeForm : subject || activeForm;
         addField(fields, seen, "task", label, false);
+      }
+      break;
+    }
+    case "compact": {
+      const notice = item.compactNotice;
+      if (!notice) break;
+      const rawStatus = `${notice.status || ""}`.trim().toLowerCase();
+      const label =
+        rawStatus === "running"
+          ? "Compacting context"
+          : rawStatus === "error" || rawStatus === "failed"
+            ? "Context compaction failed"
+            : "Context compacted";
+      addField(fields, seen, "label", label, false);
+      addField(fields, seen, "error", `${notice.error || ""}`.trim(), true);
+      addField(fields, seen, "instructions", `${notice.instructions || ""}`.trim(), true);
+      const fileReferences = Array.isArray(notice.fileReferences)
+        ? notice.fileReferences
+        : [];
+      for (const filePath of fileReferences) {
+        addField(fields, seen, "file", `${filePath || ""}`.trim(), true);
+      }
+      const rawSummary = normalizeCompactSummary(notice.summary);
+      const legacy = parseLegacyCompactSummary(rawSummary);
+      if (!legacy.isLegacyOnly && rawSummary) {
+        addField(fields, seen, "content", rawSummary, true);
       }
       break;
     }

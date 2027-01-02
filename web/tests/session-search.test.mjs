@@ -1318,3 +1318,48 @@ test("resolveSessionSearchIndexFromAnchor resolves next and previous matches aro
     0,
   );
 });
+
+test("searches compacted context blocks including label, error, instructions, files, and summary", () => {
+  const timeline = [
+    {
+      id: "cmp-1",
+      type: "compact",
+      compactNotice: {
+        status: "completed",
+        trigger: "auto",
+        error: "minor warning needle",
+        instructions: "preserve needle context",
+        fileReferences: ["src/needle.ts", "src/other.ts"],
+        summary: "<summary>## Summary\nKept needle details here.</summary>",
+      },
+    },
+    {
+      id: "cmp-legacy",
+      type: "compact",
+      compactNotice: {
+        status: "completed",
+        summary: "trigger: auto\ntokens before compact: 120000",
+      },
+    },
+  ];
+  const matches = searchMod.searchSessionTimeline(timeline, "needle");
+  assert.deepEqual(
+    matches.map((m) => [m.itemIndex, m.itemType, m.field, m.fieldIndex, m.requiresExpand]),
+    [
+      [0, "compact", "error", 0, true],
+      [0, "compact", "instructions", 0, true],
+      [0, "compact", "file", 0, true],
+      [0, "compact", "content", 0, true],
+    ],
+  );
+  const labelMatches = searchMod.searchSessionTimeline(timeline, "compacted");
+  assert.deepEqual(
+    labelMatches.map((m) => [m.itemIndex, m.field, m.requiresExpand]),
+    [
+      [0, "label", false],
+      [1, "label", false],
+    ],
+  );
+  // Legacy-only metadata summary should not match as summary content.
+  assert.deepEqual(searchMod.searchSessionTimeline(timeline, "tokens before compact"), []);
+});

@@ -55,6 +55,8 @@ import {
 import {
   clusterSessionSearchScrollbarTicks,
   computeProseMatchOccurrence,
+  normalizeCompactSummary,
+  parseLegacyCompactSummary,
   resolveSessionSearchIndexFromAnchor,
   searchSessionTimeline,
   sessionSearchMatchKey,
@@ -912,15 +914,6 @@ function PlanUpdateCard({
   );
 }
 
-function normalizeCompactSummary(summary?: string): string {
-  const trimmed = `${summary || ""}`.trim();
-  if (!trimmed) return "";
-  return trimmed
-    .replace(/^<summary>\s*/i, "")
-    .replace(/\s*<\/summary>$/i, "")
-    .trim();
-}
-
 function formatCompactDurationMs(durationMs?: number): string {
   const ms = Math.max(0, Number(durationMs) || 0);
   if (ms <= 0) return "";
@@ -938,57 +931,31 @@ function formatCompactPercentReduction(preTokens: number, postTokens: number): s
   return `-${rounded}%`;
 }
 
-function parseLegacyCompactSummary(summary: string): {
-  trigger?: string;
-  preTokens?: number;
-  isLegacyOnly: boolean;
-} {
-  const lines = summary
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0 || lines.length > 2) {
-    return { isLegacyOnly: false };
-  }
-  let trigger: string | undefined;
-  let preTokens: number | undefined;
-  for (const line of lines) {
-    const triggerMatch = /^trigger:\s*(.+)$/i.exec(line);
-    if (triggerMatch) {
-      trigger = triggerMatch[1].trim().toLowerCase();
-      continue;
-    }
-    const tokensMatch = /^tokens before compact:\s*(\d+)$/i.exec(line);
-    if (tokensMatch) {
-      const parsed = Number(tokensMatch[1]);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        preTokens = parsed;
-        continue;
-      }
-    }
-    return { isLegacyOnly: false };
-  }
-  return {
-    trigger,
-    preTokens,
-    isLegacyOnly: Boolean(trigger || preTokens),
-  };
-}
-
 function CompactNoticeCard({
   notice,
   status,
   summary,
   rootId,
   onFileClick,
+  revealToken,
+  highlightQuery,
+  highlightOptions,
+  highlightActive,
+  highlightActiveMatch,
 }: {
   notice?: CompactNotice;
   status?: string;
   summary?: string;
   rootId?: string | null;
   onFileClick?: (path: string) => void;
+  revealToken?: number;
+  highlightQuery?: string;
+  highlightOptions?: SessionSearchOptions;
+  highlightActive?: boolean;
+  highlightActiveMatch?: ActiveSearchHighlightMatch;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const lastRevealTokenRef = useRef<number>(0);
   const resolved = useMemo(() => {
     const rawStatus = `${notice?.status || status || ""}`.trim().toLowerCase();
     const rawSummary = normalizeCompactSummary(notice?.summary ?? summary);
@@ -1065,10 +1032,60 @@ function CompactNoticeCard({
     };
   }, [notice, status, summary]);
 
+  useEffect(() => {
+    if (!revealToken || revealToken === lastRevealTokenRef.current) {
+      return;
+    }
+    lastRevealTokenRef.current = revealToken;
+    if (resolved.hasDetails && !expanded) {
+      setExpanded(true);
+    }
+  }, [revealToken, resolved.hasDetails, expanded]);
+
+  const summaryProseOccurrence = useMemo(() => {
+    if (
+      !highlightActive ||
+      !highlightQuery ||
+      !resolved.cleanedSummary ||
+      highlightActiveMatch?.field !== "content"
+    ) {
+      return undefined;
+    }
+    return computeProseMatchOccurrence(
+      resolved.cleanedSummary,
+      highlightQuery,
+      highlightActiveMatch.start,
+      highlightOptions,
+    );
+  }, [
+    highlightActive,
+    highlightActiveMatch,
+    highlightOptions,
+    highlightQuery,
+    resolved.cleanedSummary,
+  ]);
+
   const savedTokens =
     resolved.preTokens > 0 && resolved.postTokens > 0 && resolved.preTokens > resolved.postTokens
       ? resolved.preTokens - resolved.postTokens
       : 0;
+
+  const compactFileFieldIndices = useMemo(() => {
+    const seenTexts = new Set<string>();
+    if (resolved.label) seenTexts.add(resolved.label);
+    if (resolved.error) seenTexts.add(resolved.error);
+    if (resolved.instructions) seenTexts.add(resolved.instructions);
+    let nextFileFieldIndex = 0;
+    return resolved.fileReferences.map((filePath) => {
+      if (!filePath || seenTexts.has(filePath)) {
+        return -1;
+      }
+      seenTexts.add(filePath);
+      const current = nextFileFieldIndex;
+      nextFileFieldIndex += 1;
+      return current;
+    });
+  }, [resolved.error, resolved.fileReferences, resolved.instructions, resolved.label]);
 
   return (
     <div
@@ -1118,7 +1135,19 @@ function CompactNoticeCard({
           }}
         >
           <span>🗜️</span>
-          <span>{resolved.label}</span>
+          <span>
+            <SearchHighlightedText
+              text={resolved.label}
+              query={highlightQuery}
+              options={highlightOptions}
+              active={Boolean(highlightActive && highlightActiveMatch?.field === "label")}
+              activeOccurrence={
+                highlightActive && highlightActiveMatch?.field === "label"
+                  ? highlightActiveMatch.occurrence
+                  : undefined
+              }
+            />
+          </span>
           {resolved.trigger ? (
             <span
               style={{
@@ -1185,7 +1214,7 @@ function CompactNoticeCard({
             gap: "10px",
           }}
         >
-          {resolved.error ? (
+              {resolved.error ? (
             <div
               style={{
                 padding: "6px 8px",
@@ -1197,7 +1226,17 @@ function CompactNoticeCard({
                 wordBreak: "break-word",
               }}
             >
-              {resolved.error}
+              <SearchHighlightedText
+                text={resolved.error}
+                query={highlightQuery}
+                options={highlightOptions}
+                active={Boolean(highlightActive && highlightActiveMatch?.field === "error")}
+                activeOccurrence={
+                  highlightActive && highlightActiveMatch?.field === "error"
+                    ? highlightActiveMatch.occurrence
+                    : undefined
+                }
+              />
             </div>
           ) : null}
           {resolved.hasMetadata ? (
@@ -1264,7 +1303,17 @@ function CompactNoticeCard({
               }}
             >
               <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>Instructions:</strong>{" "}
-              {resolved.instructions}
+              <SearchHighlightedText
+                text={resolved.instructions}
+                query={highlightQuery}
+                options={highlightOptions}
+                active={Boolean(highlightActive && highlightActiveMatch?.field === "instructions")}
+                activeOccurrence={
+                  highlightActive && highlightActiveMatch?.field === "instructions"
+                    ? highlightActiveMatch.occurrence
+                    : undefined
+                }
+              />
             </div>
           ) : null}
           {resolved.fileReferences.length > 0 ? (
@@ -1273,31 +1322,46 @@ function CompactNoticeCard({
                 Re-attached files ({resolved.fileReferences.length})
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
-                {resolved.fileReferences.map((filePath) => (
-                  <button
-                    key={filePath}
-                    type="button"
-                    onClick={() => onFileClick?.(filePath)}
-                    disabled={!onFileClick}
-                    title={filePath}
-                    style={{
-                      fontSize: "11px",
-                      lineHeight: 1.4,
-                      padding: "2px 7px",
-                      borderRadius: "6px",
-                      border: "1px solid rgba(148, 163, 184, 0.28)",
-                      background: "rgba(148, 163, 184, 0.1)",
-                      color: "var(--text-primary)",
-                      cursor: onFileClick ? "pointer" : "default",
-                      maxWidth: "100%",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {filePath}
-                  </button>
-                ))}
+                {resolved.fileReferences.map((filePath, fileIdx) => {
+                  const fileFieldIdx = compactFileFieldIndices[fileIdx];
+                  const isFileActive = Boolean(
+                    highlightActive &&
+                      highlightActiveMatch?.field === "file" &&
+                      fileFieldIdx >= 0 &&
+                      highlightActiveMatch.fieldIndex === fileFieldIdx,
+                  );
+                  return (
+                    <button
+                      key={filePath}
+                      type="button"
+                      onClick={() => onFileClick?.(filePath)}
+                      disabled={!onFileClick}
+                      title={filePath}
+                      style={{
+                        fontSize: "11px",
+                        lineHeight: 1.4,
+                        padding: "2px 7px",
+                        borderRadius: "6px",
+                        border: "1px solid rgba(148, 163, 184, 0.28)",
+                        background: "rgba(148, 163, 184, 0.1)",
+                        color: "var(--text-primary)",
+                        cursor: onFileClick ? "pointer" : "default",
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <SearchHighlightedText
+                        text={filePath}
+                        query={highlightQuery}
+                        options={highlightOptions}
+                        active={isFileActive}
+                        activeOccurrence={isFileActive ? highlightActiveMatch?.occurrence : undefined}
+                      />
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ) : null}
@@ -1314,7 +1378,15 @@ function CompactNoticeCard({
                     : "0",
               }}
             >
-              <MarkdownViewer content={resolved.cleanedSummary} root={rootId || undefined} onFileClick={onFileClick} />
+              <MarkdownViewer
+                content={resolved.cleanedSummary}
+                root={rootId || undefined}
+                onFileClick={onFileClick}
+                highlightQuery={highlightQuery}
+                highlightOptions={highlightOptions}
+                highlightActive={Boolean(highlightActive && highlightActiveMatch?.field === "content")}
+                highlightActiveOccurrence={summaryProseOccurrence}
+              />
             </div>
           ) : null}
         </div>
@@ -2644,6 +2716,8 @@ function SessionViewerInner({
   const reconcileSessionTokenRef = useRef(0);
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const [sessionSearchQuery, setSessionSearchQuery] = useState("");
+  const [debouncedSessionSearchQuery, setDebouncedSessionSearchQuery] = useState("");
+  const sessionSearchDebounceTimerRef = useRef<number | null>(null);
   const [sessionSearchCaseSensitive, setSessionSearchCaseSensitive] = useState(false);
   const [sessionSearchWholeWord, setSessionSearchWholeWord] = useState(false);
   const [sessionSearchRegex, setSessionSearchRegex] = useState(false);
@@ -2867,6 +2941,31 @@ function SessionViewerInner({
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
 
+  const SESSION_SEARCH_DEBOUNCE_MS = 220;
+
+  useEffect(() => {
+    if (sessionSearchDebounceTimerRef.current !== null) {
+      window.clearTimeout(sessionSearchDebounceTimerRef.current);
+      sessionSearchDebounceTimerRef.current = null;
+    }
+    if (!sessionSearchOpen || !sessionSearchQuery.trim()) {
+      setDebouncedSessionSearchQuery("");
+      return;
+    }
+    sessionSearchDebounceTimerRef.current = window.setTimeout(() => {
+      sessionSearchDebounceTimerRef.current = null;
+      React.startTransition(() => {
+        setDebouncedSessionSearchQuery(sessionSearchQuery);
+      });
+    }, SESSION_SEARCH_DEBOUNCE_MS);
+    return () => {
+      if (sessionSearchDebounceTimerRef.current !== null) {
+        window.clearTimeout(sessionSearchDebounceTimerRef.current);
+        sessionSearchDebounceTimerRef.current = null;
+      }
+    };
+  }, [sessionSearchOpen, sessionSearchQuery]);
+
   const sessionSearchOptions = useMemo<SessionSearchOptions>(
     () => ({
       caseSensitive: sessionSearchCaseSensitive,
@@ -2875,25 +2974,31 @@ function SessionViewerInner({
     }),
     [sessionSearchCaseSensitive, sessionSearchWholeWord, sessionSearchRegex],
   );
-  const sessionSearchCompiled = useMemo(
-    () => compileSessionSearchMatcher(sessionSearchQuery, sessionSearchOptions),
-    [sessionSearchQuery, sessionSearchOptions],
+  const sessionSearchRegexError = useMemo(
+    () =>
+      sessionSearchRegex
+        ? compileSessionSearchMatcher(sessionSearchQuery, sessionSearchOptions).error
+        : null,
+    [sessionSearchQuery, sessionSearchRegex, sessionSearchOptions],
   );
-  const sessionSearchRegexError = sessionSearchCompiled.error;
+  const sessionSearchCompiled = useMemo(
+    () => compileSessionSearchMatcher(debouncedSessionSearchQuery, sessionSearchOptions),
+    [debouncedSessionSearchQuery, sessionSearchOptions],
+  );
 
   // In-session search should also see tool output that compacted session
   // history stripped away. Ask the server for tool calls whose full content
   // matches the query, so text inside unexpanded cards is searchable too.
   useEffect(() => {
     const query = sessionSearchRegex
-      ? sessionSearchQuery
-      : sessionSearchQuery.trim();
+      ? debouncedSessionSearchQuery
+      : debouncedSessionSearchQuery.trim();
     const root = String(rootId || "");
     const key = String(sessionKey || "");
     if (
       !sessionSearchOpen ||
       !query.trim() ||
-      sessionSearchRegexError ||
+      sessionSearchCompiled.error ||
       !root ||
       !key
     ) {
@@ -2901,32 +3006,29 @@ function SessionViewerInner({
     }
     const controller =
       typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = window.setTimeout(() => {
-      void sessionService
-        .searchToolCalls(root, key, query, {
-          signal: controller?.signal,
-          caseSensitive: sessionSearchCaseSensitive,
-          wholeWord: sessionSearchWholeWord,
-          regex: sessionSearchRegex,
-        })
-        .then((toolCalls) => {
-          if (controller?.signal.aborted) return;
-          if (toolCalls.length > 0) {
-            mergeLoadedToolCalls(toolCalls);
-          }
-        });
-    }, 120);
+    void sessionService
+      .searchToolCalls(root, key, query, {
+        signal: controller?.signal,
+        caseSensitive: sessionSearchCaseSensitive,
+        wholeWord: sessionSearchWholeWord,
+        regex: sessionSearchRegex,
+      })
+      .then((toolCalls) => {
+        if (controller?.signal.aborted) return;
+        if (toolCalls.length > 0) {
+          mergeLoadedToolCalls(toolCalls);
+        }
+      });
     return () => {
-      window.clearTimeout(timer);
       controller?.abort();
     };
   }, [
     sessionSearchOpen,
-    sessionSearchQuery,
+    debouncedSessionSearchQuery,
     sessionSearchCaseSensitive,
     sessionSearchWholeWord,
     sessionSearchRegex,
-    sessionSearchRegexError,
+    sessionSearchCompiled.error,
     rootId,
     sessionKey,
     mergeLoadedToolCalls,
@@ -2955,14 +3057,14 @@ function SessionViewerInner({
       sessionSearchOpen
         ? searchSessionTimeline(
             sessionSearchTimeline,
-            sessionSearchQuery,
+            debouncedSessionSearchQuery,
             sessionSearchOptions,
           )
         : [],
     [
       sessionSearchOpen,
       sessionSearchTimeline,
-      sessionSearchQuery,
+      debouncedSessionSearchQuery,
       sessionSearchOptions,
     ],
   );
@@ -3146,6 +3248,7 @@ function SessionViewerInner({
     if (sessionSearchClickAnchorRef.current && sessionSearchQuery.trim()) {
       pendingSessionSearchAnchorSyncRef.current = true;
     }
+    setDebouncedSessionSearchQuery(sessionSearchQuery.trim() ? sessionSearchQuery : "");
     setSessionSearchOpen(true);
   }, [sessionSearchQuery]);
   const closeSessionSearch = useCallback(() => {
@@ -3198,6 +3301,14 @@ function SessionViewerInner({
   }, []);
   const stepSessionSearch = useCallback(
     (delta: number) => {
+      if (debouncedSessionSearchQuery !== sessionSearchQuery) {
+        if (sessionSearchDebounceTimerRef.current !== null) {
+          window.clearTimeout(sessionSearchDebounceTimerRef.current);
+          sessionSearchDebounceTimerRef.current = null;
+        }
+        setDebouncedSessionSearchQuery(sessionSearchQuery.trim() ? sessionSearchQuery : "");
+        return;
+      }
       if (sessionSearchMatchCount === 0) return;
       const anchor = sessionSearchClickAnchorRef.current;
       pendingSessionSearchAnchorSyncRef.current = false;
@@ -3223,7 +3334,12 @@ function SessionViewerInner({
         return (current + delta + sessionSearchMatchCount) % sessionSearchMatchCount;
       });
     },
-    [resolveSessionSearchMatchFromClickAnchor, sessionSearchMatchCount],
+    [
+      debouncedSessionSearchQuery,
+      resolveSessionSearchMatchFromClickAnchor,
+      sessionSearchMatchCount,
+      sessionSearchQuery,
+    ],
   );
   useLayoutEffect(() => {
     if (!sessionSearchOpen || !pendingSessionSearchAnchorSyncRef.current) {
@@ -6608,13 +6724,22 @@ function SessionViewerInner({
     }
     if (item.type === "compact") {
       return (
-        <div key={timelineItemKey} {...rowAttrs} style={{ marginTop: spacing }}>
+        <div
+          key={timelineItemKey}
+          {...rowAttrs}
+          style={{ marginTop: spacing, ...(searchRowStyle || {}) }}
+        >
           <CompactNoticeCard
             notice={item.compactNotice}
             status={item.compactNotice?.status}
             summary={item.compactNotice?.summary}
             rootId={rootId}
             onFileClick={handleMarkdownFileClick}
+            revealToken={itemSearchRevealToken}
+            highlightQuery={itemSearchQuery}
+            highlightOptions={sessionSearchOptions}
+            highlightActive={isActiveSessionSearchMatch}
+            highlightActiveMatch={activeSearchHighlightMatch}
           />
         </div>
       );
