@@ -1940,6 +1940,30 @@ button,
   font-weight: 600;
 }
 
+/* Unified modern bordered row for Git changes, SVN changes, and Git commit files */
+.mindfs-vcs-file-row {
+  min-height: 34px;
+  background: color-mix(in srgb, var(--panel-bg) 74%, transparent);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  box-sizing: border-box;
+  transition:
+    background-color 140ms var(--mindfs-ease-out),
+    border-color 140ms var(--mindfs-ease-out),
+    box-shadow 140ms var(--mindfs-ease-out);
+}
+
+.mindfs-vcs-file-row:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.mindfs-vcs-file-row[data-selected="true"],
+.mindfs-vcs-file-row[data-selected="true"]:hover {
+  background: var(--selection-bg);
+  border-color: color-mix(in srgb, var(--accent-color) 28%, transparent);
+}
+
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   *,

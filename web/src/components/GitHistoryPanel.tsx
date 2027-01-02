@@ -275,7 +275,7 @@ export function GitHistoryPanel({
                     </span>
                   </button>
                 {isExpanded ? (
-                  <div style={{ display: "flex", flexDirection: "column", gap: "4px", marginLeft: 0, minWidth: 0 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "3px", marginLeft: 0, minWidth: 0 }}>
                     {loadingFiles[commit.hash] ? (
                       <div style={{ fontSize: "12px", color: "var(--text-secondary)", padding: "4px 10px" }}>{t("git.filesLoading")}</div>
                     ) : files.length === 0 ? (
@@ -283,6 +283,7 @@ export function GitHistoryPanel({
                     ) : files.map((file) => (
                       <button
                         key={`${commit.hash}:${file.status}:${file.path}`}
+                        className="mindfs-vcs-file-row"
                         type="button"
                         onClick={() => onSelectFile?.(commit, file)}
                         style={{
@@ -290,15 +291,10 @@ export function GitHistoryPanel({
                           alignItems: "center",
                           gap: compact ? "6px" : "10px",
                           width: "100%",
-                          border: "none",
-                          background: "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))",
-                          padding: compact ? "5px 7px" : "5px 10px",
+                          padding: compact ? "7px 9px" : "8px 10px",
                           cursor: "pointer",
                           textAlign: "left",
-                          borderRadius: "8px",
                         }}
-                        onMouseEnter={(e) => { e.currentTarget.style.background = "linear-gradient(180deg, rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.05))"; }}
-                        onMouseLeave={(e) => { e.currentTarget.style.background = "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))"; }}
                       >
                         <span style={{ width: compact ? "18px" : "24px", color: renderStatusColor(file.status), fontSize: "12px", fontWeight: 700, flexShrink: 0 }}>
                           {file.status === "??" ? "U" : file.status}

@@ -639,7 +639,7 @@ export function SvnStatusPanel({
           {t("svn.emptyChanges")}
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "3px", minWidth: 0 }}>
         {status.items.map((item) => {
           const style = statusStyle(item.status);
           const actionKey = `${item.status}:${item.path}`;
@@ -683,6 +683,8 @@ export function SvnStatusPanel({
                 <span aria-hidden="true" style={{ width: "13px", flexShrink: 0 }} />
               )}
               <div
+                className="mindfs-vcs-file-row"
+                data-selected={isSelected ? "true" : undefined}
                 role="button"
                 tabIndex={clickable ? 0 : -1}
                 title={item.path}
@@ -724,19 +726,11 @@ export function SvnStatusPanel({
                   gap: "6px",
                   flex: 1,
                   minWidth: 0,
-                  border: "none",
-                  background: isSelected
-                    ? "linear-gradient(180deg, rgba(59, 130, 246, 0.14), rgba(59, 130, 246, 0.06))"
-                    : isHovered
-                      ? "linear-gradient(180deg, rgba(59, 130, 246, 0.12), rgba(59, 130, 246, 0.05))"
-                      : "linear-gradient(180deg, rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.03))",
-                  borderRadius: "8px",
-                  padding: "6px 7px",
+                  padding: "7px 9px",
                   textAlign: "left",
                   cursor: clickable ? "pointer" : "default",
                   color: "var(--text-primary)",
                   fontSize: "12px",
-                  transition: "background 0.15s",
                   opacity: !clickable ? 0.72 : 1,
                 }}
                 onMouseEnter={() => {

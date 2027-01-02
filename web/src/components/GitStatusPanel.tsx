@@ -639,7 +639,7 @@ export function GitStatusPanel({
       {!expanded ? null : isInitialLoading ? (
         <div style={{ fontSize: "12px", color: "var(--text-secondary)", padding: "6px 10px" }}>{t("git.loadingChanges")}</div>
       ) : !hasStatusItems ? null : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "6px", paddingLeft: compact ? 0 : "14px", minWidth: 0 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "3px", paddingLeft: compact ? 0 : "14px", minWidth: 0 }}>
           {items.map((item) => {
             const actionKey = `${item.status}:${item.path}`;
             const isSelected = isSelectionControlled
@@ -652,6 +652,8 @@ export function GitStatusPanel({
             return (
               <div
                 key={actionKey}
+                className="mindfs-vcs-file-row"
+                data-selected={isSelected ? "true" : undefined}
                 role="button"
                 tabIndex={item.is_dir === true ? -1 : 0}
                 onClick={() => {
@@ -685,21 +687,10 @@ export function GitStatusPanel({
                   alignItems: "center",
                   gap: compact ? "6px" : "10px",
                   width: "100%",
-                  border: isSelected
-                    ? "1px solid color-mix(in srgb, var(--accent-color) 24%, transparent)"
-                    : "1px solid transparent",
-                  background: isSelected
-                    ? "var(--selection-bg)"
-                    : isHovered
-                      ? "var(--surface-hover)"
-                      : "transparent",
-                  padding: compact ? "5px 7px" : "6px 10px",
+                  padding: compact ? "7px 9px" : "8px 10px",
                   cursor: item.is_dir === true ? "default" : "pointer",
                   textAlign: "left",
-                  borderRadius: "8px",
-                  transition: "background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1)",
                   opacity: item.is_dir === true ? 0.72 : 1,
-                  boxSizing: "border-box",
                 }}
                 onMouseEnter={() => {
                   setHoveredActionPath(actionKey);
