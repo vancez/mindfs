@@ -2393,3 +2393,121 @@ func TestTailFetchCoversEarlierParallelNonTerminalWaitingStep(t *testing.T) {
 		t.Fatalf("expected both tail fetches to start at stepOffset=1, got %v", gotOffsets)
 	}
 }
+
+func TestLiveGeneratorMetadataRefreshAvoidsHeuristicJumpAndPreservesTurnUsage(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		metaOffsets []int
+		liveUpdated = make(chan types.ContextWindow, 4)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		if method != "GetCascadeTrajectoryGeneratorMetadata" {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		var req struct {
+			GeneratorMetadataOffset int `json:"generatorMetadataOffset"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		metaOffsets = append(metaOffsets, req.GeneratorMetadataOffset)
+		mu.Unlock()
+		if req.GeneratorMetadataOffset <= 10 {
+			_, _ = w.Write([]byte(`{
+				"generatorMetadata": [{
+					"chatModel": {
+						"chatStartMetadata": {
+							"contextWindowMetadata": {
+								"maxContextTokens": 512000,
+								"estimatedTokensUsed": 398000,
+								"tokenBreakdown": {
+									"totalTokens": 398000,
+									"groups": [
+										{"name": "System Prompt", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 8000},
+										{"name": "Chat Messages", "type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 390000}
+									]
+								}
+							}
+						},
+						"usage": {
+							"inputTokens": 1000,
+							"outputTokens": 200
+						}
+					}
+				}]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-live-meta", streamCtx, streamCancel)
+	s.mu.Lock()
+	s.genMetaOffset = 10
+	s.liveGenMetaOffset = 10
+	s.genMetaInit = true
+	s.contextWindow = types.ContextWindow{TotalTokens: 370000, ModelContextWindow: 512000}
+	s.mu.Unlock()
+
+	s.OnUpdate(func(ev types.Event) {
+		if ev.Type == types.EventTypeContextUpdate {
+			if cu, ok := ev.Data.(types.ContextUpdate); ok {
+				liveUpdated <- cu.ContextWindow.Clone()
+			}
+		}
+	})
+
+	// Stream pushes an inflated heuristic (430k) for new model call index 10.
+	idx10 := flexInt64(10)
+	s.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed:    430000,
+		MaxContextTokens:       512000,
+		GeneratorMetadataIndex: &idx10,
+	})
+
+	select {
+	case cw := <-liveUpdated:
+		if cw.TotalTokens != 398000 || cw.Breakdown == nil || cw.Breakdown.TotalTokens != 398000 {
+			t.Fatalf("expected authoritative 398k with breakdown (no 430k jump), got %#v", cw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live generatorMetadata context update")
+	}
+
+	// Wait briefly for the live refresh goroutine's deferred cleanup, then send
+	// another inflated stream frame for the same call index 10: must NOT trigger
+	// another RPC or overwrite 398k with 432k.
+	time.Sleep(30 * time.Millisecond)
+	s.applyStreamContextWindowUsage(&UpstreamContextWindowUsage{
+		EstimatedTokensUsed:    432000,
+		MaxContextTokens:       512000,
+		GeneratorMetadataIndex: &idx10,
+	})
+	select {
+	case cw := <-liveUpdated:
+		t.Fatalf("unexpected heuristic overwrite after live metadata applied: %#v", cw)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Turn-end consumption must still read from s.genMetaOffset=10 so turn
+	// TokenUsage is not undercounted.
+	usage, doneCW, _ := s.consumeTurnTokenUsageWithEntries(streamCtx)
+	if usage == nil || usage.InputTokens != 1000 || usage.OutputTokens != 200 {
+		t.Fatalf("turn TokenUsage undercounted after live refresh: %#v", usage)
+	}
+	if doneCW.TotalTokens != 398000 || doneCW.Breakdown == nil {
+		t.Fatalf("turn-end ContextWindow mismatch: %#v", doneCW)
+	}
+
+	mu.Lock()
+	gotOffsets := append([]int(nil), metaOffsets...)
+	mu.Unlock()
+	if len(gotOffsets) != 2 || gotOffsets[0] != 10 || gotOffsets[1] != 10 {
+		t.Fatalf("expected exactly 1 live fetch + 1 turn-end fetch at offset 10, got %v", gotOffsets)
+	}
+}

@@ -44,6 +44,10 @@ var (
 	subagentTerminalSettleInterval = 150 * time.Millisecond
 	bgHandoffPollInterval          = 400 * time.Millisecond
 	autoApproveRetryDelay          = 500 * time.Millisecond
+	// liveGenMetaRefreshMinInterval throttles live incremental
+	// GetCascadeTrajectoryGeneratorMetadata refreshes when upstream omits
+	// generatorMetadataIndex on StreamAgentStateUpdates frames.
+	liveGenMetaRefreshMinInterval = 1500 * time.Millisecond
 )
 
 const (
@@ -143,10 +147,13 @@ type session struct {
 	eventMu            sync.Mutex
 	eventQueue         []queuedEvent
 	eventDraining      bool
-	genMetaOffset      int
-	genMetaInit        bool
-	genMetaUnsupported bool
-	sawGenMetaIndex    bool
+	genMetaOffset          int
+	genMetaInit            bool
+	genMetaUnsupported     bool
+	sawGenMetaIndex        bool
+	liveGenMetaOffset      int
+	liveGenMetaRefreshing  bool
+	liveGenMetaLastRefresh time.Time
 	subagentGenOffsets map[string]int
 	subagentTrackers   map[string]*stepTracker
 	activeSubagents    map[string]types.BackgroundTask
@@ -1335,33 +1342,21 @@ func isStaleContextUsageIndex(cwu *UpstreamContextWindowUsage, consumedOffset in
 	return sawIndex && consumedOffset >= 2
 }
 
-// applyStreamContextWindowUsage applies a live StreamAgentStateUpdates
-// contextWindowUsage frame atomically with s.eventQueue ordering: staleness
-// checks, s.contextWindow updates, and event enqueueing all happen under s.mu
-// so a delayed stream frame can never be delivered after MessageDone.
-func (s *session) applyStreamContextWindowUsage(cwu *UpstreamContextWindowUsage) {
-	if cwu == nil {
-		return
-	}
-	cw := types.ContextWindow{
-		TotalTokens:        int(cwu.EstimatedTokensUsed),
-		ModelContextWindow: int(cwu.MaxContextTokens),
-	}
-	if cw.TotalTokens <= 0 && cw.ModelContextWindow <= 0 {
-		return
-	}
-	var enqueued bool
-	s.mu.Lock()
-	if cwu.GeneratorMetadataIndex != nil {
-		s.sawGenMetaIndex = true
-	}
-	if isStaleContextUsageIndex(cwu, s.genMetaOffset, s.sawGenMetaIndex) {
-		s.mu.Unlock()
-		return
+// applyContextWindowLocked merges an incoming ContextWindow into
+// s.contextWindow under s.mu, updates compaction drop bookkeeping, and enqueues
+// any resulting Compact / ContextUpdate events into s.eventQueue while s.mu is
+// still held. Callers must call s.drainEvents() after releasing s.mu when true.
+func (s *session) applyContextWindowLocked(cw types.ContextWindow, fromMetadata bool) bool {
+	if cw.TotalTokens <= 0 && cw.ModelContextWindow <= 0 && cw.Breakdown == nil {
+		return false
 	}
 	var compactBackfill *types.CompactNotice
 	prevTokens := s.contextWindow.TotalTokens
-	cw = cw.PreserveBreakdownFrom(s.contextWindow)
+	if fromMetadata {
+		cw = mergeContextWindow(s.contextWindow, cw)
+	} else {
+		cw = cw.PreserveBreakdownFrom(s.contextWindow)
+	}
 	changed := !cw.Equal(s.contextWindow)
 	s.contextWindow = cw.Clone()
 	if cw.TotalTokens > 0 && prevTokens > 0 && cw.TotalTokens < prevTokens {
@@ -1385,6 +1380,7 @@ func (s *session) applyStreamContextWindowUsage(cwu *UpstreamContextWindowUsage)
 		s.lastDropPreTokens = 0
 		s.lastDropPostTokens = 0
 	}
+	enqueued := false
 	if compactBackfill != nil {
 		s.enqueueEvent(types.Event{
 			Type:      types.EventTypeCompact,
@@ -1403,6 +1399,176 @@ func (s *session) applyStreamContextWindowUsage(cwu *UpstreamContextWindowUsage)
 		})
 		enqueued = true
 	}
+	return enqueued
+}
+
+func (s *session) applyStreamEstimateFallback(cwu *UpstreamContextWindowUsage, onlyIfEmptyOrCompacting bool) {
+	if cwu == nil {
+		return
+	}
+	cw := types.ContextWindow{
+		TotalTokens:        int(cwu.EstimatedTokensUsed),
+		ModelContextWindow: int(cwu.MaxContextTokens),
+	}
+	if cw.TotalTokens <= 0 && cw.ModelContextWindow <= 0 {
+		return
+	}
+	s.mu.Lock()
+	consumed := s.genMetaOffset
+	if s.liveGenMetaOffset > consumed {
+		consumed = s.liveGenMetaOffset
+	}
+	if isStaleContextUsageIndex(cwu, consumed, s.sawGenMetaIndex) {
+		s.mu.Unlock()
+		return
+	}
+	if onlyIfEmptyOrCompacting && s.contextWindow.TotalTokens > 0 && !(s.activeCompact != nil && s.activeCompact.PostTokens == 0) {
+		s.mu.Unlock()
+		return
+	}
+	enqueued := s.applyContextWindowLocked(cw, false)
+	s.mu.Unlock()
+	if enqueued {
+		s.drainEvents()
+	}
+}
+
+// refreshLiveGeneratorMetadata fetches newly added generatorMetadata entries
+// incrementally (without advancing s.genMetaOffset, which turn-end token usage
+// consumption owns) so live context-window updates use the exact same
+// authoritative source + token breakdown as MessageDone without jumping between
+// the stream's local heuristic estimate and chatStartMetadata.
+func (s *session) refreshLiveGeneratorMetadata(fallback *UpstreamContextWindowUsage) {
+	if s == nil || s.inst == nil || s.inst.client == nil || s.cascadeID == "" {
+		s.applyStreamEstimateFallback(fallback, false)
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.genMetaUnsupported {
+		unsupported := s.genMetaUnsupported
+		closed := s.closed
+		s.mu.Unlock()
+		if !closed && unsupported {
+			s.applyStreamEstimateFallback(fallback, false)
+		}
+		return
+	}
+	if s.liveGenMetaRefreshing {
+		s.mu.Unlock()
+		return
+	}
+	if fallback != nil && fallback.GeneratorMetadataIndex == nil &&
+		!s.liveGenMetaLastRefresh.IsZero() &&
+		time.Since(s.liveGenMetaLastRefresh) < liveGenMetaRefreshMinInterval {
+		s.mu.Unlock()
+		return
+	}
+	offset := s.genMetaOffset
+	if s.liveGenMetaOffset > offset {
+		offset = s.liveGenMetaOffset
+	}
+	s.liveGenMetaRefreshing = true
+	s.liveGenMetaLastRefresh = time.Now()
+	cid := s.cascadeID
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.liveGenMetaRefreshing = false
+			s.mu.Unlock()
+		}()
+		baseCtx := s.streamCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		callCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		entries, err := s.inst.client.GetCascadeTrajectoryGeneratorMetadata(callCtx, cid, offset)
+		cancel()
+		if err != nil {
+			var rpcErr *RPCError
+			if errors.As(err, &rpcErr) && rpcErr.IsUnimplemented() {
+				s.mu.Lock()
+				s.genMetaUnsupported = true
+				s.mu.Unlock()
+			}
+			if baseCtx.Err() == nil {
+				s.applyStreamEstimateFallback(fallback, false)
+			}
+			return
+		}
+		if len(entries) == 0 {
+			if baseCtx.Err() == nil {
+				s.applyStreamEstimateFallback(fallback, true)
+			}
+			return
+		}
+		s.mu.Lock()
+		steps := append([]TrajectoryStep(nil), s.stepsCache...)
+		s.mu.Unlock()
+		_, metaCW := aggregateGeneratorMetadataUsage(entries, steps)
+
+		enqueued := false
+		s.mu.Lock()
+		if nextOffset := offset + len(entries); nextOffset > s.liveGenMetaOffset {
+			s.liveGenMetaOffset = nextOffset
+		}
+		s.genMetaInit = true
+		if metaCW.TotalTokens > 0 || metaCW.ModelContextWindow > 0 || metaCW.Breakdown != nil {
+			enqueued = s.applyContextWindowLocked(metaCW, true)
+		}
+		s.mu.Unlock()
+		if enqueued {
+			s.drainEvents()
+		}
+	}()
+}
+
+// applyStreamContextWindowUsage applies a live StreamAgentStateUpdates
+// contextWindowUsage frame atomically with s.eventQueue ordering: staleness
+// checks, s.contextWindow updates, and event enqueueing all happen under s.mu
+// so a delayed stream frame can never be delivered after MessageDone. When the
+// session has an active LS client that supports generatorMetadata, live updates
+// refresh incrementally from GetCascadeTrajectoryGeneratorMetadata (at most
+// once per model call, or rate-limited when index is omitted) so live totals
+// and breakdown match turn-end MessageDone without heuristic jumps.
+func (s *session) applyStreamContextWindowUsage(cwu *UpstreamContextWindowUsage) {
+	if cwu == nil {
+		return
+	}
+	cw := types.ContextWindow{
+		TotalTokens:        int(cwu.EstimatedTokensUsed),
+		ModelContextWindow: int(cwu.MaxContextTokens),
+	}
+	if cw.TotalTokens <= 0 && cw.ModelContextWindow <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if cwu.GeneratorMetadataIndex != nil {
+		s.sawGenMetaIndex = true
+	}
+	consumed := s.genMetaOffset
+	if s.liveGenMetaOffset > consumed {
+		consumed = s.liveGenMetaOffset
+	}
+	if isStaleContextUsageIndex(cwu, consumed, s.sawGenMetaIndex) {
+		s.mu.Unlock()
+		return
+	}
+	canUseLiveMeta := s.inst != nil && s.inst.client != nil && s.cascadeID != "" && !s.genMetaUnsupported
+	if canUseLiveMeta {
+		if cwu.GeneratorMetadataIndex != nil && int(*cwu.GeneratorMetadataIndex) < s.liveGenMetaOffset {
+			// Authoritative generatorMetadata for this model call has already
+			// been applied; suppress the stream's higher heuristic estimate so
+			// the displayed context count stays steady.
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+		s.refreshLiveGeneratorMetadata(cwu)
+		return
+	}
+	enqueued := s.applyContextWindowLocked(cw, false)
 	s.mu.Unlock()
 	if enqueued {
 		s.drainEvents()
@@ -2291,6 +2457,9 @@ func (s *session) seedGeneratorMetadataOffset(ctx context.Context) {
 	s.mu.Lock()
 	if !s.genMetaInit {
 		s.genMetaOffset = len(entries)
+		if s.liveGenMetaOffset < s.genMetaOffset {
+			s.liveGenMetaOffset = s.genMetaOffset
+		}
 		s.genMetaInit = true
 	}
 	if metaCW.TotalTokens > 0 || metaCW.ModelContextWindow > 0 || metaCW.Breakdown != nil {
@@ -2331,6 +2500,9 @@ func (s *session) consumeTurnTokenUsageWithEntries(ctx context.Context) (*types.
 	}
 	s.mu.Lock()
 	s.genMetaOffset = offset + len(entries)
+	if s.liveGenMetaOffset < s.genMetaOffset {
+		s.liveGenMetaOffset = s.genMetaOffset
+	}
 	s.genMetaInit = true
 	steps := append([]TrajectoryStep(nil), s.stepsCache...)
 	s.mu.Unlock()
