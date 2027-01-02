@@ -279,9 +279,16 @@ function extractExecuteCommand(meta: Record<string, unknown> | undefined, fallba
   const rawInput = stringMeta(meta, "input");
   if (rawInput) {
     try {
-      const parsed = JSON.parse(rawInput) as { command?: unknown };
-      if (typeof parsed.command === "string" && parsed.command.trim()) {
-        return parsed.command;
+      const parsed = JSON.parse(rawInput) as {
+        command?: unknown;
+        CommandLine?: unknown;
+        commandLine?: unknown;
+      };
+      const cmd = [parsed.command, parsed.CommandLine, parsed.commandLine].find(
+        (candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0,
+      );
+      if (cmd) {
+        return cmd;
       }
     } catch {
       return rawInput;

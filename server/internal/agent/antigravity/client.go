@@ -21,8 +21,8 @@ import (
 
 const (
 	lsServicePath           = "/exa.language_server_pb.LanguageServerService/"
-	maxUnaryResponseBytes   = 64 << 20 // 64 MiB
-	maxConnectEnvelopeBytes = 64 << 20 // 64 MiB
+	maxUnaryResponseBytes   = 256 << 20 // 256 MiB for long trajectories
+	maxConnectEnvelopeBytes = 128 << 20 // 128 MiB
 )
 
 // Client is a ConnectRPC JSON client targeting a local Antigravity language_server.
@@ -142,10 +142,12 @@ func (e *RPCError) IsUnimplemented() bool {
 	return strings.Contains(lower, "unimplemented")
 }
 
-// CallUnaryRaw invokes a ConnectRPC unary method and returns raw JSON bytes.
-func (c *Client) CallUnaryRaw(ctx context.Context, method string, reqBody any) ([]byte, error) {
+// doUnary executes a ConnectRPC unary POST request and returns the open HTTP
+// response along with a decompressed body reader and cleanup function.
+// Non-200 responses are translated into *RPCError with a bounded body snippet.
+func (c *Client) doUnary(ctx context.Context, method string, reqBody any) (*http.Response, io.Reader, func(), error) {
 	if c == nil || c.baseURL == "" {
-		return nil, errors.New("antigravity client not initialized")
+		return nil, nil, nil, errors.New("antigravity client not initialized")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -162,13 +164,13 @@ func (c *Client) CallUnaryRaw(ctx context.Context, method string, reqBody any) (
 	} else {
 		payload, err = json.Marshal(reqBody)
 		if err != nil {
-			return nil, fmt.Errorf("marshal %s request: %w", method, err)
+			return nil, nil, nil, fmt.Errorf("marshal %s request: %w", method, err)
 		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+lsServicePath+method, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Connect-Protocol-Version", "1")
@@ -178,25 +180,34 @@ func (c *Client) CallUnaryRaw(ctx context.Context, method string, reqBody any) (
 
 	resp, err := c.unaryClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	defer resp.Body.Close()
 
 	var reader io.Reader = resp.Body
+	var gz *gzip.Reader
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-		gz, gzErr := gzip.NewReader(resp.Body)
+		var gzErr error
+		gz, gzErr = gzip.NewReader(resp.Body)
 		if gzErr != nil {
-			return nil, fmt.Errorf("decompress %s response: %w", method, gzErr)
+			_ = resp.Body.Close()
+			return nil, nil, nil, fmt.Errorf("decompress %s response: %w", method, gzErr)
 		}
-		defer gz.Close()
 		reader = gz
 	}
-
-	body, err := io.ReadAll(io.LimitReader(reader, maxUnaryResponseBytes))
-	if err != nil {
-		return nil, fmt.Errorf("read %s response: %w", method, err)
+	cleanup := func() {
+		if gz != nil {
+			_ = gz.Close()
+		}
+		_ = resp.Body.Close()
 	}
+
 	if resp.StatusCode != http.StatusOK {
+		const maxErrorBodyBytes = 64 << 10
+		body, readErr := io.ReadAll(io.LimitReader(reader, maxErrorBodyBytes))
+		cleanup()
+		if readErr != nil {
+			return nil, nil, nil, fmt.Errorf("read %s error response: %w", method, readErr)
+		}
 		var cerr struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
@@ -206,7 +217,7 @@ func (c *Client) CallUnaryRaw(ctx context.Context, method string, reqBody any) (
 		if len(trimmed) > 512 {
 			trimmed = trimmed[:512] + "..."
 		}
-		return nil, &RPCError{
+		return nil, nil, nil, &RPCError{
 			Method:     method,
 			StatusCode: resp.StatusCode,
 			Code:       strings.TrimSpace(cerr.Code),
@@ -214,20 +225,54 @@ func (c *Client) CallUnaryRaw(ctx context.Context, method string, reqBody any) (
 			Body:       trimmed,
 		}
 	}
+	return resp, reader, cleanup, nil
+}
+
+// CallUnaryRaw invokes a ConnectRPC unary method and returns raw JSON bytes.
+func (c *Client) CallUnaryRaw(ctx context.Context, method string, reqBody any) ([]byte, error) {
+	_, reader, cleanup, err := c.doUnary(ctx, method, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	body, err := io.ReadAll(io.LimitReader(reader, maxUnaryResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s response: %w", method, err)
+	}
+	if len(body) > maxUnaryResponseBytes {
+		return nil, fmt.Errorf("%s response exceeded %d bytes", method, maxUnaryResponseBytes)
+	}
 	return body, nil
 }
 
-// CallUnary invokes a ConnectRPC unary method and unmarshals the JSON response into out (if non-nil).
+// CallUnary invokes a ConnectRPC unary method and streams the JSON response
+// directly into out (avoiding an intermediate full-body buffer for large
+// trajectories).
 func (c *Client) CallUnary(ctx context.Context, method string, reqBody any, out any) error {
-	raw, err := c.CallUnaryRaw(ctx, method, reqBody)
+	_, reader, cleanup, err := c.doUnary(ctx, method, reqBody)
 	if err != nil {
 		return err
 	}
-	if out == nil || len(bytes.TrimSpace(raw)) == 0 {
+	defer cleanup()
+
+	if out == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(reader, 64<<10))
 		return nil
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
+	limited := &io.LimitedReader{R: reader, N: maxUnaryResponseBytes + 1}
+	dec := json.NewDecoder(limited)
+	if err := dec.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if limited.N <= 0 {
+			return fmt.Errorf("%s response exceeded %d bytes", method, maxUnaryResponseBytes)
+		}
 		return fmt.Errorf("decode %s response: %w", method, err)
+	}
+	if limited.N <= 0 {
+		return fmt.Errorf("%s response exceeded %d bytes", method, maxUnaryResponseBytes)
 	}
 	return nil
 }

@@ -1239,9 +1239,202 @@ type TrajectoryStep struct {
 		ToolAction    string `json:"toolAction,omitempty"`
 		ArgumentsJson string `json:"argumentsJson,omitempty"`
 	} `json:"toolCall,omitempty"`
-	Generic *GenericStep               `json:"generic,omitempty"`
-	Content string                     `json:"content,omitempty"`
-	Extra   map[string]json.RawMessage `json:"-"`
+	Generic   *GenericStep               `json:"generic,omitempty"`
+	Content   string                     `json:"content,omitempty"`
+	Extra     map[string]json.RawMessage `json:"-"`
+	compacted bool
+}
+
+const (
+	cachedStepSnippetRunes = 64
+	keepFullTailSteps      = 16
+)
+
+// compactCachedTrajectoryStep strips heavy tool/file/output/diff payloads from
+// a settled TrajectoryStep while preserving every metadata field and short
+// display label needed by state tracking, cancel boundaries, background task
+// lookup, and context-window breakdown aggregation.
+func compactCachedTrajectoryStep(step TrajectoryStep) TrajectoryStep {
+	if step.compacted || step.RequestedInteraction != nil {
+		return step
+	}
+	slim := TrajectoryStep{
+		Type:      step.Type,
+		Status:    step.Status,
+		compacted: true,
+	}
+	slim.Metadata.CreatedAt = step.Metadata.CreatedAt
+	slim.Metadata.StartedAt = step.Metadata.StartedAt
+	slim.Metadata.CompletedAt = step.Metadata.CompletedAt
+	slim.Metadata.GeneratorModel = step.Metadata.GeneratorModel
+	slim.Metadata.ToolSummary = step.Metadata.ToolSummary
+	slim.Metadata.ToolAction = step.Metadata.ToolAction
+	slim.Metadata.SourceTrajectoryStepInfo = step.Metadata.SourceTrajectoryStepInfo
+	if step.Metadata.ToolCall != nil {
+		slim.Metadata.ToolCall = &struct {
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			ArgumentsJson string `json:"argumentsJson,omitempty"`
+		}{
+			ID:   step.Metadata.ToolCall.ID,
+			Name: step.Metadata.ToolCall.Name,
+		}
+	}
+	if step.ToolCall != nil {
+		slim.ToolCall = &struct {
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			ToolSummary   string `json:"toolSummary,omitempty"`
+			ToolAction    string `json:"toolAction,omitempty"`
+			ArgumentsJson string `json:"argumentsJson,omitempty"`
+		}{
+			ID:          step.ToolCall.ID,
+			Name:        step.ToolCall.Name,
+			ToolSummary: step.ToolCall.ToolSummary,
+			ToolAction:  step.ToolCall.ToolAction,
+		}
+	}
+
+	switch {
+	case step.UserInput != nil:
+		if snippet := truncateBreakdownSnippet(extractUserInputText(step), cachedStepSnippetRunes); snippet != "" {
+			slim.UserInput = &struct {
+				UserResponse string `json:"userResponse,omitempty"`
+				Items        []struct {
+					Text string `json:"text,omitempty"`
+					Item *struct {
+						SlashCommand *struct {
+							Info *struct {
+								Name string `json:"name,omitempty"`
+							} `json:"info,omitempty"`
+						} `json:"slashCommand,omitempty"`
+					} `json:"item,omitempty"`
+				} `json:"items,omitempty"`
+			}{
+				UserResponse: snippet,
+			}
+		}
+	case step.PlannerResponse != nil:
+		pr := &struct {
+			Response         string `json:"response"`
+			ModifiedResponse string `json:"modifiedResponse,omitempty"`
+			Thinking         string `json:"thinking"`
+			RawThinking      string `json:"rawThinking,omitempty"`
+			ToolCalls        []struct {
+				ID            string `json:"id,omitempty"`
+				Name          string `json:"name,omitempty"`
+				ArgumentsJson string `json:"argumentsJson,omitempty"`
+			} `json:"toolCalls,omitempty"`
+		}{}
+		replyText := firstNonEmpty(
+			strings.TrimSpace(step.PlannerResponse.ModifiedResponse),
+			strings.TrimSpace(step.PlannerResponse.Response),
+		)
+		if replyText != "" {
+			pr.ModifiedResponse = truncateBreakdownSnippet(replyText, cachedStepSnippetRunes)
+		} else if len(step.PlannerResponse.ToolCalls) > 0 {
+			pr.ToolCalls = make([]struct {
+				ID            string `json:"id,omitempty"`
+				Name          string `json:"name,omitempty"`
+				ArgumentsJson string `json:"argumentsJson,omitempty"`
+			}, len(step.PlannerResponse.ToolCalls))
+			for i, tc := range step.PlannerResponse.ToolCalls {
+				pr.ToolCalls[i].ID = tc.ID
+				pr.ToolCalls[i].Name = tc.Name
+				if len(step.PlannerResponse.ToolCalls) == 1 && strings.TrimSpace(tc.ArgumentsJson) != "" {
+					var args map[string]any
+					if json.Unmarshal([]byte(tc.ArgumentsJson), &args) == nil {
+						if rawPath := firstNonEmpty(argStringValue(args, "Path"), argStringValue(args, "path")); rawPath != "" {
+							if encoded, err := json.Marshal(map[string]string{"path": rawPath}); err == nil {
+								pr.ToolCalls[i].ArgumentsJson = string(encoded)
+							}
+						} else if summary := firstNonEmpty(
+							argStringValue(args, "toolSummary"),
+							argStringValue(args, "ToolSummary"),
+							argStringValue(args, "query"),
+							argStringValue(args, "Role"),
+						); summary != "" {
+							if encoded, err := json.Marshal(map[string]string{"toolSummary": truncateBreakdownSnippet(summary, 48)}); err == nil {
+								pr.ToolCalls[i].ArgumentsJson = string(encoded)
+							}
+						}
+					}
+				}
+			}
+		} else if thinking := firstNonEmpty(
+			strings.TrimSpace(step.PlannerResponse.Thinking),
+			strings.TrimSpace(step.PlannerResponse.RawThinking),
+		); thinking != "" {
+			pr.Thinking = truncateBreakdownSnippet(thinking, cachedStepSnippetRunes)
+		}
+		slim.PlannerResponse = pr
+	case step.NotifyUser != nil:
+		if snippet := truncateBreakdownSnippet(step.NotifyUser.NotificationContent, cachedStepSnippetRunes); snippet != "" {
+			slim.NotifyUser = &struct {
+				NotificationContent string   `json:"notificationContent,omitempty"`
+				ReviewAbsoluteUris  []string `json:"reviewAbsoluteUris,omitempty"`
+			}{
+				NotificationContent: snippet,
+			}
+		}
+	case step.Checkpoint != nil:
+		slim.Checkpoint = &struct {
+			SessionSummary string    `json:"sessionSummary,omitempty"`
+			Trigger        string    `json:"trigger,omitempty"`
+			IsAuto         *bool     `json:"isAuto,omitempty"`
+			Manual         *bool     `json:"manual,omitempty"`
+			PreTokens      flexInt64 `json:"preTokens,omitempty"`
+			PostTokens     flexInt64 `json:"postTokens,omitempty"`
+		}{
+			Trigger:    step.Checkpoint.Trigger,
+			IsAuto:     step.Checkpoint.IsAuto,
+			Manual:     step.Checkpoint.Manual,
+			PreTokens:  step.Checkpoint.PreTokens,
+			PostTokens: step.Checkpoint.PostTokens,
+		}
+	default:
+		// Pre-resolve the short breakdown label (e.g. "App.tsx:10-40" or
+		// command/query snippet) into Metadata.ToolSummary before discarding
+		// large ViewFile/RunCommand/CodeAction/Generic/ArgumentsJson payloads.
+		toolName, label, _ := resolveAntigravityToolStep(&step, -1, "")
+		if label != "" && !strings.EqualFold(label, toolName) {
+			slim.Metadata.ToolSummary = label
+		}
+	}
+	return slim
+}
+
+// compactCachedTrajectorySteps compacts settled historical steps in place so
+// long trajectories do not retain megabytes of file contents and command
+// outputs in memory. Steps within keepTail of the end (when >= baseIdx) remain
+// full; pre-attach steps (< baseIdx) are always compacted except WAITING steps.
+func compactCachedTrajectorySteps(steps []TrajectoryStep, baseIdx, idleFloor, keepTail int) []TrajectoryStep {
+	if len(steps) == 0 {
+		return steps
+	}
+	fullCutoff := len(steps) - keepTail
+	if fullCutoff < 0 {
+		fullCutoff = 0
+	}
+	for i := range steps {
+		if steps[i].compacted || steps[i].RequestedInteraction != nil {
+			continue
+		}
+		if i < baseIdx {
+			steps[i] = compactCachedTrajectoryStep(steps[i])
+			continue
+		}
+		if i >= fullCutoff {
+			continue
+		}
+		if extractStepToolName(steps[i]) == "update_steps" {
+			continue
+		}
+		if isTerminalStepStatus(steps[i].Status) || (i < idleFloor && isStaleBackgroundGenericStep(steps[i])) {
+			steps[i] = compactCachedTrajectoryStep(steps[i])
+		}
+	}
+	return steps
 }
 
 type GenericStepRenderContentBlock struct {
@@ -1389,6 +1582,26 @@ var knownTrajectoryStepKeys = map[string]struct{}{
 	"toolAction":           {},
 }
 
+func (s *TrajectoryStep) hasStructuredStepPayload() bool {
+	return s.UserInput != nil ||
+		s.PlannerResponse != nil ||
+		s.NotifyUser != nil ||
+		s.RunCommand != nil ||
+		s.ViewFile != nil ||
+		s.GrepSearch != nil ||
+		s.CodeSearch != nil ||
+		s.Find != nil ||
+		s.ListDirectory != nil ||
+		s.SearchWeb != nil ||
+		s.ReadURLContent != nil ||
+		s.InvokeSubagent != nil ||
+		s.CodeAction != nil ||
+		s.McpTool != nil ||
+		s.ErrorMessage != nil ||
+		s.Checkpoint != nil ||
+		s.Generic != nil
+}
+
 func (s *TrajectoryStep) UnmarshalJSON(data []byte) error {
 	type Alias TrajectoryStep
 	var alias Alias
@@ -1396,6 +1609,9 @@ func (s *TrajectoryStep) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*s = TrajectoryStep(alias)
+	if s.hasStructuredStepPayload() {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err == nil && len(raw) > 0 {
 		for k := range knownTrajectoryStepKeys {
@@ -2208,9 +2424,19 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 		cmdLine := ""
 		if step.RunCommand != nil {
 			cmdLine = firstNonEmpty(step.RunCommand.CommandLine, step.RunCommand.ProposedCommandLine)
-			if cmdLine != "" && tc.Title == toolName {
-				tc.Title = cmdLine
-			}
+		}
+		if cmdLine == "" {
+			argsMap := extractGenericArgsMap(step)
+			cmdLine = firstNonEmpty(
+				argStringValue(argsMap, "CommandLine"),
+				argStringValue(argsMap, "commandLine"),
+				argStringValue(argsMap, "command"),
+			)
+		}
+		if cmdLine != "" && tc.Title == toolName {
+			tc.Title = cmdLine
+		}
+		if step.RunCommand != nil {
 			out := ""
 			if step.RunCommand.CombinedOutput != nil && step.RunCommand.CombinedOutput.Full != "" {
 				out = step.RunCommand.CombinedOutput.Full
@@ -2483,8 +2709,19 @@ func buildToolCallFromStep(step TrajectoryStep, idx int) (types.ToolCall, bool) 
 
 		argsMap := extractGenericArgsMap(step)
 		if tc.Title == toolName {
-			if action := extractGenericTitleHint(argsMap); action != "" {
-				tc.Title = toolName + " (" + action + ")"
+			if tc.Kind == types.ToolKindExecute {
+				if cmdLine := firstNonEmpty(
+					argStringValue(argsMap, "CommandLine"),
+					argStringValue(argsMap, "commandLine"),
+					argStringValue(argsMap, "command"),
+				); cmdLine != "" {
+					tc.Title = cmdLine
+				}
+			}
+			if tc.Title == toolName {
+				if action := extractGenericTitleHint(argsMap); action != "" {
+					tc.Title = toolName + " (" + action + ")"
+				}
 			}
 		}
 		if argsJSON := formatGenericArgsJSON(argsMap); argsJSON != "" {

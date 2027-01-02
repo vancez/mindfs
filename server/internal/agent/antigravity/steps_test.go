@@ -497,6 +497,46 @@ func TestBuildToolCallFromStepSearchFetchAndRunCommandOutputs(t *testing.T) {
 			t.Fatalf("runCommand Content = %#v, want %q", tc.Content, want)
 		}
 	})
+
+	t.Run("run_command extracts CommandLine from argumentsJson while pending or generic", func(t *testing.T) {
+		var genericCmdStep TrajectoryStep
+		if err := json.Unmarshal([]byte(`{
+			"type": "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL",
+			"status": "CORTEX_STEP_STATUS_RUNNING",
+			"metadata": {
+				"toolCall": {
+					"id": "call_cmd_bg_1",
+					"name": "run_command",
+					"argumentsJson": "{\"CommandLine\":\"go test ./server/...\",\"WaitMsBeforeAsync\":10000}"
+				}
+			}
+		}`), &genericCmdStep); err != nil {
+			t.Fatalf("unmarshal generic run_command: %v", err)
+		}
+		tc, ok := buildToolCallFromStep(genericCmdStep, 16)
+		if !ok || tc.Kind != types.ToolKindExecute || tc.Title != "go test ./server/..." {
+			t.Fatalf("generic run_command tc = %#v, want execute title %q", tc, "go test ./server/...")
+		}
+
+		var pendingCmdStep TrajectoryStep
+		if err := json.Unmarshal([]byte(`{
+			"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+			"status": "CORTEX_STEP_STATUS_RUNNING",
+			"metadata": {
+				"toolCall": {
+					"id": "call_cmd_bg_2",
+					"name": "run_command",
+					"argumentsJson": "{\"CommandLine\":\"npm run build\"}"
+				}
+			}
+		}`), &pendingCmdStep); err != nil {
+			t.Fatalf("unmarshal pending run_command: %v", err)
+		}
+		tc2, ok := buildToolCallFromStep(pendingCmdStep, 17)
+		if !ok || tc2.Kind != types.ToolKindExecute || tc2.Title != "npm run build" {
+			t.Fatalf("pending run_command tc = %#v, want execute title %q", tc2, "npm run build")
+		}
+	})
 }
 
 func TestProcessStepsWaitingAskQuestionDoesNotFallThroughToGeneric(t *testing.T) {

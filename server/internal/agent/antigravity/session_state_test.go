@@ -2511,3 +2511,190 @@ func TestLiveGeneratorMetadataRefreshAvoidsHeuristicJumpAndPreservesTurnUsage(t 
 		t.Fatalf("expected exactly 1 live fetch + 1 turn-end fetch at offset 10, got %v", gotOffsets)
 	}
 }
+
+func TestTailFetchCompletesRunningToIdleWithoutFullTrajectoryAndSkipsZombieGenericSteps(t *testing.T) {
+	doneInput := mustParseTrajectoryStep(t, `{"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}`)
+	zombieGeneric := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL",
+		"status": "CORTEX_STEP_STATUS_RUNNING",
+		"metadata": {"toolCall": {"id": "call-old-bg", "name": "run_command"}}
+	}`)
+	doneReply := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": {"modifiedResponse": "all done"}
+	}`)
+
+	var (
+		mu          sync.Mutex
+		fullCalls   int
+		stepOffsets []int
+		allSteps    = []TrajectoryStep{doneInput, zombieGeneric, doneInput, doneReply}
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, lsServicePath)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{"cid-tail-done":{"status":"CASCADE_RUN_STATUS_IDLE"}}}`))
+		case "GetCascadeTrajectorySteps":
+			var req struct {
+				StepOffset int `json:"stepOffset"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			stepOffsets = append(stepOffsets, req.StepOffset)
+			slice := append([]TrajectoryStep(nil), allSteps[req.StepOffset:]...)
+			mu.Unlock()
+			payload, _ := json.Marshal(map[string]any{"steps": slice})
+			_, _ = w.Write(payload)
+		case "GetCascadeTrajectory":
+			mu.Lock()
+			fullCalls++
+			mu.Unlock()
+			http.Error(w, "full trajectory too large", http.StatusInternalServerError)
+		case "GetCascadeTrajectoryGeneratorMetadata":
+			_, _ = w.Write([]byte(`{"generatorMetadata":[]}`))
+		case "ListBackgroundTasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	s := newStateTestSession(NewClient(srv.URL, "tok"), "cid-tail-done", streamCtx, streamCancel)
+	waiter := &turnWaiter{
+		startSteps:    2,
+		startBoundary: 2,
+		sawRunning:    true,
+		turnGen:       1,
+		done:          make(chan error, 1),
+	}
+	s.mu.Lock()
+	s.trajectoryID = "traj-tail-done"
+	s.lastStatus = "CASCADE_RUN_STATUS_RUNNING"
+	s.lastIdleSteps = 2
+	s.turnGen = 1
+	s.activeTurn = waiter
+	s.stepsCache = []TrajectoryStep{doneInput, zombieGeneric, doneInput}
+	s.mu.Unlock()
+
+	// Even when GetCascadeTrajectory fails (e.g. oversized trajectory),
+	// RUNNING -> IDLE must complete cleanly via GetCascadeTrajectorySteps and
+	// skip the historical zombie GENERIC RUNNING step at index 1 (< idleFloor=2).
+	s.pollTrajectoryAndState(streamCtx)
+
+	select {
+	case err := <-waiter.done:
+		if err != nil {
+			t.Fatalf("waiter finished with err=%v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active turn hung on RUNNING -> IDLE instead of completing via tail fetch")
+	}
+
+	mu.Lock()
+	gotFull := fullCalls
+	gotOffsets := append([]int(nil), stepOffsets...)
+	mu.Unlock()
+	if gotFull != 0 {
+		t.Fatalf("expected 0 GetCascadeTrajectory calls on warm RUNNING->IDLE, got %d", gotFull)
+	}
+	if len(gotOffsets) != 1 || gotOffsets[0] != 2 {
+		t.Fatalf("expected tail fetch to skip zombie step 1 and start at offset 2, got %v", gotOffsets)
+	}
+}
+
+func TestCompactCachedTrajectoryStepsPreservesBreakdownAndStripsPayloads(t *testing.T) {
+	bigText := strings.Repeat("x", 32*1024)
+	userStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_USER_INPUT",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"userInput": {"items": [{"text": "Investigate memory footprint in Antigravity session"}]}
+	}`)
+	viewStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_VIEW_FILE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-view-1", "name": "read_file", "argumentsJson": "{\"Path\":\"D:/mindfs/web/src/App.tsx\",\"StartLine\":10,\"EndLine\":40}"}},
+		"viewFile": {"absolutePathUri": "file:///D:/mindfs/web/src/App.tsx", "startLine": 9, "endLine": 40, "content": "`+bigText+`"}
+	}`)
+	cmdStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"metadata": {"toolCall": {"id": "call-cmd-1", "name": "run_command", "argumentsJson": "{\"CommandLine\":\"go test ./...\",\"toolSummary\":\"Run tests\"}"}},
+		"runCommand": {"commandLine": "go test ./...", "combinedOutput": {"full": "`+bigText+`"}}
+	}`)
+	plannerStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+		"status": "CORTEX_STEP_STATUS_DONE",
+		"plannerResponse": {
+			"thinking": "`+bigText+`",
+			"toolCalls": [{"id": "call-view-1", "name": "read_file", "argumentsJson": "{\"Path\":\"D:/mindfs/web/src/App.tsx\",\"Blob\":\"`+bigText+`\"}"}]
+		}
+	}`)
+	waitingStep := mustParseTrajectoryStep(t, `{
+		"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+		"status": "CORTEX_STEP_STATUS_WAITING",
+		"metadata": {"toolCall": {"id": "call-ask-1", "name": "ask_question"}},
+		"requestedInteraction": {"askQuestion": {"questions": [{"question": "Continue?", "options": [{"id": "y", "text": "Yes"}]}]}}
+	}`)
+
+	rawSteps := []TrajectoryStep{userStep, plannerStep, viewStep, cmdStep, waitingStep}
+	var entries []UpstreamGeneratorMetadata
+	if err := json.Unmarshal([]byte(`[{
+		"chatModel": {
+			"usage": {"model": "gemini-4-neon", "inputTokens": 50000, "outputTokens": 500},
+			"chatStartMetadata": {
+				"contextWindowMetadata": {
+					"estimatedTokensUsed": 50000,
+					"maxContextTokens": 512000,
+					"tokenBreakdown": {
+						"totalTokens": 50000,
+						"groups": [{
+							"name": "Chat Messages",
+							"type": "TOKEN_TYPE_CHAT_MESSAGES",
+							"numTokens": 50000,
+							"children": [
+								{"name": "0_USER_INPUT", "numTokens": 100},
+								{"name": "1_PLANNER_RESPONSE", "numTokens": 900},
+								{"name": "2_VIEW_FILE", "numTokens": 30000},
+								{"name": "3_RUN_COMMAND", "numTokens": 19000}
+							]
+						}]
+					}
+				}
+			}
+		}
+	}]`), &entries); err != nil {
+		t.Fatalf("unmarshal generator metadata: %v", err)
+	}
+
+	_, beforeCW := aggregateGeneratorMetadataUsage(entries, rawSteps)
+	compacted := compactCachedTrajectorySteps(append([]TrajectoryStep(nil), rawSteps...), len(rawSteps), len(rawSteps), 0)
+	_, afterCW := aggregateGeneratorMetadataUsage(entries, compacted)
+
+	beforeJSON, _ := json.Marshal(beforeCW.Breakdown)
+	afterJSON, _ := json.Marshal(afterCW.Breakdown)
+	if string(beforeJSON) != string(afterJSON) {
+		t.Fatalf("context breakdown changed after compaction:\nbefore: %s\nafter:  %s", beforeJSON, afterJSON)
+	}
+	if compacted[2].ViewFile != nil || compacted[2].Metadata.ToolCall.ArgumentsJson != "" {
+		t.Fatalf("expected ViewFile payload and ArgumentsJson stripped, got %#v", compacted[2])
+	}
+	if compacted[3].RunCommand != nil || compacted[3].Metadata.ToolCall.ArgumentsJson != "" {
+		t.Fatalf("expected RunCommand payload and ArgumentsJson stripped, got %#v", compacted[3])
+	}
+	if compacted[1].PlannerResponse == nil || len(compacted[1].PlannerResponse.Thinking) != 0 || len(compacted[1].PlannerResponse.ToolCalls[0].ArgumentsJson) > 256 {
+		t.Fatalf("expected PlannerResponse thinking and large tool arg blob stripped, got %#v", compacted[1].PlannerResponse)
+	}
+	if !stepIsWaitingAskQuestion(compacted[4]) {
+		t.Fatalf("WAITING step must never be compacted: %#v", compacted[4])
+	}
+	if stepCallID(compacted[2], 2) != "call-view-1" || extractStepToolName(compacted[2]) != "read_file" {
+		t.Fatalf("stepCallID/toolName broken after compaction: id=%q name=%q", stepCallID(compacted[2], 2), extractStepToolName(compacted[2]))
+	}
+}

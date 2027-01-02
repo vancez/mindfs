@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -350,7 +351,7 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		planMode:           opts.PlanMode,
 		lastCascadeConfig:  lastCfg,
 		tracker:            newStepTracker(cascadeID, initialStep, subagentAttribution{}),
-		stepsCache:         initialSteps,
+		stepsCache:         compactCachedTrajectorySteps(initialSteps, initialStep, initialStep, 0),
 		lastIdleSteps:      initialStep,
 		trajectoryID:       trajID,
 		pendingAsks:        make(map[string]pendingAskQuestion),
@@ -366,6 +367,14 @@ func (r *Runtime) OpenSession(ctx context.Context, opts OpenOptions) (types.Sess
 		streamCancel:       streamCancel,
 		streamDone:         make(chan struct{}),
 		debugLog:           logs.NewAgentLogger(opts.RootPath, opts.SessionKey, opts.AgentName),
+	}
+
+	if initialStep >= 100 {
+		// Cold-attaching a long trajectory transiently decodes tens of MiB
+		// before compactCachedTrajectorySteps strips historical payloads.
+		// Release those freed spans back to the OS immediately instead of
+		// waiting for Go's lazy scavenger.
+		debug.FreeOSMemory()
 	}
 
 	if !opts.Probe {
@@ -614,7 +623,7 @@ func (s *session) scheduleSync() {
 	if s == nil || s.streamCtx == nil || s.streamCtx.Err() != nil {
 		return
 	}
-	go s.syncTrajectoryAndState(s.streamCtx, -1, "")
+	go s.pollTrajectoryAndState(s.streamCtx)
 }
 
 // waitForCancelFinalize waits (bounded by cancelSnapshotTimeout and ctx) for a
@@ -1305,10 +1314,11 @@ func (s *session) runStreamLoop() {
 
 // earliestActiveStepOffset returns the smallest step index >= baseIdx in steps
 // that is not yet in a terminal status, falling back to len(steps)-1 when every
-// step from baseIdx onward is terminal. This guarantees incremental tail fetches
-// always cover earlier parallel tool calls or background commands that may enter
-// WAITING or finish after later steps have already been appended.
-func earliestActiveStepOffset(steps []TrajectoryStep, baseIdx int) int {
+// step from baseIdx onward is terminal. Stale GENERIC steps that stayed RUNNING
+// across a prior IDLE boundary (idleFloor) are skipped so long sessions with
+// backgrounded generic tool steps do not drag every tail fetch back to earlier
+// turns, while earlier parallel tool calls in the current turn remain covered.
+func earliestActiveStepOffset(steps []TrajectoryStep, baseIdx int, idleFloor int) int {
 	if len(steps) == 0 {
 		return -1
 	}
@@ -1319,11 +1329,21 @@ func earliestActiveStepOffset(steps []TrajectoryStep, baseIdx int) int {
 		return len(steps) - 1
 	}
 	for i := baseIdx; i < len(steps); i++ {
-		if !isTerminalStepStatus(steps[i].Status) {
-			return i
+		if isTerminalStepStatus(steps[i].Status) {
+			continue
 		}
+		if i < idleFloor && isStaleBackgroundGenericStep(steps[i]) {
+			continue
+		}
+		return i
 	}
 	return len(steps) - 1
+}
+
+func isStaleBackgroundGenericStep(step TrajectoryStep) bool {
+	return step.Type == "CORTEX_STEP_TYPE_GENERIC_TOOL_CALL" &&
+		step.Status == "CORTEX_STEP_STATUS_RUNNING" &&
+		step.RequestedInteraction == nil
 }
 
 // isStaleContextUsageIndex reports whether a live stream contextWindowUsage
@@ -1701,10 +1721,11 @@ func (s *session) consumeStateStreamOnce() int {
 }
 
 // pollTrajectoryAndState refreshes trajectory state using the lightweight
-// summary status check. While the cascade status is unchanged it fetches only
-// from the earliest non-terminal step instead of downloading the whole
-// trajectory every tick; status transitions (or unsupported status RPCs) fall
-// back to a full GetCascadeTrajectory fetch.
+// summary status check. Whenever we already have a cached trajectory and a
+// known status (including RUNNING -> IDLE completion transitions), it fetches
+// only from the earliest active step instead of downloading the full
+// trajectory JSON. Unsupported status RPCs or cold sessions fall back to a
+// full GetCascadeTrajectory fetch.
 func (s *session) pollTrajectoryAndState(ctx context.Context) {
 	if s == nil || s.inst == nil || s.inst.client == nil {
 		s.syncTrajectoryAndState(ctx, -1, "")
@@ -1716,13 +1737,12 @@ func (s *session) pollTrajectoryAndState(ctx context.Context) {
 	s.mu.Lock()
 	cachedLen := len(s.stepsCache)
 	cachedTrajID := s.trajectoryID
-	prevStatus := s.lastStatus
 	s.mu.Unlock()
 
 	statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	status, ok, err := s.inst.client.GetCascadeTrajectoryStatus(statusCtx, s.cascadeID)
 	cancel()
-	if err == nil && ok && status != "" && status == prevStatus && cachedLen > 0 && cachedTrajID != "" {
+	if err == nil && ok && status != "" && cachedLen > 0 && cachedTrajID != "" {
 		s.syncTrajectoryAndState(ctx, refreshActiveStepsOffset, status)
 		return
 	}
@@ -1759,14 +1779,17 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 	}
 	cachedLen := len(s.stepsCache)
 	cachedTrajID := s.trajectoryID
-	prevStatus := s.lastStatus
 	fetchCancelGen := s.cancelGen
 	fetchTurnGen := s.turnGen
 	baseIdx := 0
 	if s.tracker != nil {
 		baseIdx = s.tracker.baseStepIdx
 	}
-	activeOffset := earliestActiveStepOffset(s.stepsCache, baseIdx)
+	idleFloor := s.lastIdleSteps
+	if s.activeTurn != nil && s.activeTurn.startBoundary > idleFloor {
+		idleFloor = s.activeTurn.startBoundary
+	}
+	activeOffset := earliestActiveStepOffset(s.stepsCache, baseIdx, idleFloor)
 	s.mu.Unlock()
 	s.syncMu.Unlock()
 
@@ -1789,10 +1812,14 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		fetchDirtyIdx = activeOffset
 	}
 
-	// Fast incremental tail fetch when we already have a cached trajectory and status didn't change.
-	if fetchDirtyIdx >= 0 && fetchDirtyIdx <= cachedLen && cachedLen > 0 && (hintedStatus == "" || hintedStatus == prevStatus) {
+	// Fast incremental tail fetch when we already have a cached trajectory.
+	// Using GetCascadeTrajectorySteps even across status transitions (such as
+	// RUNNING -> IDLE) avoids downloading a multi-megabyte full trajectory just
+	// to finish a turn. Fall back to GetCascadeTrajectory if the tail RPC fails
+	// or returns fewer steps than expected (e.g. unsupported upstream).
+	if fetchDirtyIdx >= 0 && fetchDirtyIdx <= cachedLen && cachedLen > 0 && cachedTrajID != "" {
 		tail, err := s.inst.client.GetCascadeTrajectorySteps(fetchCtx, s.cascadeID, fetchDirtyIdx)
-		if err == nil {
+		if err == nil && fetchDirtyIdx+len(tail) >= cachedLen {
 			fromTail = true
 			tailSteps = tail
 			trajectoryID = cachedTrajID
@@ -1801,12 +1828,17 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 			// terminal status from a previous turn and must not complete the
 			// active turn early.
 			statusObserved = hintedStatus != ""
+		} else if err != nil {
+			log.Printf("[antigravity] tail_sync.fallback cascade=%s offset=%d status=%s err=%v", s.cascadeID, fetchDirtyIdx, hintedStatus, err)
 		}
 	}
 
 	if !fromTail {
 		resp, err := s.inst.client.GetCascadeTrajectory(fetchCtx, s.cascadeID)
 		if err != nil || resp == nil {
+			if err != nil {
+				log.Printf("[antigravity] full_sync.error cascade=%s status=%s err=%v", s.cascadeID, hintedStatus, err)
+			}
 			return
 		}
 		steps = resp.Trajectory.Steps
@@ -1900,6 +1932,15 @@ func (s *session) syncTrajectoryAndStateInternal(ctx context.Context, dirtyIdx i
 		}
 	}
 	diff := s.tracker.processSteps(s.trajectoryID, steps)
+	compactIdleFloor := s.lastIdleSteps
+	if s.activeTurn != nil && s.activeTurn.startBoundary > compactIdleFloor {
+		compactIdleFloor = s.activeTurn.startBoundary
+	}
+	compactBaseIdx := 0
+	if s.tracker != nil {
+		compactBaseIdx = s.tracker.baseStepIdx
+	}
+	s.stepsCache = compactCachedTrajectorySteps(s.stepsCache, compactBaseIdx, compactIdleFloor, keepFullTailSteps)
 	unconfirmedCancel := s.cancelBoundaryUnconfirmed
 	for _, ask := range diff.PendingAskQuestions {
 		if s.askIsStaleLocked(steps, ask) ||
@@ -2799,7 +2840,7 @@ func (s *session) refreshBackgroundTasksWithHandoff(ctx context.Context, allowHa
 	s.mu.Unlock()
 
 	if kickSync && s.streamCtx != nil && s.streamCtx.Err() == nil {
-		go s.syncTrajectoryAndState(s.streamCtx, -1, "")
+		go s.pollTrajectoryAndState(s.streamCtx)
 	}
 	if changed {
 		s.emit(types.Event{
@@ -3171,7 +3212,12 @@ func (s *session) watchSubagent(sub dispatchedSubagent, tracker *stepTracker, pr
 		if s.subagentSteps == nil {
 			s.subagentSteps = make(map[string][]TrajectoryStep)
 		}
-		s.subagentSteps[sub.ConversationID] = append([]TrajectoryStep(nil), resp.Trajectory.Steps...)
+		s.subagentSteps[sub.ConversationID] = compactCachedTrajectorySteps(
+			append([]TrajectoryStep(nil), resp.Trajectory.Steps...),
+			len(resp.Trajectory.Steps),
+			len(resp.Trajectory.Steps),
+			0,
+		)
 		s.mu.Unlock()
 		diff := tracker.processSteps(resp.Trajectory.TrajectoryID, resp.Trajectory.Steps)
 		s.mu.Lock()
